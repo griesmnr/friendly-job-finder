@@ -4,11 +4,13 @@
 // docx-samples/ holds Nicole's and her friends' actual resumes. It is
 // gitignored and nothing may be committed from it or derived from it without
 // sanitising. Ticket 35868e6 added a synthetic resume and posting
-// (test/fixtures/tailoring-attribution.ts) and claimed they are invented.
-// THIS SCRIPT IS HOW THAT CLAIM IS CHECKED, and it is committed because an
-// audit that is not committed cannot be re-run by the person who has to
-// believe it -- 35868e6's own reviewer had to rewrite it from scratch to
-// verify the result.
+// (test/fixtures/tailoring-attribution.ts) and claimed they are invented, and
+// ticket 338136c added a second, denser pair with the same claim
+// (test/fixtures/tailoring-insertion.ts). THIS SCRIPT IS HOW THAT CLAIM IS
+// CHECKED, for every such fixture at once (see FIXTURES below), and it is
+// committed because an audit that is not committed cannot be re-run by the
+// person who has to believe it -- 35868e6's own reviewer had to rewrite it
+// from scratch to verify the result.
 //
 //   npx tsx apps/api/scripts/audit-fixture-originality.ts
 //
@@ -54,6 +56,30 @@ import {
   ATTRIBUTION_JOB_DESCRIPTION,
   ATTRIBUTION_RESUME_PARAGRAPHS,
 } from "../test/fixtures/tailoring-attribution.js";
+import {
+  INSERTION_JOB_DESCRIPTION,
+  INSERTION_RESUME_PARAGRAPHS,
+} from "../test/fixtures/tailoring-insertion.js";
+
+/**
+ * EVERY COMMITTED SYNTHETIC RESUME/POSTING PAIR, audited in one pass (ticket
+ * 338136c added the second one). Listed here rather than in one concatenated
+ * blob so that a finding names WHICH fixture it is in -- a shared gram tells
+ * you nothing useful if you then have to go and work out which file to look
+ * at. The exit code is still "any finding fails the run".
+ */
+const FIXTURES: Array<{ ticket: string; file: string; text: string }> = [
+  {
+    ticket: "35868e6",
+    file: "test/fixtures/tailoring-attribution.ts",
+    text: [...ATTRIBUTION_RESUME_PARAGRAPHS, ATTRIBUTION_JOB_DESCRIPTION].join("\n"),
+  },
+  {
+    ticket: "338136c",
+    file: "test/fixtures/tailoring-insertion.ts",
+    text: [...INSERTION_RESUME_PARAGRAPHS, INSERTION_JOB_DESCRIPTION].join("\n"),
+  },
+];
 
 /**
  * Defaults to the MAIN checkout's copy, and takes an override as argv[2].
@@ -144,24 +170,29 @@ function main(): void {
     }
   }
 
-  // THE ACTUAL QUESTION.
-  const fixture = [...ATTRIBUTION_RESUME_PARAGRAPHS, ATTRIBUTION_JOB_DESCRIPTION].join("\n");
-  const shared = [...ngrams(fixture, N)].filter((gram) => corpusGrams.has(gram));
-  console.log(`\nfixture ${N}-grams shared with the real resumes: ${shared.length}`);
-  for (const gram of shared) {
-    failures++;
-    // Printing the FIXTURE's own words, which are invented and already
-    // committed -- never a span that exists only in a real resume.
-    console.log(`  - SHARED: ${JSON.stringify(gram)}`);
-  }
+  // THE ACTUAL QUESTION, once per committed fixture.
+  for (const fixture of FIXTURES) {
+    const grams = ngrams(fixture.text, N);
+    const shared = [...grams].filter((gram) => corpusGrams.has(gram));
+    console.log(
+      `\n${fixture.file} (ticket ${fixture.ticket}): ${grams.size} ${N}-grams, ` +
+        `${shared.length} shared with the real resumes`,
+    );
+    for (const gram of shared) {
+      failures++;
+      // Printing the FIXTURE's own words, which are invented and already
+      // committed -- never a span that exists only in a real resume.
+      console.log(`  - SHARED: ${JSON.stringify(gram)}`);
+    }
 
-  // A per-file breakdown only when something was found, so a clean run says
-  // nothing about any individual's document.
-  if (shared.length > 0) {
-    for (const [file, text] of texts) {
-      const grams = ngrams(text, N);
-      const hits = shared.filter((gram) => grams.has(gram)).length;
-      if (hits > 0) console.log(`  - ${hits} in ${file}`);
+    // A per-file breakdown only when something was found, so a clean run says
+    // nothing about any individual's document.
+    if (shared.length > 0) {
+      for (const [file, text] of texts) {
+        const documentGrams = ngrams(text, N);
+        const hits = shared.filter((gram) => documentGrams.has(gram)).length;
+        if (hits > 0) console.log(`  - ${hits} in ${file}`);
+      }
     }
   }
 

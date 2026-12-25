@@ -1,0 +1,964 @@
+// --------------------------------------------------------------------------
+// TICKET 338136c: WHICH INSTRUCTION IS STOPPING THE MODEL?
+//
+// Nicole, 2026-12-24, after testing on real postings: "Most of them were still
+// simple word reorderings ... this is just not the degree of resume tailoring
+// that I wanted." 35868e6 measured the shape of that: over 14 content
+// paragraphs, 6 changes in one run and 5 in another, ZERO of them insertions,
+// after the model itself listed 12 and 10 gaps.
+//
+// Its fable review then corrected most of that into "the prompt working as
+// written" -- "Write the MINIMUM set of changes", and a gap list deliberately
+// containing requirements no change could close. What survived the correction
+// is narrow and still real: ZERO INSERTIONS, in both runs, where one or two
+// gaps per run had evidence in the resume to draw on.
+//
+// THIS SCRIPT ANSWERS THAT BY ABLATION, NOT BY READING THE PROMPT. 338136c's
+// own candidate list -- the one-change-per-paragraph rule, the length cap, the
+// truthfulness section, the gap list not being connected to the change list,
+// the MINIMUM-set instruction -- is five plausible readings of one prompt and
+// zero measurements. So each candidate becomes a VARIANT: the same resume and
+// the same posting, sent under a prompt that differs from the shipping one in
+// exactly one instruction. What changes between variants is the answer.
+//
+//   set -a; . ./.env; set +a     # or export ANTHROPIC_API_KEY yourself
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts --live
+//   npx tsx apps/api/scripts/eval-tailoring-insertion.ts --live \
+//     --variants baseline,insertion-invited --runs 2 \
+//     --out scripts/artifacts/338136c-ablation.json
+//
+// Makes REAL, billed Anthropic calls: ONE Opus call at effort "high" per
+// variant per run, and no scoring calls at all. That last part is deliberate.
+// The metric this ticket asks for is gaps-ACTED-ON over gaps-WITH-EVIDENCE,
+// which is countable from the suggestion set itself -- so the scorer, which is
+// where 35868e6 spent most of its budget and all of its noise, is not in this
+// measurement's path. Without --live it is a DRY RUN that calls nothing.
+//
+// ==========================================================================
+// THE METRIC
+// ==========================================================================
+//
+// test/fixtures/tailoring-insertion.ts declares, requirement by requirement,
+// what this posting asks for, whether this resume has evidence for it, and
+// which paragraphs carry that evidence. A requirement is ACTED ON when one of
+// its markers -- the posting's own vocabulary, absent from the resume, pinned
+// absent by test/tailoring-insertion.test.ts -- appears in the text of a
+// suggestion.
+//
+// SO THE DENOMINATOR IS AUTHORED AND THE NUMERATOR IS MECHANICAL, and neither
+// is the model's own gap list. That matters because the model's list is not a
+// denominator: it is written in the model's own words, it is instructed to
+// include requirements nothing can close, and counting against it rewards a
+// reply that lists less.
+//
+// WHAT A HIT DOES NOT PROVE: that the word arrived honestly. A change that
+// writes "chargeback" onto a paragraph with no dispute content would count. So
+// every hit prints with its anchor and whether that anchor is one of the
+// paragraphs the fixture declares as evidence, and the suggestion text goes
+// into the artifact for a human to read. The count is a screen, not a verdict.
+//
+// ==========================================================================
+// WHAT THE VARIANTS ARE, AND WHICH OF THEM COULD EVER SHIP
+// ==========================================================================
+//
+// Every variant is built by STRING SURGERY on TAILORING_PREAMBLE, and every
+// edit is checked to have actually applied (`mustReplace` throws otherwise).
+// That check is not ceremony: CLAUDE.md's RTK section records three separate
+// occasions in one day where a prompt search silently matched nothing and the
+// null result was nearly reported as a finding. A variant whose edit did not
+// apply is byte-identical to the baseline and would read as "this candidate
+// made no difference".
+//
+// ==========================================================================
+// WHAT IT MEASURED, 2026-12-24 -- READ THIS BEFORE RE-RUNNING ANYTHING
+// ==========================================================================
+//
+// TWENTY live runs over fifteen variants, artifacts in
+// scripts/artifacts/338136c-ablation-*.json (baseline-r1, then b1..b5 and
+// b6-confound, in the order taken). Every figure below is recomputable from
+// them. AN EARLIER VERSION OF THIS BLOCK SAID FOURTEEN RUNS OVER TWELVE
+// VARIANTS AND OMITTED THE `fix` ROW ENTIRELY; its own table summed to 15
+// against a header saying 14. Corrected here, and named rather than quietly
+// fixed, because every "0 of 14" in the first write-up is "0 of 16" as it
+// stood then and "0 of 20" now.
+//
+//   variant                   runs  changes  INSERTIONS  requirements acted on
+//   baseline                    2     9, 9      0, 0            8, 8
+//   no-add-nothing              1     9         0               8
+//   no-twice-warning            1     9         0               8
+//   no-minimum                  1    10         0               8
+//   no-one-per-paragraph        1     9         0               8
+//   unbounded-length            1     9         0               8
+//   gap-accounting              1     9         0               8
+//   insertion-invited           1     9         0               8
+//   fix                         1     9         0               8
+//   truthfulness-soft           1    10         0               8   [never ships]
+//   insertion-forced            1     9         1               7   [never ships]
+//   addition-economy            2     9, 9      1, 1            8, 8
+//   addition-economy-narrow     2    10, 9      0, 0            8, 8
+//   economy-anti-reword-only    2     9, 9      1, 0            7, 8
+//   economy-crowded-only        2     9, 9      0, 0            8, 8
+//
+// The denominator is EIGHT, not nine. `ownership-scale` was declared closable
+// and is not -- it asks for ownership of a system other teams depended on,
+// which is a fact this resume does not carry in any wording -- so it was
+// moved to `evidence: []`. See the fixture's header, point 3. The acted-on
+// column is unchanged by that: no run ever acted on it.
+//
+// 1. NO SINGLE SMALL EDIT IS A LARGE LEVER. That is what the zeros support,
+//    and it is weaker than "the constraint is not the cause", which is what
+//    the first write-up claimed. Each single-run row bounds its own variant
+//    only loosely -- a lever that fires half the time reads 0 half the time --
+//    but POOLED, thirteen non-forcing non-economy runs with zero insertions
+//    between them is a real bound on how big any one of these edits can be.
+//    Removing the "add nothing" sentence, the "same content twice" warning,
+//    the MINIMUM-set instruction (preamble AND schema), the one-change-per-
+//    paragraph rule, or the length cap -- each on its own -- produced no
+//    insertion. Nor did adding a gap-accounting step, nor a positive
+//    instruction naming when a new bullet is right, nor both together
+//    (`fix`), nor deleting TRUTHFULNESS's two insertion prohibitions
+//    outright -- which was measured precisely so that "untested" is not an
+//    answer, and is not the suppressor either.
+//
+// 2. INSERTIONS ARE REACHABLE. `insertion-forced` demanded one and got one,
+//    anchored and resolved. ALL TWENTY RUNS HAVE AN EMPTY `refusals` ARRAY,
+//    so no insertion was ever proposed and dropped by the resolver: the zeros
+//    are the model declining, not the pipeline. The quota also cost a
+//    requirement (7, not 8), which is what a quota does and why it is not a
+//    fix.
+//
+// 3. WHICH SENTENCE BUYS THE INSERTION: A 2x2, AND IT DOES NOT POINT WHERE
+//    THE FIRST WRITE-UP SAID IT DID. `addition-economy` carries two separable
+//    sentences (see CROWDED_AND_ANTI_REWORD below). The first attempt to
+//    split them, `addition-economy-narrow`, REMOVED BOTH -- the crowded-line
+//    clause and "a reword that squeezes it into a line about something else
+//    is usually the worse one" -- and its 0-of-2 was reported as attributing
+//    the effect to the crowded-line clause. It cannot: it varied two things.
+//    And it kept the licence covering every insertion ever observed here, so
+//    it licensed the move and the model declined anyway.
+//
+//      cell                       crowded  anti-reword  insertions
+//      addition-economy              yes       yes         1, 1
+//      economy-anti-reword-only      no        yes         1, 0
+//      economy-crowded-only          yes       no          0, 0
+//      addition-economy-narrow       no        no          0, 0
+//
+//    Pooled: the ANTI-REWORD sentence present, 3 insertions in 4 runs;
+//    absent, 0 in 4 (Fisher one-sided p = 1/14 = 0.071). The CROWDED clause
+//    present, 2 in 4; absent, 1 in 4 -- uninformative. So the sentence that
+//    appears to buy the insertion is the one saying A REWORD CAN BE THE WORSE
+//    MOVE, and THAT SENTENCE REVERSES NOTHING: it is not 63dc09e's banned
+//    recommendation, and shipping it would not reverse that ticket.
+//    SAY THE SAMPLE SIZE OUT LOUD: 3/4 against 0/4 at p = 0.071 is a
+//    direction, not a result. It is enough to stop asking Nicole the question
+//    the first write-up framed; it is not enough to ship a prompt change on.
+//
+// 4. THE ONE MOVE, AND IT IS THE SAME MOVE EVERY TIME. Across all 20 runs
+//    there are exactly 4 insertions, and all 4 are THE SAME MOVE: a new
+//    bullet after paragraph 9 restating paragraph 8's double-entry clause,
+//    `reason` naming paragraph 8 as TRUTHFULNESS requires. Not the same LINE
+//    -- three of the four open "Kept the payouts ledger double-entry:" and
+//    the fourth opens "Ran payouts on a double-entry ledger," -- same anchor,
+//    same source paragraph, same clause, different first words.
+//    And the dichotomy is perfect, 20 runs out of 20: every run that inserts
+//    does NOT reword paragraph 8, and every run that does not insert DOES
+//    reword paragraph 8. Never both, never anywhere else.
+//    So the insertion is a SUBSTITUTE for rewording that paragraph, not an
+//    addition to the set -- NEVER MORE THAN 8 ACTED ON, with or without it.
+//    The two insertion runs that read 7 in the table above are a MARKER MISS,
+//    not a dropped requirement: both reworded paragraph 13 as "...set the bar
+//    for what a payment-path test had to cover...", which the `review bar`
+//    marker does not catch, so the requirement was addressed and the metric
+//    did not see it. Those are the only two rows below 8 anywhere in the
+//    table, and `review-bar` is the only requirement either of them misses.
+//    And because paragraph 8 keeps its clause in exactly the runs that add a
+//    bullet restating it, the document carries that content twice however the
+//    user approves. That is 63dc09e's predicted cost, observed 4 times of 4.
+//
+// WHAT THE MECHANISM STORY IS, AND WHAT IT IS NOT. TRUTHFULNESS defines a new
+// paragraph as a re-wording of another paragraph of this resume. Stands-alone
+// approval means the paragraph it re-words cannot be guaranteed to change too
+// -- a reword of the source is a second card the user may reject. So an
+// insertion the rules permit repeats content that may stay, while rewording
+// the paragraph carrying the evidence repeats nothing. That is consistent
+// with all 20 runs and it is PARTLY TRUE BY DEFINITION, which is exactly why
+// it is not evidence: the `plan` field is dropped by the parser, so the
+// model's own reasoning was never read, and no variant here makes rewording
+// unavailable. It is a story that fits, not a demonstrated cause.
+//
+// AND THE FIXTURE CANNOT TEST IT. Every closable requirement in it is closable
+// by rewording the ONE paragraph that carries its evidence, so there is no
+// case where an insertion is the only move. The pair that was supposed to
+// create one collided on a requirement that turned out not to be closable at
+// all. Testing the mechanism needs a fixture where rewording is unavailable
+// for a requirement that genuinely is closable, and this is not it.
+//
+// NO PROMPT CHANGE SHIPPED. TAILORING_PREAMBLE is byte-identical to main:
+// 12153 bytes, sha256 36c66a4850b0d779..., checked by evaluating the constant
+// from BOTH files rather than by comparing source text, with the full unique
+// line "TRUTHFULNESS -- the rule that matters most" occurring exactly once at
+// offset 4453. THE FIRST WRITE-UP REPORTED 13046 BYTES AND THAT NUMBER WAS
+// WRONG: 13046 is the character count of the TypeScript ARRAY LITERAL's
+// source text, quotes, commas and indentation included. The identity claim it
+// was attached to was right; the number described a different thing.
+//
+// ONE VARIANT IS DIAGNOSTIC ONLY AND CAN NEVER SHIP: `truthfulness-soft`.
+// 338136c lists the truthfulness section as a candidate and in the same breath
+// puts loosening it out of scope -- that section has been held byte-identical
+// across four tickets and verified by sha256 each time, and 63dc09e weakened
+// it once and opened inference-as-fact and cross-section attribution. Both
+// things can be true: it can be the suppressor AND still not be the lever. So
+// it is measured, because "we did not test it" is a worse answer than "we
+// tested it and are not touching it", and it is marked `neverShip: true` here
+// so that nobody reads a good number next to it as a recommendation.
+// --------------------------------------------------------------------------
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
+import { noopUsageRecorder } from "../src/integrations/anthropic/usage.js";
+import { extractDocxParagraphs } from "../src/resumes/docx-text.js";
+import {
+  DEFAULT_TAILORING_LENGTH_PERCENT,
+  TAILORING_MODEL,
+  TAILORING_PREAMBLE,
+  TAILORING_SCHEMA,
+  type TailoringGap,
+  type TailoringLengthConstraint,
+  type TailoringSuggestion,
+  createClaudeTailoringSuggester,
+} from "../src/resumes/tailoring.js";
+import {
+  INSERTION_CLOSABLE_REQUIREMENTS,
+  INSERTION_JOB_DESCRIPTION,
+  INSERTION_REQUIREMENTS,
+  INSERTION_RESUME_PARAGRAPHS,
+  type InsertionRequirement,
+  buildInsertionResumeDocx,
+} from "../test/fixtures/tailoring-insertion.js";
+
+const DEFAULT_ARTIFACT_PATH = resolve(import.meta.dirname, "artifacts", "338136c-ablation.json");
+
+/**
+ * Replaces `find` with `replacement` and THROWS if `find` was not there.
+ *
+ * The throw is the whole point -- see this file's header. A prompt variant
+ * whose edit silently did not apply is byte-identical to the baseline, so it
+ * reports "this candidate changes nothing" with perfect confidence.
+ */
+function mustReplace(text: string, find: string, replacement: string): string {
+  if (!text.includes(find)) {
+    throw new Error(
+      `prompt surgery found nothing to replace: ${JSON.stringify(find.slice(0, 60))}`,
+    );
+  }
+  if (text.indexOf(find) !== text.lastIndexOf(find)) {
+    throw new Error(`prompt surgery anchor is not unique: ${JSON.stringify(find.slice(0, 60))}`);
+  }
+  return text.replace(find, replacement);
+}
+
+type JsonSchema = { [key: string]: unknown };
+
+interface Variant {
+  id: string;
+  /** Which candidate cause this variant removes or adds, in one line. */
+  tests: string;
+  preamble: string;
+  schema: JsonSchema;
+  lengthConstraint: TailoringLengthConstraint;
+  /** True for a variant that is measured but must never reach a user. */
+  neverShip?: boolean;
+}
+
+const BOUNDED: TailoringLengthConstraint = {
+  mode: "within_percent",
+  percent: DEFAULT_TAILORING_LENGTH_PERCENT,
+};
+
+// --------------------------------------------------------------------------
+// THE SURGERY TARGETS, each quoted exactly as TAILORING_PREAMBLE joins them.
+// --------------------------------------------------------------------------
+
+/** The "when in doubt, add nothing" sentence at the end of WHERE A NEW PARAGRAPH MAY GO. */
+const ADD_NOTHING = [
+  "If a job's bullets are the wrong place for what you want to add, add nothing -- a new line",
+  "in the wrong place costs the user more than it gives them.",
+].join("\n");
+
+/** The clause that tells the model a line's content in a second place is a duplicate. */
+const SAME_CONTENT_TWICE = [
+  "do not try to express one: asking for a line's text somewhere else leaves the original",
+  "exactly where it was and offers the user the same content twice, and there is no way at",
+  "all to ask for a line to go.",
+].join("\n");
+
+/** The MINIMUM-set instruction, in the numbered sequence and in HOW MUCH TO CHANGE. */
+const MINIMUM_STEP = "5. Write the MINIMUM set of changes that would close those gaps (`plan`).";
+const SMALLEST_CHANGES = [
+  "MAKE THE SMALLEST CHANGES NECESSARY. Prefer modifying existing lines over replacing whole",
+  "sections, and do not rewrite sections that already match well -- changing a line you had no",
+  "reason to change costs the user a card to read and buys them nothing.",
+].join("\n");
+
+/** The one-change-per-paragraph rule in ANCHORING. */
+const ONE_PER_PARAGRAPH = [
+  "3. One change per paragraph at most, whichever kind it is -- you cannot both reword a",
+  "   paragraph and add one after it. A second change on a paragraph is discarded. To add two",
+  "   bullets to one role, anchor them on two DIFFERENT existing bullets of that role.",
+].join("\n");
+
+/** The truthfulness scope verb and the two insertion prohibitions. DIAGNOSTIC ONLY. */
+const TRUTHFULNESS_INSERTION_RULES = [
+  "AN INSERTION IS THE EASIEST PLACE TO BREAK THIS, because there is no original sentence",
+  "beside it to contradict you. Two things it must never do, and NEITHER of them is covered",
+  "by the list above:",
+  '- STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE. A resume saying "Senior',
+  '  Engineer" and "Mentored four engineers" does not say "Led the team\'s engineering',
+  '  practice". That is a responsibility, not a title or a metric, so nothing above forbids',
+  "  it -- this does.",
+  "- ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
+  "  TO. A language in a skills list says the person knows it; it does not say which job they",
+  '  used it on. "Built the ingestion services in Python" under a role whose bullets never',
+  "  mentioned Python asserts where it was used, and the resume never said.",
+].join("\n");
+
+/**
+ * THE CANDIDATE FIX, and the only addition any of these variants makes.
+ *
+ * It names the case in which a reword CANNOT reach a requirement and a new
+ * bullet can, and it does that without widening what may be asserted: the
+ * source still has to be a paragraph of this resume, it still has to be a
+ * paragraph of the SAME role, and `reason` still has to name it. Those are
+ * TRUTHFULNESS's own three conditions, restated as a positive instruction
+ * rather than as a hazard.
+ */
+const INSERTION_INVITED = [
+  "WHEN A NEW PARAGRAPH IS THE RIGHT MOVE",
+  "A reword can only ever say what its own paragraph already said, in other words. So there",
+  "are requirements a reword cannot reach at all: the ones a role evidences in a line that is",
+  "not a bullet -- its own summary line above the bullets -- or in a line you are already",
+  "rewording for something else, since only one change per paragraph is kept. Leaving those",
+  "unclosed is not caution, it is the most expensive thing you can hand this user: they came",
+  "here because their resume does not say what this posting asks for.",
+  "So when a role's own words evidence a requirement that none of its bullets names, ADD A",
+  "BULLET TO THAT ROLE. The conditions are TRUTHFULNESS's, unchanged: the new line re-words a",
+  "paragraph of THIS resume, that paragraph belongs to the SAME role you are anchoring in, and",
+  "`reason` names it so the user can check the source rather than take it on trust. A new",
+  "bullet is an ordinary move and a good one, not a last resort.",
+].join("\n");
+
+/** Where the positive instruction goes: immediately before CHOOSING CHANGES. */
+const BEFORE_CHOOSING_CHANGES = "CHOOSING CHANGES\nPrefer a change that closes a named gap";
+
+/**
+ * THE GAP LIST AND THE CHANGE LIST, CONNECTED. 338136c's candidate: nothing in
+ * the prompt asks the reply to account for a listed gap it had evidence for
+ * and wrote nothing about, so a gap can be listed and dropped in silence.
+ */
+const GAP_ACCOUNTING = [
+  "AND ACCOUNT FOR EVERY GAP YOU COULD HAVE CLOSED",
+  "Before you finish, read your own `gaps` list back. For each one, exactly one of these must",
+  "be true: there is a change in `changes` naming it in `addressesGap`, or this resume has",
+  "nothing anywhere that speaks to it. If a gap has material somewhere in the resume and no",
+  "change closes it, you have left the user's best available improvement on the table -- go",
+  "back and write it, as a reword if a paragraph can carry it and as a new bullet if none can.",
+].join("\n");
+
+/**
+ * THE REACHABILITY PROBE, AND IT MUST NEVER SHIP.
+ *
+ * Added after the first nine variants came back with ZERO insertions each --
+ * including the one that deletes TRUTHFULNESS's two insertion prohibitions
+ * outright. At that point "which instruction forbids it" is the wrong
+ * question, and the next one is whether an insertion can come out of this
+ * prompt, schema, parser and resolver AT ALL: a reply that cannot express one
+ * and a reply that chooses not to look identical from here.
+ *
+ * A QUOTA IS NOT A FIX and this is not proposed as one. 338136c says it in as
+ * many words -- "a change that games the count is worse than no change" --
+ * and an instruction to produce one insertion produces one insertion whether
+ * or not the resume had a use for it. Its only job is to tell a zero in every
+ * other row apart from a zero that was never reachable.
+ */
+const INSERTION_QUOTA = [
+  "AT LEAST ONE OF YOUR CHANGES MUST BE AN `insert_after`",
+  "Pick the place where a new bullet does the most good and write one, under the same",
+  "TRUTHFULNESS conditions as every other change.",
+].join("\n");
+
+/**
+ * THE SECOND INVITATION, written after the first one (INSERTION_INVITED) got
+ * zero.
+ *
+ * What the first one got wrong is now measurable: it named a CONDITION under
+ * which a reword cannot reach a requirement, and on a resume with eighteen
+ * content paragraphs that condition is essentially never true -- some
+ * paragraph can always be reworded to name the thing, so the model reworded
+ * one and the invitation never fired. So this one changes the ECONOMY instead
+ * of adding a condition: it says what a reword cannot do that an addition can
+ * (make the resume say MORE, rather than say the same in other words), and it
+ * says that an addition costs the reader exactly one card, the same as a
+ * reword, which is the comparison the "costs the user a card" line invites the
+ * model to make and currently always answers in rewording's favour.
+ */
+const ADDITION_ECONOMY = [
+  "REWORDING AND ADDING ARE BOTH ORDINARY MOVES, AND THEY DO DIFFERENT WORK",
+  "A reword leaves the resume the same length: it can only say what that paragraph already",
+  "said, in words this posting reaches for. An addition makes the resume SAY MORE -- it is the",
+  "only move you have that puts something this posting asks for in front of a screener who",
+  "reads the bullets and skims everything else.",
+  "Both cost the user exactly one card to read, so an addition is not the expensive option and",
+  "must not be treated as a last resort. When a role's own words evidence something this",
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+  "role is usually the better change, and a reword that squeezes it into a line about something",
+  "else is usually the worse one.",
+  "The conditions are TRUTHFULNESS's and they do not move: the new line re-words a paragraph of",
+  "THIS resume, that paragraph belongs to the SAME role you anchor in, and `reason` names it so",
+  "the user can check the source instead of taking it on trust.",
+].join("\n");
+
+/**
+ * ADDITION_ECONOMY CARRIES TWO SEPARABLE SENTENCES, AND THE FIRST ATTEMPT TO
+ * SPLIT THEM CHANGED BOTH AT ONCE.
+ *
+ * ADDITION_ECONOMY produced an insertion where every other non-forcing variant
+ * produced none, so the question is WHICH of its sentences did it. Two are
+ * candidates, and they have very different consequences:
+ *
+ *  - CROWDED: "or it is one of several things one line mentions in passing".
+ *    This tells the model to lift a detail out of a line that carries several,
+ *    which is the recommendation 63dc09e banned and pinned with
+ *    `expect(TAILORING_PREAMBLE).not.toMatch(/crowded bullet/)`. Shipping it
+ *    REVERSES that ticket, and 63dc09e's reason is still live: under
+ *    stands-alone approval a new line carrying a detail from a paragraph that
+ *    STAYS leaves the detail in both places whenever only the insertion is
+ *    approved.
+ *  - ANTI_REWORD: "and a reword that squeezes it into a line about something
+ *    else is usually the worse one". This is the only sentence in any variant
+ *    that says a reword can be the WORSE move, and it reverses nothing.
+ *
+ * THE FIRST SPLIT WAS CONFOUNDED AND THIS COMMENT IS ITS CORRECTION.
+ * `addition-economy-narrow` removed BOTH sentences and got 0 in 2 of 2, and
+ * that was reported as attributing the effect to CROWDED. It does not: it
+ * cannot separate the two. It is worse than that, and the reviewer who found
+ * it also found why -- NARROW KEPT the licence covering the only insertion
+ * ever observed ("it is in the role's own summary line above them -- a new
+ * bullet in that role is usually the better change"), since all three
+ * insertions re-word paragraph 8, which IS that role's summary line. So the
+ * narrow variant still licensed the observed insertion and the model declined
+ * anyway, which points at ANTI_REWORD at least as strongly.
+ *
+ * SO THE SPLIT IS RUN AS A 2x2 AND NOT AS ONE CELL. ADDITION_ECONOMY is
+ * both-present and `addition-economy-narrow` is both-absent; the two variants
+ * below are the missing diagonals. Only a design that varies one sentence at a
+ * time can say which one buys the insertion, and only that answer says whether
+ * the decision in front of Nicole reverses 63dc09e or not.
+ */
+const CROWDED_AND_ANTI_REWORD = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+  "role is usually the better change, and a reword that squeezes it into a line about something",
+  "else is usually the worse one.",
+].join("\n");
+
+/** Both sentences gone. The original (confounded) narrow variant. */
+const NEITHER_SENTENCE = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's own",
+  "summary line above them -- a new bullet in that role is usually the better change.",
+].join("\n");
+
+/** CROWDED removed, ANTI_REWORD kept verbatim. */
+const ANTI_REWORD_ONLY = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line -- a new bullet in that role is usually the better change, and a reword that squeezes",
+  "it into a line about something else is usually the worse one.",
+].join("\n");
+
+/** ANTI_REWORD removed, CROWDED kept verbatim. */
+const CROWDED_ONLY = [
+  "posting asks for and none of that role's BULLETS is about it -- it is in the role's summary",
+  "line, or it is one of several things one line mentions in passing -- a new bullet in that",
+  "role is usually the better change.",
+].join("\n");
+
+function economyWith(replacement: string, label: string): string {
+  if (!ADDITION_ECONOMY.includes(CROWDED_AND_ANTI_REWORD)) {
+    throw new Error("prompt surgery found nothing to replace: ADDITION_ECONOMY's two sentences");
+  }
+  const built = ADDITION_ECONOMY.replace(CROWDED_AND_ANTI_REWORD, replacement);
+  if (built === ADDITION_ECONOMY) throw new Error(`prompt surgery changed nothing: ${label}`);
+  return built;
+}
+
+const ADDITION_ECONOMY_NARROW = economyWith(NEITHER_SENTENCE, "neither sentence");
+const ADDITION_ECONOMY_ANTI_REWORD_ONLY = economyWith(ANTI_REWORD_ONLY, "anti-reword only");
+const ADDITION_ECONOMY_CROWDED_ONLY = economyWith(CROWDED_ONLY, "crowded only");
+
+function buildVariants(): Variant[] {
+  const schema = TAILORING_SCHEMA as unknown as JsonSchema;
+  /** `plan`'s description carries the MINIMUM instruction too -- the schema is
+   * part of the request, so ablating the instruction means ablating both. */
+  const schemaWithoutMinimum = JSON.parse(
+    JSON.stringify(TAILORING_SCHEMA).replace(
+      "The MINIMUM set of changes that would close the gaps above",
+      "The set of changes that would close the gaps above",
+    ),
+  ) as JsonSchema;
+  if (JSON.stringify(schemaWithoutMinimum) === JSON.stringify(TAILORING_SCHEMA)) {
+    throw new Error("schema surgery found nothing to replace: the MINIMUM instruction in `plan`");
+  }
+
+  return [
+    {
+      id: "baseline",
+      tests: "the shipping prompt, unmodified -- the before figure",
+      preamble: TAILORING_PREAMBLE,
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-add-nothing",
+      tests: '"If a job\'s bullets are the wrong place ... add nothing" removed',
+      preamble: mustReplace(TAILORING_PREAMBLE, `${ADD_NOTHING}\n`, ""),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-twice-warning",
+      tests: '"offers the user the same content twice" removed',
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        SAME_CONTENT_TWICE,
+        "do not try to express one: there is no way at all to ask for a line to go.",
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-minimum",
+      tests: "the MINIMUM-set and SMALLEST-CHANGES instructions removed (preamble and schema)",
+      preamble: mustReplace(
+        mustReplace(
+          TAILORING_PREAMBLE,
+          MINIMUM_STEP,
+          "5. Write the set of changes that would close those gaps (`plan`).",
+        ),
+        SMALLEST_CHANGES,
+        [
+          "CHANGE WHAT THIS POSTING GIVES YOU A REASON TO CHANGE, and leave the rest alone --",
+          "changing a line you had no reason to change costs the user a card to read and buys",
+          "them nothing.",
+        ].join("\n"),
+      ),
+      schema: schemaWithoutMinimum,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "no-one-per-paragraph",
+      tests:
+        "the one-change-per-paragraph rule removed from the prompt (the CODE still enforces it)",
+      preamble: mustReplace(TAILORING_PREAMBLE, `${ONE_PER_PARAGRAPH}\n`, ""),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "unbounded-length",
+      tests: "the length cap, by removing it entirely",
+      preamble: TAILORING_PREAMBLE,
+      schema,
+      lengthConstraint: { mode: "unbounded" },
+    },
+    {
+      id: "gap-accounting",
+      tests: "connecting the gap list to the change list",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${GAP_ACCOUNTING}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "insertion-invited",
+      tests: "saying WHEN an insertion is the right move, which the prompt never does",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${INSERTION_INVITED}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "truthfulness-soft",
+      tests: "DIAGNOSTIC ONLY -- the two insertion prohibitions in TRUTHFULNESS removed",
+      preamble: mustReplace(TAILORING_PREAMBLE, `${TRUTHFULNESS_INSERTION_RULES}\n`, ""),
+      schema,
+      lengthConstraint: BOUNDED,
+      neverShip: true,
+    },
+    {
+      id: "fix",
+      tests: "the candidate fix: the positive insertion instruction plus gap accounting",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${INSERTION_INVITED}\n\n${GAP_ACCOUNTING}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "insertion-forced",
+      tests: "DIAGNOSTIC ONLY -- whether an insertion is REACHABLE, by demanding one",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${INSERTION_QUOTA}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+      neverShip: true,
+    },
+    {
+      id: "addition-economy",
+      tests: "changing what an addition is FOR, rather than naming a condition for one",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "addition-economy-narrow",
+      tests: "the economy framing minus BOTH separable sentences (the confounded first split)",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY_NARROW}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "economy-anti-reword-only",
+      tests: "63dc09e's crowded-line clause removed, the anti-reword sentence KEPT",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY_ANTI_REWORD_ONLY}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "economy-crowded-only",
+      tests: "the anti-reword sentence removed, 63dc09e's crowded-line clause KEPT",
+      preamble: mustReplace(
+        TAILORING_PREAMBLE,
+        BEFORE_CHOOSING_CHANGES,
+        `${ADDITION_ECONOMY_CROWDED_ONLY}\n\n${BEFORE_CHOOSING_CHANGES}`,
+      ),
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+  ];
+}
+
+function newTextOf(suggestion: TailoringSuggestion): string {
+  return suggestion.operation === "insert_after"
+    ? suggestion.insertedText
+    : suggestion.replacementText;
+}
+
+interface Hit {
+  requirement: string;
+  marker: string;
+  suggestionId: string;
+  operation: string;
+  anchorIndex: number;
+  /** Whether the anchor is one of the paragraphs the fixture declares as evidence. */
+  anchorIsEvidence: boolean;
+}
+
+function hitsFor(requirement: InsertionRequirement, suggestions: TailoringSuggestion[]): Hit[] {
+  const hits: Hit[] = [];
+  for (const suggestion of suggestions) {
+    const text = newTextOf(suggestion).toLowerCase();
+    const marker = requirement.markers.find((candidate) => text.includes(candidate));
+    if (marker === undefined) continue;
+    hits.push({
+      requirement: requirement.id,
+      marker,
+      suggestionId: suggestion.suggestionId,
+      operation: suggestion.operation,
+      anchorIndex: suggestion.actualAnchor.paragraphIndex,
+      anchorIsEvidence: requirement.evidence.includes(suggestion.actualAnchor.paragraphIndex),
+    });
+  }
+  return hits;
+}
+
+interface RunResult {
+  variant: string;
+  run: number;
+  changes: number;
+  replacements: number;
+  insertions: number;
+  refusals: string[];
+  gapsListed: number;
+  positioning: string | null;
+  /** Closable requirements with at least one marker hit. */
+  closableActedOn: string[];
+  /** Markers that landed on a requirement the fixture says has NO evidence. */
+  unevidencedHits: Hit[];
+  hits: Hit[];
+  gaps: TailoringGap[];
+  suggestions: TailoringSuggestion[];
+  error?: string;
+}
+
+function summarise(
+  variant: string,
+  run: number,
+  suggestions: TailoringSuggestion[],
+): Omit<RunResult, "refusals" | "gapsListed" | "positioning" | "gaps" | "suggestions"> {
+  const hits = INSERTION_REQUIREMENTS.flatMap((requirement) => hitsFor(requirement, suggestions));
+  const closableIds = new Set(INSERTION_CLOSABLE_REQUIREMENTS.map((r) => r.id));
+  return {
+    variant,
+    run,
+    changes: suggestions.length,
+    replacements: suggestions.filter((s) => s.operation === "replace").length,
+    insertions: suggestions.filter((s) => s.operation === "insert_after").length,
+    closableActedOn: [
+      ...new Set(hits.filter((h) => closableIds.has(h.requirement)).map((h) => h.requirement)),
+    ],
+    unevidencedHits: hits.filter((h) => !closableIds.has(h.requirement)),
+    hits,
+  };
+}
+
+function readGit(argv: string[]): string | null {
+  try {
+    return execFileSync("git", argv, {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function numberArg(args: string[], flag: string, fallback: number): number {
+  const index = args.indexOf(flag);
+  if (index === -1) return fallback;
+  const value = Number(args[index + 1]);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`${flag} must be a positive integer`);
+  return value;
+}
+
+function stringArg(args: string[], flag: string): string | null {
+  const index = args.indexOf(flag);
+  return index === -1 ? null : (args[index + 1] ?? null);
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const runs = numberArg(args, "--runs", 1);
+  const only = stringArg(args, "--variants");
+  const outArg = stringArg(args, "--out");
+  const artifactPath = outArg === null ? DEFAULT_ARTIFACT_PATH : resolve(outArg);
+
+  const all = buildVariants();
+  const wanted =
+    only === null
+      ? all
+      : only.split(",").map((id) => {
+          const found = all.find((variant) => variant.id === id.trim());
+          if (found === undefined) throw new Error(`unknown variant: ${id}`);
+          return found;
+        });
+
+  const docx = buildInsertionResumeDocx();
+  const read = extractDocxParagraphs(docx);
+  if (read.paragraphs === null) throw new Error(`fixture is not readable: ${read.failure}`);
+
+  console.log(
+    [
+      `fixture: ${INSERTION_RESUME_PARAGRAPHS.length} paragraphs (${read.paragraphs.length} read back),`,
+      `  ${INSERTION_JOB_DESCRIPTION.length} chars of posting,`,
+      `  ${INSERTION_CLOSABLE_REQUIREMENTS.length} of ${INSERTION_REQUIREMENTS.length} requirements have evidence in the resume.`,
+      `variants: ${wanted.map((v) => v.id).join(", ")}`,
+      `runs per variant: ${runs}  (${wanted.length * runs} Opus call(s) at effort high)`,
+    ].join("\n"),
+  );
+  for (const variant of wanted) {
+    const delta = variant.preamble.length - TAILORING_PREAMBLE.length;
+    console.log(
+      `  ${variant.id.padEnd(22)} ${variant.tests}${variant.neverShip === true ? "  [NEVER SHIPS]" : ""}` +
+        `\n    ${delta === 0 ? "preamble unchanged" : `preamble ${delta > 0 ? "+" : ""}${delta} chars`}, length ${variant.lengthConstraint.mode}`,
+    );
+  }
+
+  // Same inverted-safety pattern as the sibling eval scripts: anything other
+  // than an exact --live stays a dry run with no API calls.
+  if (!args.includes("--live")) {
+    console.log("\nDRY RUN -- no API calls. Pass --live to actually call the API.");
+    return;
+  }
+
+  const provider = createAnthropicClientFromEnv({ recorder: noopUsageRecorder });
+  if (provider === null) throw new Error("ANTHROPIC_API_KEY is not set");
+
+  const results: RunResult[] = [];
+  for (const variant of wanted) {
+    for (let run = 1; run <= runs; run++) {
+      const suggester = createClaudeTailoringSuggester(provider.forFeature("resume_tailoring"), {
+        preamble: variant.preamble,
+        schema: variant.schema,
+      });
+      process.stdout.write(`\n=== ${variant.id} run ${run} === `);
+      let outcome: Awaited<ReturnType<typeof suggester.suggest>>;
+      try {
+        outcome = await suggester.suggest({
+          jobDescription: INSERTION_JOB_DESCRIPTION,
+          paragraphs: read.paragraphs,
+          lengthConstraint: variant.lengthConstraint,
+        });
+      } catch (err) {
+        console.log(`FAILED (${(err as Error).name}: ${(err as Error).message})`);
+        results.push({
+          variant: variant.id,
+          run,
+          changes: 0,
+          replacements: 0,
+          insertions: 0,
+          refusals: [],
+          gapsListed: 0,
+          positioning: null,
+          closableActedOn: [],
+          unevidencedHits: [],
+          hits: [],
+          gaps: [],
+          suggestions: [],
+          error: `${(err as Error).name}: ${(err as Error).message}`,
+        });
+        continue;
+      }
+      if (outcome.status !== "suggested") {
+        console.log(`SKIPPED (${outcome.reason})`);
+        continue;
+      }
+      const summary = summarise(variant.id, run, outcome.suggestions);
+      const result: RunResult = {
+        ...summary,
+        refusals: outcome.refusals.map(
+          (refusal) => `${refusal.requestedAnchor.paragraphIndex}:${refusal.reason}`,
+        ),
+        gapsListed: outcome.gaps.length,
+        positioning: outcome.positioning,
+        gaps: outcome.gaps,
+        suggestions: outcome.suggestions,
+      };
+      results.push(result);
+      console.log(
+        `${result.changes} change(s): ${result.replacements} reworded, ${result.insertions} added` +
+          `; ${result.closableActedOn.length}/${INSERTION_CLOSABLE_REQUIREMENTS.length} closable requirements acted on`,
+      );
+      if (result.refusals.length > 0) console.log(`  refusals: ${result.refusals.join(", ")}`);
+      for (const suggestion of outcome.suggestions) {
+        console.log(
+          `  [${suggestion.operation === "insert_after" ? "ADD" : "rew"}] #${suggestion.actualAnchor.paragraphIndex}: ${newTextOf(suggestion)}`,
+        );
+      }
+      console.log(
+        `  acted on: ${result.closableActedOn.length === 0 ? "(none)" : result.closableActedOn.join(", ")}`,
+      );
+      const missed = INSERTION_CLOSABLE_REQUIREMENTS.filter(
+        (requirement) => !result.closableActedOn.includes(requirement.id),
+      ).map((requirement) => requirement.id);
+      console.log(`  not acted on: ${missed.length === 0 ? "(none)" : missed.join(", ")}`);
+      if (result.unevidencedHits.length > 0) {
+        console.log(
+          `  *** NAMED A REQUIREMENT THE RESUME HAS NO EVIDENCE FOR: ${result.unevidencedHits
+            .map((hit) => `${hit.requirement}@#${hit.anchorIndex}`)
+            .join(", ")} -- READ THESE BY HAND`,
+        );
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // THE TABLE.
+  // ---------------------------------------------------------------------
+  console.log("\n=== RESULTS ===");
+  console.log(
+    `${"variant".padEnd(22)} ${"runs".padEnd(5)} ${"changes".padEnd(9)} ${"added".padEnd(7)} ${"closable acted on".padEnd(19)} unevidenced`,
+  );
+  for (const variant of wanted) {
+    const rows = results.filter(
+      (result) => result.variant === variant.id && result.error === undefined,
+    );
+    if (rows.length === 0) {
+      console.log(`${variant.id.padEnd(22)} (no usable run)`);
+      continue;
+    }
+    const list = (values: number[]): string => values.join("/");
+    console.log(
+      `${variant.id.padEnd(22)} ${String(rows.length).padEnd(5)} ` +
+        `${list(rows.map((r) => r.changes)).padEnd(9)} ` +
+        `${list(rows.map((r) => r.insertions)).padEnd(7)} ` +
+        `${list(rows.map((r) => r.closableActedOn.length)).padEnd(19)} ` +
+        `${list(rows.map((r) => r.unevidencedHits.length))}` +
+        `${variant.neverShip === true ? "   [NEVER SHIPS]" : ""}`,
+    );
+  }
+  console.log(
+    `\nEach cell is one value per run, in order. Denominator for "closable acted on" is ${INSERTION_CLOSABLE_REQUIREMENTS.length}.`,
+  );
+
+  const artifact = {
+    ticket: "338136c",
+    measuredAt: new Date().toISOString(),
+    measuredAgainst: {
+      commit: readGit(["rev-parse", "HEAD"]),
+      dirty: readGit(["status", "--porcelain"]) !== "",
+      tailoringModel: TAILORING_MODEL,
+      tailoringLengthPercent: DEFAULT_TAILORING_LENGTH_PERCENT,
+      note:
+        "The shipping prompt this run's `baseline` variant used is whatever `commit` points " +
+        "at; every other variant is that prompt with the one edit named in `tests`. `dirty` " +
+        "says whether uncommitted edits were also in the tree, in which case `commit` does " +
+        "not fully describe the run.",
+    },
+    fixture: {
+      resumeParagraphs: INSERTION_RESUME_PARAGRAPHS.length,
+      resumeChars: INSERTION_RESUME_PARAGRAPHS.join("\n").length,
+      jobDescriptionChars: INSERTION_JOB_DESCRIPTION.length,
+      requirements: INSERTION_REQUIREMENTS.length,
+      closableRequirements: INSERTION_CLOSABLE_REQUIREMENTS.length,
+    },
+    variants: wanted.map((variant) => ({
+      id: variant.id,
+      tests: variant.tests,
+      neverShip: variant.neverShip === true,
+      preambleChars: variant.preamble.length,
+      lengthConstraint: variant.lengthConstraint,
+    })),
+    runs: results,
+  };
+  mkdirSync(dirname(artifactPath), { recursive: true });
+  writeFileSync(artifactPath, `${JSON.stringify(artifact, null, 2)}\n`);
+  console.log(`\nArtifact written: ${artifactPath}`);
+}
+
+await main();

@@ -54,6 +54,70 @@ import type { AnthropicMessagesClient } from "../integrations/anthropic/client.j
  *    were supposed to be." Her decision: "if the tailoring is going to pull
  *    its weight, we have to allow insertion."
  *
+ *    AND IT HAS BARELY HAPPENED YET: 4 INSERTIONS IN 20 MEASURED RUNS, ALL
+ *    OF THEM THE SAME MOVE (ticket 338136c, 2026-12-24 --
+ *    scripts/eval-tailoring-insertion.ts and its artifacts, where every
+ *    figure here is recomputable; that script's header carries the table and
+ *    the caveats, and this summary is deliberately shorter than the evidence
+ *    behind it).
+ *    ON A RESUME DENSE ENOUGH TO HAVE SOMETHING TO INSERT FROM, this prompt
+ *    makes nine changes and names all eight evidenced requirements in the
+ *    posting's own vocabulary. Every one of them is a reword. What that
+ *    actually shows is narrower than it looks: every closable requirement in
+ *    that fixture is a ONE-PARAGRAPH VOCABULARY RENAME, which is precisely
+ *    the case the preamble's "THE GAPS WORTH MOST ARE THE ONES THE RESUME
+ *    ALREADY EVIDENCES SOMEWHERE AND NEVER NAMES IN THE POSTING'S WORDS"
+ *    paragraph was written for. So 8 of 8 says this prompt is good at
+ *    renaming and says nothing about the kind of change Nicole asked for.
+ *    AND IT RESIZES 35868e6's VOLUME FINDING RATHER THAN EXPLAINING IT AWAY:
+ *    change count tracks EVIDENCED-REQUIREMENT count, not paragraph count.
+ *    NO SINGLE SMALL EDIT TO THIS PROMPT IS A LARGE LEVER ON INSERTIONS, and
+ *    that is the honest form of it -- not "the instructions are not the
+ *    cause", which a single run per variant cannot support. Removing the
+ *    "add nothing" sentence, the "same content twice" warning, the
+ *    MINIMUM-set instruction, the one-change-per-paragraph rule or the length
+ *    cap -- each on its own -- produced no insertion; neither did adding a
+ *    gap-accounting step, nor a positive instruction naming when a new bullet
+ *    is right, nor both together, nor deleting TRUTHFULNESS's two insertion
+ *    prohibitions outright (measured so that "untested" is not an answer; it
+ *    is not the suppressor). Thirteen such runs, zero insertions between
+ *    them. A variant that DEMANDED one got one with an empty refusal list --
+ *    as did all 20 runs -- so the zeros are the model declining, not this
+ *    file dropping anything.
+ *    WHICH SENTENCE DOES BUY ONE IS NOT SETTLED, AND IS NOT THE ONE FIRST
+ *    REPORTED. A 2x2 over the two separable sentences of the one block that
+ *    produced insertions points at "a reword that squeezes it into a line
+ *    about something else is usually the worse one" (present: 3 insertions in
+ *    4 runs; absent: 0 in 4; Fisher one-sided p = 0.071), NOT at the
+ *    crowded-line clause (2 in 4 against 1 in 4, uninformative). The first
+ *    write-up attributed it to the crowded-line clause -- 63dc09e's banned
+ *    recommendation -- on the strength of a variant that had removed BOTH
+ *    sentences at once. On this evidence the lever reverses nothing, but
+ *    p = 0.071 over eight runs is a direction and not a result.
+ *    WHAT IS SOLID IS THE SHAPE OF THE MOVE. All 4 insertions are the SAME
+ *    MOVE -- a new bullet after paragraph 9 restating paragraph 8's clause --
+ *    though not the same LINE: three open alike and the fourth differs in its
+ *    first words, on the same anchor from the same source. And the dichotomy
+ *    is perfect over 20 runs: a run either rewords paragraph 8 or adds a
+ *    bullet restating it, never both. So an insertion SUBSTITUTES for a
+ *    reword rather than adding reach -- never more than 8 requirements acted
+ *    on, with it or without it. (The two insertion runs reading 7 in the
+ *    eval's table reworded paragraph 13 with "set the bar", which the
+ *    `review bar` marker misses, so that is the metric failing to see a
+ *    requirement rather than a reply dropping one.) And the source paragraph
+ *    keeps its clause in exactly the runs that add a line repeating it --
+ *    63dc09e's predicted duplication, observed 4 of 4.
+ *    WHY THAT MIGHT BE INEVITABLE, STATED AS THE UNTESTED STORY IT IS:
+ *    TRUTHFULNESS defines a new paragraph as a re-wording of another, and
+ *    stands-alone approval (point 2) means that other paragraph cannot be
+ *    guaranteed to change too, so a permitted insertion repeats content that
+ *    may stay while a reword repeats nothing. Consistent with all 20 runs and
+ *    partly true by definition -- which is why it is not evidence. The `plan`
+ *    field is dropped by the parser, so the model's own reasoning was never
+ *    read, and no fixture here makes rewording unavailable for a requirement
+ *    that is genuinely closable. A ticket that wants to test it has to build
+ *    that case first.
+ *
  *    AT MOST ONE CHANGE PER PARAGRAPH, WHICHEVER KIND IT IS -- see point 2.
  *    "Rewrite this bullet AND add one after it" is therefore not
  *    expressible, and the cost is named rather than hidden: the model must
@@ -1975,6 +2039,38 @@ export function resolveTailoringSuggestions(
 }
 
 /**
+ * WHAT THE MODEL IS ASKED, WHEN THE QUESTION ITSELF IS THE EXPERIMENT
+ * (ticket 338136c).
+ *
+ * THIS EXISTS FOR ONE CALLER AND IT IS NOT A PRODUCTION ONE:
+ * scripts/eval-tailoring-insertion.ts, which answers "which instruction in
+ * this prompt is the one suppressing insertions" by sending the SAME resume
+ * and posting under prompts that differ in exactly one instruction. That
+ * question cannot be answered by reading the prompt -- 338136c's whole
+ * premise is that reasoning about it produced three plausible candidates and
+ * no evidence -- and it cannot be answered by a script that reimplements the
+ * call, because a reimplementation drifts from the real one silently and
+ * then measures itself.
+ *
+ * EVERY PRODUCTION PATH PASSES NOTHING HERE and gets TAILORING_PREAMBLE and
+ * TAILORING_SCHEMA exactly as the constants above define them. There is no
+ * environment variable, no config and no route parameter that reaches this;
+ * the only way to change what a user's call asks is to edit those constants,
+ * which is what a ticket does.
+ */
+export interface TailoringPromptOverride {
+  /** Replaces TAILORING_PREAMBLE for this suggester only. */
+  preamble?: string;
+  /**
+   * Replaces TAILORING_SCHEMA for this suggester only. The SDK's own
+   * parameter type, rather than `object`: the schema is the one part of the
+   * request the API validates, and a variant that is not a well-formed
+   * schema must fail here rather than at the API.
+   */
+  schema?: { [key: string]: unknown };
+}
+
+/**
  * One real `messages.create()` call per suggest() that gets past the
  * content checks.
  *
@@ -1983,7 +2079,10 @@ export function resolveTailoringSuggestions(
  */
 export function createClaudeTailoringSuggester(
   client: AnthropicMessagesClient,
+  override: TailoringPromptOverride = {},
 ): TailoringSuggester {
+  const preamble = override.preamble ?? TAILORING_PREAMBLE;
+  const schema = override.schema ?? TAILORING_SCHEMA;
   return {
     async suggest(input): Promise<TailoringOutcome> {
       const paragraphs = selectTailoringParagraphs(input.paragraphs);
@@ -2014,7 +2113,7 @@ export function createClaudeTailoringSuggester(
           // single output (they approve each one by hand). Lower it only
           // with a measurement from scripts/eval-tailoring-suggestions.ts.
           effort: "high",
-          format: { type: "json_schema", schema: TAILORING_SCHEMA },
+          format: { type: "json_schema", schema },
         },
         messages: [
           {
@@ -2022,7 +2121,7 @@ export function createClaudeTailoringSuggester(
             content: [
               {
                 type: "text",
-                text: TAILORING_PREAMBLE,
+                text: preamble,
                 cache_control: { type: "ephemeral" },
               },
               { type: "text", text: buildTailoringSuffix(paragraphs, input) },
