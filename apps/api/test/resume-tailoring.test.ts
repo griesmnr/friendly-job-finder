@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it } from "vitest";
 import { createAnthropicClientProvider } from "../src/integrations/anthropic/client.js";
@@ -260,6 +261,13 @@ describe("the request", () => {
     // list below does not catch them -- only the verb does. Its fable
     // reviewer caught it; Nicole could not have, because invented content
     // reads as BETTER tailoring, not worse.
+    //
+    // TICKET 726b31c NARROWED THAT VERB'S SCOPE TO REPLACEMENTS AND DID NOT
+    // SOFTEN IT. Nicole's decision on epic 491aaa0: an insertion may say what
+    // the resume does not say, a replacement may not, and the approval click
+    // is the truth check. So the verb and both prohibitions survive word for
+    // word -- what changed is which operation they govern, which the dedicated
+    // test below checks structurally rather than by substring.
     expect(TAILORING_PREAMBLE).toContain("Only ever RE-WORD what");
     expect(TAILORING_PREAMBLE).toContain("the resume already SAYS");
     expect(TAILORING_PREAMBLE).not.toMatch(/evidences elsewhere|resume already shows/);
@@ -292,6 +300,237 @@ describe("the request", () => {
     // may now name an ACTION, and still may not assert an OUTCOME.
     expect(schema).toMatch(/"insert_after"/);
     expect(schema).toMatch(/"insertedText"/);
+  });
+
+  // ------------------------------------------------------------------
+  // TICKET 726b31c: AN INSERTION MAY REACH; A REPLACEMENT MAY NOT.
+  //
+  // Nicole's decision, recorded on epic 491aaa0 and quoted in the ticket:
+  // "You might want to allow them to include technologies that they didn't
+  // specifically mention. Sometimes people don't go back and mention all
+  // their technologies because it would really bog down the resume." And on
+  // the card shape: "I think we'll keep it my way for now. For the reasons
+  // you stated, the approval process becoming the truthiness check."
+  //
+  // THESE TESTS EXIST BECAUSE THE PROMPT TEXT IS THE FEATURE. The permission
+  // is one half of this ticket and the half that must NOT drift is the other:
+  // a replacement is still only ever a re-wording. The scoping is checked by
+  // OFFSET ORDER inside the section rather than by substring, because a
+  // substring says a sentence is present and says nothing about which
+  // operation's paragraph it is sitting in -- and that distinction is the
+  // whole change.
+  // ------------------------------------------------------------------
+  describe("TRUTHFULNESS after 726b31c", () => {
+    /**
+     * The section, cut out by its own unique header and the start of the next
+     * one. CLAUDE.md's RTK section records the exact false negative this
+     * avoids: a search for "TRUTHFULNESS" finds the FORWARD REFERENCE ("See
+     * TRUTHFULNESS below") that appears thousands of bytes earlier, so the
+     * anchor is the full unique line.
+     */
+    const header = "TRUTHFULNESS -- the rule that matters most";
+    const nextSection = "\n\nWHAT NOT TO TOUCH";
+    const start = TAILORING_PREAMBLE.indexOf(header);
+    const section = TAILORING_PREAMBLE.slice(
+      start,
+      TAILORING_PREAMBLE.indexOf(nextSection, start + header.length),
+    );
+
+    it("cut the section out of the right place -- the control for every test below", () => {
+      // Without this the tests below could all be running against an empty
+      // string, and every `not.toContain` would pass for the wrong reason.
+      expect(start).toBeGreaterThan(-1);
+      expect(TAILORING_PREAMBLE.indexOf(header)).toBe(TAILORING_PREAMBLE.lastIndexOf(header));
+      // The forward reference really is earlier in the file than the header.
+      // This is the trap, asserted so nobody re-introduces a word-anchored
+      // search believing it would have been safe.
+      const forwardRef = TAILORING_PREAMBLE.indexOf("See TRUTHFULNESS below");
+      expect(forwardRef).toBeGreaterThan(-1);
+      expect(forwardRef).toBeLessThan(start);
+      expect(section.length).toBeGreaterThan(2000);
+      expect(section).not.toContain("WHAT NOT TO TOUCH");
+    });
+
+    it("says an insertion may reach and a replacement may not, in those words", () => {
+      expect(section).toContain("THE TWO OPERATIONS ARE GOVERNED DIFFERENTLY HERE");
+      expect(section).toContain(
+        "SO AN INSERTION MAY SAY WHAT THE RESUME DOES NOT SAY. A REPLACEMENT MAY NOT.",
+      );
+      // The reason the permission is not a licence to invent: a resume omits
+      // true things, so a card naming one is a question, not an assertion.
+      expect(section).toContain("LEAVES TRUE THINGS OUT");
+    });
+
+    it("permits a CATEGORY and never a DEGREE", () => {
+      // Nicole accepted this caveat explicitly: "'Drift' is the wrong thing
+      // to build a rule on, because it has no floor. A model told 'drift a
+      // little' reads license ... Permit a CATEGORY, not a DEGREE."
+      expect(section).toContain("THERE IS NO SUCH THING AS REACHING A LITTLE");
+      // And no hedge anywhere else in the section. The one sentence that
+      // contains the words "A LITTLE" is the one FORBIDDING the degree
+      // reading, so it comes out before the scan -- stated here rather than
+      // hidden in a regex, because a test that silently excluded it would be
+      // the kind of blind instrument CLAUDE.md warns about.
+      const antiDegree = "THERE IS NO SUCH THING AS REACHING A LITTLE.";
+      expect(section).toContain(antiDegree);
+      const withoutAntiDegree = section.replace(antiDegree, "");
+      expect(withoutAntiDegree).not.toMatch(
+        /\ba little\b|\bsomewhat\b|where reasonable|\bslightly\b|within reason|\bmodest\b|\bmildly\b|to a degree|\bas far as\b/i,
+      );
+      // 63dc09e's softening vocabulary, still banned.
+      expect(section).not.toMatch(/evidences elsewhere|resume already shows/);
+    });
+
+    it("names the two categories an insertion may reach into, including an unnamed technology", () => {
+      expect(section).toContain("A CONCLUSION THIS RESUME SUPPORTS BUT DOES NOT STATE");
+      expect(section).toContain(
+        "A SKILL, TOOL, TECHNOLOGY OR RESPONSIBILITY THIS RESUME DOES NOT ATTACH TO THAT ROLE",
+      );
+      // Her actual ask, and the part a narrower reading would have dropped:
+      // a technology the resume does not mention AT ALL, not merely one it
+      // fails to attach to this role. "my friend was reminded that he did
+      // actually use it. People forget that they have used things."
+      expect(section).toContain("INCLUDING ONE IT DOES NOT NAME ANYWHERE");
+    });
+
+    it("keeps BOTH clauses forbidden for a replacement, and scopes them there by position", () => {
+      const replacementPart = section.indexOf("A REPLACEMENT RE-WORDS, AND THAT IS ALL IT DOES");
+      const insertionPart = section.indexOf("AN INSERTION MAY REACH, AND THESE ARE THE CATEGORIES");
+      const bothPart = section.indexOf(
+        "STILL FORBIDDEN, IN AN INSERTION EXACTLY AS IN A REPLACEMENT",
+      );
+      expect(replacementPart).toBeGreaterThan(-1);
+      expect(insertionPart).toBeGreaterThan(replacementPart);
+      expect(bothPart).toBeGreaterThan(insertionPart);
+
+      // THE TWO PROHIBITIONS 63dc09e's review added live in the REPLACEMENT
+      // part and nowhere else. If either drifted into the insertion part, the
+      // half that must not move would have moved.
+      for (const clause of [
+        "STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE",
+        "ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
+      ]) {
+        const at = section.indexOf(clause);
+        expect(at).toBeGreaterThan(replacementPart);
+        expect(at).toBeLessThan(insertionPart);
+        expect(at).toBe(section.lastIndexOf(clause));
+      }
+      // And the full prohibition list governs the replacement, not the
+      // insertion: it sits between the replacement heading and the insertion
+      // heading too.
+      const list = section.indexOf("Never introduce an employer, job title, date, duration,");
+      expect(list).toBeGreaterThan(replacementPart);
+      expect(list).toBeLessThan(insertionPart);
+      expect(section).toContain("Two further things a REPLACEMENT must never do");
+      expect(section).toContain("what a replacement says has to be what that paragraph already");
+    });
+
+    it("keeps the facts nobody can be reminded of forbidden for BOTH operations", () => {
+      // The ticket's line: the difference is "a conclusion the resume
+      // supports" versus "a fact the resume does not support", and Nicole's
+      // test for it is whether they can stand behind it in the room.
+      const bothPart = section.slice(
+        section.indexOf("STILL FORBIDDEN, IN AN INSERTION EXACTLY AS IN A REPLACEMENT"),
+      );
+      for (const forbidden of [
+        "An employer",
+        "a job title",
+        "a date",
+        "a duration",
+        "a team size",
+        "a number",
+        "a metric",
+        "an outcome",
+        "a certification",
+        "a degree",
+        "an award",
+      ]) {
+        expect(bothPart).toContain(forbidden);
+      }
+      expect(bothPart).toContain(
+        "THE TEST, FOR EVERY LINE OF THIS SECTION, IS WHETHER THEY CAN STAND BEHIND IT IN THE ROOM",
+      );
+    });
+
+    it("requires the reaching card to SAY it reaches -- in the prompt and in the schema", () => {
+      // This is what keeps "the approval process becoming the truthiness
+      // check" from being a click on a finished-looking assertion: the user
+      // has to be able to tell, from the card, that they are confirming
+      // something rather than reading their own resume back.
+      expect(section).toContain("`reason` SAYS WHERE IT CAME FROM AND HOW FAR IT WENT");
+      expect(section).toContain("`reason` SAYS SO IN PLAIN WORDS");
+      expect(section).toContain("that the resume does not state this");
+      expect(TAILORING_SCHEMA.properties.changes.items.properties.reason.description).toContain(
+        "say so in plain words and name the work that prompted it",
+      );
+      // The card stays an ORDINARY suggestion. Nicole declined a
+      // question-shaped card: "I think we'll keep it my way for now." So the
+      // inserted TEXT is the resume's own sentence and the question lives in
+      // `reason` -- which also means no hedging inside the bullet.
+      expect(section).toContain("IT IS STILL AN ORDINARY SUGGESTION");
+      expect(section).toContain("Do not address the user inside the inserted text");
+      // And it still has to start from something in this resume, which is
+      // what separates reaching from inventing.
+      expect(section).toContain("IT STARTS FROM SOMETHING IN THIS RESUME");
+    });
+
+    it("leaves the prohibitions it did not change byte-identical, by sha256", () => {
+      // CLAUDE.md: anchor on a full unique line, and run a positive control
+      // scoped to the thing being scanned. The digests are 027e184's, taken
+      // from `main` before this ticket touched the file.
+      const digest = (text: string): string =>
+        createHash("sha256").update(text, "utf8").digest("hex");
+
+      const unchanged: Array<[string, string]> = [
+        // The scope verb 63dc09e eroded and its review restored.
+        [
+          "Only ever RE-WORD what\nthe resume already SAYS",
+          "49de68cbf8f1e3be9393c1743a0bfd7a7c3d3e320b4ca1d3a316b77a2e947804",
+        ],
+        // The prohibition list, which 726b31c scoped to replacements and did
+        // not edit a character of.
+        [
+          [
+            "Never introduce an employer, job title, date, duration,",
+            "team size, metric, number, tool, language, certification, degree or achievement that is",
+            "not already in the resume.",
+          ].join("\n"),
+          "40cde8536caead27d2098c6c329ab98b59aea7cb6747769c81849bacb0781831",
+        ],
+        [
+          [
+            "Re-weighting, naming the same work in the posting's vocabulary, and leading",
+            "with the most relevant part of a sentence are all fine; adding a fact is not.",
+          ].join("\n"),
+          "acc06eee8ca362d4fb319b4e050882c0813311597af874de7022e164c0587138",
+        ],
+        [
+          "STATE A CONCLUSION THE RESUME SUPPORTS BUT DOES NOT MAKE",
+          "86aa6c57096ca409bec974381d8aab8a9912f17218c5605bb4cfce8544723fbb",
+        ],
+        [
+          "ATTACH A SKILL, TOOL OR RESPONSIBILITY TO A ROLE OR PERIOD THE RESUME NEVER ATTACHED IT",
+          "9626c6b2a45954d8a358abef2c401075f758f53a4459a78c271395be62a37136",
+        ],
+      ];
+      for (const [text, sha] of unchanged) {
+        // Present, unique, and byte-for-byte what 027e184 shipped.
+        expect(section).toContain(text);
+        expect(section.indexOf(text)).toBe(section.lastIndexOf(text));
+        expect(digest(text)).toBe(sha);
+      }
+
+      // THE CONTROL, scoped to exactly what is being scanned: the same
+      // comparison run against a one-character edit of each pinned string
+      // must FAIL. Without it, every digest above could be a digest of
+      // whatever happens to be there, and the assertions would read green for
+      // a section that had been rewritten. CLAUDE.md has three instances in
+      // one day of a null result being reported as a clean one.
+      for (const [text, sha] of unchanged) {
+        expect(digest(`${text} `)).not.toBe(sha);
+        expect(digest(text.replace("a", "A"))).not.toBe(sha);
+      }
+    });
   });
 
   it("drops whitespace-only paragraphs but keeps every surviving index as its own", () => {
@@ -1266,12 +1505,21 @@ describe("the gap step", () => {
     // And the honest no: a gap the resume cannot speak to is LISTED, not
     // written for. This is what keeps "ask the human" apart from "assert it".
     expect(TAILORING_PREAMBLE).toContain("you write no change for it");
-    // THE TRUTHFULNESS RULE IS UNTOUCHED by all of this -- same verb, same
-    // prohibition list, same cite-your-source rule for an insertion. The gap
-    // step widens what the model LOOKS FOR, never what it may ASSERT.
+    // THE TRUTHFULNESS RULE'S VERB, PROHIBITION LIST AND CITE-YOUR-SOURCE
+    // RULE all survive the gap step word for word. (726b31c later scoped the
+    // verb to replacements and let an insertion reach; that is the one change
+    // to this section in five tickets, it was Nicole's, and the dedicated
+    // test above pins both halves of it.)
     expect(TAILORING_PREAMBLE).toContain("Only ever RE-WORD what");
     expect(TAILORING_PREAMBLE).toContain("the resume already SAYS");
     expect(TAILORING_PREAMBLE).toContain("`reason` names that paragraph");
+    // AND THE HONEST NO STILL MEANS SOMETHING AFTER 726b31c. "Genuinely
+    // cannot speak to" now has a stated meaning, so the gap list cannot be
+    // read as "the resume does not use this word" -- which, once an insertion
+    // may reach, would have made the no-change rule swallow the permission.
+    expect(TAILORING_PREAMBLE).toContain(
+      "GENUINELY CANNOT SPEAK TO MEANS THIS RESUME GIVES YOU NO REASON TO RAISE IT",
+    );
   });
 
   it("carries across the instructions from the tool Nicole built herself", () => {
