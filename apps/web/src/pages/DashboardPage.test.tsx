@@ -8381,25 +8381,55 @@ describe("DashboardPage", () => {
             // criteria explicitly distinguishes from a genuine hang.
             const SLOW_MS = REQUEST_TIMEOUT_MS - 5000;
 
-            function slowResponse(body: unknown): Promise<Response> {
-              return new Promise((resolve) => {
-                setTimeout(() => resolve(jsonResponse(body)), SLOW_MS);
+            // Races the delay against `signal`, same as `hangingResponse`
+            // above -- NOT a plain `setTimeout`-only mock, because that
+            // would resolve "successfully" regardless of whether the
+            // caller's own AbortSignal fired first, making this test blind
+            // to a mutant that shortens the mount-time timeout budget
+            // below SLOW_MS. Racing the two properly is what makes this
+            // test actually pin "a REAL REQUEST_TIMEOUT_MS budget, not a
+            // too-short one, is what's applied here."
+            function slowResponse(
+              body: unknown,
+              signal: AbortSignal | null | undefined,
+            ): Promise<Response> {
+              return new Promise<Response>((resolve, reject) => {
+                const timer = setTimeout(() => resolve(jsonResponse(body)), SLOW_MS);
+                if (!signal) return;
+                if (signal.aborted) {
+                  clearTimeout(timer);
+                  reject(
+                    signal.reason ?? new DOMException("The operation was aborted.", "AbortError"),
+                  );
+                  return;
+                }
+                signal.addEventListener("abort", () => {
+                  clearTimeout(timer);
+                  reject(
+                    signal.reason ?? new DOMException("The operation was aborted.", "AbortError"),
+                  );
+                });
               });
             }
 
-            const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
-              const url = typeof input === "string" ? input : input.toString();
-              if (url.includes("/preferences") && !url.includes("/application-preferences")) {
-                return Promise.resolve(preferencesResponse());
-              }
-              if (url.includes("/applications") && !url.includes("/tailored-resume")) {
-                return slowResponse(oneRow);
-              }
-              if (url.includes("/search/status")) {
-                return slowResponse(statusResponse({ running: false, lastRun: completedRun }));
-              }
-              return Promise.resolve(jsonResponse(oneRow));
-            });
+            const fetchMock = vi
+              .fn()
+              .mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input.toString();
+                if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+                  return Promise.resolve(preferencesResponse());
+                }
+                if (url.includes("/applications") && !url.includes("/tailored-resume")) {
+                  return slowResponse(oneRow, init?.signal);
+                }
+                if (url.includes("/search/status")) {
+                  return slowResponse(
+                    statusResponse({ running: false, lastRun: completedRun }),
+                    init?.signal,
+                  );
+                }
+                return Promise.resolve(jsonResponse(oneRow));
+              });
             vi.stubGlobal("fetch", fetchMock);
 
             render(<DashboardPage />);
