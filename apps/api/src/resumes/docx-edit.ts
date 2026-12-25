@@ -523,15 +523,15 @@ export function applyApprovedTailoring(
       const twinSplices: Splice[] = [];
       let twinCopiesUpdated = 0;
       if (paragraph.inTextBox) {
-        for (const twin of walk.fallbackParagraphs) {
-          if (!twin.inTextBox || twin.text !== paragraph.text) continue;
+        const twin = findTwinParagraph(walk, paragraph);
+        if (twin !== null) {
           const twinBuilt = buildInsertedParagraph(
             twin,
             sanitised.text,
             stripClonedPPr(twin.pPrXml).xml,
           );
           twinSplices.push({ start: twin.elementEnd, end: twin.elementEnd, text: twinBuilt.xml });
-          twinCopiesUpdated++;
+          twinCopiesUpdated = 1;
         }
       }
 
@@ -572,7 +572,17 @@ export function applyApprovedTailoring(
       continue;
     }
 
-    if (change.replacementText.trim() === "") {
+    // Tested on the SANITISED text, not the raw replacement (ticket
+    // 10d38bc, gap B). A replacement made only of C0 control characters --
+    // say, a lone U+0001 -- is non-empty by `.trim()`'s own rules (JS
+    // whitespace does not include most C0 controls), so the RAW check used
+    // to let it through, sanitiseWrittenText then dropped the controls
+    // entirely, and an empty `<w:t>` got written with no refusal: the
+    // paragraph's text was silently deleted. Sanitising here and testing
+    // THAT is cheap -- spliceForPiece below sanitises again, per piece, with
+    // the surrounding prefix/suffix in scope, which this call does not have
+    // and must not try to reuse.
+    if (sanitiseWrittenText(change.replacementText).text.trim() === "") {
       refuse("empty_replacement");
       continue;
     }
@@ -596,19 +606,19 @@ export function applyApprovedTailoring(
     const twinPlans: Splice[] = [];
     let twinCopiesUpdated = 0;
     if (paragraph.inTextBox) {
-      for (const twin of walk.fallbackParagraphs) {
-        // Paired on identical visible text, which is what Word writes: the
-        // Fallback copy is verbatim. Pairing by mc:AlternateContent ordinal
-        // would be stronger and is not needed for substitution, where the
-        // text is identical by definition of being a duplicate.
-        if (!twin.inTextBox || twin.text !== paragraph.text) continue;
+      // Paired by `mc:AlternateContent` ordinal, not by text (ticket
+      // 10d38bc, gap C) -- see findTwinParagraph's own comment for why
+      // text equality collides whenever two different text boxes repeat
+      // the same string.
+      const twin = findTwinParagraph(walk, paragraph);
+      if (twin !== null) {
         const twinPlan = planParagraphSplice(twin, change.replacementText);
         if (twinPlan.refusal !== null) {
           twinCopiesUpdated = -1;
-          break;
+        } else {
+          twinPlans.push(...twinPlan.splices);
+          twinCopiesUpdated = 1;
         }
-        twinPlans.push(...twinPlan.splices);
-        twinCopiesUpdated++;
       }
     }
     if (twinCopiesUpdated < 0) {
@@ -753,6 +763,36 @@ function sameParagraphText(expected: string, actual: string): boolean {
 }
 
 /**
+ * The `mc:Fallback` twin of a text-box paragraph, or null when it has none.
+ *
+ * PAIRED BY `mc:AlternateContent` ORDINAL, NOT BY TEXT (ticket 10d38bc, gap
+ * C). The previous rule matched any fallback paragraph whose text equalled
+ * `paragraph`'s, which collides whenever two DIFFERENT text boxes happen to
+ * repeat the same string: editing one rewrote both twins
+ * (`twinCopiesUpdated: 2`, the untouched box left disagreeing with its own
+ * Fallback), and editing both threw `twin_unsyncable` and killed the whole
+ * apply, because the second box's splice collided with the first's.
+ *
+ * `twinGroup` is the ordinal of the enclosing `<mc:AlternateContent>`,
+ * which a Choice paragraph and its Fallback twin always share (Word writes
+ * both copies inside the SAME element). Within one group, a box's
+ * paragraphs are paired by POSITION -- the Nth counted paragraph in the
+ * group to the Nth fallback paragraph in it -- because a multi-line text
+ * box duplicates more than one paragraph per twin and text alone cannot
+ * tell them apart either.
+ */
+function findTwinParagraph(walk: DocxWalk, paragraph: DocxWalkParagraph): DocxWalkParagraph | null {
+  if (paragraph.twinGroup === null) return null;
+  const siblings = walk.paragraphs.filter((p) => p.twinGroup === paragraph.twinGroup);
+  const position = siblings.indexOf(paragraph);
+  if (position === -1) return null;
+  const fallbackSiblings = walk.fallbackParagraphs.filter(
+    (p) => p.twinGroup === paragraph.twinGroup,
+  );
+  return fallbackSiblings[position] ?? null;
+}
+
+/**
  * Make the text about to be written into one `<w:t>` safe to put there: no
  * line breaks, no characters XML cannot carry.
  *
@@ -776,6 +816,12 @@ function sameParagraphText(expected: string, actual: string): boolean {
  * escaped or not, so writing one would produce a file Word
  * refuses to open -- the one failure mode spike 7506927 never managed to
  * provoke, and it is not going to start here.
+ *
+ * U+FFFE and U+FFFF are dropped alongside them for the same reason: XML
+ * 1.0 section 2.2 excludes both noncharacters from the `Char` production
+ * just as it excludes the C0 controls, so either one written raw produces
+ * a word/document.xml a real parser rejects as an invalid token -- a
+ * corrupt .docx, not merely an ugly one (ticket 10d38bc, gap A).
  */
 function sanitiseWrittenText(text: string): { text: string; lineBreaksFlattened: number } {
   const lineBreaksFlattened = text.match(/\r\n|\r|\n/g)?.length ?? 0;
@@ -787,7 +833,7 @@ function sanitiseWrittenText(text: string): { text: string; lineBreaksFlattened:
       // would render as a stretch of nothing mid-sentence.
       .replace(/\t/g, " ")
       // biome-ignore lint/suspicious/noControlCharactersInRegex: dropping exactly the characters XML 1.0 cannot carry is the point of this line.
-      .replace(/[\u0000-\u001f]/g, ""),
+      .replace(/[\u0000-\u001f\uFFFE\uFFFF]/g, ""),
     lineBreaksFlattened,
   };
 }

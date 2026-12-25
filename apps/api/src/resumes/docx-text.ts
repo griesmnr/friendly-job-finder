@@ -432,6 +432,17 @@ export interface DocxWalkParagraph {
   /** Inside a `<w:txbxContent>` -- i.e. a text box, which has a twin. */
   inTextBox: boolean;
   /**
+   * The ordinal of the enclosing `<mc:AlternateContent>`, zero-based in
+   * document order, or null outside one. A text box's `mc:Choice` copy and
+   * its `mc:Fallback` twin sit inside the SAME `mc:AlternateContent`
+   * element (Choice first, Fallback second), so this is a stable key for
+   * pairing them: pairing by identical TEXT instead is wrong whenever two
+   * different text boxes repeat a word, which is exactly ticket 10d38bc's
+   * gap C. Assigned once, here, so the writer never has to re-walk tags to
+   * answer "which twin is this paragraph's".
+   */
+  twinGroup: number | null;
+  /**
    * ==========================================================================
    * THE STRUCTURAL FIELDS BELOW EXIST FOR INSERTION (ticket 63dc09e)
    * ==========================================================================
@@ -571,6 +582,15 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
   let hyperlinkDepth = 0;
   let textBoxDepth = 0;
   /**
+   * Ordinals of the `<mc:AlternateContent>` elements currently open,
+   * outermost first -- a stack rather than one counter because a grouped
+   * shape can nest one `mc:AlternateContent` inside another's `mc:Choice`.
+   * The top of the stack is what a paragraph opening right now is tagged
+   * with; see `DocxWalkParagraph.twinGroup`.
+   */
+  const alternateContentStack: number[] = [];
+  let nextAlternateContentOrdinal = 0;
+  /**
    * `<w:pPr>` nesting. A `<w:pPrChange>` -- a tracked change to a
    * paragraph's properties -- contains a complete `<w:pPr>` of its own, so
    * the FIRST `</w:pPr>` after a paragraph's properties open is not
@@ -587,6 +607,7 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
       text: "",
       pieces: [],
       inTextBox: textBoxDepth > 0,
+      twinGroup: alternateContentStack.length > 0 ? (alternateContentStack.at(-1) ?? null) : null,
       openTagRaw: xml.slice(tag.start, tag.end),
       elementStart: tag.start,
       // The void form is its own end. For an open tag this is provisional
@@ -605,6 +626,13 @@ export function walkDocxParagraphs(xml: string): DocxWalk {
 
   for (const tag of scanDocxTags(xml)) {
     switch (tag.name) {
+      case "mc:AlternateContent":
+        if (tag.kind === "open") {
+          alternateContentStack.push(nextAlternateContentOrdinal++);
+        } else if (tag.kind === "close" && alternateContentStack.length > 0) {
+          alternateContentStack.pop();
+        }
+        continue;
       case "mc:Fallback":
         if (tag.kind === "open") fallbackDepth++;
         // Never below zero: a stray close cannot cancel a later real open.

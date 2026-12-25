@@ -1,13 +1,18 @@
 import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { applyApprovedTailoring } from "../src/resumes/docx-edit.js";
-import { DOCUMENT_XML_PART, extractDocxParagraphs } from "../src/resumes/docx-text.js";
+import {
+  DOCUMENT_XML_PART,
+  extractDocxParagraphs,
+  walkDocxParagraphs,
+} from "../src/resumes/docx-text.js";
 import {
   type RawTailoringChange,
   type TailoringInput,
   resolveTailoringSuggestions,
 } from "../src/resumes/tailoring.js";
 import { buildTestDocxWithBody } from "./helpers/docx-fixture.js";
+import { assertWellFormedXml } from "./helpers/strict-xml.js";
 
 // --------------------------------------------------------------------------
 // THE SHARED PARAGRAPH-COUNTING CONVENTION (ticket 97f8a46), and the round
@@ -111,6 +116,31 @@ const REPLACEMENTS = new Map<number, string>([
   [7, "Platform engineer who ships payments infrastructure."],
   [8, "Portfolio and case studies: example.com"],
 ]);
+
+function documentXmlOf(docx: Buffer): string {
+  return strFromU8(unzipSync(new Uint8Array(docx))[DOCUMENT_XML_PART]);
+}
+
+/**
+ * A text box with BOTH physical copies: `mc:Choice` (DrawingML) and
+ * `mc:Fallback` (VML), both saying `text`, inside one `mc:AlternateContent`
+ * -- the ordinary, symmetric shape Word writes. Used by gap C's tests
+ * (ticket 10d38bc).
+ */
+function symmetricTextBox(text: string): string {
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>`;
+}
+
+/**
+ * A text box with ONLY an `mc:Choice` copy -- `mc:Fallback` is legally
+ * optional on `mc:AlternateContent` (ECMA-376 §O.1), and Word omits it for
+ * a feature every reader it cares about already supports. No twin exists
+ * for this box at all. Used to pin `twinGroup` against a mutant that
+ * collapses every box to the same group (ticket 10d38bc, gap C / M4).
+ */
+function choiceOnlyTextBox(text: string): string {
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice></mc:AlternateContent></w:r>`;
+}
 
 function readHandles(docx: Buffer): { paragraphIndex: number; text: string }[] {
   const result = extractDocxParagraphs(docx);
@@ -388,5 +418,208 @@ describe("the no-new-paragraph invariant", () => {
     expect(after).toHaveLength(EXPECTED_HANDLES.length);
     expect(after[4].text).toBe(injection);
     expect(after[5].text).toBe("TypeScript, Postgres, OOXML");
+  });
+});
+
+// --------------------------------------------------------------------------
+// THREE HARDENING GAPS (ticket 10d38bc), each found by the fable reviewer
+// of 97f8a46 while attacking the writer with twelve hostile replacement
+// strings. None is reachable from a well-behaved model -- which is why none
+// blocked that merge -- but each is cheap to close and gap B silently
+// destroys the user's own text, which the other two do not.
+// --------------------------------------------------------------------------
+describe("hostile replacement strings (ticket 10d38bc)", () => {
+  it("gap A: a replacement containing U+FFFE or U+FFFF still produces well-formed XML", () => {
+    // Verified by PARSING the output (test/helpers/strict-xml.ts), not by
+    // inspecting it for the two specific codepoints the fix drops -- see
+    // that helper's own header for why no pure-JS library in this
+    // workspace actually rejects them, and why checking for their absence
+    // here would just be the sanitiser's own regex checking itself.
+    const docx = buildTestDocxWithBody(RESUME_BODY);
+    const hostile = `Core skills: TypeScript${String.fromCharCode(0xfffe)}, Postgres${String.fromCharCode(0xffff)}, OOXML`;
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 5,
+          expectedText: "TypeScript, Postgres, OOXML",
+        },
+        replacementText: hostile,
+      },
+    ]);
+
+    expect(written.refused).toEqual([]);
+    const xml = documentXmlOf(written.bytes as Buffer);
+    expect(() => assertWellFormedXml(xml)).not.toThrow();
+    // The noncharacters are gone from what was WRITTEN, not merely harmless
+    // where they are.
+    const after = readHandles(written.bytes as Buffer);
+    expect(after[5].text).toBe("Core skills: TypeScript, Postgres, OOXML");
+  });
+
+  it("gap B: a replacement of only C0 control characters is REFUSED, not silently emptied", () => {
+    // The defect was a MISSING REFUSAL, not an emptied paragraph that
+    // happens to look wrong -- so this asserts the refusal itself, not just
+    // that the paragraph survived. A fix that wrote the original text back
+    // instead of refusing would pass a weaker assertion and still be wrong.
+    const docx = buildTestDocxWithBody(RESUME_BODY);
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 6,
+          expectedText: "Profile",
+        },
+        replacementText: String.fromCharCode(0x01),
+      },
+    ]);
+
+    expect(written.refused).toEqual([
+      { reason: "empty_replacement", part: DOCUMENT_XML_PART, paragraphIndex: 6 },
+    ]);
+    expect(written.applied).toEqual([]);
+    // Untouched: the paragraph's own text survived, because nothing was
+    // ever written, not because something was written back.
+    expect(readHandles(written.bytes as Buffer)[6].text).toBe("Profile");
+  });
+
+  it("gap C: editing the FIRST of two text boxes with identical text", () => {
+    // Paired by mc:AlternateContent ordinal (src/resumes/docx-text.ts's
+    // `twinGroup`), not by text -- pairing by text, as this writer used to,
+    // matches EVERY fallback paragraph that happens to say the same thing,
+    // which collides the moment two different text boxes repeat a string.
+    const body =
+      `<w:p><w:r><w:t xml:space="preserve">Header A</w:t></w:r>${symmetricTextBox("Shared caption")}</w:p>` +
+      `<w:p><w:r><w:t xml:space="preserve">Header B</w:t></w:r>${symmetricTextBox("Shared caption")}</w:p>`;
+    const docx = buildTestDocxWithBody(body);
+    // paragraphs: 0 "Header A", 1 box 1's own paragraph, 2 "Header B", 3
+    // box 2's own paragraph -- both text boxes' Choice copies say the same
+    // thing, by construction.
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 1,
+          expectedText: "Shared caption",
+        },
+        replacementText: "First box rewritten",
+      },
+    ]);
+
+    expect(written.refused).toEqual([]);
+    expect(written.applied).toHaveLength(1);
+    // Exactly one fallback updated -- the pre-fix bug matched both and
+    // reported 2 here.
+    expect(written.applied[0].twinCopiesUpdated).toBe(1);
+
+    const xml = documentXmlOf(written.bytes as Buffer);
+    const walk = walkDocxParagraphs(xml);
+    expect(walk.paragraphs.map((p) => p.text)).toEqual([
+      "Header A",
+      "First box rewritten",
+      "Header B",
+      "Shared caption",
+    ]);
+    // Box 2's OWN twin is untouched -- the pre-fix bug rewrote it too,
+    // leaving its Fallback disagreeing with its still-unedited Choice.
+    expect(walk.fallbackParagraphs.map((p) => p.text)).toEqual([
+      "First box rewritten",
+      "Shared caption",
+    ]);
+  });
+
+  it("gap C: editing the SECOND of two text boxes with identical text", () => {
+    // The companion to the test above, and not redundant with it: a
+    // mutant that pairs by TEXT and takes the FIRST match (rather than
+    // reverting all the way to the pre-fix "match every twin" loop) kills
+    // the test above for free, because box 1's own first-match IS box 1's
+    // own twin -- the bug only shows editing the paragraph whose twin is
+    // NOT the first text match in document order, which is box 2's. Under
+    // that mutant this edit lands on box 1's fallback (wrong) and box 2's
+    // own fallback is left stale (also wrong) -- gap C exactly, and the
+    // test above alone does not catch it (the reviewer of this ticket's
+    // first round confirmed it survives, 38/38 green).
+    const body =
+      `<w:p><w:r><w:t xml:space="preserve">Header A</w:t></w:r>${symmetricTextBox("Shared caption")}</w:p>` +
+      `<w:p><w:r><w:t xml:space="preserve">Header B</w:t></w:r>${symmetricTextBox("Shared caption")}</w:p>`;
+    const docx = buildTestDocxWithBody(body);
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 3,
+          expectedText: "Shared caption",
+        },
+        replacementText: "Second box rewritten",
+      },
+    ]);
+
+    expect(written.refused).toEqual([]);
+    expect(written.applied).toHaveLength(1);
+    expect(written.applied[0].twinCopiesUpdated).toBe(1);
+
+    const xml = documentXmlOf(written.bytes as Buffer);
+    const walk = walkDocxParagraphs(xml);
+    expect(walk.paragraphs.map((p) => p.text)).toEqual([
+      "Header A",
+      "Shared caption",
+      "Header B",
+      "Second box rewritten",
+    ]);
+    // Box 2's OWN fallback changed -- a text-equality-first-match mutant
+    // changes box 1's instead and leaves this one stale.
+    expect(walk.fallbackParagraphs.map((p) => p.text)).toEqual([
+      "Shared caption",
+      "Second box rewritten",
+    ]);
+  });
+
+  it("gap C: a box with no mc:Fallback of its own does not borrow another box's twin", () => {
+    // `mc:Fallback` is legally optional (ECMA-376 Sec O.1); Word omits it
+    // when every reader it targets already supports the Choice. Box 1 here
+    // has no twin AT ALL. Pins that `twinGroup` carries real per-box
+    // information: a mutant that sets it to the same constant for every
+    // paragraph survives every OTHER test in this file, 67/67, because
+    // document-order position pairing is equivalent to per-group position
+    // pairing whenever every group is symmetric (every prior fixture here
+    // is). It only diverges on an ASYMMETRIC document like this one, where
+    // collapsing all boxes into one group lets box 1's edit land on box 2's
+    // lone fallback by coincidence of position.
+    const body =
+      `<w:p><w:r><w:t xml:space="preserve">Header A</w:t></w:r>${choiceOnlyTextBox("Box one text")}</w:p>` +
+      `<w:p><w:r><w:t xml:space="preserve">Header B</w:t></w:r>${symmetricTextBox("Box two text")}</w:p>`;
+    const docx = buildTestDocxWithBody(body);
+    // paragraphs: 0 "Header A", 1 box 1 (Choice only, no twin), 2
+    // "Header B", 3 box 2 (Choice + Fallback).
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 1,
+          expectedText: "Box one text",
+        },
+        replacementText: "Box one rewritten",
+      },
+    ]);
+
+    expect(written.refused).toEqual([]);
+    expect(written.applied).toHaveLength(1);
+    // Box 1 has no twin, so nothing to update -- a constant-twinGroup
+    // mutant reports 1 here instead, having found box 2's fallback.
+    expect(written.applied[0].twinCopiesUpdated).toBe(0);
+
+    const xml = documentXmlOf(written.bytes as Buffer);
+    const walk = walkDocxParagraphs(xml);
+    expect(walk.paragraphs.map((p) => p.text)).toEqual([
+      "Header A",
+      "Box one rewritten",
+      "Header B",
+      "Box two text",
+    ]);
+    // Box 2's own fallback is box 1's edit's business.
+    expect(walk.fallbackParagraphs.map((p) => p.text)).toEqual(["Box two text"]);
   });
 });
