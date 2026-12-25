@@ -29,6 +29,10 @@
   // build concern, because `pnpm -r build` is the command CLAUDE.md's merge
   // gate and every dispatch prompt already names, and because apps/web's
   // build already chains two `tsc -p` invocations exactly like this.
+  // (The comments above are why biome.json gained a `**/tsconfig*.json`
+  // override: Biome treats exactly `tsconfig.json` as JSONC and would
+  // otherwise reject this file, and apps/web/tsconfig.node.json, as invalid
+  // JSON. TypeScript has always accepted comments in all of them.)
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
