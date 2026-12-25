@@ -159,7 +159,10 @@ describe("the request the mapper sends", () => {
     });
 
     expect(params.messages).toHaveLength(1);
-    const content = params.messages[0].content as Array<Record<string, unknown>>;
+    // `as unknown as`: the SDK's content-param union includes non-array and
+    // branded block types, so it does not overlap an index-signature array.
+    // The test asserts the real shape block by block immediately below.
+    const content = params.messages[0].content as unknown as Array<Record<string, unknown>>;
     expect(content).toHaveLength(2);
     expect(content[0]).toEqual({
       type: "text",

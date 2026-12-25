@@ -173,6 +173,7 @@ async function userWithLinkedResume(email: string) {
     remoteOk: false,
     expandNearbyCities: false,
     dataSources: ["greenhouse"],
+    minAnnualSalaryUsd: null,
   });
   return user;
 }
@@ -353,7 +354,14 @@ describe("createShutdownHandler", () => {
     // request that never finishes -- this happens BEFORE any onClose
     // drain hook even runs, so SEARCH_RUN_DRAIN_TIMEOUT_MS and friends
     // cannot bound it; only the overall deadline can.
-    vi.spyOn(instance, "close").mockImplementation(() => new Promise(() => {}));
+    // THE CAST IS ABOUT OVERLOAD SELECTION, NOT ABOUT THE VALUE. Fastify
+    // declares `close(): Promise<undefined>` and `close(cb): undefined`;
+    // vi.spyOn types the mock from the LAST overload, while the handler
+    // under test calls the no-arg one. The implementation below really does
+    // return a never-resolving promise, which is what this test needs.
+    vi.spyOn(instance, "close").mockImplementation(
+      (() => new Promise<undefined>(() => {})) as unknown as () => undefined,
+    );
     const closePoolSpy = vi.fn(async () => {});
     const forceExit = vi.fn();
     const hardDeadlineMs = 100;

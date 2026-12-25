@@ -221,6 +221,7 @@ describe("the round trip, end to end", () => {
     const { suggester, inputs } = fakeSuggester({
       status: "suggested",
       positioning: "Payments-platform specialist, not a generalist",
+      gaps: [],
       suggestions: offered,
       refusals: [],
     });
@@ -505,13 +506,19 @@ describe("refusals are not silence", () => {
       expectedText: "A paragraph this resume does not have.",
     };
     const nothing = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: [], refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: [],
+        refusals: [],
+      }).suggester,
     );
     const unanchorable = signedInApp(
       fakeSuggester({
         status: "suggested",
         positioning: null,
+        gaps: [],
         suggestions: [],
         refusals: [
           { reason: "unresolvable_anchor", requestedAnchor: anchor },
@@ -572,8 +579,13 @@ describe("ownership", () => {
     const intruder = await seedUser("intruder@example.test");
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: offered,
+        refusals: [],
+      }).suggester,
     );
     try {
       // The owner generates a real tailored resume first, so the GET
@@ -798,6 +810,10 @@ const neverScored: AnthropicMessagesClient = {
 /** Every `text` block of the one user message the scorer sent. */
 function promptText(params: CreateParams): string {
   const content = params.messages[0].content;
+  // `content` is optional on the SDK's message param. A message without one
+  // carries no text blocks, so the empty string is the honest answer; every
+  // caller here sends blocks, so this never fires.
+  if (content === undefined) return "";
   if (typeof content === "string") return content;
   return content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
 }
@@ -1178,8 +1194,13 @@ describe("an approved insertion", () => {
     const fixture = await seedUser("insert@example.test");
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string), insertion(3, INSERTED_TEXT)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: offered,
+        refusals: [],
+      }).suggester,
     );
     try {
       const suggested = await app.inject({
@@ -1430,8 +1451,13 @@ describe("distinctive download filenames", () => {
 
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: offered,
+        refusals: [],
+      }).suggester,
     );
     try {
       for (const applicationId of [applicationA.id, applicationB.id]) {
@@ -1497,8 +1523,13 @@ describe("distinctive download filenames", () => {
 
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: offered,
+        refusals: [],
+      }).suggester,
     );
     try {
       for (const applicationId of [applicationJapan.id, applicationChina.id]) {
@@ -1577,8 +1608,13 @@ describe("distinctive download filenames", () => {
 
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: offered,
+        refusals: [],
+      }).suggester,
     );
     try {
       const generated = await app.inject({
@@ -1629,8 +1665,13 @@ describe("distinctive download filenames", () => {
 
     const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
     const app = signedInApp(
-      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
-        .suggester,
+      fakeSuggester({
+        status: "suggested",
+        positioning: null,
+        gaps: [],
+        suggestions: offered,
+        refusals: [],
+      }).suggester,
     );
     try {
       const generated = await app.inject({

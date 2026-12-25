@@ -642,7 +642,12 @@ describe("parseScoringResponse", () => {
         components: { ...GOOD_REPLY.components, keywordCoverage: 80 },
       }),
     );
-    expect(after.matchScore - before.matchScore).toBe(5);
+    // `matchScore` is nullable on the parsed result (an unusable reply scores
+    // nothing); both replies here are complete, so a null is a premise
+    // failure and worth naming as one rather than reading as a bad delta.
+    expect(before.matchScore).not.toBeNull();
+    expect(after.matchScore).not.toBeNull();
+    expect((after.matchScore ?? 0) - (before.matchScore ?? 0)).toBe(5);
   });
 
   it("trims rationale and levelFitNote", () => {

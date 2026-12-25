@@ -1,0 +1,46 @@
+{
+  // TYPECHECKS THE TREES `tsconfig.json` CANNOT (ticket 9ca9c30).
+  //
+  // `tsconfig.json` has `include: ["src"]` and `rootDir: "src"` because it
+  // DRIVES THE EMITTED BUILD -- widening it would drag test files into
+  // `dist`. So everything outside `src` -- `test/`, `migrations/`,
+  // `scripts/`, and this package's own vitest config -- was never compiled
+  // by anything: `tsx` is transpile-only and vitest does not typecheck.
+  //
+  // What that cost, before this file existed: a script that read
+  // `replacementText` off a type that no longer had it and printed
+  // `undefined` for a day (67fb8ba), a fixture carrying a `commitment` value
+  // `NormalizedJob` does not have, straight into a live Anthropic prompt
+  // (35868e6), and an `addressesGap` written onto a type with no such
+  // property, which made every insertion in two committed artifacts read as
+  // "the model named no gap" when all nine named one (726b31c). Each one
+  // shipped past a green `pnpm -r build`.
+  //
+  // ONE CONFIG, NOT THREE, AND NO `DOM` LIB. The obvious alternative was a
+  // per-tree config so that `test/` could have `"lib": ["DOM"]` for the
+  // handful of callbacks Playwright serializes into a browser page. It is
+  // the wrong trade: `window` in a Node file is a real mistake this project
+  // can make, and admitting it package-wide to spare two `declare` lines in
+  // one test would stop that mistake being caught. The compiler options
+  // here are therefore exactly `tsconfig.json`'s -- `lib: ES2022`,
+  // `types: ["node"]`, `strict` -- and only the file set differs.
+  //
+  // Wired into `build` (see package.json), not `lint`, because types are a
+  // build concern, because `pnpm -r build` is the command CLAUDE.md's merge
+  // gate and every dispatch prompt already names, and because apps/web's
+  // build already chains two `tsc -p` invocations exactly like this.
+  // (The comments above are why biome.json gained a `**/tsconfig*.json`
+  // override: Biome treats exactly `tsconfig.json` as JSONC and would
+  // otherwise reject this file, and apps/web/tsconfig.node.json, as invalid
+  // JSON. TypeScript has always accepted comments in all of them.)
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // `tsconfig.json` sets `rootDir: "src"`, which these files are not under.
+    // Harmless with `noEmit`, but tsc still reports TS6059 without it.
+    "rootDir": "."
+  },
+  // `src` is absent on purpose: `tsconfig.json` already covers it, and these
+  // files import it, so it is typechecked here too either way.
+  "include": ["test", "migrations", "scripts", "vitest.config.ts"]
+}

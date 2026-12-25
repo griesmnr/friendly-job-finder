@@ -17,6 +17,18 @@ import {
 } from "../src/applybot/egress.js";
 import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
 
+/**
+ * The page's `window`, for the two callbacks below that Playwright serializes
+ * and runs INSIDE Chromium rather than in this Node process.
+ *
+ * Declared here rather than by putting `"lib": ["DOM"]` in
+ * tsconfig.check.json (ticket 9ca9c30): `window` in a Node file is a real
+ * mistake this package can make, and admitting the DOM globally to spare
+ * these three lines would stop that mistake being caught anywhere. `unknown`
+ * because both call sites already cast it to the shape the page sets.
+ */
+declare const window: unknown;
+
 // --------------------------------------------------------------------------
 // ApplyBot SSRF filtering (ticket bdc2f63), end to end through real
 // Chromium. No database needed.

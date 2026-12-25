@@ -188,10 +188,13 @@ describe("the category -> application policy lives in this app, not in the model
       "agency_submission",
     ]);
     for (const category of EMAIL_CATEGORIES) {
-      expect(categoryMeansApplication(category)).toBe(
-        APPLICATION_CATEGORIES.includes(category),
+      // The message belongs on `expect`, not on `toBe` -- `toBe` takes one
+      // argument, so passing it there dropped it and every failure here
+      // reported a bare true/false with no category named.
+      expect(
+        categoryMeansApplication(category),
         `${category} fell on the wrong side of the application boundary`,
-      );
+      ).toBe(APPLICATION_CATEGORIES.includes(category));
     }
   });
 

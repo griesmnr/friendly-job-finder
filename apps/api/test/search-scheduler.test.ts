@@ -97,6 +97,7 @@ async function userWithPreferences(email: string) {
     remoteOk: false,
     expandNearbyCities: false,
     dataSources: ["greenhouse"],
+    minAnnualSalaryUsd: null,
   });
   return user;
 }
@@ -690,6 +691,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const postingCount = DEFAULT_SCORING_CONCURRENCY + 3;
     const greenhouse = new FakeSource("greenhouse", () =>
@@ -731,6 +733,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     const fake = fakeAnthropicClient(1);
@@ -765,6 +768,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     const fake = fakeAnthropicClient();
@@ -791,6 +795,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     const instance = Fastify({ logger: false });
@@ -815,6 +820,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     const fake = fakeAnthropicClient();
@@ -884,6 +890,7 @@ describe("createSearchScheduler: production scoring wiring (ticket ef3d963)", ()
         remoteOk: false,
         expandNearbyCities: false,
         dataSources: ["greenhouse"],
+        minAnnualSalaryUsd: null,
       });
     }
     // Each run finds exactly the cap's worth of NEW postings, so each run
@@ -1246,6 +1253,7 @@ describe("createSearchScheduler: shutdown drain for in-flight scoring (ticket ec
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     // A controllable delay, not instant -- long enough that the search run
@@ -1335,6 +1343,7 @@ describe("createSearchScheduler: shutdown drain for in-flight scoring (ticket ec
       remoteOk: false,
       expandNearbyCities: false,
       dataSources: ["greenhouse"],
+      minAnnualSalaryUsd: null,
     });
     const greenhouse = new FakeSource("greenhouse", () => result([posting("greenhouse")]));
     let hangingCalls = 0;

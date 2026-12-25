@@ -21,6 +21,8 @@ import {
   type TailoringGap,
   type TailoringInput,
   type TailoringLengthConstraint,
+  type TailoringReplaceSuggestion,
+  type TailoringSuggestion,
   buildTailoringPayload,
   composeTailoringReason,
   createClaudeTailoringSuggester,
@@ -136,9 +138,34 @@ function input(overrides: Partial<TailoringInput> = {}): TailoringInput {
   };
 }
 
+/**
+ * The replace branch of RawTailoringChange. Ticket 63dc09e made that type a
+ * union discriminated on `operation`, so a factory or literal that builds a
+ * replacement has to say which branch it is -- otherwise `.replacementText`
+ * is not a property of the declared type and the whole object is assignable
+ * to neither branch.
+ */
+type RawReplaceChange = Extract<RawTailoringChange, { operation: "replace" }>;
+
+/**
+ * Narrows a resolved suggestion to the replace branch, for the tests below
+ * that are about replacements. Throws rather than casting: `operation` is
+ * always set on the resolver's OUTPUT (see resolveTailoringSuggestions'
+ * final mapping), so this never fires -- and if it ever did, the resolver
+ * handing back an insertion where a replacement was expected is exactly the
+ * thing worth failing loudly on.
+ */
+function replacement(suggestion: TailoringSuggestion): TailoringReplaceSuggestion {
+  if (suggestion.operation !== "replace") {
+    throw new Error(`expected a replacement, got ${suggestion.operation}`);
+  }
+  return suggestion;
+}
+
 /** A model change naming paragraph 4, which is the unambiguous bullet. */
-function billingChange(overrides: Partial<RawTailoringChange> = {}): RawTailoringChange {
+function billingChange(overrides: Partial<RawReplaceChange> = {}): RawReplaceChange {
   return {
+    operation: "replace",
     part: "word/document.xml",
     paragraphIndex: 4,
     originalText: "Built and operated the billing service that handles every customer invoice.",
@@ -812,7 +839,7 @@ describe("anchoring: requested vs. actual", () => {
       input(),
     );
     expect(suggestions).toHaveLength(1);
-    expect(suggestions[0].replacementText).toBe(billingChange().replacementText);
+    expect(replacement(suggestions[0]).replacementText).toBe(billingChange().replacementText);
     expect(refusals.map((refusal) => refusal.reason)).toEqual(["duplicate_anchor"]);
   });
 
@@ -841,7 +868,8 @@ describe("anchoring: requested vs. actual", () => {
         text: `Original sentence number ${i} about delivery work.`,
       }),
     );
-    const changes = many.map((paragraph) => ({
+    const changes: RawReplaceChange[] = many.map((paragraph) => ({
+      operation: "replace",
       part: paragraph.part,
       paragraphIndex: paragraph.paragraphIndex,
       originalText: paragraph.text,
@@ -1003,7 +1031,7 @@ describe("anchoring: requested vs. actual", () => {
         input({ paragraphs: FORWARD_RELOCATION_PARAGRAPHS }),
       );
       expect(suggestions).toHaveLength(1);
-      expect(suggestions[0].replacementText).toBe("B's rewrite -- must survive.");
+      expect(replacement(suggestions[0]).replacementText).toBe("B's rewrite -- must survive.");
       expect(suggestions[0].placement).toBe("as_requested");
       expect(suggestions[0].suggestionId).toBe("word/document.xml#5");
       expect(refusals).toEqual([
@@ -1029,7 +1057,7 @@ describe("anchoring: requested vs. actual", () => {
         input({ paragraphs: FORWARD_RELOCATION_PARAGRAPHS }),
       );
       expect(suggestions).toHaveLength(1);
-      expect(suggestions[0].replacementText).toBe("B's rewrite -- must survive.");
+      expect(replacement(suggestions[0]).replacementText).toBe("B's rewrite -- must survive.");
       expect(suggestions[0].placement).toBe("as_requested");
       expect(suggestions[0].suggestionId).toBe("word/document.xml#5");
       expect(refusals).toEqual([
@@ -1173,8 +1201,10 @@ describe("the length constraint", () => {
         input({ lengthConstraint: constraint }),
       );
       return (
-        suggestions.reduce((total, suggestion) => total + suggestion.replacementText.length, 0) /
-        suggestions.length
+        suggestions.reduce(
+          (total, suggestion) => total + replacement(suggestion).replacementText.length,
+          0,
+        ) / suggestions.length
       );
     };
 
@@ -1202,7 +1232,7 @@ describe("the length constraint", () => {
     // Every kept replacement is within its own paragraph's budget -- the
     // code check, not just the prompt's request.
     for (const suggestion of bounded.suggestions) {
-      expect(suggestion.replacementText.length).toBeLessThanOrEqual(
+      expect(replacement(suggestion).replacementText.length).toBeLessThanOrEqual(
         maxReplacementChars(suggestion.actualAnchor.expectedText.length, tight) ?? 0,
       );
     }
@@ -1243,6 +1273,7 @@ describe("the length constraint", () => {
     expect(withKeyword.length).toBeLessThanOrEqual(original.length + TAILORING_LENGTH_FLOOR_CHARS);
 
     const change: RawTailoringChange = {
+      operation: "replace",
       part: "word/document.xml",
       paragraphIndex: 26,
       originalText: original,
@@ -1258,7 +1289,7 @@ describe("the length constraint", () => {
     );
     expect(refusals).toEqual([]);
     expect(suggestions).toHaveLength(1);
-    expect(suggestions[0].replacementText).toBe(withKeyword);
+    expect(replacement(suggestions[0]).replacementText).toBe(withKeyword);
   });
 
   it("leaves a long bullet's budget at exactly the percentage -- the floor never raises it", () => {
@@ -1277,6 +1308,7 @@ describe("the length constraint", () => {
     expect(budget).toBeGreaterThan(original.length + TAILORING_LENGTH_FLOOR_CHARS);
 
     const makeChange = (replacementText: string): RawTailoringChange => ({
+      operation: "replace",
       part: "word/document.xml",
       paragraphIndex: 8,
       originalText: original,
@@ -1332,7 +1364,26 @@ describe("a reply that cannot be used", () => {
   it("throws a fixed reason code for every unusable reply, and never echoes model text", () => {
     const cases: [BetaMessage, TailoringError["reason"]][] = [
       [
-        textReply({ changes: [] }, { stop_reason: "refusal", stop_details: { category: "other" } }),
+        // This used to send `category: "other"`, which the SDK's
+        // BetaRefusalStopDetails does not declare -- and the category IS
+        // read (parseTailoringResponse passes it to TailoringError). The
+        // value is irrelevant to this case, which asserts the reason code
+        // alone, so it is now a real category with the rest of the shape
+        // filled in rather than asserted away.
+        textReply(
+          { changes: [] },
+          {
+            stop_reason: "refusal",
+            stop_details: {
+              type: "refusal",
+              category: "cyber",
+              explanation: null,
+              fallback_credit_token: null,
+              fallback_has_prefill_claim: null,
+              recommended_model: null,
+            },
+          },
+        ),
         "refusal",
       ],
       [textReply({ changes: [] }, { stop_reason: "max_tokens" }), "max_tokens"],
@@ -1361,6 +1412,28 @@ describe("a reply that cannot be used", () => {
       { type: "text", text: JSON.stringify({ changes: [billingChange()] }), citations: null },
     ] as unknown as BetaMessage["content"]);
     expect(parseTailoringResponse(reply).changes).toHaveLength(1);
+  });
+
+  it("still reads a change whose reply omitted `operation`, from its text field alone", () => {
+    // PARSER COVERAGE THIS FILE USED TO HAVE ONLY BY ACCIDENT. Every fixture
+    // here omitted `operation` until ticket 9ca9c30 typechecked test/ and
+    // RawTailoringChange's discriminated union required it, so each of the
+    // parse tests above was silently also a test of the absent-label path.
+    // That path is deliberate -- see parseTailoringResponse's "THE TEXT FIELD
+    // DECIDES, AND `operation` MAY ONLY AGREE WITH IT" -- so it gets a test
+    // of its own rather than going back to being a side effect of a
+    // fixture's shape.
+    const { operation: _dropped, ...withoutOperation } = billingChange();
+    const [change] = parseTailoringResponse(textReply({ changes: [withoutOperation] })).changes;
+    expect(change.operation).toBe("replace");
+    expect(Object.keys(change).sort()).toEqual([
+      "operation",
+      "originalText",
+      "paragraphIndex",
+      "part",
+      "reason",
+      "replacementText",
+    ]);
   });
 
   it("ignores any extra field a reply carries, including a score it was told not to send", () => {

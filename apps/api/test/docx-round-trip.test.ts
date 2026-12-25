@@ -224,6 +224,7 @@ describe("the shared paragraph-counting convention", () => {
     const input = tailoringInput(docx);
 
     const changes: RawTailoringChange[] = [...REPLACEMENTS].map(([index, replacementText]) => ({
+      operation: "replace" as const,
       part: DOCUMENT_XML_PART,
       paragraphIndex: index,
       // The model quotes the paragraph back; here it quotes it exactly.

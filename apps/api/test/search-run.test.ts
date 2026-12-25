@@ -135,6 +135,7 @@ async function userWithPreferences(
     remoteOk: false,
     expandNearbyCities: false,
     dataSources: ["greenhouse", "lever"],
+    minAnnualSalaryUsd: null,
     ...preferences,
   });
   return user;
@@ -2774,7 +2775,7 @@ describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)",
 
     let listRequests = 0;
     let detailRequests = 0;
-    const fetchImpl = (async (input: URL | RequestInfo) => {
+    const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
       const url = input instanceof URL ? input : new URL(String(input));
       const detailMatch = /\/postings\/([^/?]+)$/.exec(url.pathname);
       if (detailMatch) {
@@ -2826,7 +2827,7 @@ describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)",
       "Park Ranger": [budgetAnalyst],
     };
     const sent: (string | null)[] = [];
-    const fetchImpl = (async (input: URL | RequestInfo) => {
+    const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
       const keyword = (input as URL).searchParams.get("Keyword");
       sent.push(keyword);
       return jsonResponse(page(byKeyword[keyword ?? ""] ?? []));
@@ -2881,7 +2882,7 @@ describe("runJobSearch -- one adapter call per source per run (ticket e0a549a)",
     ];
     const template = sourceFixture("usajobs-real-response.json").SearchResult.SearchResultItems[0];
     let requests = 0;
-    const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       requests += 1;
       const keyword = (input as URL).searchParams.get("Keyword") ?? "";
       // Like the real fetch: takes its time, and rejects at once on abort.

@@ -1018,7 +1018,10 @@ describe("dotenv files contain no unquoted shell-metacharacter values (ticket 96
   // git log -p`.
   it("the live .env, when present, has no unquoted shell-metacharacter values and sources cleanly", (ctx) => {
     if (!existsSync(REPO_ROOT_DOTENV)) {
-      ctx.skip("no .env present");
+      // No argument: vitest 2's `skip()` takes none, so the note this used
+      // to pass was silently dropped. The reason is the `it` title's "when
+      // present" plus the comment above.
+      ctx.skip();
     }
     const contents = readFileSync(REPO_ROOT_DOTENV, "utf8");
     expect(() => assertDotenvFileIsShellSafe(REPO_ROOT_DOTENV, contents)).not.toThrow();

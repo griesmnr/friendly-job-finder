@@ -373,6 +373,7 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     remoteOk: true,
     expandNearbyCities: false,
     dataSources: [],
+    minAnnualSalaryUsd: null,
   });
   const finishedRun = await createSearchRun(user.id, "manual");
   expect(
@@ -988,6 +989,7 @@ describe("resetUser --confirm under concurrent writes: printed counts are exactl
           remoteOk: false,
           expandNearbyCities: false,
           dataSources: [],
+          minAnnualSalaryUsd: null,
         }),
       // The row it would update is gone, so it tries to insert a fresh one
       // and that fails its foreign-key check: the user is gone too.

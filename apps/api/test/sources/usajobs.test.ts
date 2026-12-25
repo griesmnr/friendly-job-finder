@@ -481,7 +481,7 @@ function page(items: unknown[], total = items.length) {
 /** A fetch stub that answers by the request's Keyword (and Page). A
  * function value lets a test throw, or return a non-200, for one phrase. */
 function routedFetch(routes: Record<string, (pageNumber: number) => Response | Promise<Response>>) {
-  return vi.fn(async (input: URL | RequestInfo) => {
+  return vi.fn(async (input: Parameters<typeof fetch>[0]) => {
     const url = input as URL;
     const keyword = url.searchParams.get("Keyword") ?? "(none)";
     const route = routes[keyword];
@@ -633,7 +633,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * Keyword with `pagesPerPhrase` pages of one posting each.
  */
 function slowFetch(latencyMs: number, pagesPerPhrase = 1) {
-  return vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+  return vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = input as URL;
     const keyword = url.searchParams.get("Keyword") ?? "(none)";
     const pageNumber = Number(url.searchParams.get("Page"));
@@ -700,7 +700,7 @@ describe("UsajobsSource — caller abort (review fix for ticket e0a549a)", () =>
   it("still stops at the next request boundary when the in-flight fetch ignores the signal", async () => {
     // A fetch that cannot be cancelled: the abort lands mid-request, the
     // request completes, and its page is kept, but nothing further is asked.
-    const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
       await sleep(100);
       const keyword = (input as URL).searchParams.get("Keyword");
       return jsonResponse(page([itemFor(`${keyword}#1`)]));
