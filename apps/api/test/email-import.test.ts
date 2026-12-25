@@ -630,7 +630,8 @@ interface ScanJson {
    * shape; this file asserts nothing about them.
    */
   statusChoices: unknown[];
-  /** Ticket d09a192: rows whose application has since been deleted. */
+  /** Ticket 762db9a: rows the scan created and the user has since deleted --
+   * its own count rather than folded into `approvedCount` (see scan.ts). */
   applicationDeletedCount: number;
   /** Ticket c62e5f7: rows she set aside -- not offered again, still pending. */
   dismissedCount: number;
