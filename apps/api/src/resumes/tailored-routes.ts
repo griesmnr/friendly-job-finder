@@ -15,6 +15,7 @@ import { createClaudeScoreJob } from "../matching/scoring.js";
 import { toScorableJob } from "../search/missingScores.js";
 import {
   type ApprovedTailoringChange,
+  type DocxEditOutcome,
   type DocxEditRefusalReason,
   applyApprovedTailoring,
 } from "./docx-edit.js";
@@ -711,6 +712,61 @@ export interface TailoredScoreProjectionResponse {
   projectedComponents: MatchScoreComponents | null;
   /** Null exactly when `projectedScore` is a number. */
   unavailableReason: "scoring_disabled" | "scoring_failed" | null;
+  /**
+   * Text boxes applying EVERY suggestion would push past their declared
+   * height (ticket a59f5e9, carrying forward 580cff3's own acceptance
+   * criterion -- "where growth is refused instead, the user learns which
+   * part was left alone and why" -- which that ticket built the detection
+   * for and deliberately did not surface). ALWAYS computed, independent of
+   * `unavailableReason`: the document this is read off is
+   * `applyApprovedTailoring(resume, ALL suggestions)`, built before the
+   * scoring call runs, so it exists whether that call succeeds, fails, or
+   * never happens.
+   *
+   * EMPTY IS THE NORMAL CASE. See docx-edit.ts's own header: none of the
+   * three real resumes this project holds contains a text box at all, so
+   * this protects a user who brings a template that has one -- it is not a
+   * response to damage any of Nicole's own documents have taken.
+   */
+  textBoxWarnings: TailoredResumeTextBoxWarning[];
+}
+
+/**
+ * One text box this hypothetical document's layout review flagged, with
+ * enough to point the warning at the specific review card(s) responsible
+ * (ticket a59f5e9).
+ *
+ * SURFACED ONLY FOR `verdict: "overflows"`. Never `already_overflowing` --
+ * that box was over-full before any of these changes, so approving or
+ * rejecting a change here does nothing about it, and warning about it as a
+ * consequence of THIS edit would be false (see docx-geometry.ts's own
+ * `TextBoxFitVerdict` doc comment). Never `grows_to_fit` or `unknown`
+ * either, which have no boundary to cross.
+ *
+ * THIS IS A REPORT OF AN ESTIMATE, NOT A MEASUREMENT, carried forward
+ * unchanged from `TextBoxFitChange` (docx-geometry.ts) -- see that type's
+ * own header for the error analysis. `borderline` is passed through rather
+ * than resolved: resolving it one way or the other here would invent
+ * certainty this endpoint does not have. A client MUST render `borderline:
+ * true` as "this may not fit" and must never render `borderline: false` as
+ * "this will not fit" -- it is a floor on the estimate, not a bound.
+ */
+export interface TailoredResumeTextBoxWarning {
+  /**
+   * `suggestionId`s (`part#paragraphIndex`, see `tailoringSuggestionId`) of
+   * the approved changes that landed inside this box, by the PRE-EDIT
+   * paragraph indices `TextBoxFitChange.paragraphIndexes` carries for
+   * exactly this reason -- it is what lets a client point the warning at
+   * the specific cards the user is looking at, not just "something
+   * overflows". Never empty: a box whose fill changed with nothing this
+   * endpoint can attribute it to is dropped rather than shown unattributed
+   * (see `buildTextBoxWarnings`).
+   */
+  suggestionIds: string[];
+  /** `TextBoxFitChange.borderline`, passed through unchanged. */
+  borderline: boolean;
+  /** `TextBoxFitChange.overflowPt`, passed through -- an estimate. */
+  overflowPt: number;
 }
 
 export interface TailoredResumeRouteOptions {
@@ -935,6 +991,38 @@ function toWriterChange(change: ApprovedSuggestionInput): ApprovedTailoringChang
     : { actualAnchor: change.actualAnchor, replacementText: change.replacementText };
 }
 
+/**
+ * Turn the writer's layout report (`DocxEditOutcome.textBoxFit`) into
+ * something a client can act on (ticket a59f5e9): drop every verdict but
+ * `overflows` -- which is how "does not fire on a box that was already
+ * over-full before any edit" is satisfied, since `already_overflowing` is a
+ * distinct verdict that never reaches this filter -- and attribute each
+ * remaining one to the `suggestionId`s of the applied changes whose
+ * PRE-EDIT anchor paragraph sits inside that box's PRE-EDIT paragraph list.
+ * `DocxEditApplication.paragraphIndex` and `TextBoxFitChange.paragraphIndexes`
+ * are the same index space for exactly this reason -- see both types' own
+ * doc comments.
+ */
+function buildTextBoxWarnings(written: DocxEditOutcome): TailoredResumeTextBoxWarning[] {
+  const warnings: TailoredResumeTextBoxWarning[] = [];
+  for (const change of written.textBoxFit) {
+    if (change.verdict !== "overflows") continue;
+    const boxParagraphs = new Set(change.paragraphIndexes);
+    const suggestionIds = written.applied
+      .filter((application) => boxParagraphs.has(application.paragraphIndex))
+      .map((application) => tailoringSuggestionId(application));
+    // Defensive, not expected: reportTextBoxFit (docx-edit.ts) only reports
+    // a box whose fill actually changed, which cannot happen without some
+    // applied change landing inside it. Showing an overflow this endpoint
+    // cannot pin on a specific change would violate the one thing this
+    // ticket requires beyond detection -- SAYING which change -- so an
+    // unattributable warning is dropped rather than shown vague.
+    if (suggestionIds.length === 0) continue;
+    warnings.push({ suggestionIds, borderline: change.borderline, overflowPt: change.overflowPt });
+  }
+  return warnings;
+}
+
 export function registerTailoredResumeRoutes(
   app: FastifyInstance,
   options: TailoredResumeRouteOptions,
@@ -1126,6 +1214,12 @@ export function registerTailoredResumeRoutes(
         });
       }
 
+      // THE LAYOUT WARNING (ticket a59f5e9), read off the SAME `written`
+      // the score projection already produced -- no second apply pass, and
+      // computed here so it reaches the client whether scoring is on, off,
+      // or fails below: the document it describes exists regardless.
+      const textBoxWarnings = buildTextBoxWarnings(written);
+
       if (options.scoreProjectionClient === null) {
         return {
           applicationId: inputs.applicationId,
@@ -1135,6 +1229,7 @@ export function registerTailoredResumeRoutes(
           projectedScore: null,
           projectedComponents: null,
           unavailableReason: "scoring_disabled",
+          textBoxWarnings,
         };
       }
 
@@ -1187,6 +1282,7 @@ export function registerTailoredResumeRoutes(
         // answer it could use) is reported the same way a thrown one is:
         // from the client's side both are "no number this time".
         unavailableReason: projectedScore === null ? "scoring_failed" : null,
+        textBoxWarnings,
       };
     },
   );

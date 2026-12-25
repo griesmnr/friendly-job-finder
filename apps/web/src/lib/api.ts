@@ -1459,6 +1459,35 @@ export interface TailoredScoreProjectionDto {
    */
   projectedComponents: MatchScoreComponents | null;
   unavailableReason: "scoring_disabled" | "scoring_failed" | null;
+  /**
+   * Text boxes applying EVERY suggestion would push past their declared
+   * height (ticket a59f5e9), with the `suggestionId`s responsible. ALWAYS
+   * present -- computed from the same hypothetical document the score
+   * above is, independent of `unavailableReason`. Empty is the normal
+   * case: see apps/api's own doc comment -- none of the three real
+   * resumes this project holds contains a text box at all.
+   */
+  textBoxWarnings: TailoredResumeTextBoxWarningDto[];
+}
+
+/** Mirrors apps/api's TailoredResumeTextBoxWarning (ticket a59f5e9). */
+export interface TailoredResumeTextBoxWarningDto {
+  /**
+   * `suggestionId`s of the approved changes that landed inside this box --
+   * what lets a caller point the warning at the specific review card(s),
+   * not just "something overflows".
+   */
+  suggestionIds: string[];
+  /**
+   * True means the estimate is too close to its own margin of error to
+   * trust the verdict at all: render as "may not fit", never "will not
+   * fit". False is a floor, not a bound -- it must not be read as "this
+   * is right" either. See docx-geometry.ts's TextBoxFitChange for the
+   * full error analysis this is carried from unchanged.
+   */
+  borderline: boolean;
+  /** An estimate, not a measurement -- how far over the box's height. */
+  overflowPt: number;
 }
 
 export type TailoredScoreProjectionResult =

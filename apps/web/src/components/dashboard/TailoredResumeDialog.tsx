@@ -12,6 +12,7 @@ import {
   type ApprovedChangeDto,
   type ListResumesResult,
   type RefusedChangeDto,
+  type TailoredResumeTextBoxWarningDto,
   type TailoringRefusalDto,
   type TailoringSuggestionDto,
   listResumes,
@@ -183,14 +184,33 @@ function readableRefusalReason(reason: string): string {
   }
 }
 
+/**
+ * Hedged, user-facing wording for one text-box layout warning (ticket
+ * a59f5e9). NEVER says "will overflow" or "won't fit" -- see
+ * `TailoredResumeTextBoxWarningDto.borderline`'s own doc comment: the
+ * detector has no font metrics engine and no renderer behind it, a
+ * plausible change to one width constant has flipped a verdict in testing,
+ * and `borderline: false` is a floor on the estimate, not proof it is
+ * right. Shared between the per-card badge and the summary banner so the
+ * two never drift into saying something different about the same number.
+ */
+function textBoxWarningCopy(warning: TailoredResumeTextBoxWarningDto): string {
+  return warning.borderline
+    ? "Our layout estimate for this text box is too close to call -- this change might crowd it, or might not. Worth a look in Word before you commit."
+    : `Our layout estimate says this change would run about ${warning.overflowPt}pt past this text box's height. Still an estimate, not a measurement from Word -- worth a look there before you commit.`;
+}
+
 function SuggestionCard({
   suggestion,
   decision,
   onDecide,
+  textBoxWarning,
 }: {
   suggestion: TailoringSuggestionDto;
   decision: Decision;
   onDecide: (next: Decision) => void;
+  /** This change's entry in `textBoxWarnings`, or null if it has none. */
+  textBoxWarning: TailoredResumeTextBoxWarningDto | null;
 }) {
   const relocated = suggestion.placement === "relocated";
   return (
@@ -204,6 +224,16 @@ function SuggestionCard({
         decision === "pending" && "border-border",
       )}
     >
+      {textBoxWarning ? (
+        <div
+          data-testid="textbox-fit-warning"
+          data-borderline={textBoxWarning.borderline}
+          className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-500/15 px-2 py-1 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <span aria-hidden="true">⚠</span>
+          <span>{textBoxWarningCopy(textBoxWarning)}</span>
+        </div>
+      ) : null}
       {relocated ? (
         <div
           data-testid="relocated-flag"
@@ -298,6 +328,17 @@ export function TailoredResumeDialog({
   const [loadingCopyIndex, setLoadingCopyIndex] = useState(0);
   const [projection, setProjection] = useState<Projection>({ kind: "idle" });
   /**
+   * Text boxes the full suggestion set would push past their height (ticket
+   * a59f5e9), from the SAME score-projection response `projection` reads --
+   * no second request. Kept SEPARATE from `Projection` on purpose: this
+   * array is present whenever the request itself succeeds, independent of
+   * whether scoring succeeded, failed, or was disabled server-side (the
+   * document it describes exists either way), so folding it into
+   * `Projection`'s "ready"/"unavailable" split would either lose it on a
+   * scoring failure or invent a "ready" state with no score in it.
+   */
+  const [textBoxWarnings, setTextBoxWarnings] = useState<TailoredResumeTextBoxWarningDto[]>([]);
+  /**
    * Which projection request is the current one. A second resume pick (or
    * a retry) starts a new suggestions call and a new projection, and the
    * first one may still be in flight -- without this, its slower answer
@@ -348,8 +389,9 @@ export function TailoredResumeDialog({
   function startProjection(resumeId: string, suggestions: TailoringSuggestionDto[]) {
     if (suggestions.length === 0) {
       // Nothing to apply, so there is no projected document to score and
-      // nothing to spend a call on.
+      // nothing to spend a call on -- and no text boxes to have checked.
       setProjection({ kind: "idle" });
+      setTextBoxWarnings([]);
       return;
     }
     projectionRequest.current += 1;
@@ -365,11 +407,19 @@ export function TailoredResumeDialog({
         { timeoutMs: PROJECTION_TIMEOUT_MS },
       );
       if (projectionRequest.current !== requestId) return;
-      if (
-        !result.ok ||
-        result.data.projectedScore === null ||
-        result.data.projectedComponents === null
-      ) {
+      if (!result.ok) {
+        setProjection({ kind: "unavailable" });
+        setTextBoxWarnings([]);
+        return;
+      }
+      // Set BEFORE the score-specific branch below: this array describes
+      // the same `applyApprovedTailoring(resume, ALL suggestions)` document
+      // the score does, but it exists whether scoring itself succeeded,
+      // failed, or was switched off -- the server computes it before the
+      // scoring call ever runs. A caller must still never show it as a
+      // guarantee -- see the banner below's own wording.
+      setTextBoxWarnings(result.data.textBoxWarnings ?? []);
+      if (result.data.projectedScore === null || result.data.projectedComponents === null) {
         // projectedComponents is checked alongside projectedScore, not
         // trusted to follow it: the server sends them as a pair, but this
         // is a parsed network response, and a `kind: "ready"` state that
@@ -392,6 +442,7 @@ export function TailoredResumeDialog({
     setPhase({ kind: "loading_suggestions", resumeId });
     // Any number on screen belongs to the set being replaced.
     projectionRequest.current += 1;
+    setTextBoxWarnings([]);
     setProjection({ kind: "idle" });
     const result = await requestTailoringSuggestions(application.id, resumeId, {
       timeoutMs: SUGGESTIONS_TIMEOUT_MS,
@@ -568,6 +619,25 @@ export function TailoredResumeDialog({
     // is what the linter wants AND still recomputes whenever a decision
     // changes -- `decisions` itself is reached only through that closure.
   }, [phase, activeReviewPhase, approvedPayload]);
+
+  /**
+   * `suggestionId` -> the ONE text-box warning that names it (ticket
+   * a59f5e9). A `suggestionId` can appear in at most one entry of
+   * `textBoxWarnings` -- each names the changes inside ONE box, and an
+   * anchor paragraph belongs to at most one box -- so `.set()` here never
+   * overwrites a previous warning for the same id. What this buys: the
+   * SuggestionCard for that change can show the warning right where the
+   * decision gets made, not only in the summary banner above it.
+   */
+  const warningsBySuggestionId = useMemo(() => {
+    const map = new Map<string, TailoredResumeTextBoxWarningDto>();
+    for (const warning of textBoxWarnings) {
+      for (const suggestionId of warning.suggestionIds) {
+        map.set(suggestionId, warning);
+      }
+    }
+    return map;
+  }, [textBoxWarnings]);
 
   return (
     <div
@@ -889,6 +959,44 @@ export function TailoredResumeDialog({
                 </p>
               ) : (
                 <>
+                  {/*
+                    THE LAYOUT WARNING (ticket a59f5e9), carrying forward
+                    580cff3's own unmet acceptance criterion: that ticket
+                    built the detection and deliberately showed it to
+                    nobody. Shown BEFORE the list, same "decision-relevant
+                    thing first" posture the score projection above takes,
+                    and it names which card(s) below are responsible --
+                    each one also carries its own badge (see
+                    `textbox-fit-warning` on SuggestionCard) so the warning
+                    is legible at both the summary and the card.
+
+                    Deliberately says NOTHING about growing the box (OUT of
+                    this ticket's scope, argued down on measured evidence in
+                    580cff3) and gives the only two honest options: reject
+                    the flagged change, or keep it and accept a box that may
+                    look cramped. Nothing here claims the estimate is right
+                    -- see textBoxWarningCopy's own doc comment.
+                  */}
+                  {textBoxWarnings.length > 0 ? (
+                    <div
+                      className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 p-3"
+                      data-testid="textbox-fit-warnings-section"
+                    >
+                      <p className="text-sm font-medium text-amber-700 dark:text-amber-400">
+                        {textBoxWarnings.length} change
+                        {textBoxWarnings.length === 1 ? "" : "s"} below may crowd a text box in
+                        this resume's layout
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        This comes from a size estimate, not a real Word render, and it can be
+                        wrong in either direction -- treat it as worth checking, not as certain.
+                        We don't resize these boxes automatically, so the honest choices are to
+                        reject the flagged change below (marked with ⚠) or keep it and accept a
+                        tighter-looking box.
+                      </p>
+                    </div>
+                  ) : null}
+
                   {activeReviewPhase.suggestions.length > 0 ? (
                     <ul className="flex flex-col gap-3" data-testid="suggestions-list">
                       {activeReviewPhase.suggestions.map((suggestion) => (
@@ -897,6 +1005,7 @@ export function TailoredResumeDialog({
                           suggestion={suggestion}
                           decision={decisions[suggestion.suggestionId] ?? "pending"}
                           onDecide={(next) => decide(suggestion.suggestionId, next)}
+                          textBoxWarning={warningsBySuggestionId.get(suggestion.suggestionId) ?? null}
                         />
                       ))}
                     </ul>

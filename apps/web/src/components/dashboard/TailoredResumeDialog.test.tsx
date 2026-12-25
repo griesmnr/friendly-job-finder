@@ -569,6 +569,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
           keywordCoverage: 85,
         },
         unavailableReason: null,
+        textBoxWarnings: [],
       },
     });
     render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
@@ -668,6 +669,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
           keywordCoverage: 80,
         },
         unavailableReason: null,
+        textBoxWarnings: [],
       },
     });
     render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
@@ -723,6 +725,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         projectedScore: 72,
         projectedComponents: flat,
         unavailableReason: null,
+        textBoxWarnings: [],
       },
     });
     render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
@@ -770,6 +773,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         projectedScore: 80,
         projectedComponents: null,
         unavailableReason: null,
+        textBoxWarnings: [],
       },
     });
     render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
@@ -951,6 +955,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
           keywordCoverage: 60,
         },
         unavailableReason: null,
+        textBoxWarnings: [],
       },
     });
     render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
