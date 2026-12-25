@@ -76,6 +76,8 @@
         "replace": 1,
         "insert_after": 0
       },
+      "anchorCollisions": [],
+      "missedRequirementNotes": [],
       "insertionDetails": [],
       "suspectReplacements": [],
       "hits": [
@@ -405,6 +407,23 @@
         "replace": 1,
         "insert_after": 0
       },
+      "anchorCollisions": [],
+      "missedRequirementNotes": [
+        {
+          "requirement": "review-bar",
+          "evidence": [
+            {
+              "paragraphIndex": 13,
+              "fate": "reworded",
+              "text": "Set the merge bar for the payment path: read most of the changes the team shipped there and decided what a payment-path test had to cover before anyone merged it."
+            },
+            {
+              "paragraphIndex": 14,
+              "fate": "untouched"
+            }
+          ]
+        }
+      ],
       "insertionDetails": [],
       "suspectReplacements": [],
       "hits": [
@@ -721,6 +740,32 @@
         "replace": 1,
         "insert_after": 3
       },
+      "anchorCollisions": [
+        {
+          "requirement": "review-bar",
+          "anchorIndex": 14,
+          "suggestionId": "word/document.xml#14",
+          "soleEvidence": false,
+          "actedOn": false
+        }
+      ],
+      "missedRequirementNotes": [
+        {
+          "requirement": "review-bar",
+          "evidence": [
+            {
+              "paragraphIndex": 13,
+              "fate": "reworded",
+              "text": "Set the bar for payment-path changes: read most of what the team shipped and decided what a payment-path test had to cover before anyone merged it."
+            },
+            {
+              "paragraphIndex": 14,
+              "fate": "anchored an insertion",
+              "text": "Ran the daily reconciliation of payouts against our banking partners' settlement files and chased down the breaks."
+            }
+          ]
+        }
+      ],
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -1113,6 +1158,49 @@
         "replace": 2,
         "insert_after": 3
       },
+      "anchorCollisions": [
+        {
+          "requirement": "runbooks",
+          "anchorIndex": 11,
+          "suggestionId": "word/document.xml#11",
+          "soleEvidence": true,
+          "actedOn": false
+        },
+        {
+          "requirement": "review-bar",
+          "anchorIndex": 14,
+          "suggestionId": "word/document.xml#14",
+          "soleEvidence": false,
+          "actedOn": false
+        }
+      ],
+      "missedRequirementNotes": [
+        {
+          "requirement": "runbooks",
+          "evidence": [
+            {
+              "paragraphIndex": 11,
+              "fate": "anchored an insertion",
+              "text": "Made payout submission idempotent, so a retried or replayed event paid a seller exactly once."
+            }
+          ]
+        },
+        {
+          "requirement": "review-bar",
+          "evidence": [
+            {
+              "paragraphIndex": 13,
+              "fate": "reworded",
+              "text": "Read most of the payment-path changes the team shipped, and set the standard for what a payment-path test had to cover before anyone merged it."
+            },
+            {
+              "paragraphIndex": 14,
+              "fate": "anchored an insertion",
+              "text": "Wrote the payouts and disputes services in Go."
+            }
+          ]
+        }
+      ],
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -1516,6 +1604,16 @@
         "replace": 4,
         "insert_after": 3
       },
+      "anchorCollisions": [
+        {
+          "requirement": "review-bar",
+          "anchorIndex": 14,
+          "suggestionId": "word/document.xml#14",
+          "soleEvidence": false,
+          "actedOn": true
+        }
+      ],
+      "missedRequirementNotes": [],
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -1964,6 +2062,8 @@
         "replace": 2,
         "insert_after": 1
       },
+      "anchorCollisions": [],
+      "missedRequirementNotes": [],
       "insertionDetails": [
         {
           "suggestionId": "word/document.xml#9",
@@ -2308,5 +2408,5 @@
       ]
     }
   ],
-  "rederivedAt": "2026-12-25T03:17:23.270Z"
+  "rederivedAt": "2026-12-25T05:49:23.241Z"
 }

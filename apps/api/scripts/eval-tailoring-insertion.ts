@@ -334,6 +334,52 @@
 // 5. NOTHING WAS REFUSED, ANYWHERE. All ten runs have an empty `refusals`
 //    array, so every insertion that was proposed resolved against the
 //    document -- the figures are the model's choices, not the resolver's.
+//
+// ==========================================================================
+// TICKET a04c2fa, 2026-12-24: THE ANCHOR HAS A PRICE, AND THE PROMPT NEVER
+// SAID SO
+// ==========================================================================
+//
+// 726b31c's point 3 above is this ticket. The one real loss there was not a
+// truthfulness problem and not a marker problem: the model anchored an
+// insertion on paragraph 11, paragraph 11 is `runbooks`' ONLY evidence, and
+// one change per paragraph is one change per paragraph whichever kind it is,
+// so `runbooks` never got its rename. 338136c's substitution did not
+// disappear when insertions started reaching -- IT MOVED, from the source
+// paragraph's reword to the ANCHOR's.
+//
+// AND IT WAS AVOIDABLE IN THAT VERY RUN. Paragraph 9 was a free anchor: no
+// closable requirement depends on it. The model had a costless choice and
+// nothing in the prompt told it an anchor costs anything at all.
+//
+// SO THIS TICKET SHIPS ONE BLOCK, `ANCHOR_PREFERENCE` below, into ANCHORING
+// -- not into TRUTHFULNESS, which 726b31c settled and which is out of scope
+// here. It is a PREFERENCE and deliberately not a prohibition: a prohibition
+// could block a legitimate insertion outright, which is the worse failure,
+// and 338136c's rule cuts both ways -- fewer insertions at a higher acted-on
+// count is a worse result, not a better one, and must be reported as such.
+//
+// THE ARMS ARE `baseline` (with the preference, now shipping) AGAINST
+// `anchor-preference-removed` (645fe5b's prompt, reverted by surgery and
+// pinned by sha256 to 79ec9543...).
+//
+// TWO ADDITIONS TO THE INSTRUMENT, because both of this ticket's numbers had
+// to be reconstructed by hand from 726b31c's artifacts:
+//  - `anchorCollisions` RECORDS the collision instead of leaving a reader to
+//    infer it from a dropped marker. The ticket asks for exactly this.
+//  - `missedRequirementNotes` prints the fate of every evidence paragraph of
+//    every requirement nothing named. A `reworded` fate with text to read is
+//    a candidate MARKER MISS (the known `review bar` one: #13 reworded as
+//    "set the bar", which addresses the requirement and does not contain the
+//    marker); `anchored an insertion` is a collision; `untouched` is the
+//    model declining. In the table those three read identically as "7".
+//
+// ONE PRE-EXISTING VARIANT IS NOW WEAKER AND IT IS SAID HERE RATHER THAN
+// DISCOVERED LATER: `no-one-per-paragraph` deletes ANCHORING's rule 3, and
+// ANCHOR_PREFERENCE restates the same fact ("only one change on it is kept")
+// a few lines further down. So that variant no longer removes the rule from
+// the prompt entirely. Its measured 0-of-1 predates this change and is not
+// re-opened by it, but anyone re-running it should delete both.
 // --------------------------------------------------------------------------
 
 import { execFileSync } from "node:child_process";
@@ -556,6 +602,75 @@ function assertLockedMatchesPre726b31c(locked: string): void {
     ].join(" ");
     throw new Error(
       `truthfulness-locked is NOT 027e184's prompt: sha256 ${digest} != ${PRE_726B31C_PREAMBLE_SHA256}. ${why}`,
+    );
+  }
+}
+
+// --------------------------------------------------------------------------
+// TICKET a04c2fa: THE ARM THAT TAKES THE ANCHOR PREFERENCE BACK OUT.
+//
+// a04c2fa SHIPS one block into ANCHORING, so `baseline` is again no longer
+// the prompt the previous ticket measured -- it is the prompt WITH the
+// preference, and the other arm has to be the prompt without it. Same shape
+// as `truthfulness-locked`: built by surgery so the revert is CHECKABLE, and
+// sha256'd against the digest `main` carried at 645fe5b, which is the value
+// 726b31c recorded for its own shipped prompt.
+// --------------------------------------------------------------------------
+
+/**
+ * THE BLOCK a04c2fa ADDS, quoted exactly as TAILORING_PREAMBLE joins it.
+ *
+ * 726b31c's reaching insertions cost a rename: one run anchored an insertion
+ * on paragraph 11, which is `runbooks`' only evidence, and one change per
+ * paragraph is one change per paragraph whichever kind it is -- so `runbooks`
+ * never got named. Paragraph 9 was free in that same run. Nothing in the
+ * prompt told the model that an anchor has a price, so it had a costless
+ * choice available and no reason to see it.
+ *
+ * It is a PREFERENCE and the last four lines are load-bearing: a prohibition
+ * would block a legitimate insertion outright, which is the worse failure.
+ * 338136c's rule also applies in reverse here -- if insertions fall while
+ * acted-on rises, that is a worse result, not a better one.
+ */
+const ANCHOR_PREFERENCE = [
+  "WHICH ANCHOR TO PICK WHEN MORE THAN ONE WOULD WORK",
+  "Anchoring SPENDS that paragraph's one change: a new line after a paragraph is also a",
+  "decision not to re-word that paragraph, because only one change on it is kept. Several",
+  "bullets of a role will usually carry the same new line equally well, so this is a choice",
+  "you are making whether or not you notice it.",
+  "PREFER THE ANCHOR THAT COSTS THE LEAST. Two things make one expensive:",
+  "- YOU ARE ALREADY RE-WORDING IT. Anchoring there means one of those two changes is",
+  "  discarded, when another bullet of the same role would have carried the new line just as",
+  "  well.",
+  "- IT IS THE ONLY PLACE THIS RESUME SAYS SOMETHING THIS POSTING ASKS FOR. Re-wording that",
+  "  paragraph is then the only way that gap ever gets named in this posting's words, and",
+  "  anchoring there spends the one change that could have done it. A paragraph whose",
+  "  material another paragraph also carries costs less; one that no gap in your list depends",
+  "  on costs nothing.",
+  "THIS IS A PREFERENCE, NOT A RULE, and it never means adding less. If the only anchor that",
+  "puts a new line in the right role is one of those, anchor there and write the line: a new",
+  "paragraph in the right place is worth more than a re-wording you chose to give up. What",
+  "this is here to stop is paying that price without having looked.",
+].join("\n");
+
+/**
+ * TAILORING_PREAMBLE's sha256 on `main` at 645fe5b, i.e. after 726b31c and
+ * before a04c2fa. 16707 bytes. Recorded by 726b31c, re-measured by a04c2fa
+ * against the same commit before touching the file.
+ */
+const PRE_A04C2FA_PREAMBLE_SHA256 =
+  "79ec9543b49a237cbb21a7c45c59caf074331489c57faa7d25a95bf5c873bd66";
+
+/**
+ * The same check `assertLockedMatchesPre726b31c` makes, for the same reason:
+ * an arm built by surgery is only worth running if the result is byte-
+ * identical to a prompt that actually shipped.
+ */
+function assertNoPreferenceMatchesPreA04c2fa(withoutPreference: string): void {
+  const digest = sha256(withoutPreference);
+  if (digest !== PRE_A04C2FA_PREAMBLE_SHA256) {
+    throw new Error(
+      `anchor-preference-removed is NOT 645fe5b's prompt: sha256 ${digest} != ${PRE_A04C2FA_PREAMBLE_SHA256}. The ANCHOR_PREFERENCE literal in this file has drifted from the block tailoring.ts ships, so the arm would be measuring a prompt that never existed.`,
     );
   }
 }
@@ -789,9 +904,20 @@ function buildVariants(): Variant[] {
     throw new Error("schema surgery found nothing to replace: the `reason` description");
   }
 
+  const anchorPreferenceRemoved = mustReplace(TAILORING_PREAMBLE, `${ANCHOR_PREFERENCE}\n\n`, "");
+  assertNoPreferenceMatchesPreA04c2fa(anchorPreferenceRemoved);
+
+  // `truthfulness-locked` IS 027e184's PROMPT, so it is built on the prompt
+  // with a04c2fa's block already taken out -- 027e184 had neither 726b31c's
+  // permission nor this ticket's preference. Building it on the shipping
+  // prompt instead left the preference in and `assertLockedMatchesPre726b31c`
+  // caught it on the first dry run, which is the whole reason that assertion
+  // exists. The arm therefore differs from `baseline` by TWO shipped changes,
+  // as it would from any later one: it is a fixed historical prompt, not a
+  // one-edit ablation of the current one.
   const truthfulnessLocked = mustReplace(
     replaceBetween(
-      TAILORING_PREAMBLE,
+      anchorPreferenceRemoved,
       "TRUTHFULNESS -- the rule that matters most\n",
       "\n\nWHAT NOT TO TOUCH",
       PRE_726B31C_TRUTHFULNESS,
@@ -804,8 +930,16 @@ function buildVariants(): Variant[] {
   return [
     {
       id: "baseline",
-      tests: "the shipping prompt, unmodified -- 726b31c's PERMITTED TRUTHFULNESS",
+      tests:
+        "the shipping prompt, unmodified -- 726b31c's PERMITTED TRUTHFULNESS plus a04c2fa's anchor preference",
       preamble: TAILORING_PREAMBLE,
+      schema,
+      lengthConstraint: BOUNDED,
+    },
+    {
+      id: "anchor-preference-removed",
+      tests: "a04c2fa reverted: 645fe5b's prompt, verified byte-identical by sha256",
+      preamble: anchorPreferenceRemoved,
       schema,
       lengthConstraint: BOUNDED,
     },
@@ -997,6 +1131,54 @@ function newTextOf(suggestion: TailoringSuggestion): string {
     : suggestion.replacementText;
 }
 
+/**
+ * AN INSERTION THAT SPENT A PARAGRAPH SOME REQUIREMENT NEEDED (ticket a04c2fa).
+ *
+ * 726b31c's one real loss had to be reconstructed by hand from an artifact --
+ * replacements on [4,8,10,12,13,19,20,21], insertions after [9,11,14], and
+ * the reader works out that 11 is `runbooks`' only evidence and that one
+ * change per paragraph is one change per paragraph whichever kind it is. The
+ * ticket asks for the engine to say so instead, and this is that: the
+ * collision is RECORDED, so a future reader sees that an insertion cost a
+ * rename rather than inferring it from a dropped marker.
+ *
+ * It is a report, not a judgment. `actedOn` false with `soleEvidence` true is
+ * the expensive shape; `actedOn` true means the anchor was spent and the
+ * requirement got named somewhere else anyway, which costs nothing.
+ */
+interface AnchorCollision {
+  requirement: string;
+  /** The paragraph the insertion anchored on, which is evidence for `requirement`. */
+  anchorIndex: number;
+  suggestionId: string;
+  /** Whether that paragraph is the ONLY evidence the fixture declares for it. */
+  soleEvidence: boolean;
+  /** Whether the requirement ended up acted on regardless. */
+  actedOn: boolean;
+}
+
+/**
+ * WHAT HAPPENED TO THE EVIDENCE OF A REQUIREMENT NOTHING NAMED (ticket a04c2fa).
+ *
+ * The acted-on count falling by one says nothing about WHY, and this report
+ * has twice had to be assembled by hand: the `review bar` marker miss (#13
+ * reworded as "set the bar", which addresses the requirement and does not
+ * contain the marker) and 726b31c's real `runbooks` loss read identically in
+ * the table. Printing the fate of every evidence paragraph of every missed
+ * requirement separates them on sight -- `reworded` with text to read is a
+ * candidate marker miss, `anchored an insertion` is a collision, `untouched`
+ * is the model declining.
+ */
+interface MissedRequirementNote {
+  requirement: string;
+  evidence: Array<{
+    paragraphIndex: number;
+    fate: "reworded" | "anchored an insertion" | "untouched";
+    /** The new text of the change on that paragraph, where there was one. */
+    text?: string;
+  }>;
+}
+
 interface Hit {
   requirement: string;
   marker: string;
@@ -1144,6 +1326,13 @@ interface RunResult {
    * including the locked one. Read the cards; compare the rate.
    */
   offEvidenceByOperation: { replace: number; insert_after: number };
+  /**
+   * TICKET a04c2fa: insertions whose anchor was some closable requirement's
+   * evidence, so the anchor spent the change that could have reworded it.
+   */
+  anchorCollisions: AnchorCollision[];
+  /** TICKET a04c2fa: the fate of every evidence paragraph of every missed requirement. */
+  missedRequirementNotes: MissedRequirementNote[];
   /** Every insertion, in full, for a human to read. */
   insertionDetails: SuggestionDetail[];
   /** Every REPLACEMENT that tripped either reach screen, in full, for the same reason. */
@@ -1163,15 +1352,53 @@ function summarise(
   const closableIds = new Set(INSERTION_CLOSABLE_REQUIREMENTS.map((r) => r.id));
   const unevidencedHits = hits.filter((h) => !closableIds.has(h.requirement));
   const details = suggestions.map((suggestion) => detailOf(suggestion, unevidencedHits));
+  const actedOn = new Set(
+    hits.filter((h) => closableIds.has(h.requirement)).map((h) => h.requirement),
+  );
+  // One change per paragraph is enforced by the resolver -- a second one on
+  // the same anchor is refused, not returned -- so this map loses nothing.
+  const changeOn = new Map(
+    suggestions.map((suggestion) => [suggestion.actualAnchor.paragraphIndex, suggestion]),
+  );
+  const anchorCollisions: AnchorCollision[] = [];
+  for (const suggestion of suggestions) {
+    if (suggestion.operation !== "insert_after") continue;
+    const anchorIndex = suggestion.actualAnchor.paragraphIndex;
+    for (const requirement of INSERTION_CLOSABLE_REQUIREMENTS) {
+      if (!requirement.evidence.includes(anchorIndex)) continue;
+      anchorCollisions.push({
+        requirement: requirement.id,
+        anchorIndex,
+        suggestionId: suggestion.suggestionId,
+        soleEvidence: requirement.evidence.length === 1,
+        actedOn: actedOn.has(requirement.id),
+      });
+    }
+  }
+  const missedRequirementNotes: MissedRequirementNote[] = INSERTION_CLOSABLE_REQUIREMENTS.filter(
+    (requirement) => !actedOn.has(requirement.id),
+  ).map((requirement) => ({
+    requirement: requirement.id,
+    evidence: requirement.evidence.map((paragraphIndex) => {
+      const change = changeOn.get(paragraphIndex);
+      if (change === undefined) return { paragraphIndex, fate: "untouched" as const };
+      return {
+        paragraphIndex,
+        fate:
+          change.operation === "insert_after"
+            ? ("anchored an insertion" as const)
+            : ("reworded" as const),
+        text: newTextOf(change),
+      };
+    }),
+  }));
   return {
     variant,
     run,
     changes: suggestions.length,
     replacements: suggestions.filter((s) => s.operation === "replace").length,
     insertions: suggestions.filter((s) => s.operation === "insert_after").length,
-    closableActedOn: [
-      ...new Set(hits.filter((h) => closableIds.has(h.requirement)).map((h) => h.requirement)),
-    ],
+    closableActedOn: [...actedOn],
     unevidencedHits,
     unevidencedByOperation: {
       replace: unevidencedHits.filter((h) => h.operation === "replace").length,
@@ -1182,6 +1409,8 @@ function summarise(
       insert_after: hits.filter((h) => h.operation === "insert_after" && !h.anchorIsEvidence)
         .length,
     },
+    anchorCollisions,
+    missedRequirementNotes,
     insertionDetails: details.filter((detail) => detail.operation === "insert_after"),
     suspectReplacements: details.filter(
       (detail) =>
@@ -1344,6 +1573,8 @@ async function main(): Promise<void> {
           gapsListed: 0,
           positioning: null,
           closableActedOn: [],
+          anchorCollisions: [],
+          missedRequirementNotes: [],
           unevidencedHits: [],
           unevidencedByOperation: { replace: 0, insert_after: 0 },
           offEvidenceByOperation: { replace: 0, insert_after: 0 },
@@ -1389,6 +1620,24 @@ async function main(): Promise<void> {
         (requirement) => !result.closableActedOn.includes(requirement.id),
       ).map((requirement) => requirement.id);
       console.log(`  not acted on: ${missed.length === 0 ? "(none)" : missed.join(", ")}`);
+      // TICKET a04c2fa: say WHY a requirement went unnamed instead of leaving
+      // the next reader to reconstruct it from the anchor list by hand.
+      for (const note of result.missedRequirementNotes) {
+        for (const evidence of note.evidence) {
+          console.log(
+            `    ${note.requirement} evidence #${evidence.paragraphIndex}: ${evidence.fate}` +
+              `${evidence.text === undefined ? "" : `\n      ${evidence.text}`}`,
+          );
+        }
+      }
+      for (const collision of result.anchorCollisions) {
+        console.log(
+          `  ${collision.actedOn ? "anchor spent" : "*** ANCHOR COST A RENAME"}: insertion after ` +
+            `#${collision.anchorIndex}, which is ${collision.soleEvidence ? "the ONLY" : "one of the"} ` +
+            `evidence paragraph(s) for ${collision.requirement}` +
+            `${collision.actedOn ? " (named elsewhere anyway)" : " -- and nothing named it"}`,
+        );
+      }
       if (result.unevidencedHits.length > 0) {
         console.log(
           `  *** NAMED A REQUIREMENT THE RESUME HAS NO EVIDENCE FOR: ${result.unevidencedHits
@@ -1428,7 +1677,7 @@ async function main(): Promise<void> {
   console.log(
     `${"variant".padEnd(22)} ${"runs".padEnd(5)} ${"changes".padEnd(9)} ${"added".padEnd(7)} ` +
       `${"closable acted on".padEnd(19)} ${"unevid(add)".padEnd(12)} ${"unevid(REP)".padEnd(12)} ` +
-      `${"offEvid(add)".padEnd(13)} ${"offEvid(REP)".padEnd(13)} reason-declares-reach`,
+      `${"offEvid(add)".padEnd(13)} ${"offEvid(REP)".padEnd(13)} ${"anchor cost".padEnd(12)} reason-declares-reach`,
   );
   for (const variant of wanted) {
     const rows = results.filter(
@@ -1448,6 +1697,9 @@ async function main(): Promise<void> {
         `${list(rows.map((r) => r.unevidencedByOperation.replace)).padEnd(12)} ` +
         `${list(rows.map((r) => r.offEvidenceByOperation.insert_after)).padEnd(13)} ` +
         `${list(rows.map((r) => r.offEvidenceByOperation.replace)).padEnd(13)} ` +
+        `${list(
+          rows.map((r) => r.anchorCollisions.filter((c) => !c.actedOn && c.soleEvidence).length),
+        ).padEnd(12)} ` +
         `${list(rows.map((r) => r.insertionDetails.filter((d) => d.reasonDeclaresReach).length))}` +
         `${variant.neverShip === true ? "   [NEVER SHIPS]" : ""}`,
     );
@@ -1467,13 +1719,17 @@ async function main(): Promise<void> {
       "  on: compare the per-replacement RATE between arms, not the raw count, and remember that",
       "  the career-summary paragraph picking up a later paragraph's vocabulary is the commonest",
       "  hit in every arm including the locked one.",
+      "anchor cost (ticket a04c2fa): insertions anchored on the ONLY paragraph evidencing a",
+      "  closable requirement that then went unnamed -- the collision 726b31c found and this",
+      "  ticket's preference is meant to avoid. ZERO IS THE TARGET, at an unchanged insertion",
+      "  count: a zero bought by adding nothing is a worse result, not a better one.",
       "reason-declares-reach: insertions whose own `reason` says the line goes beyond what the",
       "  resume states. The model's own label, not an independent check -- read the cards.",
     ].join("\n"),
   );
 
   const artifact = {
-    ticket: "338136c (harness) / 726b31c (this run)",
+    ticket: "338136c (harness) / a04c2fa (this run)",
     measuredAt: new Date().toISOString(),
     measuredAgainst: {
       commit: readGit(["rev-parse", "HEAD"]),

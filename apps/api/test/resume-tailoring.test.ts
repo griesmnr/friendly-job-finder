@@ -549,6 +549,90 @@ describe("the request", () => {
     });
   });
 
+  // ------------------------------------------------------------------
+  // TICKET a04c2fa: AN ANCHOR HAS A PRICE, AND SAYING SO IS A PREFERENCE.
+  //
+  // 726b31c let insertions reach and it worked -- nine insertions in four
+  // runs against zero in four -- but requirements-acted-on did not rise, and
+  // one run fell by one. The mechanism, verified from that ticket's artifact:
+  // the run anchored an insertion on paragraph 11, paragraph 11 is the
+  // `runbooks` requirement's ONLY evidence, and ANCHORING's rule 3 is one
+  // change per paragraph whichever kind the change is -- so `runbooks` never
+  // got its rename. 338136c's substitution did not disappear when insertions
+  // started reaching; it MOVED from the source paragraph to the anchor.
+  //
+  // Paragraph 9 was a free anchor in that same run. The model had a costless
+  // choice and nothing in the prompt told it an anchor costs anything.
+  //
+  // WHY THESE TESTS PIN "PREFERENCE" AS HARD AS THEY PIN THE TWO CONDITIONS:
+  // a prohibition would block a legitimate insertion outright, which is the
+  // worse failure, and 338136c's rule cuts both ways -- fewer insertions at a
+  // higher acted-on count is a worse result, not a better one. The block is
+  // in ANCHORING and NOT in TRUTHFULNESS: 726b31c settled that section, it is
+  // byte-pinned above, and anchor choice is not a truthfulness question.
+  // ------------------------------------------------------------------
+  describe("the anchor preference added by a04c2fa", () => {
+    const header = "WHICH ANCHOR TO PICK WHEN MORE THAN ONE WOULD WORK";
+    const truthfulnessHeader = "TRUTHFULNESS -- the rule that matters most";
+    const start = TAILORING_PREAMBLE.indexOf(header);
+    const block = TAILORING_PREAMBLE.slice(
+      start,
+      TAILORING_PREAMBLE.indexOf(`\n\n${truthfulnessHeader}`, start),
+    );
+
+    it("cut the block out of the right place -- the control for every test below", () => {
+      // Without this every `toContain` below could be running against the
+      // whole preamble and every `not.toMatch` against an empty string.
+      expect(start).toBeGreaterThan(-1);
+      expect(start).toBe(TAILORING_PREAMBLE.lastIndexOf(header));
+      expect(block.length).toBeGreaterThan(600);
+      expect(block).not.toContain("TRUTHFULNESS");
+    });
+
+    it("sits in ANCHORING, after the rule that creates the cost and before TRUTHFULNESS", () => {
+      // The preference only makes sense downstream of the rule that makes an
+      // anchor expensive, and it is deliberately NOT inside the section
+      // 726b31c settled. Checked by OFFSET because a substring says a
+      // sentence is present and says nothing about where it is sitting.
+      const anchoring = TAILORING_PREAMBLE.indexOf("ANCHORING -- the part that must be exact");
+      const onePerParagraph = TAILORING_PREAMBLE.indexOf("3. One change per paragraph at most");
+      const truthfulness = TAILORING_PREAMBLE.indexOf(truthfulnessHeader);
+      expect(anchoring).toBeGreaterThan(-1);
+      expect(onePerParagraph).toBeGreaterThan(anchoring);
+      expect(start).toBeGreaterThan(onePerParagraph);
+      expect(start).toBeLessThan(truthfulness);
+    });
+
+    it("names BOTH things that make an anchor expensive, and the mechanism behind them", () => {
+      // The second condition is the one 726b31c's loss turned on: #11 was not
+      // being reworded, it was `runbooks`' only evidence.
+      expect(block).toContain("YOU ARE ALREADY RE-WORDING IT");
+      expect(block).toContain(
+        "IT IS THE ONLY PLACE THIS RESUME SAYS SOMETHING THIS POSTING ASKS FOR",
+      );
+      // And the mechanism, not just the instruction: a model told WHY an
+      // anchor costs something can apply it to a resume this fixture is not.
+      expect(block).toContain("Anchoring SPENDS that paragraph's one change");
+      expect(block).toContain("only one change on it is kept");
+    });
+
+    it("is a PREFERENCE and never a prohibition", () => {
+      // THE HALF THAT MUST NOT DRIFT. A prohibition here would trade
+      // 726b31c's measured gain -- insertions that reach -- for a metric, and
+      // 338136c's rule forbids exactly that trade in both directions.
+      expect(block).toContain("PREFER THE ANCHOR THAT COSTS THE LEAST");
+      expect(block).toContain("THIS IS A PREFERENCE, NOT A RULE");
+      expect(block).toContain("it never means adding less");
+      // The escape hatch itself: an expensive anchor is still usable when it
+      // is the only one in the right role.
+      expect(block).toContain("anchor there and write the line");
+      // And no prohibition vocabulary anywhere in it.
+      expect(block).not.toMatch(
+        /never anchor|do not anchor|must not anchor|may not anchor|avoid anchoring|forbidden/i,
+      );
+    });
+  });
+
   it("drops whitespace-only paragraphs but keeps every surviving index as its own", () => {
     const payload = buildTailoringPayload(PARAGRAPHS, { mode: "unbounded" });
     expect(payload.map((entry) => entry.paragraphIndex)).toEqual([3, 4, 6, 9]);
