@@ -1342,6 +1342,90 @@ describe("distinctive download filenames", () => {
     }
   });
 
+  it("names two tailored resumes at different NON-LATIN companies so they don't collide either (ticket ca7ccca)", async () => {
+    // The ASCII whitelist (ticket 3387ba3) replaces every character of a
+    // non-Latin company/role with "_", and a segment that sanitises to
+    // nothing is treated as missing -- so BOTH of these, before this
+    // ticket's fix, downloaded as the identical "Tailored-Resume.docx".
+    // This is the real-route repro the ticket's measurement table used.
+    const user = await createUser("non-latin-jobs@example.test");
+    const cookie = await signInAs(user.id);
+    const resume = await createResumeForUser({
+      userId: user.id,
+      name: "Platform resume",
+      fileName: "jordan-avery.docx",
+      contentType: DOCX_CONTENT_TYPE,
+      fileBytes: buildTestDocx(RESUME_PARAGRAPHS),
+    });
+    const applicationJapan = await createApplication({
+      userId: user.id,
+      company: "日本橋物流株式会社",
+      role: "エンジニア",
+    });
+    const applicationChina = await createApplication({
+      userId: user.id,
+      company: "北京科技有限公司",
+      role: "工程师",
+    });
+
+    const offered = [suggestion(1, APPROVED_TEXT.get(1) as string)];
+    const app = signedInApp(
+      fakeSuggester({ status: "suggested", positioning: null, suggestions: offered, refusals: [] })
+        .suggester,
+    );
+    try {
+      for (const applicationId of [applicationJapan.id, applicationChina.id]) {
+        const generated = await app.inject({
+          method: "POST",
+          url: `/applications/${applicationId}/tailored-resume`,
+          headers: { cookie },
+          payload: { resumeId: resume.id, approved: offered },
+        });
+        expect(generated.statusCode).toBe(200);
+      }
+
+      const downloadJapan = await app.inject({
+        method: "GET",
+        url: `/applications/${applicationJapan.id}/tailored-resume/file`,
+        headers: { cookie },
+      });
+      const downloadChina = await app.inject({
+        method: "GET",
+        url: `/applications/${applicationChina.id}/tailored-resume/file`,
+        headers: { cookie },
+      });
+      const dispositionJapan = downloadJapan.headers["content-disposition"] as string;
+      const dispositionChina = downloadChina.headers["content-disposition"] as string;
+
+      // The ticket's own point, stated directly: two non-Latin companies
+      // must not produce the same header.
+      expect(dispositionJapan).not.toBe(dispositionChina);
+
+      // Neither collapsed to the old shared fallback.
+      expect(dispositionJapan).not.toContain('filename="Tailored-Resume.docx"');
+      expect(dispositionChina).not.toContain('filename="Tailored-Resume.docx"');
+
+      // The ASCII `filename=` fallback is still present, still a quoted
+      // ASCII token, and the two differ from each other.
+      const asciiJapan = /filename="([^"]+)"/.exec(dispositionJapan)?.[1];
+      const asciiChina = /filename="([^"]+)"/.exec(dispositionChina)?.[1];
+      expect(asciiJapan).toMatch(/^Tailored-Resume-[0-9a-f]{8}\.docx$/);
+      expect(asciiChina).toMatch(/^Tailored-Resume-[0-9a-f]{8}\.docx$/);
+      expect(asciiJapan).not.toBe(asciiChina);
+
+      // The new `filename*` parameter carries the real text losslessly,
+      // and round-trips through decodeURIComponent back to it.
+      const utf8Japan = /filename\*=UTF-8''([^;]+)/.exec(dispositionJapan)?.[1];
+      const utf8China = /filename\*=UTF-8''([^;]+)/.exec(dispositionChina)?.[1];
+      expect(utf8Japan).toBeDefined();
+      expect(utf8China).toBeDefined();
+      expect(decodeURIComponent(utf8Japan as string)).toBe("日本橋物流株式会社-エンジニア.docx");
+      expect(decodeURIComponent(utf8China as string)).toBe("北京科技有限公司-工程师.docx");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("falls back to company-only when the application has no role (email import, ticket a4a782c)", async () => {
     const user = await createUser("no-role@example.test");
     const cookie = await signInAs(user.id);

@@ -382,9 +382,10 @@ function sanitizeExtension(rawExtension: string): string {
  * claims to represent the name, only to distinguish it.
  */
 function hasNonAsciiContent(value: string): boolean {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: deliberately
-  // matching any byte outside printable ASCII, control characters included.
-  return /[^\x00-\x7F]/.test(value);
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
 }
 
 /** An 8-hex-character fingerprint of the untouched company/role pair, used
@@ -420,7 +421,8 @@ export function tailoredResumeDownloadFilename(
   // to discard all of it" (ticket ca7ccca) -- only the latter gets a
   // distinguishing token, so a blank/whitespace-only company still reads
   // as the plain "Tailored-Resume.docx" every existing test expects.
-  const discardedNonAscii = hasNonAsciiContent(company) || (role !== null && hasNonAsciiContent(role));
+  const discardedNonAscii =
+    hasNonAsciiContent(company) || (role !== null && hasNonAsciiContent(role));
   if (!discardedNonAscii) return `Tailored-Resume${extension}`;
   return `Tailored-Resume-${distinguishingToken(company, role)}${extension}`;
 }
@@ -522,7 +524,7 @@ export function tailoredResumeDownloadFilenameUtf8(
  * `%XX` triple made of digits and uppercase A-F, which is itself a strict
  * subset of `attr-char`, so none of that needs a second pass.
  */
-function encodeRfc5987ExtValue(value: string): string {
+export function encodeRfc5987ExtValue(value: string): string {
   return encodeURIComponent(value).replace(
     /[*'()]/g,
     (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,

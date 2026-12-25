@@ -1,6 +1,10 @@
 import { OutgoingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
-import { tailoredResumeDownloadFilename } from "../src/resumes/tailored-routes.js";
+import {
+  encodeRfc5987ExtValue,
+  tailoredResumeDownloadFilename,
+  tailoredResumeDownloadFilenameUtf8,
+} from "../src/resumes/tailored-routes.js";
 
 // --------------------------------------------------------------------------
 // Pure unit tests: no Postgres, no network, no Fastify.
@@ -15,6 +19,17 @@ import { tailoredResumeDownloadFilename } from "../src/resumes/tailored-routes.j
 // including the hostile inputs the ticket calls out by name: CRLF header
 // injection, path traversal, a quote that would break out of the header's
 // quoted-string, and non-ASCII text.
+//
+// Ticket ca7ccca ADDS to that non-ASCII coverage rather than replacing it:
+// `tailoredResumeDownloadFilename`'s own non-ASCII test below (line ~147)
+// still holds -- the ASCII `filename=` parameter still replaces non-Latin
+// text with `_`, because Node's header validator still rejects a raw
+// non-ASCII byte there. What ca7ccca adds is `tailoredResumeDownloadFilenameUtf8`
+// (the new `filename*` parameter's value, carrying that same text
+// losslessly) and a narrow fix to the ASCII fallback so two DIFFERENT
+// non-Latin companies no longer collapse to the identical
+// "Tailored-Resume.docx" -- see the "non-Latin input (ticket ca7ccca)"
+// describe block.
 // --------------------------------------------------------------------------
 
 const STORED_NAME = "jordan-avery-tailored.docx";
@@ -250,6 +265,239 @@ describe("tailoredResumeDownloadFilename", () => {
       expect(tailoredResumeDownloadFilename("source.docx", "Stripe", "Engineer")).toBe(
         "Stripe-Engineer.docx",
       );
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Ticket ca7ccca: a company or role that is ENTIRELY non-Latin sanitises to
+  // nothing under the ASCII whitelist above (every character replaced with
+  // `_`, which `isMeaningfulSegment` correctly calls meaningless) -- so EVERY
+  // such application fell back to the identical "Tailored-Resume.docx",
+  // exactly the collision ticket 3387ba3 exists to prevent. These tests
+  // target that fallback path specifically: two different non-Latin inputs
+  // must not produce the same ASCII name.
+  // --------------------------------------------------------------------------
+  describe("non-Latin input, the ASCII fallback (ticket ca7ccca)", () => {
+    it("gives two different non-Latin companies two different ASCII fallback names", () => {
+      // Measured on `main` before this fix: BOTH of these produced the
+      // literal string "Tailored-Resume.docx" -- the collision this ticket
+      // exists to close.
+      const japanese = tailoredResumeDownloadFilename(STORED_NAME, "日本橋物流株式会社", null);
+      const chinese = tailoredResumeDownloadFilename(STORED_NAME, "北京科技有限公司", null);
+      const cyrillic = tailoredResumeDownloadFilename(STORED_NAME, "Рога и Копыта", null);
+      expect(japanese).not.toBe(chinese);
+      expect(japanese).not.toBe(cyrillic);
+      expect(chinese).not.toBe(cyrillic);
+      for (const name of [japanese, chinese, cyrillic]) {
+        assertNoHostileCharacters(name);
+        // Distinguishable, not just "not the literal old fallback" -- the
+        // shape documents WHAT changed: a hash token appended to the same
+        // fixed base, not a transliteration attempt.
+        expect(name).toMatch(/^Tailored-Resume-[0-9a-f]{8}\.docx$/);
+      }
+    });
+
+    it("is deterministic -- the same non-Latin company+role always produces the same ASCII fallback name", () => {
+      const first = tailoredResumeDownloadFilename(STORED_NAME, "日本橋物流株式会社", "エンジニア");
+      const second = tailoredResumeDownloadFilename(
+        STORED_NAME,
+        "日本橋物流株式会社",
+        "エンジニア",
+      );
+      expect(first).toBe(second);
+    });
+
+    it("the role alone being non-Latin (company Latin) still distinguishes correctly", () => {
+      // Company survives sanitising on its own, so base is non-empty and
+      // the OLD code path (no hash) already applied here -- this just
+      // confirms ca7ccca did not regress the case where SOME Latin text
+      // survives, only the case where NONE does.
+      const name = tailoredResumeDownloadFilename(STORED_NAME, "Rakuten", "エンジニア");
+      expect(name).toBe("Rakuten.docx");
+      assertNoHostileCharacters(name);
+    });
+
+    it("does NOT add a hash when the input is genuinely blank, not non-Latin (no regression to the fixed ca7ccca review found)", () => {
+      // These are ticket 3387ba3's own pre-existing cases -- a blank
+      // company, an all-whitespace company, and a company that is
+      // ENTIRELY ASCII punctuation (not non-Latin at all). None of these
+      // involve non-ASCII content being discarded, so none of them should
+      // start getting a hash suffix they never had before.
+      expect(tailoredResumeDownloadFilename(STORED_NAME, "", null)).toBe("Tailored-Resume.docx");
+      expect(tailoredResumeDownloadFilename(STORED_NAME, "   ", "")).toBe("Tailored-Resume.docx");
+      const allPunctuation = `${"-".repeat(60)}A`;
+      expect(tailoredResumeDownloadFilename(STORED_NAME, allPunctuation, null)).toBe(
+        "Tailored-Resume.docx",
+      );
+    });
+
+    it("still leaves a Latin-with-diacritics company readable rather than hashed (the Société Générale case the ticket measured)", () => {
+      // Some Latin letters survive the whitelist here (it is not ENTIRELY
+      // discarded), so base is non-empty and this is unaffected by the
+      // ca7ccca fix -- pinned exactly as the ticket's own table measured
+      // it on `main`, so a regression that starts hashing this too would
+      // be caught here.
+      const name = tailoredResumeDownloadFilename(
+        STORED_NAME,
+        "Société Générale",
+        "Ingénieur Logiciel",
+      );
+      expect(name).toBe("Soci_t_-G_n_rale-Ing_nieur-Logiciel.docx");
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // tailoredResumeDownloadFilenameUtf8 -- the `filename*` parameter's value
+  // (ticket ca7ccca). Carries the real company/role text losslessly; this
+  // is what a modern client actually displays for a non-Latin job. Mirrors
+  // the ASCII function's own tests above (sanitising, truncation, the
+  // three-way missing-field fallback) wherever the SAME behaviour is
+  // expected, and adds the code-point-safe truncation case that only this
+  // function needs.
+  // --------------------------------------------------------------------------
+  describe("tailoredResumeDownloadFilenameUtf8", () => {
+    it("names the file after the company and role IN THEIR OWN SCRIPT, unlike the ASCII fallback", () => {
+      const name = tailoredResumeDownloadFilenameUtf8(
+        STORED_NAME,
+        "日本橋物流株式会社",
+        "エンジニア",
+      );
+      expect(name).toBe("日本橋物流株式会社-エンジニア.docx");
+    });
+
+    it("gives two different non-Latin jobs two different UTF-8 names (same property the ASCII fallback needs, proven directly here)", () => {
+      const japanese = tailoredResumeDownloadFilenameUtf8(STORED_NAME, "日本橋物流株式会社", null);
+      const chinese = tailoredResumeDownloadFilenameUtf8(STORED_NAME, "北京科技有限公司", null);
+      expect(japanese).not.toBe(chinese);
+      expect(japanese).toBe("日本橋物流株式会社.docx");
+      expect(chinese).toBe("北京科技有限公司.docx");
+    });
+
+    it("preserves the stored file's own extension", () => {
+      expect(
+        tailoredResumeDownloadFilenameUtf8("source.docx", "日本橋物流株式会社", "エンジニア"),
+      ).toMatch(/\.docx$/);
+    });
+
+    it("falls back to company-only when role is null, with no stray separator", () => {
+      const name = tailoredResumeDownloadFilenameUtf8(STORED_NAME, "日本橋物流株式会社", null);
+      expect(name).toBe("日本橋物流株式会社.docx");
+      expect(name.endsWith("-.docx")).toBe(false);
+    });
+
+    it("falls back to the fixed app-controlled name when company and role are both empty, same as the ASCII function", () => {
+      expect(tailoredResumeDownloadFilenameUtf8(STORED_NAME, "", null)).toBe(
+        "Tailored-Resume.docx",
+      );
+      expect(tailoredResumeDownloadFilenameUtf8(STORED_NAME, "   ", "")).toBe(
+        "Tailored-Resume.docx",
+      );
+    });
+
+    it("strips a literal slash or backslash rather than letting it read as a path separator once decoded", () => {
+      const name = tailoredResumeDownloadFilenameUtf8(STORED_NAME, "../../etc/passwd", "Engineer");
+      expect(name).not.toMatch(/[/\\]/);
+    });
+
+    it("truncates by CODE POINT, not UTF-16 code unit, so a long title with an astral character never splits a surrogate pair", () => {
+      // U+20000, a CJK Extension B character outside the Basic Multilingual
+      // Plane -- one Unicode code point, but TWO UTF-16 code units (a
+      // surrogate pair). Positioned so that a plain `value.slice(0, 47)`
+      // (UTF-16 units, the truncation budget for the 50-char company
+      // segment) lands exactly between the pair's two units, producing a
+      // lone, unpaired high surrogate.
+      const astral = "\u{20000}";
+      const company = `${"A".repeat(46)}${astral}${"B".repeat(10)}`;
+      const name = tailoredResumeDownloadFilenameUtf8(STORED_NAME, company, "Engineer");
+      // Pinned exactly: code-point-correct truncation keeps the astral
+      // character whole and cuts right after it (no "-" to back up to in
+      // "A"*46, so the hard-cut path applies). A mid-pair slice would
+      // instead leave a lone surrogate in this exact position, producing a
+      // DIFFERENT string here.
+      expect(name).toBe(`${"A".repeat(46)}${astral}...-Engineer.docx`);
+      // The property that actually matters: a lone surrogate makes
+      // encodeURIComponent throw a URIError ("URI malformed"), which would
+      // 500 the whole download. This is what a mid-pair slice regression
+      // would actually break.
+      expect(() => encodeRfc5987ExtValue(name)).not.toThrow();
+      expect(decodeURIComponent(encodeRfc5987ExtValue(name))).toBe(name);
+    });
+
+    it("leaves an ordinary short non-Latin role completely untouched", () => {
+      expect(tailoredResumeDownloadFilenameUtf8(STORED_NAME, "Rakuten", "エンジニア")).toBe(
+        "Rakuten-エンジニア.docx",
+      );
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // encodeRfc5987ExtValue -- the RFC 5987 `ext-value` percent-encoder for the
+  // `filename*` parameter (ticket ca7ccca). `encodeURIComponent` alone is
+  // NOT sufficient: it leaves `* ' ( )` unescaped, and RFC 5987's attr-char
+  // (the set an ext-value may leave bare) excludes all four. These tests
+  // target that gap specifically, plus the header-injection surface the
+  // ticket asked to be re-checked for this new parameter.
+  // --------------------------------------------------------------------------
+  describe("encodeRfc5987ExtValue", () => {
+    it("percent-encodes the four RFC 5987 attr-char exceptions encodeURIComponent leaves raw", () => {
+      // encodeURIComponent("O'Brien (Ltd)*Co") === "O'Brien%20(Ltd)*Co" --
+      // leaving ', (, ), and * as literal characters. None of the four is
+      // in RFC 5987's attr-char, so a conformant ext-value must escape
+      // them too.
+      const encoded = encodeRfc5987ExtValue("O'Brien (Ltd)*Co");
+      expect(encoded).toBe("O%27Brien%20%28Ltd%29%2ACo");
+      expect(encoded).not.toMatch(/['()*]/);
+    });
+
+    it("does not touch characters RFC 5987's attr-char already allows unescaped", () => {
+      // "!" and "~" are both left raw by encodeURIComponent AND both are
+      // in RFC 5987's attr-char list, so a correct encoder should not
+      // touch them either -- over-encoding is not the bug this ticket is
+      // fixing, under-encoding is.
+      expect(encodeRfc5987ExtValue("a!b~c-d_e.f")).toBe("a!b~c-d_e.f");
+    });
+
+    it("round-trips through decodeURIComponent for text mixing non-Latin script with all four exception characters", () => {
+      const value = "日本橋 (株) O'Reilly*Co";
+      const encoded = encodeRfc5987ExtValue(value);
+      expect(decodeURIComponent(encoded)).toBe(value);
+    });
+
+    it("cannot inject a second header via CRLF -- encodeURIComponent already escapes control characters", () => {
+      const value = 'Engineer\r\nContent-Disposition: attachment; filename="evil.sh"';
+      const encoded = encodeRfc5987ExtValue(value);
+      expect(encoded).not.toMatch(/[\r\n]/);
+      const message = new OutgoingMessage();
+      expect(() =>
+        message.setHeader(
+          "content-disposition",
+          `attachment; filename="fallback.docx"; filename*=UTF-8''${encoded}`,
+        ),
+      ).not.toThrow();
+    });
+
+    it("the full two-parameter header Node is actually asked to send is valid per Node's own validator, for a non-Latin company with all four exception characters", () => {
+      // The exact instrument ticket ca7ccca's acceptance criteria ask for:
+      // not a regex over the string, but Node's own header validator via
+      // node:http's OutgoingMessage, built from the SAME template the
+      // route uses.
+      const ascii = tailoredResumeDownloadFilename(
+        STORED_NAME,
+        "日本橋 (株) O'Reilly*Co",
+        "Engineer",
+      );
+      const utf8 = tailoredResumeDownloadFilenameUtf8(
+        STORED_NAME,
+        "日本橋 (株) O'Reilly*Co",
+        "Engineer",
+      );
+      const header = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeRfc5987ExtValue(utf8)}`;
+      const message = new OutgoingMessage();
+      expect(() => message.setHeader("content-disposition", header)).not.toThrow();
+      // And the ASCII fallback parameter is still present and still a
+      // real (non-colliding) name, not swallowed by the new parameter.
+      expect(ascii).toMatch(/^[\x20-\x7E]*$/);
+      expect(ascii.length).toBeGreaterThan(0);
     });
   });
 });
