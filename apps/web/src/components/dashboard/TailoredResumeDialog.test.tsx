@@ -1018,4 +1018,169 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     await waitFor(() => expect(screen.getByTestId("suggestions-list")).toBeInTheDocument());
     expect(screen.queryByTestId("positioning-summary")).not.toBeInTheDocument();
   });
+
+  // ------------------------------------------------------------------
+  // THE TEXT-BOX LAYOUT WARNING (ticket a59f5e9), carrying forward
+  // 580cff3's own unmet acceptance criterion: that ticket built the
+  // detection and deliberately surfaced it to nobody. Read off the SAME
+  // score-projection response the number above comes from -- no second
+  // request -- and present before the user commits, same as the score.
+  // ------------------------------------------------------------------
+
+  it("names the overflowing change with a hedged badge AND a summary banner, and leaves the other card alone", async () => {
+    const suggestions = [
+      makeSuggestion({
+        suggestionId: "word/document.xml#1",
+        requestedAnchor: anchor("Built things.", 1),
+        actualAnchor: anchor("Built things.", 1),
+      }),
+      makeSuggestion({
+        suggestionId: "word/document.xml#4",
+        requestedAnchor: anchor("Led a team.", 4),
+        actualAnchor: anchor("Led a team.", 4),
+        replacementText: "Led a team of six.",
+      }),
+    ];
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions,
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: { skillsMatch: 61, experienceDepth: 61, domainFit: 61, keywordCoverage: 61 },
+        projectedScore: 70,
+        projectedComponents: { skillsMatch: 70, experienceDepth: 70, domainFit: 70, keywordCoverage: 70 },
+        unavailableReason: null,
+        // ONLY the first suggestion is named -- borderline, so the wording
+        // must never claim this one WILL overflow.
+        textBoxWarnings: [
+          { suggestionIds: ["word/document.xml#1"], borderline: true, overflowPt: 3.5 },
+        ],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    const banner = await screen.findByTestId("textbox-fit-warnings-section");
+    expect(banner).toHaveTextContent("1 change");
+    // THE HONEST OPTIONS (ticket's own scope): reject it, or keep it and
+    // accept a cramped box -- nothing about resizing the box, which is OUT
+    // of this ticket's scope.
+    expect(banner).toHaveTextContent(/reject/i);
+    // Explicitly says it does NOT grow the box -- 580cff3 argued that down
+    // on measured evidence and this ticket must not quietly re-open it.
+    expect(banner).toHaveTextContent(/don't resize/i);
+
+    const cards = screen.getAllByTestId("suggestion-card");
+    expect(cards).toHaveLength(2);
+    const flaggedBadge = within(cards[0] as HTMLElement).getByTestId("textbox-fit-warning");
+    expect(flaggedBadge).toHaveAttribute("data-borderline", "true");
+    // NEVER "will overflow" -- the estimate has no font metrics engine and
+    // no renderer behind it, and a plausible constant change has already
+    // flipped a verdict like this one in testing.
+    expect(flaggedBadge.textContent).toMatch(/estimate/i);
+    expect(flaggedBadge.textContent).not.toMatch(/will (crowd|overflow)/i);
+
+    // The OTHER card gets no badge at all.
+    expect(within(cards[1] as HTMLElement).queryByTestId("textbox-fit-warning")).not.toBeInTheDocument();
+  });
+
+  it("hedges even a confident-looking (borderline: false) overflow, and names the estimated amount", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    // Scoring itself failed -- but the layout warning is read off the SAME
+    // written document the score would have been, so it is present
+    // regardless (ticket a59f5e9's whole point: no second apply pass, and
+    // no dependency on the scoring call succeeding).
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: null,
+        projectedScore: null,
+        projectedComponents: null,
+        unavailableReason: "scoring_failed",
+        textBoxWarnings: [
+          { suggestionIds: ["word/document.xml#1"], borderline: false, overflowPt: 15.8 },
+        ],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("score-projection-unavailable")).toBeInTheDocument(),
+    );
+    const badge = await screen.findByTestId("textbox-fit-warning");
+    expect(badge).toHaveAttribute("data-borderline", "false");
+    expect(badge.textContent).toMatch(/15\.8pt/);
+    // `borderline: false` is a FLOOR, not a bound -- still hedged as an
+    // estimate, never asserted as fact.
+    expect(badge.textContent).toMatch(/estimate/i);
+    expect(badge.textContent).not.toMatch(/\bwill\b/i);
+  });
+
+  it("shows no layout warning at all when the server reports none -- the common case (no text boxes)", async () => {
+    vi.mocked(requestTailoringSuggestions).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        status: "suggested",
+        skippedReason: null,
+        positioning: null,
+        suggestions: [makeSuggestion()],
+        refusals: [],
+      },
+    });
+    vi.mocked(requestTailoredScoreProjection).mockResolvedValue({
+      ok: true,
+      data: {
+        applicationId: "app-1",
+        resumeId: "resume-1",
+        currentScore: 61,
+        currentComponents: { skillsMatch: 61, experienceDepth: 61, domainFit: 61, keywordCoverage: 61 },
+        projectedScore: 70,
+        projectedComponents: { skillsMatch: 70, experienceDepth: 70, domainFit: 70, keywordCoverage: 70 },
+        unavailableReason: null,
+        textBoxWarnings: [],
+      },
+    });
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await waitFor(() => expect(screen.getByTestId("suggestions-list")).toBeInTheDocument());
+    expect(screen.queryByTestId("textbox-fit-warnings-section")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("textbox-fit-warning")).not.toBeInTheDocument();
+  });
 });
