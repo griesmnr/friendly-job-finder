@@ -142,6 +142,41 @@ function choiceOnlyTextBox(text: string): string {
   return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice></mc:AlternateContent></w:r>`;
 }
 
+/**
+ * A text box whose Choice has TWO paragraphs but whose Fallback has only
+ * ONE -- a legal "simplified rendering" (ECMA-376 Part 3, Annex O: a
+ * `mc:Fallback` need not mirror its `mc:Choice` paragraph for paragraph).
+ * Used by ticket ec7a8e4's gap A: editing the Choice's FIRST paragraph
+ * finds this Fallback's only paragraph by ordinal, but that paragraph's
+ * text is the two Choice lines run together, not a match for either one
+ * alone.
+ */
+function asymmetricChoice2Fallback1TextBox(line1: string, line2: string): string {
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${line1}</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">${line2}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${line1} ${line2}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>`;
+}
+
+/**
+ * The mirror image: Choice has ONE paragraph, Fallback has TWO. Editing the
+ * Choice's only paragraph finds the Fallback's FIRST paragraph by ordinal,
+ * which is not a match for the combined Choice text either.
+ */
+function asymmetricFallback2Choice1TextBox(combined: string, line1: string, line2: string): string {
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${combined}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${line1}</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">${line2}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>`;
+}
+
+/**
+ * A GROUPED shape's `mc:AlternateContent` (outer, ordinal 0) wrapping a
+ * SECOND, nested `mc:AlternateContent` (inner, ordinal 1) for one member of
+ * the group -- the real shape docx-text.ts's `alternateContentStack`
+ * comment names. The inner Choice/Fallback pair say `caption`; the OUTER
+ * Fallback -- the flattened VML rendering of the whole group, which
+ * legally duplicates the inner shape's own text -- also says `caption`,
+ * verbatim, by construction (ticket ec7a8e4, gap B).
+ */
+function nestedAlternateContent(caption: string): string {
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wpg"><w:drawing><wpg:wgp><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${caption}</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${caption}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></wpg:wgp></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">${caption}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>`;
+}
+
 function readHandles(docx: Buffer): { paragraphIndex: number; text: string }[] {
   const result = extractDocxParagraphs(docx);
   if (result.paragraphs === null) throw new Error(`no handles: ${result.failure}`);
@@ -621,5 +656,121 @@ describe("hostile replacement strings (ticket 10d38bc)", () => {
     ]);
     // Box 2's own fallback is box 1's edit's business.
     expect(walk.fallbackParagraphs.map((p) => p.text)).toEqual(["Box two text"]);
+  });
+});
+
+// --------------------------------------------------------------------------
+// THREE GAPS DEFERRED FROM TICKET 10d38bc'S OWN REVIEW (ticket ec7a8e4), all
+// confirmed non-blocking on re-review: every text-box document in
+// docx-samples/ is symmetric with no nesting, and the three real resumes
+// there contain no mc:AlternateContent at all. This is hardening against an
+// invented shape, not a fix for anything Nicole's own documents have hit.
+// --------------------------------------------------------------------------
+describe("asymmetric Choice/Fallback text boxes (ticket ec7a8e4, gap A)", () => {
+  it("refuses rather than clobbers when Choice has two paragraphs and Fallback has one", () => {
+    // Pre-fix: ordinal pairing found the Fallback's single paragraph at
+    // position 0 regardless of its text, overwrote it with the
+    // replacement for just the FIRST Choice line, and reported a clean
+    // twinCopiesUpdated: 1 -- silently losing "Line two" from the
+    // Fallback's rendering, which text-equality pairing never did because
+    // it only ever wrote into a fallback it had confirmed said the same
+    // thing.
+    const body = `<w:p><w:r><w:t xml:space="preserve">Header</w:t></w:r>${asymmetricChoice2Fallback1TextBox(
+      "Line one",
+      "Line two",
+    )}</w:p>`;
+    const docx = buildTestDocxWithBody(body);
+    // paragraphs: 0 "Header", 1 "Line one", 2 "Line two".
+    // fallbackParagraphs: 0 "Line one Line two".
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: { part: DOCUMENT_XML_PART, paragraphIndex: 1, expectedText: "Line one" },
+        replacementText: "Line one revised",
+      },
+    ]);
+
+    expect(written.refused).toEqual([
+      { reason: "twin_unsyncable", part: DOCUMENT_XML_PART, paragraphIndex: 1 },
+    ]);
+    expect(written.applied).toEqual([]);
+    // Untouched -- including the Fallback, which the pre-fix code
+    // clobbered even though this change was refused on the Choice side.
+    expect(written.bytes).toBe(docx);
+  });
+
+  it("refuses rather than mis-targets when Fallback has two paragraphs and Choice has one", () => {
+    // Pre-fix: ordinal pairing found the Fallback's FIRST paragraph
+    // ("Line one") for the Choice's only paragraph ("Combined caption"),
+    // rewrote that one, and left the Fallback's second paragraph
+    // ("Line two") stale -- the wrong half of the Fallback changed, the
+    // right half never touched, both invisible from `twinCopiesUpdated`.
+    const body = `<w:p><w:r><w:t xml:space="preserve">Header</w:t></w:r>${asymmetricFallback2Choice1TextBox(
+      "Combined caption",
+      "Line one",
+      "Line two",
+    )}</w:p>`;
+    const docx = buildTestDocxWithBody(body);
+    // paragraphs: 0 "Header", 1 "Combined caption".
+    // fallbackParagraphs: 0 "Line one", 1 "Line two".
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: {
+          part: DOCUMENT_XML_PART,
+          paragraphIndex: 1,
+          expectedText: "Combined caption",
+        },
+        replacementText: "Combined caption revised",
+      },
+    ]);
+
+    expect(written.refused).toEqual([
+      { reason: "twin_unsyncable", part: DOCUMENT_XML_PART, paragraphIndex: 1 },
+    ]);
+    expect(written.applied).toEqual([]);
+    expect(written.bytes).toBe(docx);
+  });
+});
+
+describe("nested mc:AlternateContent (ticket ec7a8e4, gap B)", () => {
+  it("syncs the inner Fallback twin and leaves the outer Fallback stale -- documents the known limit, not a fix", () => {
+    // `twinGroup` names only the INNERMOST enclosing mc:AlternateContent
+    // (docx-text.ts's alternateContentStack comment explains why), so a
+    // paragraph nested two mc:AlternateContent deep has no key back to the
+    // OUTER one at all. This test pins that behaviour rather than
+    // asserting a fix: the chosen resolution for gap B was correcting the
+    // comment that overstated what the stack achieves, not adding a
+    // second, outer-scoped pairing mechanism -- see docx-text.ts and
+    // docx-edit.ts's findTwinParagraph for the corrected text. Text
+    // equality, which this replaced, used to sync both copies because it
+    // searched by content rather than by group.
+    const body = `<w:p><w:r><w:t xml:space="preserve">Header</w:t></w:r>${nestedAlternateContent(
+      "Caption",
+    )}</w:p>`;
+    const docx = buildTestDocxWithBody(body);
+    // paragraphs: 0 "Header", 1 "Caption" (the inner Choice, twinGroup 1).
+    // fallbackParagraphs: 0 "Caption" (inner Fallback, twinGroup 1),
+    //                     1 "Caption" (OUTER Fallback, twinGroup 0).
+
+    const written = applyApprovedTailoring(docx, [
+      {
+        actualAnchor: { part: DOCUMENT_XML_PART, paragraphIndex: 1, expectedText: "Caption" },
+        replacementText: "Caption revised",
+      },
+    ]);
+
+    expect(written.refused).toEqual([]);
+    expect(written.applied).toHaveLength(1);
+    // The inner twin synced...
+    expect(written.applied[0].twinCopiesUpdated).toBe(1);
+
+    const xml = documentXmlOf(written.bytes as Buffer);
+    const walk = walkDocxParagraphs(xml);
+    expect(walk.paragraphs.map((p) => p.text)).toEqual(["Header", "Caption revised"]);
+    // ...but the OUTER Fallback -- index 1 here -- is left showing the OLD
+    // text. This is the gap, documented rather than silently left for the
+    // next reader to rediscover.
+    expect(walk.fallbackParagraphs.map((p) => p.text)).toEqual(["Caption revised", "Caption"]);
   });
 });

@@ -483,7 +483,19 @@ export function applyApprovedTailoring(
     }
 
     if (isInsertion(change)) {
-      if (change.insertedText.trim() === "") {
+      // Sanitised HERE, by the same function a replacement's text goes
+      // through, so the two writers cannot disagree about what may sit
+      // inside a `<w:t>` -- and sanitised BEFORE the emptiness check for
+      // the same reason gap B of ticket 10d38bc moved the replacement
+      // guard off the raw text (ticket ec7a8e4, gap C). `.trim()` on the
+      // RAW `insertedText` does not consider most C0 controls whitespace,
+      // so an `insertedText` of a lone U+0001 used to pass this guard
+      // non-empty, sanitise to the empty string, and splice in an empty
+      // `<w:p>` with no refusal at all -- an insertion is additive, so
+      // nothing existing was destroyed, but a blank paragraph still
+      // landed in the user's document unasked.
+      const sanitised = sanitiseWrittenText(change.insertedText);
+      if (sanitised.text.trim() === "") {
         refuse("empty_insertion");
         continue;
       }
@@ -495,10 +507,6 @@ export function applyApprovedTailoring(
         continue;
       }
 
-      // Sanitised HERE, by the same function a replacement's text goes
-      // through, so the two writers cannot disagree about what may sit
-      // inside a `<w:t>`.
-      const sanitised = sanitiseWrittenText(change.insertedText);
       const plan = planInsertion(walk.paragraphs, anchor.paragraphIndex, sanitised.text);
 
       // THE TEXT-BOX TWIN. The same visible paragraph physically exists
@@ -525,6 +533,21 @@ export function applyApprovedTailoring(
       if (paragraph.inTextBox) {
         const twin = findTwinParagraph(walk, paragraph);
         if (twin !== null) {
+          // ORDINAL FINDS IT, TEXT CONFIRMS IT (ticket ec7a8e4, gap A --
+          // see the replacement path's identical check below for the full
+          // argument). Ordinal position alone does not prove `twin` is
+          // this paragraph's actual Fallback copy: Word legally renders a
+          // multi-paragraph `mc:Choice` against a shorter, simplified
+          // `mc:Fallback`, so the Nth Choice paragraph in a group need not
+          // correspond to the Nth Fallback one. Confirming the text lines
+          // up before inserting after `twin` is what stops the new
+          // paragraph landing after the WRONG Fallback paragraph in that
+          // shape -- refused, not guessed, exactly like a replacement
+          // whose twin cannot be confirmed.
+          if (!sameParagraphText(twin.text, paragraph.text)) {
+            refuse("twin_unsyncable");
+            continue;
+          }
           const twinBuilt = buildInsertedParagraph(
             twin,
             sanitised.text,
@@ -612,12 +635,37 @@ export function applyApprovedTailoring(
       // the same string.
       const twin = findTwinParagraph(walk, paragraph);
       if (twin !== null) {
-        const twinPlan = planParagraphSplice(twin, change.replacementText);
-        if (twinPlan.refusal !== null) {
+        // ORDINAL FINDS THE TWIN; TEXT CONFIRMS IT (ticket ec7a8e4, gap
+        // A). Text equality used to be self-validating -- it only ever
+        // wrote into a fallback whose text it had just confirmed
+        // matched. Ordinal pairing writes into whatever paragraph sits
+        // at that position, with no such check, and Word itself allows
+        // `mc:Fallback` to be a SIMPLIFIED rendering of `mc:Choice`
+        // (ECMA-376 Part 3, Annex O) -- a legal document can pair a
+        // two-paragraph Choice with a one-paragraph Fallback, or vice
+        // versa. Measured on invented fixtures: Choice-2/Fallback-1
+        // clobbers the fallback's second paragraph's text while still
+        // reporting `twinCopiesUpdated: 1`; Fallback-2/Choice-1 rewrites
+        // the WRONG one of the fallback's two paragraphs and leaves the
+        // right one stale -- both worse than the text-equality pairing
+        // this replaced. Confirming the twin's un-rewritten text still
+        // equals this paragraph's own (the same check the anchor itself
+        // was validated with) is what text equality gave for free, and
+        // is cheap to re-add: ordinal finds the candidate, text confirms
+        // it really is the twin before any splice into it is planned.
+        // A mismatch refuses the WHOLE change (`twin_unsyncable`) rather
+        // than applying to one copy, same posture as a twin whose own
+        // splice refuses, below.
+        if (!sameParagraphText(twin.text, paragraph.text)) {
           twinCopiesUpdated = -1;
         } else {
-          twinPlans.push(...twinPlan.splices);
-          twinCopiesUpdated = 1;
+          const twinPlan = planParagraphSplice(twin, change.replacementText);
+          if (twinPlan.refusal !== null) {
+            twinCopiesUpdated = -1;
+          } else {
+            twinPlans.push(...twinPlan.splices);
+            twinCopiesUpdated = 1;
+          }
         }
       }
     }
@@ -780,6 +828,23 @@ function sameParagraphText(expected: string, actual: string): boolean {
  * group to the Nth fallback paragraph in it -- because a multi-line text
  * box duplicates more than one paragraph per twin and text alone cannot
  * tell them apart either.
+ *
+ * THIS FUNCTION RETURNS A CANDIDATE, NOT A PROVEN TWIN (ticket ec7a8e4,
+ * gap A). Position within the group does not guarantee `paragraph` and
+ * the result actually correspond -- Word allows `mc:Fallback` to be a
+ * shorter, simplified rendering of `mc:Choice`, so the groups can be
+ * asymmetric. Both call sites confirm the candidate's text against
+ * `paragraph.text` (`sameParagraphText`) before planning any splice into
+ * it, and refuse the whole change rather than writing into an
+ * unconfirmed position.
+ *
+ * NESTING IS ALSO OUT OF THIS FUNCTION'S REACH (ticket ec7a8e4, gap B).
+ * `twinGroup` names only the INNERMOST enclosing `<mc:AlternateContent>`
+ * (see the walk's `alternateContentStack`), so a paragraph inside a
+ * nested one has no key back to an OUTER `mc:AlternateContent` it also
+ * sits inside. Syncing such a paragraph's inner twin, which this function
+ * does, says nothing about the outer Fallback, which this function
+ * cannot see at all.
  */
 function findTwinParagraph(walk: DocxWalk, paragraph: DocxWalkParagraph): DocxWalkParagraph | null {
   if (paragraph.twinGroup === null) return null;
