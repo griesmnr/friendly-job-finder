@@ -72,20 +72,22 @@ const SUBMITTED_NEVER_REQUEUED = "applybot_jobs_submitted_never_requeued";
 const SUBMIT_ATTEMPT_MATCHES_PHASE = "applybot_jobs_submit_attempt_matches_phase";
 const WRITE_ONCE_TRIGGER = "applybot_jobs_submit_attempt_write_once";
 
-/** The definitions, so the `finally` blocks below restore them exactly. */
-const CHECK_DEFINITIONS: Record<string, string> = {
-  [QUEUED_IS_PRE_SUBMIT]: `status <> 'queued' OR phase = 'queued'`,
-  [SUBMITTED_NEVER_REQUEUED]: `submit_attempted_at IS NULL OR status <> 'queued'`,
-  [SUBMIT_ATTEMPT_MATCHES_PHASE]: `(submit_attempted_at IS NOT NULL) = (phase IN ('submitting', 'submitted'))`,
-};
-
 /**
  * Drops the named CHECK constraints, runs `body`, and puts them back
- * whatever happens. Restoring from CHECK_DEFINITIONS rather than from
- * pg_get_constraintdef on purpose: if a future edit changes a definition
- * without updating the copy here, the restore re-adds the OLD text and
- * `constraintDefinitions` (the pin further down) fails loudly, instead of
- * this helper silently laundering the change.
+ * whatever happens.
+ *
+ * IT READS EACH DEFINITION OUT OF THE LIVE CATALOG FIRST AND RESTORES THAT
+ * EXACT TEXT, and that is not a detail. The first version of this helper
+ * re-added the constraints from a hardcoded copy of what the migration
+ * ought to say -- and a mutation run caught what that costs: changing
+ * CHECK #2 in the migration to a weaker, one-directional form left the
+ * whole file GREEN, because the first `withoutChecks` call in it dropped
+ * the mutant and re-added the correct definition from the test's own copy,
+ * for every later test to pass against. A helper that repairs the thing
+ * under test cannot be in a file whose job is to find it broken. One
+ * test's expectation (`REFUSES a boundary phase with a NULL timestamp`)
+ * failed when run alone and passed in the file, which is the signature of
+ * exactly this bug and is how it was found.
  */
 async function withoutChecks(
   names: readonly string[],
@@ -101,7 +103,18 @@ async function withoutChecks(
    */
   restoreRows?: () => Promise<void>,
 ): Promise<void> {
+  const definitions = new Map<string, string>();
   for (const name of names) {
+    const found = await pool.query<{ def: string }>(
+      "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1",
+      [name],
+    );
+    if (found.rows.length !== 1) {
+      throw new Error(
+        `withoutChecks: expected exactly one constraint named ${name}, found ${found.rows.length}. The migration has probably renamed or removed it.`,
+      );
+    }
+    definitions.set(name, found.rows[0].def);
     await pool.query(`ALTER TABLE applybot_jobs DROP CONSTRAINT ${name}`);
   }
   try {
@@ -111,8 +124,12 @@ async function withoutChecks(
       await restoreRows?.();
     } finally {
       for (const name of names) {
+        // pg_get_constraintdef returns the whole `CHECK (...)` clause, which
+        // is what ADD CONSTRAINT wants after the name -- so the constraint
+        // that comes back is byte-for-byte the one that was there, whatever
+        // that was.
         await pool.query(
-          `ALTER TABLE applybot_jobs ADD CONSTRAINT ${name} CHECK (${CHECK_DEFINITIONS[name]})`,
+          `ALTER TABLE applybot_jobs ADD CONSTRAINT ${name} ${definitions.get(name)}`,
         );
       }
     }
