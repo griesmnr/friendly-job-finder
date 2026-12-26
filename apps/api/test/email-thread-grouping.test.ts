@@ -846,6 +846,16 @@ describe("a deleted application and the rest of its thread", () => {
 
     const first = await runScan(h);
     const originalApplicationId = first.createdApplications[0].applicationId;
+    // The id of the sibling -- so this test can tell "the sibling was
+    // released" apart from "the deleted message was re-created", which is a
+    // real, distinguishable mutation of the underlying mechanism even though
+    // both end with one Toast application and a fresh applicationId.
+    const siblingMessageId = (
+      await pool.query<{ id: string }>(
+        "SELECT id::text AS id FROM email_import_messages WHERE user_id = $1 AND id <> $2",
+        [h.userId, first.createdApplications[0].messageId],
+      )
+    ).rows[0].id;
 
     expect((await deleteApplicationRequest(h, originalApplicationId)).statusCode).toBe(204);
 
@@ -853,6 +863,7 @@ describe("a deleted application and the rest of its thread", () => {
     // branch, not a fresh walk.
     const reread = await rereadScan(h);
     expect(reread.createdApplications).toHaveLength(1);
+    expect(reread.createdApplications[0].messageId).toBe(siblingMessageId);
     expect(reread.createdApplications[0].applicationId).not.toBe(originalApplicationId);
     expect(await applicationRows(h.userId)).toEqual([{ company: "Toast", role: null }]);
   });
