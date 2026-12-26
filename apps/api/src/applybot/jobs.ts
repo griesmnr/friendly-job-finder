@@ -870,14 +870,29 @@ export async function pauseApplyJobForQuestions(
     // One statement for every question, through jsonb_to_recordset rather
     // than parallel unnest() arrays: an array OF jsonb has to be encoded as
     // a Postgres array literal containing escaped JSON, which is a second
-    // quoting layer to get wrong for no gain. `ordinal` is assigned here,
-    // 1-based, so the order the caller listed the questions in is the order
-    // the user is shown them in -- asked_at cannot express it, since all of
-    // these rows are written in the same statement at the same instant.
+    // quoting layer to get wrong for no gain.
+    //
+    // `ordinal` orders the questions WITHIN THE JOB, not within this pause,
+    // and it CONTINUES from whatever the job has already asked -- a job can
+    // pause more than once (the user answers, it runs on, it gets stuck
+    // again), and each pause's questions belong after the previous pause's
+    // rather than renumbering from 1 on top of them. That is also what
+    // makes applybot_job_questions_one_per_ordinal a real invariant rather
+    // than a bug waiting for the second pause: the ordering of a job's
+    // questions is total. asked_at cannot do this job -- every row in one
+    // pause is written by the same statement at the same instant.
+    //
+    // The max() is read inside the same transaction that has already
+    // UPDATEd the applybot_jobs row to needs_human, and a concurrent pause
+    // of the same job would have to find it 'running' to get that far, so
+    // there is no interleaving that could hand out the same ordinal twice.
     await client.query(
       `INSERT INTO applybot_job_questions
          (job_id, user_id, ordinal, question_text, control_kind, options)
-       SELECT $1, $2, q.ordinal, q.question_text, q.control_kind, q.options
+       SELECT $1, $2,
+              (SELECT coalesce(max(ordinal), 0) FROM applybot_job_questions WHERE job_id = $1)
+                + q.ordinal,
+              q.question_text, q.control_kind, q.options
        FROM jsonb_to_recordset($3::jsonb)
          AS q(ordinal integer, question_text text, control_kind text, options jsonb)`,
       [

@@ -87,17 +87,34 @@ const CHECK_DEFINITIONS: Record<string, string> = {
  * `constraintDefinitions` (the pin further down) fails loudly, instead of
  * this helper silently laundering the change.
  */
-async function withoutChecks(names: readonly string[], body: () => Promise<void>): Promise<void> {
+async function withoutChecks(
+  names: readonly string[],
+  body: () => Promise<void>,
+  /**
+   * Puts any row the body deliberately made illegal back on the legal side
+   * BEFORE the constraints return. Runs in the `finally`, so it happens
+   * even when the body throws -- which matters more than it looks: a
+   * restore left undone makes ADD CONSTRAINT fail, the constraint stays
+   * dropped for the whole file, and one failing test becomes eleven
+   * failures in tests that have nothing wrong with them. That is exactly
+   * what this file did on its first run.
+   */
+  restoreRows?: () => Promise<void>,
+): Promise<void> {
   for (const name of names) {
     await pool.query(`ALTER TABLE applybot_jobs DROP CONSTRAINT ${name}`);
   }
   try {
     await body();
   } finally {
-    for (const name of names) {
-      await pool.query(
-        `ALTER TABLE applybot_jobs ADD CONSTRAINT ${name} CHECK (${CHECK_DEFINITIONS[name]})`,
-      );
+    try {
+      await restoreRows?.();
+    } finally {
+      for (const name of names) {
+        await pool.query(
+          `ALTER TABLE applybot_jobs ADD CONSTRAINT ${name} CHECK (${CHECK_DEFINITIONS[name]})`,
+        );
+      }
     }
   }
 }
@@ -323,12 +340,14 @@ describe("the claim predicate alone still refuses a submitted job, with every sc
         expect(skipped.leaseId).toBeNull();
         // Nothing else is claimable: it is not merely ordered last.
         expect(await claimNextApplyJob()).toBeNull();
-
-        // Put the row back on the legal side of the constraints before
-        // they are re-added, or the restore itself fails.
+      },
+      // The row has to be legal again before the constraints come back, and
+      // started_at is part of that: applybot_jobs_chck_1 requires one on
+      // every non-queued row, and the forbidden row above had it cleared.
+      async () => {
         await pool.query(
-          `UPDATE applybot_jobs SET status = 'needs_human', finished_at = now(),
-             error = 'restored by the test' WHERE id = $1`,
+          `UPDATE applybot_jobs SET status = 'needs_human', started_at = now(),
+             finished_at = now(), error = 'restored by the test' WHERE id = $1`,
           [past.jobId],
         );
       },
@@ -367,7 +386,8 @@ describe("applybot_jobs_submit_attempt_matches_phase", () => {
     return pool.query(
       `UPDATE applybot_jobs
        SET status = 'needs_human', phase = $2, submit_attempted_at = $3,
-           finished_at = now(), error = 'fixture', lease_id = NULL, heartbeat_at = NULL
+           started_at = coalesce(started_at, now()), finished_at = now(),
+           error = 'fixture', lease_id = NULL, heartbeat_at = NULL
        WHERE id = $1`,
       [jobId, phase, attemptedAt],
     );
@@ -466,7 +486,8 @@ describe("the column and the phase list cannot drift apart", () => {
         pool.query(
           `UPDATE applybot_jobs
            SET status = 'needs_human', phase = $2, submit_attempted_at = $3,
-               finished_at = now(), error = 'fixture', lease_id = NULL, heartbeat_at = NULL
+               started_at = coalesce(started_at, now()), finished_at = now(),
+               error = 'fixture', lease_id = NULL, heartbeat_at = NULL
            WHERE id = $1`,
           [jobId, phase, attemptedAt],
         );
