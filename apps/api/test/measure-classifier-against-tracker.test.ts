@@ -36,6 +36,7 @@ import {
   MeasurementError,
   type ScanMessage,
   type TrackerRow,
+  dedupePositivesAsRows,
   formatMeasurement,
   looseCompanyMatch,
   parseMeasurementArgs,
@@ -261,6 +262,60 @@ describe("scoreRecall", () => {
     const tally = scoreRecall([row({ companyKey: "quillbarrow" })], applied);
     expect(tally.exact).toBe(1);
     expect(tally.companyOnly + tally.looseCompany + tally.missed).toBe(0);
+  });
+});
+
+describe("dedupePositivesAsRows -- the curve must score ROWS, not messages", () => {
+  it("does not let two same-role messages at one company satisfy two tracker rows", () => {
+    // THE SECOND REGRESSION, and the more dangerous shape of the first. The
+    // live figure scores the application ROWS the import created; the curve
+    // scores MESSAGES. Three emails about one application offered
+    // scoreRecall three things to consume, so after the consuming fix the
+    // live tally read 33/37 while the curve sixty lines below still read
+    // 34/37 -- two numbers in one report that had agreed only while both
+    // were wrong.
+    const positives = [
+      { companyKey: "quillbarrow", roleKey: "staff platform engineer" },
+      { companyKey: "quillbarrow", roleKey: "staff platform engineer" },
+      { companyKey: "quillbarrow", roleKey: "staff platform engineer" },
+    ];
+    expect(dedupePositivesAsRows(positives)).toHaveLength(1);
+    const tally = scoreRecall(
+      [
+        row({ companyKey: "quillbarrow", roleKey: "staff platform engineer" }),
+        row({ companyKey: "quillbarrow", roleKey: "senior backend engineer" }),
+      ],
+      dedupePositivesAsRows(positives),
+    );
+    expect(tally).toMatchObject({ exact: 1, companyOnly: 0, doubleCovered: 1, missed: 0 });
+    expect(recallFound(tally)).toBe(1);
+  });
+
+  it("keeps every no-role message as its own row, because a4a782c does", () => {
+    // With no title there is nothing to establish that two of them are the
+    // same application, so collapsing them would invent a dedup the import
+    // does not perform.
+    expect(
+      dedupePositivesAsRows([
+        { companyKey: "quillbarrow", roleKey: null },
+        { companyKey: "quillbarrow", roleKey: null },
+      ]),
+    ).toHaveLength(2);
+  });
+
+  it("drops a positive with no company, because no row can be created from it", () => {
+    expect(
+      dedupePositivesAsRows([{ companyKey: null, roleKey: "staff platform engineer" }]),
+    ).toEqual([]);
+  });
+
+  it("keeps two genuinely different titles at one company apart", () => {
+    expect(
+      dedupePositivesAsRows([
+        { companyKey: "quillbarrow", roleKey: "staff platform engineer" },
+        { companyKey: "quillbarrow", roleKey: "senior backend engineer" },
+      ]),
+    ).toHaveLength(2);
   });
 });
 

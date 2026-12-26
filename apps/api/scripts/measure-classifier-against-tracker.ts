@@ -68,6 +68,10 @@ import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Pool, PoolClient } from "pg";
 import { closePool, getPool } from "../src/db/client.js";
+// Imported, not restated: the consistency check below has to be taken at the
+// REAL production threshold, so that changing the constant changes which
+// threshold the check is taken at.
+import { APPLICATION_CONFIDENCE_THRESHOLD } from "../src/email/classifier.js";
 import { companyKey, roleKey } from "../src/validation/applicationMatchKey.js";
 
 export class MeasurementError extends Error {}
@@ -451,6 +455,49 @@ export function scoreRecall(
     }
   }
   return tally;
+}
+
+/**
+ * Collapses application-verdict MESSAGES into the application ROWS the import
+ * would create from them, so a simulated threshold can be scored against the
+ * tracker on the same footing as the live figure.
+ *
+ * WITHOUT THIS THE CURVE CONTRADICTS THE HEADLINE, and it did: the live tally
+ * reads one application row per employer+title however many emails reported
+ * it, while the curve was handing `scoreRecall` one item PER MESSAGE. Three
+ * emails about one application therefore offered three things to consume, so
+ * the consuming fix in `scoreRecall` -- which corrected the live figure from
+ * 34/37 to 33/37 -- left the curve still reading 34/37 sixty lines further
+ * down. Both numbers were wrong together before the fix and agreed; the fix
+ * made them disagree. That is the more dangerous shape, and the consistency
+ * check the report now prints at the production threshold exists to catch
+ * this whole class of drift rather than this one instance of it.
+ *
+ * THE COLLAPSE RULE MIRRORS THE IMPORT, not convenience: messages that agree
+ * on (company, role) with a NON-NULL role become ONE row, because ed55128's
+ * key would call them the same application and the scan groups them. Every
+ * no-role message stays its OWN item -- a4a782c creates a row per such
+ * message, since with no title there is nothing to establish that two of them
+ * are the same application, and collapsing them would invent a dedup the
+ * import does not perform.
+ */
+export function dedupePositivesAsRows(
+  positives: readonly { companyKey: string | null; roleKey: string | null }[],
+): { companyKey: string; roleKey: string | null }[] {
+  const rows: { companyKey: string; roleKey: string | null }[] = [];
+  const seen = new Set<string>();
+  for (const positive of positives) {
+    if (positive.companyKey === null) continue; // no employer -> no row at all
+    if (positive.roleKey === null) {
+      rows.push({ companyKey: positive.companyKey, roleKey: null });
+      continue;
+    }
+    const key = `${positive.companyKey}\u001f${positive.roleKey}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ companyKey: positive.companyKey, roleKey: positive.roleKey });
+  }
+  return rows;
 }
 
 export function recallFound(tally: RecallTally): number {
@@ -852,15 +899,40 @@ export function formatMeasurement(input: MeasurementInput): string {
   for (let threshold = 51; threshold <= 100; threshold++) {
     const simulated = messages.map((m) => ({ m, v: simulateVerdict(m, threshold) }));
     const positivesAt = simulated.filter((s) => s.v === "application").map((s) => s.m);
-    const sim = scoreRecall(
-      applied,
-      positivesAt.map((m) => ({ companyKey: m.companyKey ?? "", roleKey: m.roleKey })),
-    );
+    const sim = scoreRecall(applied, dedupePositivesAsRows(positivesAt));
     const line = `${String(threshold).padStart(4)} ${String(positivesAt.length).padStart(5)} ${String(simulated.filter((s) => s.v === "uncertain").length).padStart(5)} ${String(simulated.filter((s) => s.v === "not_application").length).padStart(7)}  ${`${recallFound(sim)}/${applied.length}`.padStart(7)}  ${String(sim.exact).padStart(6)}`;
     const body = line.slice(4);
     out.push(body === previous ? `  ${line}` : `  ${line}   <-- changes here`);
     previous = body;
   }
+  const atProduction = scoreRecall(
+    applied,
+    dedupePositivesAsRows(
+      messages.filter(
+        (m) => simulateVerdict(m, APPLICATION_CONFIDENCE_THRESHOLD) === "application",
+      ),
+    ),
+  );
+  const sameAsLive =
+    atProduction.exact === tally.exact &&
+    atProduction.companyOnly === tally.companyOnly &&
+    atProduction.looseCompany === tally.looseCompany &&
+    atProduction.doubleCovered === tally.doubleCovered &&
+    atProduction.missed === tally.missed;
+  out.push("");
+  out.push(
+    `  CONSISTENCY CHECK at the production threshold of ${APPLICATION_CONFIDENCE_THRESHOLD}: the simulation reproduces the live`,
+  );
+  out.push(
+    `  tally ${sameAsLive ? "EXACTLY" : "**NOT** exactly -- SOMETHING IS WRONG, do not trust the curve"}.  simulated ${atProduction.exact}/${atProduction.companyOnly}/${atProduction.looseCompany}/${atProduction.doubleCovered}/${atProduction.missed}  live ${tally.exact}/${tally.companyOnly}/${tally.looseCompany}/${tally.doubleCovered}/${tally.missed}`,
+  );
+  out.push(
+    "  (exact/company-only/loose/evidence-consumed/missed). The curve scores MESSAGES and the",
+  );
+  out.push("  live figure scores CREATED ROWS, so they agree only while the collapse rule in");
+  out.push(
+    "  dedupePositivesAsRows still matches what the import does. A mismatch here means it does not.",
+  );
   out.push("");
 
   out.push("=== MARGIN AROUND THE PRODUCTION THRESHOLD ===");
