@@ -579,7 +579,9 @@ export function formatSpendReport(window: SpendWindow, groups: readonly UsageGro
   if (summary.sourcesByModel.size > 0) {
     lines.push("");
     lines.push("Prices used (hand-maintained, src/integrations/anthropic/pricing.ts):");
-    for (const [model, source] of [...summary.sourcesByModel].sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [model, source] of [...summary.sourcesByModel].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
       lines.push(`  ${model}: ${source}`);
     }
   }

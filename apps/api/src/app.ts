@@ -1,12 +1,12 @@
 import fastifyCookie from "@fastify/cookie";
 import fastifyMultipart from "@fastify/multipart";
-import { registerAiSpendRoutes } from "./admin/ai-spend-routes.js";
 import {
   type ApplicationStatus,
   type DataSourceId,
   isApplicationStatus,
 } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import { registerAiSpendRoutes } from "./admin/ai-spend-routes.js";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";

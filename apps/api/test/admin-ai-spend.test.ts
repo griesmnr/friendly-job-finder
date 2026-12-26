@@ -4,12 +4,12 @@ import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { createSession, createUser } from "../src/db/queries.js";
+import { priceFor, usdForTokens } from "../src/integrations/anthropic/pricing.js";
 import {
   PRICE_TABLE_DATING_CAVEAT,
   PROMPT_VERSION_CAVEAT,
 } from "../src/integrations/anthropic/usage-report.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
-import { usdForTokens, priceFor } from "../src/integrations/anthropic/pricing.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -38,15 +38,23 @@ beforeAll(async () => {
  * every fresh clone and every friend's deployment. */
 let savedOperatorEmail: string | undefined;
 
+// Through a variable, not `delete process.env.OPERATOR_EMAIL` directly --
+// same reasoning as test/auth.test.ts's OWNED_ENV_KEYS loop: `process.env.X
+// = undefined` does NOT unset it (Node coerces to the string "undefined"),
+// so `delete` is the only correct way to clear it, and biome's noDelete +
+// useLiteralKeys only leave this spelling alone when the key is not a
+// literal.
+const OPERATOR_EMAIL_KEY = "OPERATOR_EMAIL";
+
 beforeEach(async () => {
-  savedOperatorEmail = process.env.OPERATOR_EMAIL;
-  delete process.env.OPERATOR_EMAIL;
+  savedOperatorEmail = process.env[OPERATOR_EMAIL_KEY];
+  delete process.env[OPERATOR_EMAIL_KEY];
   await truncateTestTables(pool, ["users", "sessions", "ai_usage_events"]);
 });
 
 afterEach(() => {
   if (savedOperatorEmail === undefined) {
-    delete process.env.OPERATOR_EMAIL;
+    delete process.env[OPERATOR_EMAIL_KEY];
   } else {
     process.env.OPERATOR_EMAIL = savedOperatorEmail;
   }
@@ -67,7 +75,9 @@ async function signInAs(userId: string): Promise<string> {
 }
 
 /** Creates a signed-in user and returns their session cookie header. */
-async function newSignedInUser(email: string): Promise<{ id: string; email: string; cookie: string }> {
+async function newSignedInUser(
+  email: string,
+): Promise<{ id: string; email: string; cookie: string }> {
   const user = await createUser(email);
   const token = await signInAs(user.id);
   return { id: user.id, email: user.email, cookie: `${SESSION_COOKIE_NAME}=${token}` };
@@ -209,7 +219,8 @@ describe("GET /admin/ai-spend -- the report", () => {
     expect(group).toBeDefined();
 
     const price = priceFor(SCORING_MODEL);
-    if (price === null) throw new Error(`pricing.ts has no entry for ${SCORING_MODEL} -- fix the test fixture`);
+    if (price === null)
+      throw new Error(`pricing.ts has no entry for ${SCORING_MODEL} -- fix the test fixture`);
     const expectedUsd = usdForTokens(
       {
         inputTokens: 1000,

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { SCORING_MODEL } from "../src/matching/scoring.js";
-import { usdForTokens, priceFor } from "../src/integrations/anthropic/pricing.js";
+import { priceFor, usdForTokens } from "../src/integrations/anthropic/pricing.js";
 import { type UsageGroup, summarizeSpend } from "../src/integrations/anthropic/usage-report.js";
+import { SCORING_MODEL } from "../src/matching/scoring.js";
 
 // --------------------------------------------------------------------------
 // Pure unit tests for summarizeSpend (ticket 18aefc8, epic cc203ca) -- the
@@ -55,7 +55,12 @@ describe("summarizeSpend", () => {
   });
 
   it("excludes unpriced groups from the total rather than counting them as $0", () => {
-    const priced = group({ feature: "match_scoring", calls: 1, inputTokens: 1_000_000, outputTokens: 0 });
+    const priced = group({
+      feature: "match_scoring",
+      calls: 1,
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+    });
     const unpriced = group({ feature: "resume_analysis", model: "ghost-model", calls: 1 });
     const summary = summarizeSpend([priced, unpriced]);
 

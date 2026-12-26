@@ -73,13 +73,19 @@ function parseQuery(query: AiSpendQuery): QueryOk | QueryError {
 
   const to = hasUntil ? new Date(query.until as string) : new Date();
   if (Number.isNaN(to.getTime())) {
-    return { ok: false, message: `until is not a date I can parse: ${JSON.stringify(query.until)}.` };
+    return {
+      ok: false,
+      message: `until is not a date I can parse: ${JSON.stringify(query.until)}.`,
+    };
   }
 
   if (hasSince) {
     const from = new Date(query.since as string);
     if (Number.isNaN(from.getTime())) {
-      return { ok: false, message: `since is not a date I can parse: ${JSON.stringify(query.since)}.` };
+      return {
+        ok: false,
+        message: `since is not a date I can parse: ${JSON.stringify(query.since)}.`,
+      };
     }
     if (to <= from) {
       return { ok: false, message: "until must be after since." };
@@ -91,7 +97,10 @@ function parseQuery(query: AiSpendQuery): QueryOk | QueryError {
   if (hasDays) {
     const parsed = Number(query.days);
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      return { ok: false, message: `days must be a positive number, got ${JSON.stringify(query.days)}.` };
+      return {
+        ok: false,
+        message: `days must be a positive number, got ${JSON.stringify(query.days)}.`,
+      };
     }
     days = parsed;
   }
@@ -163,7 +172,12 @@ export function registerAiSpendRoutes(app: FastifyInstance): void {
         return reply.code(400).send({ error: "invalid_query", message: parsed.message });
       }
 
-      const groups = await readUsageGroupsReadOnly(getPool(), parsed.from, parsed.to, parsed.feature);
+      const groups = await readUsageGroupsReadOnly(
+        getPool(),
+        parsed.from,
+        parsed.to,
+        parsed.feature,
+      );
       const summary = summarizeSpend(groups);
 
       const body: AiSpendResponseBody = {
