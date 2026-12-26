@@ -1,5 +1,6 @@
 import fastifyCookie from "@fastify/cookie";
 import fastifyMultipart from "@fastify/multipart";
+import { registerAiSpendRoutes } from "./admin/ai-spend-routes.js";
 import {
   type ApplicationStatus,
   type DataSourceId,
@@ -539,6 +540,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         : { messageBudget: options.emailImportMessageBudget }),
     },
   });
+  // Operator-only AI spend reporting (ticket 18aefc8, epic cc203ca). Always
+  // registered -- same lazy-configuration contract as Google sign-in above:
+  // OPERATOR_EMAIL is read at REQUEST time (operator.ts), not here, so
+  // leaving it unset never affects build, lint or the rest of the test
+  // suite. See ai-spend-routes.ts's header for why this is not on
+  // apps/web and not linked from anywhere a normal user reaches.
+  registerAiSpendRoutes(app);
 
   return app;
 }
