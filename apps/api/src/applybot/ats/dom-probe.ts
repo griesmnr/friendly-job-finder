@@ -1,0 +1,440 @@
+import type { AtsAdapter, AtsVendor } from "./types.js";
+
+/**
+ * The only code in ApplyBot that runs INSIDE the page, and it is a
+ * STRING on purpose.
+ *
+ * WHY A STRING AND NOT A FUNCTION. Ticket 9ca9c30 removed the `dom` lib
+ * from this package's TypeScript config, deliberately and with its
+ * reasoning written down in tsconfig.check.json: "`window` in a Node file
+ * is a real mistake this project can make, and admitting it package-wide
+ * to spare two `declare` lines in one test would stop that mistake being
+ * caught." Playwright accepts a string expression and evaluates it as
+ * real JS in the browser, which is what test/applybot-form-fixtures.test.ts
+ * already does for its one-line DOM reads. The cost is that this file's
+ * page-side source is not typechecked, and the mitigation is the shape of
+ * the split below rather than a promise to be careful:
+ *
+ *   IN THE PAGE (untyped): reading the DOM. Attribute values, computed
+ *   styles, rendered text, positional paths. Facts.
+ *
+ *   IN NODE (typed, unit-tested, mutated): every DECISION. Which controls
+ *   are fields, how they group, what kind each one is, whether the
+ *   handles are unique, what the inventory contains.
+ *
+ * So a mistake in the untyped half shows up as a wrong FACT, which the
+ * fixture tests compare against three real forms. A mistake in the typed
+ * half is caught by the compiler and by the pure tests. Nothing
+ * load-bearing is both untyped and untested.
+ *
+ * CONFIGURATION IS INLINED AS JSON rather than passed as an argument:
+ * `page.evaluate(string)` evaluates an expression and takes no argument,
+ * and inlining our own adapter selectors with JSON.stringify is exact and
+ * needs no serialisation contract. Nothing from the PAGE is ever inlined
+ * into a script -- the data flow is strictly page -> Node.
+ */
+
+/**
+ * A control element the page could NOT give a unique path for. It is
+ * reported rather than dropped: a field that vanishes from the inventory
+ * is a field nobody is ever asked about, and a required one makes the
+ * form fail validation later with no explanation. Node turns this into a
+ * loud ControlUniquenessError.
+ */
+export interface UnaddressableRecord {
+  selector: null;
+  tag: string;
+}
+
+/** One control element as the page reported it. Facts only, no judgement. */
+export interface RawControlRecord {
+  /** A `:nth-child` path from <html>, verified unique IN THE PAGE. */
+  selector: string;
+  tag: "input" | "select" | "textarea";
+  /** Lowercased `type` attribute; null for select/textarea. */
+  type: string | null;
+  role: string | null;
+  domId: string | null;
+  domName: string | null;
+  autocomplete: string | null;
+  /** `required` attribute or `aria-required="true"`. */
+  requiredAttr: boolean;
+  disabled: boolean;
+  /** `display:none` or `visibility:hidden` on this element or an ancestor. */
+  styleHidden: boolean;
+  /** `aria-hidden="true"` on this element or an ancestor. */
+  ariaHidden: boolean;
+  /**
+   * More than one element in the document carries this `id`. The page's
+   * own id is data, never identity (design §3 layer 2) -- but it is also
+   * the thing `label[for]` association runs on, and a duplicated id
+   * poisons that association silently, so the extractor has to know.
+   */
+  duplicateDomId: boolean;
+  checked: boolean;
+  /** `value` attribute, for a radio/checkbox option. */
+  optionValue: string | null;
+  /** This element's OWN visible label -- the option text in a group. */
+  optionLabel: string;
+  maxLength: number | null;
+  accept: string | null;
+  multiple: boolean;
+  /** Unique path of the owning <form>, or null where there is none. */
+  formSelector: string | null;
+  selectOptions: { value: string; label: string }[] | null;
+  /** `aria-label`, else `aria-labelledby`'s accessible text. Cross-check only. */
+  accessibleName: string | null;
+}
+
+export interface DomProbeResult {
+  /** Vendors whose fingerprint selectors ALL matched. */
+  matchedVendors: AtsVendor[];
+  /** Did one of the adapter's `formRootSelectors` match? */
+  rootMatched: boolean;
+  /** First apply link the adapter's selectors found, if any. */
+  applyLinkHref: string | null;
+  records: (RawControlRecord | UnaddressableRecord)[];
+}
+
+/**
+ * Page-side helpers, shared by both scripts.
+ *
+ * `visibleText` is design §3.1 rule 1's primary half: "the rendered,
+ * innerText-style text of the associated label -- what the human actually
+ * sees -- with display:none / visibility:hidden / zero-size / aria-hidden
+ * subtrees excluded." A `<span style="display:none">not</span>` inside a
+ * work-authorisation label is therefore invisible to BOTH identification
+ * layers, which is the point: both read the question the human reads.
+ *
+ * `ariaText` is the other half, the cross-check: aria-hidden subtrees are
+ * excluded (as the accessible-name computation excludes them) but hidden
+ * ones are NOT, because content referenced by aria-labelledby is announced
+ * even when it is not rendered. Where the two disagree materially,
+ * fields/vocabulary.ts's `labelsMateriallyDiverge` sends the control to
+ * Ask.
+ */
+const PAGE_HELPERS = `
+  const EXCLUDED_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+  function isAriaHidden(el) { return el.getAttribute('aria-hidden') === 'true'; }
+  function isStyleHidden(el) {
+    const cs = getComputedStyle(el);
+    return cs.display === 'none' || cs.visibility === 'hidden';
+  }
+  function collectText(node, skipStyleHidden, out) {
+    if (node.nodeType === 3) { out.push(node.nodeValue); return; }
+    if (node.nodeType !== 1) return;
+    if (EXCLUDED_TAGS[node.tagName]) return;
+    if (isAriaHidden(node)) return;
+    if (skipStyleHidden && isStyleHidden(node)) return;
+    for (const child of node.childNodes) collectText(child, skipStyleHidden, out);
+  }
+  function squash(parts) { return parts.join(' ').replace(/\\s+/g, ' ').trim(); }
+  function visibleText(el) { if (!el) return ''; const out = []; collectText(el, true, out); return squash(out); }
+  function ariaText(el) { if (!el) return ''; const out = []; collectText(el, false, out); return squash(out); }
+  function idsNamed(id) { return document.querySelectorAll('[id="' + CSS.escape(id) + '"]').length; }
+  function labelledByText(el, visible) {
+    const ref = el.getAttribute('aria-labelledby');
+    if (!ref) return null;
+    const parts = ref.split(/\\s+/).filter(Boolean)
+      .map(function (id) { return document.getElementById(id); })
+      .filter(Boolean)
+      .map(function (node) { return visible ? visibleText(node) : ariaText(node); });
+    const text = squash(parts);
+    return text === '' ? null : text;
+  }
+  function uniquePath(el) {
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.documentElement) {
+      const parent = node.parentElement;
+      if (!parent) return null;
+      let index = 1;
+      for (const sibling of parent.children) { if (sibling === node) break; index++; }
+      parts.unshift(node.tagName.toLowerCase() + ':nth-child(' + index + ')');
+      node = parent;
+    }
+    parts.unshift('html');
+    const selector = parts.join(' > ');
+    // RE-RESOLVE AND RE-VERIFY, design §3 layer 2. A path built from
+    // nth-child indices is unique by construction; this asserts the
+    // construction rather than trusting it, in the one place where it is
+    // cheap to check and where being wrong puts the right answer in the
+    // wrong box.
+    const found = document.querySelectorAll(selector);
+    if (found.length !== 1 || found[0] !== el) return null;
+    return selector;
+  }
+  // The extraction scope, resolved identically by BOTH scripts -- the
+  // enumerate pass and the label pass must agree on it, or the label
+  // ladder's scope boundary (rung 6) would stop somewhere the enumerate
+  // pass never scoped to. Returns null when no selector matched, which
+  // the callers read as "the whole document": Ashby's real apply form has
+  // no form element at all.
+  function resolveScopeRoot(selectors) {
+    for (const selector of selectors) {
+      const matches = Array.prototype.slice.call(document.querySelectorAll(selector));
+      if (matches.length === 0) continue;
+      // THE BIGGEST MATCH, not the first. The generic adapter's root
+      // selector is a bare form tag, and a page whose header carries a
+      // one-box search form before the apply form would otherwise scope
+      // the whole extraction to the search box. Vendor adapters pin an
+      // id, so they have one match and nothing changes for them.
+      return matches.reduce(function (best, candidate) {
+        return candidate.querySelectorAll('input, select, textarea').length >
+          best.querySelectorAll('input, select, textarea').length
+          ? candidate
+          : best;
+      });
+    }
+    return null;
+  }
+  function ownLabelText(el) {
+    if (el.id && idsNamed(el.id) === 1) {
+      const forLabel = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (forLabel) return visibleText(forLabel);
+    }
+    const ancestor = el.closest('label');
+    if (ancestor) return visibleText(ancestor);
+    return '';
+  }
+`;
+
+function jsonLiteral(value: unknown): string {
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * Script 1: enumerate. Returns facts about every control element inside
+ * the adapter's form root, plus the vendor fingerprint and the apply
+ * link. No grouping, no classification, no exclusion beyond the
+ * adapter's own `excludeSelectors` (which need `Element.matches`).
+ */
+export function buildEnumerateScript(
+  adapter: AtsAdapter,
+  fingerprints: readonly { vendor: AtsVendor; selectors: readonly string[] }[],
+  botCheckTokens: readonly string[],
+): string {
+  const rules = adapter.domRules;
+  return `(() => {
+  ${PAGE_HELPERS}
+  const CONTROL_SELECTOR = 'input, select, textarea';
+  const fingerprints = ${jsonLiteral(fingerprints)};
+  const matchedVendors = fingerprints
+    .filter(function (entry) {
+      return entry.selectors.length > 0 &&
+        entry.selectors.every(function (s) { return document.querySelector(s) !== null; });
+    })
+    .map(function (entry) { return entry.vendor; });
+
+  const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
+  const rootMatched = root !== null;
+  // Ashby's apply form has no <form> element at all, so "no root matched"
+  // is a normal page, not a broken one: fall back to the document.
+  const scope = root || document;
+
+  let applyLinkHref = null;
+  for (const selector of ${jsonLiteral(adapter.applyLinkSelectors ?? [])}) {
+    const link = document.querySelector(selector);
+    if (link && link.getAttribute('href')) { applyLinkHref = link.getAttribute('href'); break; }
+  }
+
+  const excludeSelectors = ${jsonLiteral(rules.excludeSelectors ?? [])};
+
+  // THE BOT-CHECK SWEEP RUNS OVER THE WHOLE DOCUMENT, not the form root,
+  // and this is a measured correction rather than belt and braces:
+  // Greenhouse and Ashby both append their reCAPTCHA response textarea to
+  // the BODY, outside the form entirely (Lever keeps its hCaptcha input
+  // inside the form). Scoping it away means the plan meets no bot check
+  // at all on two of the three vendors we have adapters for, and design
+  // 6.3 wants it refused by name, not missed.
+  const elements = Array.prototype.slice.call(scope.querySelectorAll(CONTROL_SELECTOR));
+  for (const token of ${jsonLiteral(botCheckTokens)}) {
+    const escaped = token.replace(/["\\\\]/g, '\\\\$&');
+    const selector = ['input', 'textarea']
+      .map(function (tag) {
+        return tag + '[name*="' + escaped + '" i], ' + tag + '[id*="' + escaped + '" i]';
+      })
+      .join(', ');
+    for (const el of document.querySelectorAll(selector)) {
+      if (elements.indexOf(el) === -1) elements.push(el);
+    }
+  }
+
+  const records = [];
+  for (const el of elements) {
+    if (excludeSelectors.some(function (s) { return el.matches(s); })) continue;
+    const selector = uniquePath(el);
+    if (selector === null) {
+      // Cannot be addressed uniquely. Reported, never silently dropped --
+      // see assertUniqueHandles in ../fields/inventory.ts.
+      records.push({ selector: null, tag: el.tagName.toLowerCase() });
+      continue;
+    }
+    const form = el.form || null;
+    const tag = el.tagName.toLowerCase();
+    const maxLengthAttr = el.getAttribute('maxlength');
+    const maxLength = maxLengthAttr === null ? null : Number.parseInt(maxLengthAttr, 10);
+    records.push({
+      selector: selector,
+      tag: tag,
+      type: tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : null,
+      role: el.getAttribute('role'),
+      domId: el.id || null,
+      domName: el.getAttribute('name'),
+      autocomplete: el.getAttribute('autocomplete'),
+      requiredAttr: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
+      // el.matches(':disabled'), not el.disabled: a control inside a
+      // <fieldset disabled> is disabled by the fieldset while its OWN
+      // .disabled property reads false, so the property alone lets a
+      // whole disabled section into the inventory as answerable fields.
+      disabled: el.matches(':disabled'),
+      styleHidden: isStyleHidden(el) || el.closest('[hidden]') !== null,
+      ariaHidden: el.closest('[aria-hidden="true"]') !== null,
+      duplicateDomId: el.id ? idsNamed(el.id) > 1 : false,
+      checked: el.checked === true,
+      optionValue: el.getAttribute('value'),
+      optionLabel: ownLabelText(el),
+      maxLength: Number.isFinite(maxLength) && maxLength > 0 ? maxLength : null,
+      accept: el.getAttribute('accept'),
+      multiple: el.hasAttribute('multiple'),
+      formSelector: form ? uniquePath(form) : null,
+      selectOptions: tag === 'select'
+        ? Array.prototype.map.call(el.options, function (option) {
+            return { value: option.value, label: visibleText(option) || (option.textContent || '').trim() };
+          })
+        : null,
+      accessibleName: el.getAttribute('aria-label') || labelledByText(el, false),
+    });
+  }
+  return { matchedVendors: matchedVendors, rootMatched: rootMatched, applyLinkHref: applyLinkHref, records: records };
+})()`;
+}
+
+/** One group of control elements whose shared label is being asked for. */
+export interface LabelQuery {
+  /** Every member's unique selector, in document order. */
+  selectors: readonly string[];
+}
+
+/**
+ * Script 2: resolve ONE visible label per control group, by the ladder
+ * written out in `fields/inventory.ts`. It runs after grouping because
+ * three of its rungs are guarded by "this container holds exactly this
+ * group and nothing else" -- the guard that stops a container holding two
+ * fields from labelling both of them with the first one's text.
+ */
+export function buildLabelScript(
+  adapter: AtsAdapter,
+  queries: readonly LabelQuery[],
+  allControlSelectors: readonly string[],
+): string {
+  const rules = adapter.domRules;
+  return `(() => {
+  ${PAGE_HELPERS}
+  const WRAPPER_SELECTOR = ${jsonLiteral(rules.fieldWrapperSelector)};
+  const LABEL_SELECTOR = ${jsonLiteral(rules.fieldLabelSelector)};
+  const GENERIC_WRAPPER_DEPTH = 5;
+  const SCOPE_ROOT = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
+  const all = ${jsonLiteral(allControlSelectors)}
+    .map(function (s) { return document.querySelector(s); })
+    .filter(Boolean);
+
+  function controlsIn(container) {
+    return all.filter(function (el) { return container.contains(el); });
+  }
+  function holdsExactly(container, members) {
+    const inside = controlsIn(container);
+    return inside.length === members.length &&
+      members.every(function (el) { return inside.indexOf(el) !== -1; });
+  }
+  function commonAncestor(members) {
+    let node = members[0];
+    while (node && !members.every(function (el) { return node.contains(el); })) {
+      node = node.parentElement;
+    }
+    return node;
+  }
+
+  return ${jsonLiteral(queries)}.map(function (query) {
+    const members = query.selectors
+      .map(function (s) { return document.querySelector(s); })
+      .filter(Boolean);
+    if (members.length === 0) return '';
+
+    // Rung 1 -- the adapter's own field wrapper, guarded.
+    if (WRAPPER_SELECTOR) {
+      const wrapper = members[0].closest(WRAPPER_SELECTOR);
+      if (wrapper && holdsExactly(wrapper, members) && LABEL_SELECTOR) {
+        const labelEl = wrapper.querySelector(LABEL_SELECTOR);
+        const text = visibleText(labelEl);
+        if (text) return text;
+      }
+    }
+
+    // Rung 2 -- a native grouping element, guarded the same way.
+    const fieldset = members[0].closest('fieldset');
+    if (fieldset && holdsExactly(fieldset, members)) {
+      const legend = fieldset.querySelector(':scope > legend');
+      const text = visibleText(legend);
+      if (text) return text;
+    }
+    const group = members[0].closest('[role="group"], [role="radiogroup"]');
+    if (group && holdsExactly(group, members)) {
+      const text = group.getAttribute('aria-label') || labelledByText(group, true) || '';
+      if (text) return text.replace(/\\s+/g, ' ').trim();
+    }
+
+    if (members.length === 1) {
+      const el = members[0];
+      // Rung 3 -- id association, ONLY when the id is unique. A duplicate
+      // id associates every matching label with the FIRST element of that
+      // id, so the second control would silently inherit the first one's
+      // question. Design §3 layer 2 is about exactly this.
+      if (el.id && idsNamed(el.id) === 1) {
+        const forLabel = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        const text = visibleText(forLabel);
+        if (text) return text;
+      }
+      // Rung 4 -- aria-labelledby pointing at RENDERED text. This is not
+      // the accessible name being used as a source (design §3.1 rule 1
+      // forbids that): it is the visible text of a real label element,
+      // reached by a pointer instead of by 'for'. Greenhouse's comboboxes
+      // are labelled this way and no other rung finds them.
+      const referenced = labelledByText(el, true);
+      if (referenced) return referenced;
+      // Rung 5 -- a wrapping <label>.
+      const ancestorLabel = el.closest('label');
+      if (ancestorLabel) {
+        const text = visibleText(ancestorLabel);
+        if (text) return text;
+      }
+    }
+
+    // Rung 6 -- the generic field wrapper: the nearest few ancestors that
+    // hold this group and nothing else, searched for a <label>/<legend>.
+    // Only label elements, never the ancestor's own prose: page prose is
+    // the prompt-injection surface the inventory exists to exclude
+    // (design §3).
+    let node = commonAncestor(members);
+    for (let depth = 0; node && depth < GENERIC_WRAPPER_DEPTH; depth++) {
+      if (holdsExactly(node, members)) {
+        const labelEl = node.querySelector('label, legend');
+        const text = visibleText(labelEl);
+        if (text) return text;
+      }
+      // STOP AT THE SCOPE ROOT. Without this the walk leaves the form and
+      // reaches <body>, where holdsExactly is trivially satisfied -- the
+      // 'all' list only ever contains controls from inside the scope, so
+      // a container holding every control in the DOCUMENT still "holds
+      // exactly this group" as far as this function can see -- and
+      // body.querySelector('label') then hands back the first label on
+      // the page, belonging to some other form entirely. Measured: a page
+      // with a header search box and an apply form below it labelled the
+      // search box "Name".
+      if (node === SCOPE_ROOT) break;
+      node = node.parentElement;
+    }
+    return '';
+  });
+})()`;
+}

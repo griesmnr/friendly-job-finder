@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Apply: Staff Engineer at ExampleCo</title>
+  </head>
+  <body>
+    <!--
+      TWO forms, the apply form second (ticket 4a812f0 review fix).
+
+      An employer's own careers site puts a search box in the header and
+      the application below it. The generic adapter's form-root selector
+      is a bare `form` tag, so "the first form that matches" scopes the
+      entire extraction to the header's single search input: one control,
+      `formPresent` false, and the apply form invisible.
+
+      The rule this pins is "the matching element with the MOST controls",
+      which costs one reduce and is right for every shape we have seen. A
+      vendor adapter pins an id (`form#application-form`) and so has one
+      match either way -- this only ever affects the degraded, no-adapter
+      path, which design §3.1 says has to keep working.
+    -->
+    <header>
+      <form id="site-search" method="get" action="/search">
+        <input type="search" name="q" />
+        <button type="submit">Search jobs</button>
+      </form>
+    </header>
+
+    <h1>Apply: Staff Engineer</h1>
+    <form id="application-form" method="post" action="/edge-cases/submit/2xx">
+      <div class="field">
+        <label for="applicant_name">Full name</label>
+        <input type="text" id="applicant_name" name="applicant_name" required />
+      </div>
+      <div class="field">
+        <label for="applicant_email">Email</label>
+        <input type="email" id="applicant_email" name="applicant_email" required />
+      </div>
+      <div class="field">
+        <label for="applicant_phone">Phone</label>
+        <input type="tel" id="applicant_phone" name="applicant_phone" />
+      </div>
+      <div class="field">
+        <label for="applicant_resume">Resume</label>
+        <input type="file" id="applicant_resume" name="applicant_resume" accept=".pdf,.docx" />
+      </div>
+      <button type="submit">Submit application</button>
+    </form>
+  </body>
+</html>
