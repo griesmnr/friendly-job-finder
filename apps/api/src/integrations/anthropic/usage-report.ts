@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import { isConnectionFailure } from "../../db/client.js";
 import { type ModelPricePerMTok, priceFor, usdForTokens } from "./pricing.js";
 import type { AiUsageEvent } from "./usage.js";
 
@@ -114,6 +115,28 @@ export async function readUsageGroups(
  * connect/BEGIN READ ONLY/COMMIT/release boilerplate to get the same
  * guarantee (Postgres itself refuses any write this path could ever be
  * made to attempt).
+ *
+ * ROLLBACK-ON-ERROR, PLUS client.release(err) ON A CONNECTION FAILURE --
+ * fixed in review (opus, ticket 18aefc8) after this lacked both. The
+ * original cut, carried over from scripts/ai-spend.ts, was harmless there
+ * because a CLI script exits on its only error and never returns the
+ * connection to a pool at all. Lifted into `apps/api`'s long-lived server
+ * pool unchanged, a thrown query (a bad date, a statement timeout, a
+ * dropped socket) left the connection ABORTED in Postgres's eyes
+ * (SQLSTATE 25P02) and handed it straight back to the pool anyway --
+ * reproduced live: one bad `?days` value from the operator poisoned the
+ * pool for the very next unrelated request, including one that hit
+ * requireSession's own findSessionUser, i.e. a mistyped query parameter on
+ * this operator-only route could 500 an ordinary user's unrelated request
+ * on an unrelated endpoint. Same discipline as every other transaction
+ * helper in src/ -- src/db/queries.ts and src/applications/delete.ts's
+ * deleteApplication, both ticket 32b0e78 -- decide from the ORIGINAL error
+ * first: a connection failure skips the ROLLBACK (it cannot succeed on a
+ * dead socket) and marks the client for release(err) so pg's Pool
+ * destroys rather than recycles it; otherwise ROLLBACK is attempted, and
+ * if THAT itself fails with a connection-level error, that error decides
+ * the release instead -- but the original `err` is still what this
+ * function throws either way, never the swallowed rollback failure.
  */
 export async function readUsageGroupsReadOnly(
   pool: Pool,
@@ -122,13 +145,25 @@ export async function readUsageGroupsReadOnly(
   feature: string | null,
 ): Promise<UsageGroup[]> {
   const client = await pool.connect();
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN READ ONLY");
     const groups = await readUsageGroups(client, from, to, feature);
     await client.query("COMMIT");
     return groups;
+  } catch (err) {
+    if (isConnectionFailure(err)) {
+      releaseError = err;
+    } else {
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        if (isConnectionFailure(rollbackErr)) {
+          releaseError = rollbackErr;
+        }
+      });
+    }
+    throw err;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
@@ -227,18 +262,22 @@ export function summarizeSpend(groups: readonly UsageGroup[]): SpendSummary {
  *
  * So: ship the surface now, with the limitation SAID rather than buried in
  * this comment (both ai-spend.ts's CLI report and the admin endpoint print
- * this string), and date-stamp pricing.ts as its own follow-up ticket --
- * filed, not implemented here, because touching missingScores.ts alongside
- * a reporting endpoint is exactly the kind of scope creep a reporting
- * ticket should not carry.
+ * this string), and date-stamp pricing.ts as its own follow-up ticket.
+ * NOT implemented here, because touching missingScores.ts alongside a
+ * reporting endpoint is exactly the kind of scope creep a reporting
+ * ticket should not carry -- and not filed here either, since agents on
+ * this project do not create tickets (CLAUDE.md's Agent Orchestration
+ * section: "Agents do not merge, do not create tickets, and report
+ * back"). To be filed by the PM.
  */
 export const PRICE_TABLE_DATING_CAVEAT =
-  "PRICES ARE NOT DATE-STAMPED: every dollar figure above is computed at pricing.ts's " +
-  "CURRENT rate for that model, regardless of how old the call is. If a price in " +
-  "pricing.ts is ever corrected or a model's real price changes, every historical total " +
-  "above will change with it, silently. No price has moved since usage recording began " +
-  "(see each priced model's 'source' below for the date it was read), so today's figures " +
-  "are exact -- but that is a fact about today, not a property of this report.";
+  "PRICES ARE NOT DATE-STAMPED: every dollar figure in this report is computed at " +
+  "pricing.ts's CURRENT rate for that model, regardless of how old the call is. If a " +
+  "price in pricing.ts is ever corrected or a model's real price changes, every " +
+  "historical total in this report changes with it, silently. Check each priced model's " +
+  "own 'source' (reported alongside it) for the date its rate was read -- that date, not " +
+  "this sentence, is what tells you whether a price has moved since the calls it is being " +
+  "applied to actually happened.";
 
 /**
  * SECOND DECISION, ARGUED HERE: this ticket does NOT split a feature's

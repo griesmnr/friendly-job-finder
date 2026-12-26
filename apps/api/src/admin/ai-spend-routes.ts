@@ -26,9 +26,14 @@ import { isOperatorEmail } from "./operator.js";
  * system, and why the failure mode is 404 rather than 403. Both "no
  * operator configured" and "signed in, but not the operator" answer with
  * the exact same response, constructed in exactly one place below
- * (notFound) -- the whole point is that neither case admits the route's
- * existence to the one case that matters, an authenticated friend who
- * finds or guesses the URL.
+ * (notFound, which uses reply.callNotFound() -- see its own doc comment
+ * for why that specific call matters) -- the whole point is that neither
+ * case admits the route's existence to the one case that matters, an
+ * AUTHENTICATED friend who finds or guesses the URL. This route is GATED,
+ * not HIDDEN: an unauthenticated prober still learns the route exists (it
+ * gets 401 from requireSession, not the 404 a nonexistent path would
+ * give) -- see notFound's doc comment for why that gap is left open on
+ * purpose rather than papered over.
  *
  * THE AGGREGATION IS NOT RE-INVENTED HERE. readUsageGroupsReadOnly and
  * summarizeSpend are the exact functions scripts/ai-spend.ts's CLI report
@@ -55,6 +60,14 @@ interface AiSpendQuery {
 }
 
 const DEFAULT_DAYS = 30;
+
+/** Generous on purpose -- ai_usage_events has only existed since migration
+ * 1797600000000, so any window this wide already covers every row the
+ * table could possibly hold -- but it is a real, finite ceiling, not
+ * merely `Number.isFinite`, which a value like `1e15` also satisfies
+ * while still landing outside Date's representable range once multiplied
+ * out below (see parseQuery's own comment). ~137 years. */
+const MAX_DAYS = 50_000;
 
 type QueryError = { ok: false; message: string };
 type QueryOk = { ok: true; from: Date; to: Date; feature: string | null };
@@ -96,23 +109,73 @@ function parseQuery(query: AiSpendQuery): QueryOk | QueryError {
   let days = DEFAULT_DAYS;
   if (hasDays) {
     const parsed = Number(query.days);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
+    // `Number.isFinite(1e15)` is true -- 1e15 is an ordinary finite number,
+    // just a vastly implausible window (over 2.7 million years). Bounded
+    // explicitly below rather than trusting isFinite alone (opus review,
+    // ticket 18aefc8, reproduced live): an unbounded `days` can still send
+    // `to.getTime() - days * 86_400_000` outside Date's representable
+    // range, producing an Invalid Date that this function would otherwise
+    // wave through to the database -- see MAX_DAYS and the from.getTime()
+    // check below for where that is actually caught.
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_DAYS) {
       return {
         ok: false,
-        message: `days must be a positive number, got ${JSON.stringify(query.days)}.`,
+        message: `days must be a positive number no greater than ${MAX_DAYS}, got ${JSON.stringify(query.days)}.`,
       };
     }
     days = parsed;
   }
   const from = new Date(to.getTime() - days * 24 * 60 * 60 * 1000);
+  // Defence in depth, not redundant with the MAX_DAYS check above: that
+  // check only bounds the `days` QUERY PARAM, so this is also what catches
+  // any future window-construction path that does not go through it.
+  // Needed because a 500 here is not merely an ugly response to the
+  // operator -- src/integrations/anthropic/usage-report.ts's
+  // readUsageGroupsReadOnly runs inside a transaction on the SHARED pool,
+  // and reaching Postgres with an Invalid Date aborts that transaction (see
+  // that function's own header for what an unhandled error in it used to
+  // do to the NEXT, unrelated request).
+  if (Number.isNaN(from.getTime())) {
+    return {
+      ok: false,
+      message: `days produces a window start outside the representable date range: ${JSON.stringify(query.days)}.`,
+    };
+  }
   return { ok: true, from, to, feature: query.feature ?? null };
 }
 
-/** The same 404 whether OPERATOR_EMAIL is unset or set to someone else's
- * email -- see operator.ts's header for why that distinction must not be
- * observable from outside the process. */
-function notFound(reply: FastifyReply): FastifyReply {
-  return reply.code(404).send();
+/**
+ * The SAME 404 whether OPERATOR_EMAIL is unset or set to someone else's
+ * email -- confirmed byte-identical between those two cases (opus review,
+ * ticket 18aefc8): same status, same empty body, no database touched by
+ * either path, so there is no timing or shape tell between "unconfigured"
+ * and "configured to somebody else."
+ *
+ * `reply.callNotFound()`, NOT `reply.code(404).send()` -- the fix for what
+ * that review also found: a hand-built 404 is NOT Fastify's own "no such
+ * route" 404 (which is JSON, `{"message":"Route GET:... not found",...}`),
+ * so an authenticated, non-operator caller could tell this route EXISTS
+ * from a genuinely nonexistent path by its empty body. This route is
+ * GATED, not HIDDEN -- see this file's own header and operator.ts's: the
+ * route is always registered, and the identity check runs at request time.
+ * `callNotFound()` invokes the SAME not-found machinery Fastify would
+ * invoke for a URL that was never a route at all, which is the only way to
+ * make an authenticated, gated-out caller's response indistinguishable
+ * from a 404 off a path that does not exist.
+ *
+ * What this does NOT do, and is not trying to: hide the route from an
+ * UNAUTHENTICATED prober. requireSession runs first and answers 401 before
+ * this function is ever reached, which a truly nonexistent path would not
+ * do -- so anyone, authenticated or not, can tell /admin/ai-spend exists
+ * by probing with no cookie at all. Closing that would mean running the
+ * operator check BEFORE session auth, a real ordering change nobody asked
+ * for, in exchange for hiding a property that leaks no data either way
+ * (401 and 404 both reveal nothing about spend). The honest framing is
+ * better than the trick: this is a GATE an operator passes, not a path an
+ * attacker cannot find.
+ */
+function notFound(reply: FastifyReply): void {
+  reply.callNotFound();
 }
 
 /** One priced group, as this route serializes it. Deliberately NOT a type

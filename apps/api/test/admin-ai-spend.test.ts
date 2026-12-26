@@ -1,13 +1,16 @@
+import { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
+import { readPostgresConfig } from "../src/db/config.js";
 import { createSession, createUser } from "../src/db/queries.js";
 import { priceFor, usdForTokens } from "../src/integrations/anthropic/pricing.js";
 import {
   PRICE_TABLE_DATING_CAVEAT,
   PROMPT_VERSION_CAVEAT,
+  readUsageGroupsReadOnly,
 } from "../src/integrations/anthropic/usage-report.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -348,5 +351,58 @@ describe("GET /admin/ai-spend -- the report", () => {
     expect(body.groups.length).toBe(1);
     expect(body.groups[0].feature).toBe("resume_analysis");
     await app.close();
+  });
+
+  it("400s rather than 500s on an absurd days value, and does not reach the database", async () => {
+    // The live regression (opus review, ticket 18aefc8): `?days=1e15`
+    // passed `Number.isFinite && > 0`, produced an Invalid Date, and
+    // Postgres rejected it with 22007 -- a 500 to the operator, and (see
+    // the next test) a poisoned connection for whoever made the NEXT
+    // request on the same pool. Rejected before the query now.
+    process.env.OPERATOR_EMAIL = "nicole@example.com";
+    const app = buildApp({ logger: false });
+    const nicole = await newSignedInUser("nicole@example.com");
+
+    const response = await app.inject({
+      method: "GET",
+      url: `${URL}?days=1e15`,
+      headers: { cookie: nicole.cookie },
+    });
+
+    expect(response.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("a mistyped query param never aborts the connection for the NEXT caller", async () => {
+    // Reproduces the cross-user hazard directly against readUsageGroupsReadOnly,
+    // bypassing parseQuery's validation on purpose: that validation (the
+    // test above) closes the ONE input this review found, but the real
+    // fix is that NO error inside this transaction -- a bad date, a
+    // statement timeout, a deadlock -- may leave the connection ABORTED
+    // when it goes back to the pool, because the next caller on that pool
+    // could be anyone, including requireSession's own findSessionUser.
+    //
+    // `max: 1` makes this deterministic: with only one connection ever
+    // possible, the query below CANNOT be dodging the poisoned client by
+    // landing on a different idle one -- the reproduction the opus review
+    // measured live (friend's unrelated /applications request 500ing
+    // right after the operator's bad request) depended on exactly that
+    // same-connection reuse, which an unbounded pool only sometimes gives
+    // you.
+    const soloPool = new Pool({ ...readPostgresConfig(), max: 1 });
+    try {
+      const invalidDate = new Date(Number.NaN);
+      await expect(
+        readUsageGroupsReadOnly(soloPool, invalidDate, new Date(), null),
+      ).rejects.toThrow();
+
+      // Before the fix: this fails with 25P02 "current transaction is
+      // aborted" -- the exact error the friend's /applications request
+      // got, on a completely unrelated query, on the SAME connection.
+      const result = await soloPool.query("SELECT 1 AS ok");
+      expect(result.rows[0].ok).toBe(1);
+    } finally {
+      await soloPool.end();
+    }
   });
 });

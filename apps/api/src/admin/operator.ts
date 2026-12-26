@@ -48,8 +48,24 @@
  * ai-spend-routes.ts's handler answers the SAME 404 -- same status, same
  * body -- whether OPERATOR_EMAIL is unset or set to someone else's email.
  * A 403 would CONFIRM the route exists to anyone who tried it, which is
- * the one thing an "endpoint only I know about" was ever buying; a single
- * 404 shape for both reasons does not leak that distinction either.
+ * the one thing an "endpoint only I know about" was ever buying.
+ *
+ * THIS ROUTE IS GATED, NOT HIDDEN -- corrected in review (opus, ticket
+ * 18aefc8) after an earlier version of this comment overclaimed. For an
+ * AUTHENTICATED caller who is not the operator, the 404 above is now
+ * genuinely indistinguishable from a URL that was never a route at all
+ * (see ai-spend-routes.ts's notFound(), which uses reply.callNotFound()
+ * rather than a hand-built 404 for exactly this reason). But
+ * requireSession runs BEFORE the operator check, so an UNAUTHENTICATED
+ * prober -- anyone, with no session at all -- gets 401, not 404, and a
+ * genuinely nonexistent path would answer 404 either way: that is a real,
+ * observable difference, and this file does not try to hide it. Doing so
+ * would mean running the operator check ahead of session auth, an
+ * ordering change nobody asked for, to protect a property that costs
+ * nothing to leak: knowing this path exists reveals no spend data, same
+ * as knowing /auth/sign-out exists reveals nothing about who is signed
+ * in. The honest framing -- gated, not hidden -- is worth more than the
+ * trick.
  */
 
 /** Reads OPERATOR_EMAIL, normalized the same way users.email is stored
