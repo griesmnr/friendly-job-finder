@@ -4,7 +4,13 @@ import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createSession, createUser, getCurrentApplicationStatus } from "../src/db/queries.js";
+import {
+  createAnonymousResumeUpload,
+  createSession,
+  createUser,
+  getCurrentApplicationStatus,
+  linkResumeToUser,
+} from "../src/db/queries.js";
 import {
   EMAIL_CATEGORIES,
   type EmailApplicationClassifier,
@@ -316,6 +322,7 @@ interface ScanJson {
   approvedCount: number;
   alreadyTrackedCount: number;
   threadGroupedCount: number;
+  applicationDeletedCount: number;
   dismissedCount: number;
   examinedCount: number;
   complete: boolean;
@@ -387,6 +394,38 @@ async function timelineOf(applicationId: string): Promise<Array<{ status: string
     [applicationId],
   );
   return rows.rows;
+}
+
+/**
+ * DELETE /applications/:id for this harness's user (ticket 945e806, reused
+ * here for ticket 75ddaa7's removal-semantics check).
+ *
+ * The real route, not a direct call to deleteApplication -- same reasoning
+ * as email-import.test.ts's own deleteApplicationRequest: the claim under
+ * test is about what a LATER STEP OF THE SCAN does after a delete a real
+ * user could actually make, and a delete that bypassed the route would prove
+ * it about a code path nobody can reach. requireResume gates it, hence
+ * linkResumeFor below.
+ */
+function deleteApplicationRequest(h: Harness, applicationId: string) {
+  return h.app.inject({
+    method: "DELETE",
+    url: `/applications/${applicationId}`,
+    headers: { cookie: h.cookie },
+  });
+}
+
+/** The linked resume requireResume insists on before DELETE /applications/:id
+ * will run. The email-import routes themselves need only a session, so this
+ * file's harness does not create one by default. */
+async function linkResumeFor(userId: string): Promise<void> {
+  await createAnonymousResumeUpload({
+    correlationTokenHash: `create-on-scan-resume-for-${userId}`,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("test resume bytes"),
+  });
+  await linkResumeToUser(`create-on-scan-resume-for-${userId}`, userId);
 }
 
 // ===========================================================================
@@ -964,6 +1003,295 @@ describe("scenario 4b: a thread split across two scan requests", () => {
     expect(h.classified).toHaveLength(2);
     expect(new Set(h.classified).size).toBe(2);
     expect(h.fetched).toHaveLength(2);
+  });
+});
+
+// ===========================================================================
+// SCENARIO 5 (ticket 75ddaa7, epic 4ac17ee -- removal semantics): A STATUS
+// EMAIL ARRIVES AFTER ITS APPLICATION WAS DELETED
+// ===========================================================================
+//
+// THE PATH NOBODY HAD EXERCISED. The epic names it directly: "a status-update
+// email arriving for a DELETED application does something defensible, and
+// whatever it does is deliberate." Before this ticket nothing in the suite
+// ran a SECOND, genuinely later scan -- a second press of the button, the
+// realistic shape -- after the application the FIRST scan created had been
+// deleted.
+//
+// MEASURED, NOT REASONED, AND WITH THE SAME FAKE HARNESS EVERY OTHER SCENARIO
+// IN THIS FILE USES -- not a new workaround, and not a substitute for the
+// live status-update path Nicole is exercising on her own mailbox. The one
+// addition is `dripHarness` below, which reveals a fixture to Gmail's
+// listing only once the test asks it to, so "a rejection that has not
+// arrived yet" can be expressed without a fake rejection email ever being
+// sent anywhere -- it is still decideFromReading, still the real classifier
+// policy, just told about one message before the other.
+//
+// THE ANSWER THIS TICKET FOUND: nothing in the status-decision path
+// (statusCandidatesFor, in ./status-updates.ts) or the create path
+// (classifyEmailImportMessages, in ./scan.ts) ever asks "was there ever an
+// application here that got deleted" -- only the ONE message that CREATED a
+// since-deleted application is permanently retired, via that message's own
+// `application_deleted_at` (945e806). A SECOND message about the same
+// company and role, examined for the first time after the delete, finds
+// `applications` (listApplicationsWithCurrentStatus) simply does not contain
+// the deleted row any more, exactly as if it had never existed -- so
+// `statusCandidatesFor` returns no candidates, `not_a_status_email` is
+// returned, and the message falls through to the CREATE branch and becomes
+// a brand-new application, dated and statused by whatever THIS email says.
+//
+// That is defensible -- it is Nicole's own ownership rule applied literally
+// ("about an application we do not have, create it"), and a deleted
+// application is, by the time this message is examined, an application she
+// does not have. But it was never DECIDED for this case specifically, and it
+// has a real consequence worth naming plainly: deleting a wrong row does not
+// permanently close the door on that company/role the way it closes the door
+// on the exact email that created it. A later, unrelated-looking email about
+// the same job can and will recreate a row she already removed. This is
+// reported as a finding, not fixed -- the ticket says to report before
+// fixing where a behaviour is merely cheap to change, and there is no
+// existing decision this contradicts; it falls out of two rules (945e806's
+// per-message retirement, and the ownership rule) that were each independently
+// correct and were never exercised together before now.
+
+/**
+ * LIKE `harness()` ABOVE, BUT GMAIL'S OWN LISTING REVEALS MESSAGES ONLY WHEN
+ * TOLD TO, rather than all of them from the first call.
+ *
+ * Exists for scenario 5 only. `harness()`'s mailbox is fixed at construction,
+ * which is right for every other scenario here -- they are all about one
+ * mailbox read in one or more requests -- but cannot express "a message that
+ * genuinely has not arrived yet", which is exactly what a status email for a
+ * since-deleted application needs: the confirmation must be examined,
+ * approved into an application and then deleted BEFORE the rejection is
+ * examined for the first time, with a real, separate POST
+ * /email-import/scan in between (not a resume of the same scan, which would
+ * examine both together -- settleEmailImportScan only creates once a scan's
+ * own walk is complete, so two messages seen by the SAME scan are classified
+ * and created in the same pass and there is no instant between them for a
+ * delete to land in).
+ *
+ * The classifier and the message shape are otherwise identical to
+ * `harness()`'s.
+ */
+async function dripHarness(messages: readonly FakeMessage[]): Promise<
+  Harness & {
+    /** Makes these fixture ids visible to the next listMessageIds call. */
+    reveal: (...ids: string[]) => void;
+  }
+> {
+  const user = await createUser(
+    `create-on-scan-drip-${Math.random().toString(36).slice(2)}@x.example`,
+  );
+  const token = generateToken();
+  await createSession({
+    userId: user.id,
+    tokenHash: hashToken(token),
+    expiresAt: new Date(Date.now() + 3_600_000),
+  });
+
+  const visible = new Set<string>();
+  const h: Harness & { reveal: (...ids: string[]) => void } = {
+    app: null as never,
+    userId: user.id,
+    cookie: `${SESSION_COOKIE_NAME}=${token}`,
+    classified: [],
+    fetched: [],
+    reveal: (...ids: string[]) => {
+      for (const id of ids) visible.add(id);
+    },
+  };
+
+  const client: GmailClient = {
+    async listMessageIds(): Promise<GmailMessageIdPage> {
+      const ids = messages.filter((m) => visible.has(m.id)).map((m) => m.id);
+      return { messageIds: ids, pagesFetched: 1, capped: false, nextPageToken: null };
+    },
+    async getMessage(messageId: string): Promise<GmailMessage> {
+      h.fetched.push(messageId);
+      const found = messages.find((m) => m.id === messageId);
+      if (found === undefined) throw new Error(`fake mailbox has no message ${messageId}`);
+      return {
+        id: found.id,
+        threadId: found.threadId,
+        sender: `${found.company} Careers <careers@${found.company.toLowerCase().replace(/[^a-z]/g, "")}.example>`,
+        subject: subjectOf(found),
+        receivedAt: hoursBefore(found.hoursAgo),
+        bodyText: `body of ${subjectOf(found)}`,
+      };
+    },
+  };
+
+  const classifier: EmailApplicationClassifier = {
+    async classify(email) {
+      const found = messages.find((m) => subjectOf(m) === email.subject);
+      if (found === undefined) throw new Error(`no reading scripted for "${email.subject}"`);
+      h.classified.push(email.subject);
+      return { status: "classified", verdict: decideFromReading(readingOf(found)) };
+    },
+  };
+
+  h.app = buildApp({
+    logger: false,
+    gmailClientForUser: () => client,
+    emailClassifier: classifier,
+  });
+  activeApps.push(h.app);
+  return h;
+}
+
+/** A genuinely NEW scan (POST /email-import/scan, not /resume), run to
+ * completion -- the realistic shape of "she presses the button again later".
+ * POST /email-import/scan always starts a fresh scan row (routes.ts's own
+ * comment: "Always a NEW scan rather than resuming whatever was last left
+ * open"), so this is a different scan id from any earlier call. */
+async function runFreshScan(h: Harness): Promise<ScanJson> {
+  let body = (
+    await h.app.inject({
+      method: "POST",
+      url: "/email-import/scan",
+      headers: { cookie: h.cookie },
+      payload: {},
+    })
+  ).json() as ScanJson;
+  const created = [...body.createdApplications];
+  for (let i = 0; i < 20 && body.complete !== true; i += 1) {
+    body = (
+      await h.app.inject({
+        method: "POST",
+        url: "/email-import/scan/resume",
+        headers: { cookie: h.cookie },
+        payload: { scanId: body.scanId },
+      })
+    ).json() as ScanJson;
+    created.push(...body.createdApplications);
+  }
+  expect(body.complete, "scan did not finish within 20 resume requests").toBe(true);
+  return { ...body, createdApplications: created, createdCount: created.length };
+}
+
+describe("scenario 5: a status email arrives after its application was deleted", () => {
+  it("creates a NEW application from a rejection in a DIFFERENT thread once the original was deleted", async () => {
+    const h = await dripHarness([
+      msg(
+        "m-confirm",
+        "thread-confirm",
+        "Dropbox",
+        "Staff Engineer",
+        "application_confirmation",
+        10,
+      ),
+      msg("m-rej", "thread-rejection", "Dropbox", "Staff Engineer", "application_rejection", 5),
+    ]);
+    await linkResumeFor(h.userId);
+
+    // Only the confirmation has "arrived" so far.
+    h.reveal("m-confirm");
+    const first = await runFreshScan(h);
+    expect(first.createdApplications).toHaveLength(1);
+    const originalApplicationId = first.createdApplications[0].applicationId;
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "applied" },
+    ]);
+
+    // SHE DELETES IT. The application is gone before the rejection has ever
+    // been read -- the exact shape the epic asks about.
+    expect((await deleteApplicationRequest(h, originalApplicationId)).statusCode).toBe(204);
+    expect(await tracker(h.userId)).toEqual([]);
+
+    // NOW the rejection arrives, and she presses the button again -- a
+    // genuinely separate, later scan.
+    h.reveal("m-rej");
+    const second = await runFreshScan(h);
+
+    // THE MEASURED ANSWER: a brand-new application, not a resurrection of the
+    // deleted one and not a silent no-op. `statusUpdates` and `statusChoices`
+    // stay empty -- nothing was UPDATED, because nothing the status path can
+    // see still exists to update.
+    expect(second.statusUpdates).toEqual([]);
+    expect(second.statusChoices).toEqual([]);
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0]).toMatchObject({
+      company: "Dropbox",
+      role: "Staff Engineer",
+      status: "rejected",
+    });
+    const newApplicationId = second.createdApplications[0].applicationId;
+    expect(newApplicationId).not.toBe(originalApplicationId);
+
+    // The confirmation message is counted in its own bucket on this later
+    // scan too (it is still examined, by claimExaminedMessages, as part of
+    // this user's history), not silently dropped and not reported as
+    // approved or already-tracked (945e806's posture, unchanged by this
+    // scenario). Not re-classified and not re-fetched either.
+    expect(second.applicationDeletedCount).toBe(1);
+    expect(h.classified).toEqual([
+      "application_confirmation for Dropbox (m-confirm)",
+      "application_rejection for Dropbox (m-rej)",
+    ]);
+
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
+    ]);
+    // One honest event, not a fabricated "applied" preceding it -- scenario
+    // 1's own decision, reached again here for the same reason: this is a
+    // CREATE, not a continuation of the deleted row's history, which no
+    // longer exists anywhere the new row could inherit it from.
+    expect(await timelineOf(newApplicationId)).toEqual([{ status: "rejected" }]);
+  });
+
+  it("does the same when the rejection shares the DELETED application's own Gmail thread", async () => {
+    // THE SIBLING CASE. store.ts's listEmailImportThreadApplications already
+    // documents the intended shape -- "a thread whose application the user
+    // has deleted contributes nothing, so that thread's other messages become
+    // offerable again" -- but nothing before this ticket measured it end to
+    // end through a real scan and a real delete.
+    const h = await dripHarness([
+      msg(
+        "m-confirm",
+        "thread-dropbox",
+        "Dropbox",
+        "Staff Engineer",
+        "application_confirmation",
+        10,
+      ),
+      msg("m-rej", "thread-dropbox", "Dropbox", "Staff Engineer", "application_rejection", 5),
+    ]);
+    await linkResumeFor(h.userId);
+
+    h.reveal("m-confirm");
+    const first = await runFreshScan(h);
+    const originalApplicationId = first.createdApplications[0].applicationId;
+
+    expect((await deleteApplicationRequest(h, originalApplicationId)).statusCode).toBe(204);
+
+    h.reveal("m-rej");
+    const second = await runFreshScan(h);
+
+    // NOT suppressed as a sibling of an existing application (it is not --
+    // the application is gone) and NOT silently merged into a resurrected
+    // version of the deleted row: a genuinely new application, same as the
+    // cross-thread case above. Thread grouping neither orphans this message
+    // (it still gets created) nor resurrects the deleted one (the id differs
+    // and there is exactly one row at the end).
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0]).toMatchObject({
+      company: "Dropbox",
+      role: "Staff Engineer",
+      status: "rejected",
+    });
+    expect(second.createdApplications[0].applicationId).not.toBe(originalApplicationId);
+    expect(second.threadGroupedCount).toBe(0);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
+    ]);
+    // Exactly one application exists for this thread at the end -- the
+    // deleted one did not come back AND it was not duplicated.
+    const rows = await pool.query<{ id: string }>(
+      "SELECT id::text AS id FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(rows.rows).toHaveLength(1);
   });
 });
 
