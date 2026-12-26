@@ -163,7 +163,9 @@ const MEASUREMENT_DESCRIPTOR_SUFFIXES: ReadonlySet<string> = new Set([
  * `Dubai` becomes `dub` and `Radio` becomes `rad`, and either could collide
  * with something real. Four is the floor that excludes both. Measured on
  * Nicole's export: this rule fires on exactly one row (a single-token name
- * whose 8-character stem then matches a scanned message EXACTLY), and the
+ * whose stem then matches a scanned message's company key EXACTLY -- the
+ * stem's length is omitted deliberately, since together with the variant
+ * pairs recorded on this ticket it would identify the employer), and the
  * report tiers it separately so it can never be mistaken for an exact match.
  */
 const MIN_GLUED_STEM_CHARS = 4;
@@ -250,6 +252,10 @@ export interface CreatedApplication {
   origin: string;
   companyKey: string;
   roleKey: string | null;
+  /** The posting link, where there is one. On email-origin rows there never
+   * is: the README calls job_url the safe join key, and it is unavailable on
+   * this side, which is why company + role carries the whole measurement. */
+  jobUrl: string | null;
 }
 
 // --------------------------------------------------------------------------
@@ -343,10 +349,22 @@ export interface RecallTally {
   companyOnly: number;
   /** Company agrees only once descriptor suffixes are stripped. */
   looseCompany: number;
-  /** Nothing named this employer. */
+  /** No unconsumed created row named this employer at all. */
   missed: number;
+  /**
+   * Matched ONLY a created row already consumed by another tracker row --
+   * i.e. this application has no evidence of its own. Counted as not found,
+   * and reported on its own line because it is a different failure from
+   * `missed`: the employer IS in the import, but only once, for someone else.
+   */
+  doubleCovered: number;
   /** The rows in `missed`, for the follow-up partition. */
   missedRows: TrackerRow[];
+  /** The rows in `doubleCovered`, kept out of `missedRows` so the
+   * sender-domain partition is not asked a question it cannot answer: these
+   * rows DO have a message naming the company, which would read as "seen and
+   * discarded" when the truth is "seen once, for a different application". */
+  doubleCoveredRows: TrackerRow[];
 }
 
 /**
@@ -354,13 +372,33 @@ export interface RecallTally {
  * created applications for the live figure, application-verdict messages for
  * a simulated threshold.
  *
+ * ONE CREATED ROW SATISFIES AT MOST ONE TRACKER ROW. This is the whole
+ * reason the function is written as three consuming passes rather than three
+ * `found.some(...)` tests, and it is a correction: the non-consuming version
+ * shipped first and reported 34/37 where the honest figure is 33/37. The
+ * shape that broke it is ordinary and will recur -- a company with TWO `sent`
+ * rows in the tracker for which the import created exactly ONE application.
+ * That created row matches the first tracker row exactly, and under
+ * `some(...)` it then ALSO stood as company-only evidence for the second,
+ * so a single row scored two applications as found. Nothing on disk says the
+ * second was ever found. A recall measurement that can reuse its evidence
+ * overstates recall, which is the one direction this measurement must never
+ * err in.
+ *
+ * EXACT MATCHES ARE CLAIMED FIRST, ACROSS ALL ROWS, before any company-only
+ * match is considered -- otherwise an earlier row could consume on the weaker
+ * tier a created row that a later row would have matched exactly, and the
+ * strict tier would report low for an artefact of row order. Within a pass
+ * the first unconsumed candidate wins; this is greedy, not a maximum bipartite
+ * matching, which for this data is the same answer and far easier to read.
+ *
  * Three tiers, reported separately and never summed silently. The exact tier
  * is what ed55128's production key would call the same application; the
- * company-only tier is overwhelmingly a row the import created with a NULL
- * role (a4a782c now allows that, so the title simply is not there to agree);
- * the loose tier is the name-variant case. A reader who wants the strictest
- * honest number takes `exact`; one who wants "did the application reach her
- * tracker at all" takes the sum of the three.
+ * company-only tier is mostly a row the import created with a NULL role
+ * (a4a782c now allows that, so the title is not there to agree) and partly a
+ * genuine title disagreement; the loose tier is the name-variant case. A
+ * reader who wants the strictest honest number takes `exact`; one who wants
+ * "did the application reach her tracker at all" takes the sum of the three.
  */
 export function scoreRecall(
   rows: readonly TrackerRow[],
@@ -371,15 +409,42 @@ export function scoreRecall(
     companyOnly: 0,
     looseCompany: 0,
     missed: 0,
+    doubleCovered: 0,
     missedRows: [],
+    doubleCoveredRows: [],
   };
-  for (const row of rows) {
-    if (found.some((f) => f.companyKey === row.companyKey && (f.roleKey ?? "") === row.roleKey)) {
+  const consumed = new Set<number>();
+  const claim = (row: TrackerRow, matches: (f: (typeof found)[number]) => boolean): boolean => {
+    const index = found.findIndex((f, i) => !consumed.has(i) && matches(f));
+    if (index === -1) return false;
+    consumed.add(index);
+    return true;
+  };
+
+  let pending = [...rows];
+  const next: TrackerRow[] = [];
+  for (const row of pending) {
+    if (claim(row, (f) => f.companyKey === row.companyKey && (f.roleKey ?? "") === row.roleKey)) {
       tally.exact++;
-    } else if (found.some((f) => f.companyKey === row.companyKey)) {
-      tally.companyOnly++;
-    } else if (found.some((f) => looseCompanyMatch(f.companyKey, row.companyKey))) {
-      tally.looseCompany++;
+    } else next.push(row);
+  }
+  pending = next.splice(0, next.length);
+  for (const row of pending) {
+    if (claim(row, (f) => f.companyKey === row.companyKey)) tally.companyOnly++;
+    else next.push(row);
+  }
+  pending = next.splice(0, next.length);
+  for (const row of pending) {
+    if (claim(row, (f) => looseCompanyMatch(f.companyKey, row.companyKey))) tally.looseCompany++;
+    else next.push(row);
+  }
+  for (const row of next) {
+    // Did ANY created row -- consumed or not -- name this employer? If one
+    // did, the only reason this row is unmatched is that the evidence was
+    // already spent on another application.
+    if (found.some((f) => looseCompanyMatch(f.companyKey, row.companyKey))) {
+      tally.doubleCovered++;
+      tally.doubleCoveredRows.push(row);
     } else {
       tally.missed++;
       tally.missedRows.push(row);
@@ -484,14 +549,31 @@ async function readScanMessages(client: PoolClient, scanId: string): Promise<Sca
   }));
 }
 
-async function readApplications(client: PoolClient): Promise<CreatedApplication[]> {
-  const { rows } = await client.query<{ origin: string; company: string; role: string | null }>(
-    "SELECT origin, company, role FROM applications",
+/**
+ * The applications to score the tracker against, SCOPED TO THE SCANNED USER.
+ *
+ * The scope is not decoration even though this database holds one user: the
+ * whole point of ApplyBot being built multi-user from the start is that it
+ * will not, and an unscoped query would then silently score Nicole's tracker
+ * against a friend's applications and report it as recall.
+ */
+async function readApplications(client: PoolClient, scanId: string): Promise<CreatedApplication[]> {
+  const { rows } = await client.query<{
+    origin: string;
+    company: string;
+    role: string | null;
+    job_url: string | null;
+  }>(
+    `SELECT a.origin, a.company, a.role, a.job_url
+       FROM applications a
+      WHERE a.user_id = (SELECT user_id FROM email_import_scans WHERE id = $1)`,
+    [scanId],
   );
   return rows.map((row) => ({
     origin: row.origin,
     companyKey: companyKey(row.company),
     roleKey: row.role === null ? null : roleKey(row.role),
+    jobUrl: row.job_url,
   }));
 }
 
@@ -644,9 +726,29 @@ export function formatMeasurement(input: MeasurementInput): string {
   out.push(`  exact (companyKey AND roleKey):   ${tally.exact}`);
   out.push(`  company matched, title differed:  ${tally.companyOnly}`);
   out.push(`  company matched only loosely:     ${tally.looseCompany}`);
+  out.push(`  only evidence already consumed:   ${tally.doubleCovered}   (see scoreRecall)`);
   out.push(`  not found at all:                 ${tally.missed}`);
   out.push(
     `  RECALL:  ${recallFound(tally)} / ${applied.length} = ${pct(recallFound(tally), applied.length)}   (strictest tier alone: ${tally.exact} / ${applied.length} = ${pct(tally.exact, applied.length)})`,
+  );
+  // The company-only tier has two populations with different meanings, and
+  // calling the whole tier "a row with no title" was wrong on the real data.
+  const nullTitled = emailApps.filter((a) => a.roleKey === null);
+  const companyOnlyNullTitle = applied.filter(
+    (r) =>
+      !emailApps.some((a) => a.companyKey === r.companyKey && (a.roleKey ?? "") === r.roleKey) &&
+      nullTitled.some((a) => a.companyKey === r.companyKey),
+  ).length;
+  out.push(
+    `    of the ${tally.companyOnly} company-only: ${companyOnlyNullTitle} have a created row with NO title at all`,
+  );
+  out.push(`    (a4a782c's shape -- nothing to agree), the rest are a real title DISAGREEMENT.`);
+  // job_url is documented as the safe join key, and is unavailable here.
+  out.push(
+    `  JOIN KEY: company + role for all ${applied.length}. job_url is unusable -- ${emailApps.filter((a) => a.jobUrl !== null).length} of ${emailApps.length}`,
+  );
+  out.push(
+    "  email-origin applications carry one, so the export's URLs have nothing to join against.",
   );
   const replied = applied.filter((r) => r.firstReply !== null);
   const repliedTally = scoreRecall(replied, emailApps);
@@ -658,7 +760,7 @@ export function formatMeasurement(input: MeasurementInput): string {
     const subset = applied.filter((r) => r.status === status);
     const sub = scoreRecall(subset, emailApps);
     out.push(
-      `    ${status.padEnd(10)} ${recallFound(sub)} / ${subset.length}  (exact ${sub.exact}, company-only ${sub.companyOnly}, loose ${sub.looseCompany}, missed ${sub.missed})`,
+      `    ${status.padEnd(10)} ${recallFound(sub)} / ${subset.length}  (exact ${sub.exact}, company-only ${sub.companyOnly}, loose ${sub.looseCompany}, evidence-consumed ${sub.doubleCovered}, missed ${sub.missed})`,
     );
   }
   out.push("");
@@ -845,7 +947,7 @@ export async function runMeasurement(pool: Pool, args: MeasurementArgs): Promise
     await client.query("BEGIN READ ONLY");
     const scanId = await resolveScanId(client, args.scanId);
     const messages = await readScanMessages(client, scanId);
-    const applications = await readApplications(client);
+    const applications = await readApplications(client, scanId);
     await client.query("COMMIT");
     return formatMeasurement({ exportedAt, rows, messages, applications, scanId });
   } finally {

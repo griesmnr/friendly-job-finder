@@ -63,6 +63,12 @@ function row(overrides: Partial<TrackerRow> & Pick<TrackerRow, "companyKey">): T
   };
 }
 
+function app(companyKey: string, roleKey: string | null): CreatedApplication {
+  // Email-origin rows never carry a job_url, which is why company + role
+  // carries the whole measurement -- see CreatedApplication.jobUrl.
+  return { origin: "email", companyKey, roleKey, jobUrl: null };
+}
+
 function message(overrides: Partial<ScanMessage>): ScanMessage {
   return {
     verdict: "application",
@@ -177,9 +183,9 @@ describe("the measurement-only loose company key", () => {
 
 describe("scoreRecall", () => {
   const applied: CreatedApplication[] = [
-    { origin: "email", companyKey: "quillbarrow", roleKey: "staff platform engineer" },
-    { origin: "email", companyKey: "marrowfield", roleKey: null },
-    { origin: "email", companyKey: "thistledown", roleKey: "principal engineer" },
+    app("quillbarrow", "staff platform engineer"),
+    app("marrowfield", null),
+    app("thistledown", "principal engineer"),
   ];
 
   it("separates the three match tiers and never silently sums them", () => {
@@ -198,6 +204,55 @@ describe("scoreRecall", () => {
     expect(tally).toMatchObject({ exact: 1, companyOnly: 1, looseCompany: 1, missed: 1 });
     expect(recallFound(tally)).toBe(3);
     expect(tally.missedRows.map((r) => r.companyKey)).toEqual(["bramblewick"]);
+  });
+
+  it("never lets one created row satisfy two tracker applications", () => {
+    // THE REGRESSION. A company with two `sent` rows in the tracker for which
+    // the import created exactly ONE application. Under the original
+    // `found.some(...)` scoring that one row matched the first exactly AND
+    // stood as company-only evidence for the second, scoring both as found
+    // and overstating recall by a row -- which is what it actually did on
+    // Nicole's real export (34/37 reported where 33/37 is honest).
+    const tally = scoreRecall(
+      [
+        row({ companyKey: "quillbarrow", roleKey: "staff platform engineer" }),
+        row({ companyKey: "quillbarrow", roleKey: "senior backend engineer" }),
+      ],
+      [app("quillbarrow", "staff platform engineer")],
+    );
+    expect(tally).toMatchObject({ exact: 1, companyOnly: 0, looseCompany: 0, missed: 0 });
+    // Not `missed`: the employer IS in the import, just only once. The
+    // distinction keeps the sender-domain partition from reporting this as
+    // "seen and discarded".
+    expect(tally.doubleCovered).toBe(1);
+    expect(recallFound(tally)).toBe(1);
+  });
+
+  it("claims every exact match before any company-only one", () => {
+    // If the first tracker row were allowed to consume the exactly-matching
+    // created row on the weaker tier, the strict count would report 0 for an
+    // artefact of row order rather than a property of the data.
+    const found = [app("quillbarrow", "senior backend engineer")];
+    const tally = scoreRecall(
+      [
+        row({ companyKey: "quillbarrow", roleKey: "staff platform engineer" }),
+        row({ companyKey: "quillbarrow", roleKey: "senior backend engineer" }),
+      ],
+      found,
+    );
+    expect(tally).toMatchObject({ exact: 1, companyOnly: 0, doubleCovered: 1 });
+  });
+
+  it("gives two tracker rows two created rows when both exist", () => {
+    const tally = scoreRecall(
+      [
+        row({ companyKey: "quillbarrow", roleKey: "staff platform engineer" }),
+        row({ companyKey: "quillbarrow", roleKey: "senior backend engineer" }),
+      ],
+      [app("quillbarrow", "staff platform engineer"), app("quillbarrow", null)],
+    );
+    expect(tally).toMatchObject({ exact: 1, companyOnly: 1, doubleCovered: 0, missed: 0 });
+    expect(recallFound(tally)).toBe(2);
   });
 
   it("prefers the strictest tier that applies", () => {
@@ -228,6 +283,33 @@ describe("triagePositives", () => {
   it("calls a company the export never heard of UNDETERMINED, never a false positive", () => {
     const triage = triagePositives([message({ companyKey: "bramblewick" })], rows, "2027-03-03");
     expect(triage).toMatchObject({ confirmed: 0, ambiguous: 0, undetermined: 1 });
+  });
+
+  it("matches the company LOOSELY, so a name variant is not read as a new company", () => {
+    // FIX 4: a surviving mutation. Switching this function's company
+    // comparison from looseCompanyMatch to exact equality used to fail
+    // nothing, so the tier that exists precisely to stop a name variant
+    // reading as an unknown company was unpinned -- and an unpinned variant
+    // match inflates UNDETERMINED, which is the bucket the precision caveat
+    // rests on.
+    const variantRows = [row({ companyKey: "quillbarrow technologies", status: "sent" })];
+    const triage = triagePositives(
+      [message({ companyKey: "quillbarrow" })],
+      variantRows,
+      "2027-03-03",
+    );
+    expect(triage).toMatchObject({ confirmed: 1, ambiguous: 0, undetermined: 0 });
+  });
+
+  it("matches a not-yet-applied company loosely too", () => {
+    // The same mutation on the AMBIGUOUS branch: a variant of a backlog
+    // company must not be promoted to UNDETERMINED either.
+    const triage = triagePositives(
+      [message({ companyKey: "marrowfield" })],
+      [row({ companyKey: "marrowfield.ai", status: "backlog" })],
+      "2027-03-03",
+    );
+    expect(triage).toMatchObject({ confirmed: 0, ambiguous: 1, undetermined: 0 });
   });
 
   it("counts how many non-confirmed positives arrived after the export was taken", () => {
@@ -324,9 +406,7 @@ describe("the report is aggregates only", () => {
         companyKey: "bramblewick",
       }),
     ],
-    applications: [
-      { origin: "email", companyKey: "quillbarrow", roleKey: "staff platform engineer" },
-    ],
+    applications: [app("quillbarrow", "staff platform engineer")],
     scanId: "00000000-0000-0000-0000-000000000000",
   });
 
