@@ -725,7 +725,7 @@ describe("parseAiSpendArgs", () => {
     // has to be made against a report that actually has one.
     await recordAiUsageEvent(event({ occurredAt: AT }));
     const window = await resolveWindow(pool, parseAiSpendArgs(["--since", "2026-12-01"]));
-    const report = formatSpendReport(window, await readUsageGroups(pool, window, undefined));
+    const report = formatSpendReport(window, await readUsageGroups(pool, window, null));
     expect(report).toContain("TOTAL");
     expect(report).toContain(PRICE_TABLE_DATING_CAVEAT);
     expect(report).toContain(PROMPT_VERSION_CAVEAT);
