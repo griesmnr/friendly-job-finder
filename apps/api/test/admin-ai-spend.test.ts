@@ -1,3 +1,4 @@
+import Fastify from "fastify";
 import { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
@@ -125,6 +126,41 @@ describe("GET /admin/ai-spend -- the operator gate", () => {
 
     expect(response.statusCode).toBe(404);
     await app.close();
+  });
+
+  it("the 404 is BYTE-IDENTICAL to what Fastify itself would answer for this SAME path if it were never a route at all", async () => {
+    // Fixed in review (opus, ticket 18aefc8): a hand-built
+    // `reply.code(404).send()` is NOT Fastify's own "no such route" 404
+    // (that one is JSON, `{"message":"Route GET:... not found",...}`), so
+    // an authenticated, non-operator caller could tell this route EXISTS
+    // from a genuinely nonexistent path by body shape alone. Fixed with
+    // reply.callNotFound(), which invokes the exact same not-found
+    // machinery Fastify uses for a path that was never registered --
+    // proved here against a BARE Fastify instance (no plugins, no routes)
+    // hit with the identical path, rather than against some OTHER path:
+    // callNotFound()'s message embeds the REQUESTED path, so comparing
+    // against a different path would never match even when this is fixed
+    // correctly. This test is the one that would have caught the
+    // regression -- the statusCode-only assertions above pass either way.
+    const app = buildApp({ logger: false });
+    const nicole = await newSignedInUser("nicole@example.com");
+    const bareFastify = Fastify();
+
+    try {
+      const gated = await app.inject({
+        method: "GET",
+        url: URL,
+        headers: { cookie: nicole.cookie },
+      });
+      const genuinelyUnregistered = await bareFastify.inject({ method: "GET", url: URL });
+
+      expect(gated.statusCode).toBe(genuinelyUnregistered.statusCode);
+      expect(gated.body).toBe(genuinelyUnregistered.body);
+      expect(gated.headers["content-type"]).toBe(genuinelyUnregistered.headers["content-type"]);
+    } finally {
+      await app.close();
+      await bareFastify.close();
+    }
   });
 
   it("404s an authenticated request when OPERATOR_EMAIL names a DIFFERENT user", async () => {
