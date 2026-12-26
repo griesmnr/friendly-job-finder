@@ -825,9 +825,10 @@ describe("a deleted application and the rest of its thread", () => {
     // Exactly one application exists at the end, not zero (orphaned) and not
     // two (both the deleted one and a duplicate somehow surviving).
     expect(await applicationRows(h.userId)).toEqual([{ company: "Dropbox", role: null }]);
-    const rows = await pool.query<{ id: string }>("SELECT id::text AS id FROM applications WHERE user_id = $1", [
-      h.userId,
-    ]);
+    const rows = await pool.query<{ id: string }>(
+      "SELECT id::text AS id FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
     expect(rows.rows).toHaveLength(1);
     expect(rows.rows[0].id).not.toBe(originalApplicationId);
   });

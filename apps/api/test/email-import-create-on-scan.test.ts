@@ -322,6 +322,7 @@ interface ScanJson {
   approvedCount: number;
   alreadyTrackedCount: number;
   threadGroupedCount: number;
+  applicationDeletedCount: number;
   dismissedCount: number;
   examinedCount: number;
   complete: boolean;
@@ -1073,11 +1074,15 @@ describe("scenario 4b: a thread split across two scan requests", () => {
  * The classifier and the message shape are otherwise identical to
  * `harness()`'s.
  */
-async function dripHarness(messages: readonly FakeMessage[]): Promise<Harness & {
-  /** Makes these fixture ids visible to the next listMessageIds call. */
-  reveal: (...ids: string[]) => void;
-}> {
-  const user = await createUser(`create-on-scan-drip-${Math.random().toString(36).slice(2)}@x.example`);
+async function dripHarness(messages: readonly FakeMessage[]): Promise<
+  Harness & {
+    /** Makes these fixture ids visible to the next listMessageIds call. */
+    reveal: (...ids: string[]) => void;
+  }
+> {
+  const user = await createUser(
+    `create-on-scan-drip-${Math.random().toString(36).slice(2)}@x.example`,
+  );
   const token = generateToken();
   await createSession({
     userId: user.id,
@@ -1126,7 +1131,11 @@ async function dripHarness(messages: readonly FakeMessage[]): Promise<Harness & 
     },
   };
 
-  h.app = buildApp({ logger: false, gmailClientForUser: () => client, emailClassifier: classifier });
+  h.app = buildApp({
+    logger: false,
+    gmailClientForUser: () => client,
+    emailClassifier: classifier,
+  });
   activeApps.push(h.app);
   return h;
 }
@@ -1164,7 +1173,14 @@ async function runFreshScan(h: Harness): Promise<ScanJson> {
 describe("scenario 5: a status email arrives after its application was deleted", () => {
   it("creates a NEW application from a rejection in a DIFFERENT thread once the original was deleted", async () => {
     const h = await dripHarness([
-      msg("m-confirm", "thread-confirm", "Dropbox", "Staff Engineer", "application_confirmation", 10),
+      msg(
+        "m-confirm",
+        "thread-confirm",
+        "Dropbox",
+        "Staff Engineer",
+        "application_confirmation",
+        10,
+      ),
       msg("m-rej", "thread-rejection", "Dropbox", "Staff Engineer", "application_rejection", 5),
     ]);
     await linkResumeFor(h.userId);
@@ -1209,7 +1225,10 @@ describe("scenario 5: a status email arrives after its application was deleted",
     // approved or already-tracked (945e806's posture, unchanged by this
     // scenario). Not re-classified and not re-fetched either.
     expect(second.applicationDeletedCount).toBe(1);
-    expect(h.classified).toEqual(["application_confirmation for Dropbox (m-confirm)", "application_rejection for Dropbox (m-rej)"]);
+    expect(h.classified).toEqual([
+      "application_confirmation for Dropbox (m-confirm)",
+      "application_rejection for Dropbox (m-rej)",
+    ]);
 
     expect(await tracker(h.userId)).toEqual([
       { company: "Dropbox", role: "Staff Engineer", status: "rejected" },
@@ -1228,7 +1247,14 @@ describe("scenario 5: a status email arrives after its application was deleted",
     // offerable again" -- but nothing before this ticket measured it end to
     // end through a real scan and a real delete.
     const h = await dripHarness([
-      msg("m-confirm", "thread-dropbox", "Dropbox", "Staff Engineer", "application_confirmation", 10),
+      msg(
+        "m-confirm",
+        "thread-dropbox",
+        "Dropbox",
+        "Staff Engineer",
+        "application_confirmation",
+        10,
+      ),
       msg("m-rej", "thread-dropbox", "Dropbox", "Staff Engineer", "application_rejection", 5),
     ]);
     await linkResumeFor(h.userId);
