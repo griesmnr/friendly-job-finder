@@ -224,6 +224,27 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
     ).toHaveLength(1);
   });
 
+  it("Lever: a field wrapper holding TWO fields labels neither of them from the other", () => {
+    const lever = extracted.get("lever");
+    if (!lever) throw new Error("lever not extracted");
+    // Measured: Lever's pronouns `li.application-question` holds the
+    // nine-checkbox `pronouns` group AND a separate `customPronounsOption`
+    // checkbox whose own question is "Custom". The wrapper rung is
+    // guarded by "this wrapper holds exactly this group and nothing
+    // else", so it declines to label either of them from the card.
+    const custom = byDomId(lever, "customPronounsOption");
+    expect(custom.kind).toBe("checkbox");
+    expect(custom.visibleLabel).toBe("Custom");
+    // The cost of the guard, recorded rather than hidden: the pronouns
+    // group itself comes out UNLABELLED, because every rung that could
+    // have named it is blocked by the same ambiguity. That is the safe
+    // direction -- fields/plan.ts asks about a control it cannot read --
+    // and it is the honest state of this extractor today. A later ticket
+    // that teaches the ladder to split an ambiguous wrapper should expect
+    // this assertion to change, deliberately.
+    expect(byDomName(lever, "pronouns").visibleLabel).toBe("");
+  });
+
   it("Lever: its fourteen hidden bookkeeping inputs are dropped, and the hCaptcha field is not", () => {
     const lever = extracted.get("lever");
     if (!lever) throw new Error("lever not extracted");

@@ -441,6 +441,19 @@ describe("ApplyBot inventory: grouping", () => {
     expect(groups[1].kind).toBe("text");
   });
 
+  it("a radio and a checkbox sharing a name in one form stay two controls", () => {
+    // Both sides are groupable, so this is the only collision the TYPE
+    // component of the grouping key actually prevents. Merging them makes
+    // one control whose members are operated two incompatible ways:
+    // radio members are mutually exclusive, checkbox members are not.
+    const groups = groupControlRecords([
+      record({ selector: "a", type: "radio", domName: "contact" }),
+      record({ selector: "b", type: "checkbox", domName: "contact" }),
+    ]);
+    expect(groups).toHaveLength(2);
+    expect(groups.map((group) => group.kind)).toEqual(["radio_group", "checkbox"]);
+  });
+
   it("a LONE radio is still a radio group; a lone checkbox is a checkbox", () => {
     expect(groupControlRecords([record({ type: "radio", domName: "x" })])[0].kind).toBe(
       "radio_group",

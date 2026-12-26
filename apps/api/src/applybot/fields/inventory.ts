@@ -157,12 +157,23 @@ export function isFieldRecord(record: RawControlRecord): boolean {
  * questions -- grouped by the field they post to, which in HTML is
  * (owning form, `name`).
  *
- * `type` is part of the key as well as `name`, and that is not belt and
- * braces: Lever's pronouns card has nine `<input type="checkbox"
- * name="pronouns">` AND an `<input type="text" name="pronouns">` for a
- * custom value, in the same form. Keying on name alone folds a text box
- * into a checkbox group, and the inventory then claims a free-text field
- * does not exist.
+ * `type` is part of the key as well as `name`. The motivation first
+ * written here was wrong and is corrected rather than deleted, because
+ * mutation testing is what found it: the claim was that Lever's pronouns
+ * card (nine `<input type="checkbox" name="pronouns">` beside an `<input
+ * type="text" name="pronouns">`) needs it. It does not -- only radios and
+ * checkboxes are groupable at all, so the text box is already excluded a
+ * few lines below, and dropping `type` from the key changed nothing about
+ * that form. Removing it from the key survived the whole suite until this
+ * sentence was written.
+ *
+ * What `type` really buys is the one case where BOTH sides are groupable:
+ * a radio and a checkbox sharing a name in the same form. That is invalid
+ * HTML and no measured vendor ships it, but it is a shape a page can
+ * present, and merging the two would produce one control whose members
+ * are operated in two incompatible ways -- a radio's members are mutually
+ * exclusive and a checkbox group's are not, which is the difference
+ * between picking one answer and picking several.
  *
  * Grouping is the one place this reader deliberately maps several
  * elements to one `controlId`, so it is worth saying how that differs
