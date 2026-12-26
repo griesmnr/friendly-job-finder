@@ -274,9 +274,13 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   //
   // A trigger left at the default has pg_trigger.tgenabled = 'O' and is
   // SKIPPED ENTIRELY while session_replication_role = 'replica' -- a
-  // setting any session can take with one statement, which the adversarial
+  // setting a session can take with one statement, which the adversarial
   // reviewer of this ticket measured succeeding against exactly the
-  // forbidden UPDATE. That is a one-line bypass of the only guard standing
+  // forbidden UPDATE. CORRECTED after re-review: that statement requires
+  // superuser or GRANT SET (pg_settings.context = 'superuser'), not no
+  // privilege at all as an earlier version of this comment said -- it
+  // succeeded in the test because that role is a superuser. Still worth
+  // closing, since hosted app roles are often superuser-equivalent. That is a one-line bypass of the only guard standing
   // between a crash-recovery path and a second real application, so the
   // trigger is marked 'A' and fires whatever the replication role says.
   //

@@ -525,8 +525,12 @@ describe("the column and the phase list cannot drift apart", () => {
     // THE ONE-LINE BYPASS, found by this ticket's adversarial reviewer and
     // measured succeeding before the migration said ENABLE ALWAYS. A
     // trigger at the default tgenabled = 'O' fires for "origin" sessions
-    // only, and ANY session can leave that category with one SET -- no
-    // special privilege on this database. The guard that stands between a
+    // only, and a session can leave that category with one SET. CORRECTED
+    // after review: that SET is NOT privilege-free -- `session_replication_
+    // role` has pg_settings.context = 'superuser', and it works here only
+    // because the test role is a superuser (both measured). It still needs
+    // closing: hosted Postgres app roles are frequently superuser-equivalent
+    // or hold GRANT SET, and ENABLE ALWAYS costs nothing. The guard between a
     // crash-recovery path and a second real application cannot be opt-out.
     const { jobId } = await reachSubmitBoundary();
     const crossedAt = (await requireJob(jobId)).submitAttemptedAt;
