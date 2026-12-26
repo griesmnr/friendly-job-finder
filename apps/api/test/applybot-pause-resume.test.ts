@@ -706,25 +706,56 @@ describe("resumeApplyJob's predicate", () => {
     });
   });
 
-  it("the submit_attempted_at IS NULL clause is load-bearing on its own: it still refuses a submitted job when the phase clause has been widened to admit one", async () => {
-    // The scenario the clause exists for -- someone adds a phase to
-    // PRE_SUBMIT_PHASES, or widens the predicate, and the phase filter
-    // stops excluding the row. Simulated here by resuming with the
-    // BOUNDARY phases passed as the allowlist, which is what a widened
-    // predicate amounts to, and asserting the column still refuses it.
-    const { jobId, leaseId } = await reachSubmitBoundary();
-    expect(await recordApplyJobError(jobId, leaseId, "stopped")).toBe("needs_human");
-
-    const widened = await pool.query(
-      `UPDATE applybot_jobs
-       SET status = 'queued', phase = 'queued', started_at = NULL, finished_at = NULL,
-           error = NULL, lease_id = NULL, heartbeat_at = NULL
-       WHERE id = $1 AND status = 'needs_human' AND phase = ANY ($2::text[])
-         AND submit_attempted_at IS NULL`,
-      [jobId, [...SUBMIT_BOUNDARY_PHASES]],
+  it("the submit_attempted_at IS NULL clause is load-bearing on its own: resumeApplyJob still refuses a row whose PHASE says pre-submit but whose column says it submitted", async () => {
+    // THE SCENARIO THE CLAUSE EXISTS FOR, and the only way to reach it
+    // from outside: someone adds a phase to PRE_SUBMIT_PHASES, or widens
+    // the predicate, and the phase filter stops excluding a row that
+    // actually crossed the boundary. CHECK #2 normally makes that row
+    // unwritable -- which is the point -- so it is dropped here to build
+    // the row the clause is the last defence against, and the refusal
+    // below comes from resumeApplyJob itself, not from a hand-written
+    // UPDATE that could only ever agree with the predicate it copies.
+    const paused = await makeJob();
+    const claimed = await claimOne();
+    expect(await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "q", ONE_QUESTION)).toBe(
+      "paused",
     );
-    expect(widened.rowCount).toBe(0);
-    expect((await requireJob(jobId)).status).toBe("needs_human");
+    // Sanity: it IS resumable right now, so the refusal afterwards is
+    // attributable to the column and to nothing else about this row.
+    expect((await resumeApplyJob(paused.userId, paused.jobId)).kind).toBe("resumed");
+    const reclaimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(reclaimed.id, reclaimed.leaseId, "q", ONE_QUESTION),
+    ).toBe("paused");
+
+    await withoutChecks(
+      [SUBMIT_ATTEMPT_MATCHES_PHASE],
+      async () => {
+        await pool.query("UPDATE applybot_jobs SET submit_attempted_at = now() WHERE id = $1", [
+          paused.jobId,
+        ]);
+        const drifted = await requireJob(paused.jobId);
+        expect(drifted.status).toBe("needs_human");
+        // A pre-submit phase -- so resumeApplyJob's phase clause ADMITS
+        // this row, and only the column clause stands in the way.
+        expect(PRE_SUBMIT_PHASES as readonly string[]).toContain(drifted.phase);
+        expect(drifted.submitAttemptedAt).toBeInstanceOf(Date);
+
+        expect(await resumeApplyJob(paused.userId, paused.jobId)).toEqual({
+          kind: "not-resumable",
+        });
+        expect((await requireJob(paused.jobId)).status).toBe("needs_human");
+      },
+      // The column is write-once, so it cannot be put back -- the row has
+      // to move to a boundary phase instead for CHECK #2 to accept it
+      // again. ('submitting' is the honest phase for a row that carries a
+      // submit_attempted_at, which is exactly what the constraint says.)
+      async () => {
+        await pool.query("UPDATE applybot_jobs SET phase = 'submitting' WHERE id = $1", [
+          paused.jobId,
+        ]);
+      },
+    );
   });
 });
 
