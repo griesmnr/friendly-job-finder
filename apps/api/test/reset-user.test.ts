@@ -80,6 +80,12 @@ const TABLES = [
   "application_preferences",
   "voluntary_disclosures",
   "applybot_jobs",
+  // Ticket a7c7578's ApplyBot plan and question tables, children of
+  // applybot_jobs. Listed here for the same reason as the email-import
+  // tables below: the cascade into them is exactly as untested as it is
+  // unlisted.
+  "applybot_job_plans",
+  "applybot_job_questions",
   // Ticket d558d48's email-import tables. Listed here so the "nothing of
   // this user's is left behind" snapshot covers them too -- the cascade
   // into them is exactly as untested as it is unlisted.
@@ -227,6 +233,14 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
       "SELECT to_jsonb(t)::text AS row FROM voluntary_disclosures t WHERE user_id = $1 ORDER BY 1",
     applybot_jobs:
       "SELECT to_jsonb(t)::text AS row FROM applybot_jobs t WHERE user_id = $1 ORDER BY 1",
+    // Both carry their own user_id (ticket a7c7578) -- and cannot carry one
+    // that disagrees with their job's owner, because (job_id, user_id) is a
+    // composite FK to applybot_jobs (id, user_id). So the direct form is
+    // not merely convenient here, it is exact.
+    applybot_job_plans:
+      "SELECT to_jsonb(t)::text AS row FROM applybot_job_plans t WHERE user_id = $1 ORDER BY 1",
+    applybot_job_questions:
+      "SELECT to_jsonb(t)::text AS row FROM applybot_job_questions t WHERE user_id = $1 ORDER BY 1",
     // Both carry their own user_id (ticket d558d48), so neither needs the
     // join-through-a-parent form status_events and the two score tables use.
     email_import_scans:
@@ -282,6 +296,32 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     );
     // One queued ApplyBot job per application (ticket fb67794).
     expect((await enqueueApplyJob(user.id, app.id)).kind).toBe("enqueued");
+  }
+  // One fill plan and one outstanding question per ApplyBot job (ticket
+  // a7c7578), so every table in TABLES really has rows for a seeded user --
+  // same reason as application_postings and tailored_resumes below. Written
+  // directly rather than through a real write path: the fill step that
+  // produces a plan has not landed, and pausing a job would take it out of
+  // 'queued', which is not what the other assertions in this file expect of
+  // a seeded user. The point here is the cascade, not the write path.
+  for (const job of (
+    await pool.query<{ id: string }>("SELECT id FROM applybot_jobs WHERE user_id = $1", [user.id])
+  ).rows) {
+    await pool.query(
+      "INSERT INTO applybot_job_plans (job_id, user_id, plan) VALUES ($1, $2, $3::jsonb)",
+      [
+        job.id,
+        user.id,
+        JSON.stringify({
+          controls: [{ control: "first-name", action: "fill", preferenceKey: "firstName" }],
+        }),
+      ],
+    );
+    await pool.query(
+      `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind)
+       VALUES ($1, $2, 1, $3, 'text')`,
+      [job.id, user.id, "Why do you want to work here?"],
+    );
   }
   const resumeHash = uniqueHash("resume");
   await createAnonymousResumeUpload({
@@ -502,6 +542,9 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/application_preferences\s+1\n/);
       expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
       expect(stdout).toMatch(/applybot_jobs\s+3\n/);
+      // One fill plan and one outstanding question per job (ticket a7c7578).
+      expect(stdout).toMatch(/applybot_job_plans\s+3\n/);
+      expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
       expect(stdout).toContain("--confirm");
@@ -541,6 +584,9 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/application_preferences\s+1\n/);
       expect(stdout).toMatch(/voluntary_disclosures\s+1\n/);
       expect(stdout).toMatch(/applybot_jobs\s+3\n/);
+      // One fill plan and one outstanding question per job (ticket a7c7578).
+      expect(stdout).toMatch(/applybot_job_plans\s+3\n/);
+      expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1/);
 
@@ -653,7 +699,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(20);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(26);
     // Tickets 945e806 and 904e7bc: the two foreign keys into user data that
     // deliberately do NOT cascade, both on email_import_messages and both for
     // the same reason -- deleting an application must not destroy the row
@@ -693,6 +739,24 @@ describe("resetUser safety checks", () => {
     // applications.
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_jobs.user_id -> users");
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_jobs.application_id -> applications");
+    // Ticket a7c7578's two tables: THREE entries each. The user_id -> users
+    // key is the one that makes deleting the user remove them; the two
+    // halves of the composite (job_id, user_id) -> applybot_jobs key are
+    // what stop either row naming an owner its job does not have, and
+    // assertExpectedForeignKeys renders a composite key one line per
+    // referencing column, so both halves must be declared.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_job_plans.user_id -> users");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_job_plans.job_id -> applybot_jobs");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_job_plans.user_id -> applybot_jobs");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_job_questions.user_id -> users");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "applybot_job_questions.job_id -> applybot_jobs",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "applybot_job_questions.user_id -> applybot_jobs",
+    );
+    expect(result.counts.applybotJobPlans).toBe(1);
+    expect(result.counts.applybotJobQuestions).toBe(1);
     expect(result.counts.applybotJobs).toBe(1);
     // And application_resume_scores (ticket 2b94cb8) -- the one table here
     // with NO user_id, reaching the user through BOTH of its parents, so
@@ -734,6 +798,8 @@ describe("resetUser safety checks", () => {
     "application_preferences",
     "voluntary_disclosures",
     "applybot_jobs",
+    "applybot_job_plans",
+    "applybot_job_questions",
     "seen_job_titles",
   ])("%s.user_id is declared ON DELETE CASCADE in the migrated schema", async (table) => {
     const result = await pool.query<{ on_delete: string }>(

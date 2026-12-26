@@ -1963,6 +1963,34 @@ expensive to retrofit. Added over two review rounds.
 
 1. **Migration timestamp ≥ `1797500000000`.** `a2830b9` takes
    `1797400000000`.
+
+   **Corrected 2026-12-26, when child #3 (`a7c7578`) was finally
+   implemented: that floor had gone stale, and so had the replacement the
+   ticket itself named.** `1797500000000` itself was taken by
+   `create-seen-job-titles`, the ticket text then reserved
+   `1797800000000` instead, and by the time the work was dispatched
+   `1797800000000` was `create-tailored-resumes` with eight more migrations
+   after it. The one that landed is **`1798700000000`**
+   (`applybot-pause-resume`), allocated by the PM at dispatch against a
+   newest-on-`main` of `1798600000000`.
+
+   **So the lesson is not "the floor is now N", because any number written
+   here is stale the moment the next migration lands. It is: THE TIMESTAMP
+   IS ALLOCATED BY THE PM AT DISPATCH, NOT PICKED BY THE IMPLEMENTER, AND
+   NOT PRE-RESERVED IN A TICKET THAT MAY SIT IN THE BACKLOG.** Two agents
+   once collided on `1797500000000` because each correctly picked "later
+   than the newest migration on `main`" while unable to see the other's
+   branch; a number reserved in advance fails the same way, just more
+   slowly, because a backlog ticket cannot see the migrations that land
+   while it waits.
+
+   **The gaps in the sequence are therefore expected and mean nothing.**
+   These timestamps are allocation slots, not instants: they are spaced in
+   round hundred-billions so a dispatch can hand out the next one without
+   arithmetic, and a reservation that is never used (like this ticket's
+   two) simply leaves a hole. Do not read a gap as a missing or reverted
+   migration, and do not try to close one.
+
 2. **Both CHECKs**, not just the requeue one — `submit_attempted_at IS NULL
    OR status <> 'queued'` *and*
    `(submit_attempted_at IS NOT NULL) = (phase IN ('submitting','submitted'))`.
