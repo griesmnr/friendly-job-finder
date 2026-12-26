@@ -7,11 +7,11 @@ import {
   resolveWindow,
 } from "../scripts/ai-spend.js";
 import { closePool, getPool } from "../src/db/client.js";
+import { createUser, recordAiUsageEvent } from "../src/db/queries.js";
 import {
   PRICE_TABLE_DATING_CAVEAT,
   PROMPT_VERSION_CAVEAT,
 } from "../src/integrations/anthropic/usage-report.js";
-import { createUser, recordAiUsageEvent } from "../src/db/queries.js";
 import type { AiUsageEvent } from "../src/integrations/anthropic/usage.js";
 import { createDbUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
