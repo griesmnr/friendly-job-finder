@@ -6,10 +6,12 @@ import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   addStatusEvent,
+  createAnonymousResumeUpload,
   createApplication,
   createSession,
   createUser,
   getCurrentApplicationStatus,
+  linkResumeToUser,
 } from "../src/db/queries.js";
 import {
   EMAIL_CATEGORIES,
@@ -401,6 +403,35 @@ async function pendingCount(h: Harness): Promise<number> {
   return body.pendingCount;
 }
 
+/**
+ * DELETE /applications/:id for this harness's user (ticket 945e806, reused
+ * for ticket 75ddaa7's removal-semantics check on thread grouping).
+ *
+ * The real route, not a direct call to deleteApplication -- same reasoning
+ * as email-import.test.ts's own helper of the same name: the claim under
+ * test is about what a LATER SCAN does after a delete a real user could
+ * actually make. requireResume gates it, hence linkResumeFor below.
+ */
+function deleteApplicationRequest(h: Harness, applicationId: string) {
+  return h.app.inject({
+    method: "DELETE",
+    url: `/applications/${applicationId}`,
+    headers: { cookie: h.cookie },
+  });
+}
+
+/** The linked resume requireResume insists on before DELETE /applications/:id
+ * will run. The email-import routes themselves need only a session. */
+async function linkResumeFor(userId: string): Promise<void> {
+  await createAnonymousResumeUpload({
+    correlationTokenHash: `thread-grouping-resume-for-${userId}`,
+    fileName: "resume.pdf",
+    contentType: "application/pdf",
+    fileBytes: Buffer.from("test resume bytes"),
+  });
+  await linkResumeToUser(`thread-grouping-resume-for-${userId}`, userId);
+}
+
 // ---------------------------------------------------------------------------
 // 1. ONE THREAD, ONE APPLICATION
 // ---------------------------------------------------------------------------
@@ -712,6 +743,117 @@ describe("a skipped row and the rest of its thread", () => {
     expect(second.createdApplications[0].messageId).toBe(first.createdApplications[1].messageId);
     expect(second.dismissedCount).toBe(1);
     expect(await pendingCount(h)).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. A DELETE AND THE REST OF ITS THREAD (ticket 75ddaa7, epic 4ac17ee --
+// removal semantics)
+// ---------------------------------------------------------------------------
+//
+// store.ts's listEmailImportThreadApplications already documents the
+// intended shape: "a thread whose application the user has DELETED
+// contributes nothing here, so that thread's other messages become
+// offerable again... a sibling that merely stood behind it is a visible
+// offer she can skip, not a silent merge." Nothing before this ticket
+// measured that end to end through a real scan and a real delete -- this is
+// the check the epic asks for on thread grouping specifically: deleting one
+// application must not ORPHAN a sibling (leave it permanently suppressed
+// with no path back to her) and must not RESURRECT the one she deleted
+// (the sibling becoming a new row must not somehow reuse the deleted
+// application's id or its history).
+describe("a deleted application and the rest of its thread", () => {
+  it("releases the suppressed sibling as its OWN application once the thread's application is deleted", async () => {
+    // Untitled on purpose, like the rest of this file's grouping fixtures
+    // (Smartsheet et al.): a KNOWN, matching role would make the sibling's
+    // post-creation suppression go through ed55128's dedupe
+    // (`alreadyTrackedCount`) rather than through grouping, because
+    // `matchingApplications` refuses to match two nulls but matches two
+    // equal known roles. Untitled is the case this describe block is about.
+    const h = await harness([
+      message("m-1", "thread-dropbox", "Dropbox", null, "application_confirmation", 9),
+      message("m-2", "thread-dropbox", "Dropbox", null, "application_confirmation", 6),
+    ]);
+    await linkResumeFor(h.userId);
+
+    const first = await runScan(h);
+    // Grouped: one application, one message consumed as its sibling.
+    expect(first.createdApplications).toHaveLength(1);
+    expect(first.threadGroupedCount).toBe(1);
+    const originalApplicationId = first.createdApplications[0].applicationId;
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Dropbox", role: null }]);
+
+    // Confirm the sibling really is the suppressed one, not merely absent:
+    // the OTHER message row still exists, unconsumed.
+    const siblingMessageId = (
+      await pool.query<{ id: string }>(
+        "SELECT id::text AS id FROM email_import_messages WHERE user_id = $1 AND id <> $2",
+        [h.userId, first.createdApplications[0].messageId],
+      )
+    ).rows[0].id;
+
+    expect((await deleteApplicationRequest(h, originalApplicationId)).statusCode).toBe(204);
+    expect(await applicationRows(h.userId)).toEqual([]);
+
+    // A FRESH scan -- no new mail, both messages already examined and
+    // claimed, so no Gmail fetch and no classification run again. The only
+    // thing that changed is the application being gone.
+    const classifiedBeforeRescan = [...h.classified];
+    const second = await runScan(h);
+    expect(h.classified).toEqual(classifiedBeforeRescan);
+
+    // NOT ORPHANED: the sibling is released and becomes its own, genuinely
+    // new application rather than staying permanently suppressed with
+    // nothing on screen to show for it.
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0].messageId).toBe(siblingMessageId);
+    expect(second.createdApplications[0]).toMatchObject({
+      company: "Dropbox",
+      role: null,
+    });
+    // NOT RESURRECTED: the new row is a different application id from the
+    // one she deleted, and the deleted message is still counted as deleted,
+    // never as created or already-tracked.
+    expect(second.createdApplications[0].applicationId).not.toBe(originalApplicationId);
+    expect(second.applicationDeletedCount).toBe(1);
+    // `approvedCount` is read off the POST-creation state (same posture as
+    // scenario 1 in email-import-create-on-scan.test.ts), so the message
+    // this very request just created counts here too -- it is not left over
+    // as a SECOND candidate nobody decided about.
+    expect(second.approvedCount).toBe(1);
+    expect(second.alreadyTrackedCount).toBe(0);
+    // Exactly one application exists at the end, not zero (orphaned) and not
+    // two (both the deleted one and a duplicate somehow surviving).
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Dropbox", role: null }]);
+    const rows = await pool.query<{ id: string }>("SELECT id::text AS id FROM applications WHERE user_id = $1", [
+      h.userId,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+    expect(rows.rows[0].id).not.toBe(originalApplicationId);
+  });
+
+  it("releases the sibling on a plain RE-READ of the same scan too, with no new scan at all", async () => {
+    // routes.ts's own claim, measured rather than trusted: the resume
+    // route's already-complete branch still runs the settle phase, "because
+    // the picture it decides against can have changed since the last step:
+    // an application deleted by hand". This is that exact sentence, pinned.
+    const h = await harness([
+      message("m-1", "thread-toast", "Toast", null, "application_confirmation", 9),
+      message("m-2", "thread-toast", "Toast", null, "application_confirmation", 6),
+    ]);
+    await linkResumeFor(h.userId);
+
+    const first = await runScan(h);
+    const originalApplicationId = first.createdApplications[0].applicationId;
+
+    expect((await deleteApplicationRequest(h, originalApplicationId)).statusCode).toBe(204);
+
+    // rereadScan asserts `complete: true` itself -- the already-complete
+    // branch, not a fresh walk.
+    const reread = await rereadScan(h);
+    expect(reread.createdApplications).toHaveLength(1);
+    expect(reread.createdApplications[0].applicationId).not.toBe(originalApplicationId);
+    expect(await applicationRows(h.userId)).toEqual([{ company: "Toast", role: null }]);
   });
 });
 
