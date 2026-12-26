@@ -76,6 +76,8 @@ import { fileURLToPath } from "node:url";
 import type { Pool } from "pg";
 import { closePool, getPool } from "../src/db/client.js";
 import {
+  PRICE_TABLE_DATING_CAVEAT,
+  PROMPT_VERSION_CAVEAT,
   type Queryable,
   type UsageGroup,
   readUsageGroups as readUsageGroupsShared,
@@ -585,6 +587,18 @@ export function formatSpendReport(window: SpendWindow, groups: readonly UsageGro
       lines.push(`  ${model}: ${source}`);
     }
   }
+  // THE CAVEATS, PRINTED HERE AND NOT ONLY BY THE ADMIN ENDPOINT -- fixed in
+  // review (opus, ticket 18aefc8), which found that this file's own header
+  // and usage-report.ts's three comments all claimed BOTH surfaces printed
+  // them while only the endpoint did. The drift-protection argument for
+  // sharing one constant ("the two surfaces cannot drift into saying
+  // different things about the same limitation") is vacuous when one surface
+  // says nothing, and the undisclosed surface was the one Nicole named as
+  // preferred. Imported, never re-worded here: a second copy is exactly what
+  // the shared constant exists to prevent.
+  lines.push("");
+  lines.push(PRICE_TABLE_DATING_CAVEAT);
+  lines.push(PROMPT_VERSION_CAVEAT);
   return lines.join("\n");
 }
 

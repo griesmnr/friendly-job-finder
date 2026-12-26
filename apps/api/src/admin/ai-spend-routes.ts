@@ -110,7 +110,7 @@ function parseQuery(query: AiSpendQuery): QueryOk | QueryError {
   if (hasDays) {
     const parsed = Number(query.days);
     // `Number.isFinite(1e15)` is true -- 1e15 is an ordinary finite number,
-    // just a vastly implausible window (over 2.7 million years). Bounded
+    // just a vastly implausible window (over 2.7 trillion years). Bounded
     // explicitly below rather than trusting isFinite alone (opus review,
     // ticket 18aefc8, reproduced live): an unbounded `days` can still send
     // `to.getTime() - days * 86_400_000` outside Date's representable
