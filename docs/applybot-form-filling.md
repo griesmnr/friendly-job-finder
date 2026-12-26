@@ -343,7 +343,19 @@ field is which.
   average. See §3.2 for the full arithmetic and assumptions.
 - Reliability: genuinely the best option for the thing nothing else can do
   — reading "Will you require Visa Sponsorship now, or in the future?" and
-  knowing it is `requiresSponsorship` inverted.
+  knowing it is `requiresSponsorship` direct.
+
+  *Corrected after review: this quoted question is the **direct** phrasing,
+  not the inverted one — §4.1's row, §2.1's measured Greenhouse list, §3.1
+  rule 2 and `structural.ts`'s `direct` list for `requiresSponsorship` all
+  agree, and the actual inverted phrasing is "Do you have the right to work
+  without sponsorship?" (named just below, and again at §3.1 rule 2). The
+  correction also undercuts this bullet's own claim: a direct phrasing is
+  exactly what the heuristic layer already catches by keyword (`structural.ts`
+  lists "sponsorship" under `direct` for this key), so it is not an example
+  of "the thing nothing else can do" — that claim needs the inverted example,
+  and whether it survives there is unexamined. Flagged, not fixed, here; see
+  `c1828e0` (found) and `e50b366` (tracked).*
 - Failure mode, and this is the disqualifying one: **the raw DOM is the
   prompt-injection surface the epic already flagged.** A hostile or merely
   careless posting can put text in the page that reads as an instruction.
