@@ -70,9 +70,8 @@ export function readOperatorEmail(env: NodeJS.ProcessEnv = process.env): string 
  * sides, so a session's `users.email` (already normalized at creation) and
  * a copy-pasted env value with stray case or whitespace still match.
  * Returns false -- never throws -- when no operator is configured: the
- * caller (ai-spend-routes.ts) is expected to have already decided not to
- * register the route at all in that case, but this function stays safe to
- * call on its own regardless.
+ * caller (ai-spend-routes.ts) answers the SAME 404 either way, whether no
+ * operator is configured or the signed-in user simply is not one.
  */
 export function isOperatorEmail(email: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const operatorEmail = readOperatorEmail(env);
