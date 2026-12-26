@@ -761,6 +761,49 @@ describe("ApplyBot inventory: duplicate page ids never collapse two controls (de
     }
   });
 
+  it("a shift between two CHECKBOX OPTIONS is caught by the value alone", async () => {
+    // The checkbox half of the same rule, added at merge time by the PM.
+    // Found by review: narrowing `comparesValue` to `radio` ALONE survived
+    // the whole suite (90/90), because the radio test above was the only
+    // thing exercising it. The checkbox half is load-bearing on real
+    // forms -- Lever ships nine `name="pronouns"` boxes and Ashby's "how
+    // did you hear about us" group is the same shape, and in both the
+    // options share a name and carry no id, so `value` is the only field
+    // that tells one from another.
+    const other = await browser.newPage();
+    try {
+      await other.setContent(
+        '<form id="f"><fieldset><legend>Pronouns</legend>' +
+          '<label><input type="checkbox" name="pronouns" value="she/her"> she/her</label>' +
+          '<label><input type="checkbox" name="pronouns" value="they/them"> they/them</label></fieldset></form>',
+      );
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const group = byDomName(fresh, "pronouns");
+      expect(group.kind).toBe("multi_select");
+      expect(group.options?.map((option) => option.value)).toEqual(["she/her", "they/them"]);
+      const firstSelector = fresh.handles
+        .get(group.controlId)
+        ?.members.find((member) => member.optionValue === "she/her")?.selector;
+      expect(firstSelector).toBeDefined();
+      if (!firstSelector) return;
+
+      await other.evaluate(
+        "document.querySelector('#f legend').insertAdjacentHTML('afterend', '<label><input type=\"checkbox\" name=\"pronouns\" value=\"he/him\"> he/him</label>')",
+      );
+      // Cardinality passes, and name/id/type are identical on both sides --
+      // the same trap as the radio case, on the other compared type.
+      expect(await other.locator(firstSelector).count()).toBe(1);
+      expect(await other.locator(firstSelector).getAttribute("name")).toBe("pronouns");
+      expect(await other.locator(firstSelector).getAttribute("id")).toBeNull();
+      expect(await other.locator(firstSelector).getAttribute("type")).toBe("checkbox");
+      await expect(
+        resolveControl(other, fresh.handles, group.controlId, "she/her"),
+      ).rejects.toThrow(/value "he\/him" \(expected "she\/her"\)/);
+    } finally {
+      await other.close();
+    }
+  });
+
   it("a shift between two controls differing only by ID is caught by the id alone", async () => {
     // Two unnamed text boxes, told apart by nothing but their ids. Found
     // by review: dropping the id comparison passed the whole suite,
