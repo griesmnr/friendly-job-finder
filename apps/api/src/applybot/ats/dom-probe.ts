@@ -188,6 +188,7 @@ function jsonLiteral(value: unknown): string {
 export function buildEnumerateScript(
   adapter: AtsAdapter,
   fingerprints: readonly { vendor: AtsVendor; selectors: readonly string[] }[],
+  botCheckTokens: readonly string[],
 ): string {
   const rules = adapter.domRules;
   return `(() => {
@@ -218,8 +219,29 @@ export function buildEnumerateScript(
   }
 
   const excludeSelectors = ${jsonLiteral(rules.excludeSelectors ?? [])};
+
+  // THE BOT-CHECK SWEEP RUNS OVER THE WHOLE DOCUMENT, not the form root,
+  // and this is a measured correction rather than belt and braces:
+  // Greenhouse and Ashby both append their reCAPTCHA response textarea to
+  // the BODY, outside the form entirely (Lever keeps its hCaptcha input
+  // inside the form). Scoping it away means the plan meets no bot check
+  // at all on two of the three vendors we have adapters for, and design
+  // 6.3 wants it refused by name, not missed.
+  const elements = Array.prototype.slice.call(scope.querySelectorAll(CONTROL_SELECTOR));
+  for (const token of ${jsonLiteral(botCheckTokens)}) {
+    const escaped = token.replace(/["\\\\]/g, '\\\\$&');
+    const selector = ['input', 'textarea']
+      .map(function (tag) {
+        return tag + '[name*="' + escaped + '" i], ' + tag + '[id*="' + escaped + '" i]';
+      })
+      .join(', ');
+    for (const el of document.querySelectorAll(selector)) {
+      if (elements.indexOf(el) === -1) elements.push(el);
+    }
+  }
+
   const records = [];
-  for (const el of scope.querySelectorAll(CONTROL_SELECTOR)) {
+  for (const el of elements) {
     if (excludeSelectors.some(function (s) { return el.matches(s); })) continue;
     const selector = uniquePath(el);
     if (selector === null) {

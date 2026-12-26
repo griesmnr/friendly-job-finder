@@ -1,5 +1,5 @@
-import { atsAdapterFor } from "./vendor.js";
 import type { AtsVendor } from "./types.js";
+import { atsAdapterFor } from "./vendor.js";
 
 /**
  * Layer 1's second half (design §3): "Produces: which ATS, WHERE THE

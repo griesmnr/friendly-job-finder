@@ -65,6 +65,13 @@ export const EDGE_CASE_FORMS = {
   submit2xx: "/edge-cases/submit-2xx.html",
   submitTimeout: "/edge-cases/submit-timeout.html",
   promptInjection: "/edge-cases/prompt-injection.html",
+  /**
+   * Added by ticket 4a812f0 (child #4), after child #1's fifteen: the
+   * extractor's `controlId` uniqueness rule (design §3 layer 2) needs a
+   * page where the page's own ids are NOT unique, and no captured vendor
+   * form supplies one. See the fixture's own header for what it proves.
+   */
+  duplicateIds: "/edge-cases/duplicate-ids.html",
 } as const;
 
 export type CapturedFormName = keyof typeof CAPTURED_FORMS;

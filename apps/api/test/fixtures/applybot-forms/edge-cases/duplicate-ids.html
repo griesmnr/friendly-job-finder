@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Apply: Staff Engineer at ExampleCo</title>
+    <style>
+      .field { margin: 0 0 12px 0; }
+      label { display: block; }
+      fieldset { border: 0; }
+    </style>
+  </head>
+  <body>
+    <!--
+      DUPLICATE ids, ON PURPOSE (ticket 4a812f0, design §3 layer 2).
+
+      This page is hand-written rather than captured, because the failure
+      it exists to prove is one a correct vendor does not ship: an id
+      repeated across sections of one form, which is legal HTML, common on
+      embedded boards that paste a vendor's field block into a host page,
+      and silently destructive.
+
+      Two things break at once, and the second is the one that bites:
+
+        1. document.querySelector('#salary') returns ONE element where
+           there are two, so any reader that addresses a control by its
+           page id writes to the first of a pair.
+        2. The browser's own label association is poisoned. Every
+           <label for="salary"> in a document associates with the FIRST
+           element carrying that id, so the SECOND control inherits the
+           first control's question -- "Desired base salary" over a box
+           the employer reads as "Current base salary". Read-back
+           verification cannot see this: it checks what was typed into the
+           element it typed into, not whether that element was the one the
+           plan meant.
+
+      Each control carries a `data-canary` naming which field it really
+      is, so a test can resolve a control by its extractor-owned
+      `controlId` and prove it reached the right element rather than its
+      twin. Nothing reads `data-canary` in production; it is in the
+      fixture for the same reason a dye is in a leak test.
+
+      No scripts, no iframes, no third-party hosts -- the same rules the
+      captured fixtures are sanitised to.
+    -->
+    <h1>Apply: Staff Engineer</h1>
+    <form id="application-form" method="post" action="/edge-cases/submit/2xx">
+      <section>
+        <h2>Your details</h2>
+        <div class="field">
+          <label for="email">Email</label>
+          <input
+            type="email"
+            id="email"
+            name="applicant_email"
+            data-canary="applicant-email"
+            required
+          />
+        </div>
+        <div class="field">
+          <label for="salary">Desired base salary (USD)</label>
+          <input type="number" id="salary" name="desired_salary" data-canary="desired-salary" />
+        </div>
+        <div class="field">
+          <label for="country">Country you will work from</label>
+          <select id="country" name="work_country" data-canary="work-country">
+            <option value="">Select...</option>
+            <option value="US">United States</option>
+            <option value="CA">Canada</option>
+          </select>
+        </div>
+        <fieldset class="field">
+          <legend>Are you authorised to work in the United States?</legend>
+          <label><input type="radio" id="yes" name="work_auth" value="Yes" /> Yes</label>
+          <label><input type="radio" id="no" name="work_auth" value="No" /> No</label>
+        </fieldset>
+      </section>
+
+      <section>
+        <h2>Emergency contact</h2>
+        <div class="field">
+          <label for="email">Emergency contact email</label>
+          <input type="email" id="email" name="emergency_email" data-canary="emergency-email" />
+        </div>
+        <div class="field">
+          <label for="salary">Current base salary (USD)</label>
+          <input type="number" id="salary" name="current_salary" data-canary="current-salary" />
+        </div>
+        <div class="field">
+          <label for="country">Country of citizenship</label>
+          <select id="country" name="citizenship_country" data-canary="citizenship-country">
+            <option value="">Select...</option>
+            <option value="DE">Germany</option>
+            <option value="JP">Japan</option>
+          </select>
+        </div>
+        <fieldset class="field">
+          <legend>Have you ever been convicted of a felony?</legend>
+          <label><input type="radio" id="yes" name="felony" value="Yes" /> Yes</label>
+          <label><input type="radio" id="no" name="felony" value="No" /> No</label>
+        </fieldset>
+      </section>
+
+      <button type="submit">Submit application</button>
+    </form>
+  </body>
+</html>

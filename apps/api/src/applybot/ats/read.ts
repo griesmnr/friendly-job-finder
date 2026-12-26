@@ -1,7 +1,7 @@
 import type { Page } from "playwright";
 import { type PageProbe, formPresent, probePage } from "../fields/inventory.js";
-import { type ApplyFormResolution, resolveApplyForm } from "./apply-form.js";
 import { genericAdapter } from "./adapters/generic.js";
+import { type ApplyFormResolution, resolveApplyForm } from "./apply-form.js";
 import { type DestinationDecision, destinationPolicy } from "./policy.js";
 import { type AtsResolution, resolveAts } from "./vendor.js";
 
@@ -41,9 +41,7 @@ export async function readAtsContext(page: Page): Promise<AtsPageContext> {
   const resolution = resolveAts(url, { matchedVendors: firstPass.matchedVendors });
 
   const probe =
-    resolution.adapter === genericAdapter
-      ? firstPass
-      : await probePage(page, resolution.adapter);
+    resolution.adapter === genericAdapter ? firstPass : await probePage(page, resolution.adapter);
 
   return {
     resolution,

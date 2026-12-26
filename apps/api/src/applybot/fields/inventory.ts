@@ -290,20 +290,29 @@ export function buildInventory(
     const visibleLabel = labels[index];
     const options = optionsFor(group);
 
+    // ABSENT OPTIONAL FIELDS ARE OMITTED, NOT WRITTEN AS null. Every one
+    // of these is optional in fields/types.ts, and every consumer in
+    // fields/ already reads them as `control.domId ?? ""`. The reason to
+    // bother: the inventory's whole justification is its size against the
+    // raw page, and on the measured Greenhouse form seven always-present
+    // null/false fields cost about 95 characters per control across 26
+    // controls -- a quarter of the serialised inventory, carrying no
+    // information at all. Design 3's "adding a field is not a free
+    // convenience" cuts both ways.
     const control: InventoryControl = {
       controlId,
       kind: group.kind,
       required:
         group.members.some((member) => member.requiredAttr) || labelMarksRequired(visibleLabel),
       visibleLabel,
-      accessibleName: primary.accessibleName ?? null,
-      domId: primary.domId,
-      domName: primary.domName,
-      autocomplete: primary.autocomplete,
-      maxLength: primary.maxLength,
-      accept: primary.accept,
-      preChecked: group.members.some((member) => member.checked),
     };
+    if (primary.accessibleName !== null) control.accessibleName = primary.accessibleName;
+    if (primary.domId !== null) control.domId = primary.domId;
+    if (primary.domName !== null) control.domName = primary.domName;
+    if (primary.autocomplete !== null) control.autocomplete = primary.autocomplete;
+    if (primary.maxLength !== null) control.maxLength = primary.maxLength;
+    if (primary.accept !== null) control.accept = primary.accept;
+    if (group.members.some((member) => member.checked)) control.preChecked = true;
     if (options !== undefined) control.options = options;
     controls.push(control);
 
@@ -390,7 +399,7 @@ export interface PageProbe {
  */
 export async function probePage(page: Page, adapter: AtsAdapter): Promise<PageProbe> {
   const result = (await page.evaluate(
-    buildEnumerateScript(adapter, fingerprintSpecs()),
+    buildEnumerateScript(adapter, fingerprintSpecs(), BOT_CHECK_NAME_TOKENS),
   )) as DomProbeResult;
   const { addressable } = partitionRecords(result);
   return {
@@ -424,7 +433,7 @@ export async function readFieldInventory(
   adapter: AtsAdapter,
 ): Promise<ExtractedInventory> {
   const result = (await page.evaluate(
-    buildEnumerateScript(adapter, fingerprintSpecs()),
+    buildEnumerateScript(adapter, fingerprintSpecs(), BOT_CHECK_NAME_TOKENS),
   )) as DomProbeResult;
   const { addressable, unaddressable } = partitionRecords(result);
   if (unaddressable.length > 0) {

@@ -1,0 +1,531 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { type Browser, type Page, chromium } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { genericAdapter } from "../src/applybot/ats/adapters/generic.js";
+import { readAtsContext } from "../src/applybot/ats/read.js";
+import type { AtsAdapter } from "../src/applybot/ats/types.js";
+import {
+  ControlUniquenessError,
+  type ExtractedInventory,
+  probePage,
+  readFieldInventory,
+  resolveControl,
+} from "../src/applybot/fields/inventory.js";
+import { buildMapperPayload } from "../src/applybot/fields/mapper.js";
+import type { InventoryControl } from "../src/applybot/fields/types.js";
+import {
+  type ApplyBotFormFixtureServer,
+  CAPTURED_FORMS,
+  EDGE_CASE_FORMS,
+  startApplyBotFormFixtureServer,
+} from "./helpers/applybot-form-fixture.js";
+
+// --------------------------------------------------------------------------
+// Ticket 4a812f0 (ApplyBot epic 7dfa30b child #4), the BROWSER half:
+// layer 2 (design docs/applybot-form-filling.md §3) run against child #1's
+// three captured vendor forms and against the duplicate-id page this
+// ticket adds.
+//
+// These are the tests that can be wrong in a way the pure ones cannot: a
+// rule can be right in the abstract and still miss what Greenhouse
+// actually ships. Every assertion below that looks oddly specific is
+// specific because the fixture made it so, and the comment says which.
+//
+// Chromium is launched exactly as test/applybot-form-fixtures.test.ts
+// launches it: plain `chromium.launch({ headless: true })`. The ApplyBot
+// browser hardening (sandbox verification, the WebRTC flag, the egress
+// proxy) is runBrowserJob's, and this is a DOM-reading test, not a job.
+// --------------------------------------------------------------------------
+
+const API_DIR = new URL("..", import.meta.url).pathname;
+const FIXTURES_DIR = path.join(API_DIR, "test/fixtures/applybot-forms");
+
+/** Design §3.2's own unit: "token counts from measured character counts at 4 chars/token". */
+function approxTokens(text: string): number {
+  return Math.round(text.length / 4);
+}
+
+function capturedRoute(name: string): string {
+  const route = (CAPTURED_FORMS as Record<string, string | undefined>)[name];
+  if (route === undefined) throw new Error(`no captured fixture named ${name}`);
+  return route;
+}
+
+function byDomName(inventory: ExtractedInventory, name: string): InventoryControl {
+  const found = inventory.inventory.controls.filter((control) => control.domName === name);
+  if (found.length !== 1) {
+    throw new Error(`expected exactly one control named ${name}, found ${found.length}`);
+  }
+  return found[0];
+}
+
+function byDomId(inventory: ExtractedInventory, id: string): InventoryControl {
+  const found = inventory.inventory.controls.filter((control) => control.domId === id);
+  if (found.length !== 1) {
+    throw new Error(`expected exactly one control with id ${id}, found ${found.length}`);
+  }
+  return found[0];
+}
+
+function byLabelContaining(inventory: ExtractedInventory, needle: string): InventoryControl {
+  const found = inventory.inventory.controls.filter((control) =>
+    control.visibleLabel.includes(needle),
+  );
+  if (found.length !== 1) {
+    throw new Error(`expected exactly one control labelled like ${needle}, found ${found.length}`);
+  }
+  return found[0];
+}
+
+describe("ApplyBot inventory, read from the three captured vendor forms", () => {
+  let browser: Browser;
+  let server: ApplyBotFormFixtureServer;
+  let page: Page;
+  const extracted = new Map<string, ExtractedInventory>();
+  const adapters = new Map<string, AtsAdapter>();
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startApplyBotFormFixtureServer();
+    page = await browser.newPage();
+    for (const [name, route] of Object.entries(CAPTURED_FORMS)) {
+      await page.goto(server.urlFor(route));
+      const context = await readAtsContext(page);
+      adapters.set(name, context.resolution.adapter);
+      extracted.set(name, await readFieldInventory(page, context.resolution.adapter));
+    }
+  }, 120_000);
+
+  afterAll(async () => {
+    await page?.close();
+    await browser?.close();
+    await server?.close();
+  });
+
+  it("each form resolves to its vendor from the DOM alone -- the fixture URL is loopback", () => {
+    // The fixture server is 127.0.0.1, so the URL names no vendor at all.
+    // Everything below therefore rests on the DOM fingerprint, which is
+    // the same path an embedded board takes.
+    for (const [name, adapter] of adapters) {
+      expect(adapter.vendor, name).toBe(name);
+    }
+  });
+
+  it("every control has the extractor's own handle, and no two share an element", () => {
+    for (const [name, result] of extracted) {
+      const ids = result.inventory.controls.map((control) => control.controlId);
+      expect(new Set(ids).size, name).toBe(ids.length);
+      const selectors = [...result.handles.values()].flatMap((handle) =>
+        handle.members.map((member) => member.selector),
+      );
+      expect(new Set(selectors).size, name).toBe(selectors.length);
+      // And no controlId is the page's own id under another name.
+      for (const control of result.inventory.controls) {
+        expect(control.controlId, name).toMatch(/^ctl-\d+$/);
+      }
+    }
+  });
+
+  it("Greenhouse: the identity fields are read, with the asterisk stripped by the hidden-subtree rule", () => {
+    const greenhouse = extracted.get("greenhouse");
+    if (!greenhouse) throw new Error("greenhouse not extracted");
+    const firstName = byDomId(greenhouse, "first_name");
+    // The rendered label is `First Name<span aria-hidden="true">*</span>`.
+    // Design §3.1 rule 1 excludes aria-hidden subtrees, so the asterisk is
+    // not part of the question; requiredness comes from aria-required.
+    expect(firstName.visibleLabel).toBe("First Name");
+    expect(firstName.required).toBe(true);
+    expect(firstName.kind).toBe("text");
+    expect(firstName.autocomplete).toBe("given-name");
+    // Design §3.1 rule 1's cross-check has nothing to flag here, which is
+    // the document's own claim: "Greenhouse's core fields carry
+    // `aria-label` values that match their visible labels exactly."
+    expect(firstName.accessibleName).toBe("First Name");
+    expect(byDomId(greenhouse, "phone").kind).toBe("tel");
+  });
+
+  it("Greenhouse: the nine aria-hidden validation decoys are NOT in the inventory", async () => {
+    const greenhouse = extracted.get("greenhouse");
+    if (!greenhouse) throw new Error("greenhouse not extracted");
+    // Positive control: the fixture really does ship them -- nine
+    // `<input required tabindex="-1" aria-hidden="true">`, one per
+    // react-select combobox that is itself required. Without this line
+    // the assertion below passes on a page that never had any.
+    await page.goto(server.urlFor(CAPTURED_FORMS.greenhouse));
+    expect(await page.locator('input[aria-hidden="true"][required]').count()).toBe(9);
+    // None of them reaches the inventory: an unlabelled required text box
+    // is exactly the shape that stops the user for a question that does
+    // not exist.
+    const anonymousRequired = greenhouse.inventory.controls.filter(
+      (control) => control.kind === "text" && control.visibleLabel === "",
+    );
+    expect(anonymousRequired).toHaveLength(0);
+  });
+
+  it("Greenhouse: the resume input is found even though it is visually hidden behind a button", () => {
+    const greenhouse = extracted.get("greenhouse");
+    if (!greenhouse) throw new Error("greenhouse not extracted");
+    const resume = byDomId(greenhouse, "resume");
+    expect(resume.kind).toBe("file");
+    // The nearest `<label for="resume">` says "Attach" -- it labels the
+    // BUTTON. The field's own heading is the group label, which is what
+    // the ladder's wrapper rung picks up.
+    expect(resume.visibleLabel).toBe("Resume/CV");
+    expect(resume.accept).toContain(".pdf");
+  });
+
+  it("Greenhouse: a combobox is carried with NO options, because its options are not in the DOM", () => {
+    const greenhouse = extracted.get("greenhouse");
+    if (!greenhouse) throw new Error("greenhouse not extracted");
+    const sponsorship = byLabelContaining(greenhouse, "Visa Sponsorship");
+    expect(sponsorship.kind).toBe("combobox");
+    expect(sponsorship.required).toBe(true);
+    // Design §3.1 names this: "comboboxes whose options are not even in
+    // the inventory". react-select renders the flyout on demand, and
+    // opening it is an interaction, which is child #5's half.
+    expect(sponsorship.options).toBeUndefined();
+  });
+
+  it("Lever: a required field with NO required attribute is caught by its label marker", () => {
+    const lever = extracted.get("lever");
+    if (!lever) throw new Error("lever not extracted");
+    const resume = byDomName(lever, "resume");
+    expect(resume.kind).toBe("file");
+    expect(resume.required).toBe(true);
+    expect(resume.visibleLabel).toContain("Resume/CV");
+  });
+
+  it("Lever: the custom-question card is one radio group with its question as the label", () => {
+    const lever = extracted.get("lever");
+    if (!lever) throw new Error("lever not extracted");
+    const card = lever.inventory.controls.find((control) => control.kind === "radio_group");
+    expect(card).toBeDefined();
+    if (!card) return;
+    expect(card.visibleLabel).toContain("night shift");
+    expect(card.required).toBe(true);
+    expect(card.options?.map((option) => option.value)).toEqual(["Yes", "No"]);
+    expect(card.options?.map((option) => option.label)).toEqual(["Yes", "No"]);
+  });
+
+  it("Lever: the nine same-named pronoun checkboxes are ONE control, and the text box beside them is not folded in", () => {
+    const lever = extracted.get("lever");
+    if (!lever) throw new Error("lever not extracted");
+    const pronouns = byDomName(lever, "pronouns");
+    expect(pronouns.kind).toBe("multi_select");
+    expect(pronouns.options?.length).toBeGreaterThanOrEqual(9);
+    expect(pronouns.options?.map((option) => option.label)).toContain("They/them");
+    // `customPronounsTextField` is `<input type="text" name="pronouns">`
+    // in the same form. It is display:none in the fixture's initial state
+    // so it is correctly absent -- but if it were visible, the (form,
+    // name, TYPE) key is what keeps it out of the checkbox group.
+    expect(
+      lever.inventory.controls.filter((control) => control.domName === "pronouns"),
+    ).toHaveLength(1);
+  });
+
+  it("Lever: its fourteen hidden bookkeeping inputs are dropped, and the hCaptcha field is not", () => {
+    const lever = extracted.get("lever");
+    if (!lever) throw new Error("lever not extracted");
+    const names = lever.inventory.controls.map((control) => control.domName);
+    for (const hidden of [
+      "accountId",
+      "origin",
+      "referer",
+      "timezone",
+      "source",
+      "resumeStorageId",
+    ]) {
+      expect(names, hidden).not.toContain(hidden);
+    }
+    const botCheck = byDomName(lever, "h-captcha-response");
+    expect(botCheck.kind).toBe("bot_check");
+  });
+
+  it("Ashby: the form has NO <form> element at all, and is still read", async () => {
+    await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
+    expect(await page.locator("form").count()).toBe(0);
+    const ashby = extracted.get("ashby");
+    if (!ashby) throw new Error("ashby not extracted");
+    expect(ashby.inventory.controls.length).toBeGreaterThan(10);
+    expect(byDomId(ashby, "_systemfield_name").visibleLabel).toBe("Full Name");
+  });
+
+  it("Ashby: a label whose `for` names no element is still found, through the field wrapper", () => {
+    const ashby = extracted.get("ashby");
+    if (!ashby) throw new Error("ashby not extracted");
+    // `<label for="790b5934-...">` over an `<input name="790b5934-...">`
+    // with no id: id association resolves to nothing, so the wrapper rung
+    // is the only one that finds this question.
+    const sponsorship = byLabelContaining(ashby, "sponsor an immigration");
+    expect(sponsorship.kind).toBe("checkbox");
+    expect(sponsorship.domId).toBeUndefined();
+  });
+
+  it("Ashby: the autofill dropzone is excluded, so exactly one file control is the resume", () => {
+    const ashby = extracted.get("ashby");
+    if (!ashby) throw new Error("ashby not extracted");
+    const files = ashby.inventory.controls.filter((control) => control.kind === "file");
+    expect(files).toHaveLength(1);
+    expect(files[0].domId).toBe("_systemfield_resume");
+    expect(files[0].visibleLabel).toBe("Resume");
+  });
+
+  it("the reCAPTCHA field is found on Greenhouse and Ashby even though it lives OUTSIDE the form", () => {
+    // Measured: both vendors append `<textarea name="g-recaptcha-response">`
+    // to the body, not to the form. Scoping the sweep to the form root
+    // would mean the plan never meets a bot check on two of three vendors.
+    for (const name of ["greenhouse", "ashby"]) {
+      const result = extracted.get(name);
+      if (!result) throw new Error(`${name} not extracted`);
+      const botChecks = result.inventory.controls.filter((control) => control.kind === "bot_check");
+      expect(botChecks.length, name).toBe(1);
+      expect(botChecks[0].domName, name).toBe("g-recaptcha-response");
+    }
+  });
+
+  it("layer 1 against a live page: policy and apply-form resolution, end to end", async () => {
+    for (const [name, route] of Object.entries(CAPTURED_FORMS)) {
+      await page.goto(server.urlFor(route));
+      const context = await readAtsContext(page);
+      expect(context.resolution.vendor, name).toBe(name);
+      // The apply form is the page we are already on for all three
+      // fixtures -- child #1 captured the apply pages, not the postings.
+      expect(context.applyForm, name).toEqual({ kind: "already-here" });
+      // Design §7.3's cautious default, with nothing on the allowlist:
+      // every measured ATS ships an invisible bot check, so ApplyBot
+      // prepares and hands the submit back, whatever the user's mode.
+      expect(context.policy.policy, name).toBe("prepare_only");
+      expect(context.probe.fieldCount, name).toBeGreaterThan(5);
+    }
+  });
+
+  it("the inventory carries ONLY the fields design §3 lists -- no HTML, no scripts, no page prose", () => {
+    const allowed = new Set([
+      "controlId",
+      "kind",
+      "required",
+      "visibleLabel",
+      "accessibleName",
+      "options",
+      "maxLength",
+      "accept",
+      "preChecked",
+      "domId",
+      "domName",
+      "autocomplete",
+    ]);
+    for (const [name, result] of extracted) {
+      expect(Object.keys(result.inventory).sort(), name).toEqual(["controls", "vendor"]);
+      for (const control of result.inventory.controls) {
+        for (const key of Object.keys(control)) {
+          expect(allowed.has(key), `${name}: unexpected inventory field ${key}`).toBe(true);
+        }
+        for (const option of control.options ?? []) {
+          expect(Object.keys(option).sort()).toEqual(["label", "value"]);
+        }
+      }
+      const serialised = JSON.stringify(result.inventory);
+      for (const markup of ["<div", "<span", "<script", "<input", "class=", "style="]) {
+        expect(serialised.includes(markup), `${name} leaked ${markup}`).toBe(false);
+      }
+    }
+  });
+
+  it("page prose does not reach the inventory, on any of the three", () => {
+    // One string per fixture that a naive reader WOULD pick up -- each is
+    // the posting's own title, rendered prominently on the page and
+    // present in the HTML, and none of them is a field label.
+    const prose: Record<string, string> = {
+      greenhouse: "Account Executive",
+      lever: "Senior Technical Program Manager",
+      ashby: "Americas Workplace Lead",
+    };
+    for (const [name, needle] of Object.entries(prose)) {
+      const result = extracted.get(name);
+      if (!result) throw new Error(`${name} not extracted`);
+      const html = readFileSync(path.join(FIXTURES_DIR, capturedRoute(name)), "utf8");
+      // Positive control: the string really is on the page we read.
+      expect(html.includes(needle), `${name} control string missing from the fixture`).toBe(true);
+      expect(JSON.stringify(result.inventory).includes(needle), name).toBe(false);
+    }
+  });
+
+  it("the inventory is small enough for layer 4 to be affordable (design §3, §3.2)", () => {
+    // MEASURED on this commit, with design §3.2's own 4-chars/token unit,
+    // against the serialised layer-4 payload that fields/mapper.ts
+    // actually sends (`buildMapperPayload`), not against this inventory
+    // object:
+    //
+    //   greenhouse   36,005 raw -> 1,147 sent   (31x)
+    //   lever       182,104 raw ->   549 sent  (332x)
+    //   ashby        11,446 raw ->   954 sent   (12x)
+    //
+    // Design §3.2 assumes "the inventory sent to layer 4 is 800 tokens,
+    // not the 511/640 measured: the measured figures are the control list
+    // alone, and the sent payload adds the controlIds and a little
+    // framing." Our mean sent payload is 883, which is that assumption
+    // within about ten percent -- and the 511/640 figures reconcile too:
+    // the label-and-id CONTENT alone measures 484 (Greenhouse) and 466
+    // (Ashby). The cost model in §3.2 therefore stands as written.
+    //
+    // The bounds below are deliberately loose. The point is the ORDER OF
+    // MAGNITUDE -- a reader that started including markup, option lists
+    // from an opened flyout, or page prose would blow through them -- not
+    // a byte count that a vendor rewording one question would break.
+    const budgets: Record<string, number> = { greenhouse: 1_500, lever: 900, ashby: 1_300 };
+    for (const [name, result] of extracted) {
+      const sent = approxTokens(JSON.stringify(buildMapperPayload(result.inventory)));
+      expect(sent, `${name} sent payload`).toBeLessThan(budgets[name]);
+      expect(sent, `${name} sent payload`).toBeGreaterThan(200);
+
+      const raw = readFileSync(path.join(FIXTURES_DIR, capturedRoute(name)), "utf8");
+      expect(approxTokens(raw) / sent, `${name} reduction`).toBeGreaterThan(10);
+    }
+  });
+});
+
+describe("ApplyBot inventory: duplicate page ids never collapse two controls (design §3 layer 2)", () => {
+  let browser: Browser;
+  let server: ApplyBotFormFixtureServer;
+  let page: Page;
+  let result: ExtractedInventory;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startApplyBotFormFixtureServer();
+    page = await browser.newPage();
+    await page.goto(server.urlFor(EDGE_CASE_FORMS.duplicateIds));
+    result = await readFieldInventory(page, genericAdapter);
+  }, 120_000);
+
+  afterAll(async () => {
+    await page?.close();
+    await browser?.close();
+    await server?.close();
+  });
+
+  it("the fixture really does ship duplicate ids -- the positive control for everything below", async () => {
+    for (const id of ["email", "salary", "country", "yes", "no"]) {
+      expect(await page.locator(`[id="${id}"]`).count(), id).toBe(2);
+    }
+    // And the browser's own association really is poisoned: both labels
+    // for `salary` point at the FIRST salary input, so the second input
+    // has no label of its own by id.
+    const labelsOnFirst = await page.evaluate(
+      "document.querySelectorAll('[id=\"salary\"]')[0].labels.length",
+    );
+    const labelsOnSecond = await page.evaluate(
+      "document.querySelectorAll('[id=\"salary\"]')[1].labels.length",
+    );
+    expect(labelsOnFirst).toBe(2);
+    expect(labelsOnSecond).toBe(0);
+  });
+
+  it("every duplicated id yields TWO controls with different controlIds", () => {
+    const controls = result.inventory.controls;
+    expect(controls.filter((control) => control.domId === "email")).toHaveLength(2);
+    expect(controls.filter((control) => control.domId === "salary")).toHaveLength(2);
+    expect(controls.filter((control) => control.domId === "country")).toHaveLength(2);
+    const ids = controls.map((control) => control.controlId);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("THE FAILURE THIS TICKET EXISTS FOR: each control keeps its OWN question", () => {
+    // With the browser's id association poisoned, a reader that trusts
+    // `label[for]` labels BOTH salary boxes "Desired base salary (USD)".
+    // The user's desired figure then goes into the box the employer reads
+    // as their current salary, and nothing downstream can see it:
+    // read-back verifies the write, not the target.
+    expect(byDomName(result, "desired_salary").visibleLabel).toBe("Desired base salary (USD)");
+    expect(byDomName(result, "current_salary").visibleLabel).toBe("Current base salary (USD)");
+    expect(byDomName(result, "applicant_email").visibleLabel).toBe("Email");
+    expect(byDomName(result, "emergency_email").visibleLabel).toBe("Emergency contact email");
+    expect(byDomName(result, "work_country").visibleLabel).toBe("Country you will work from");
+    expect(byDomName(result, "citizenship_country").visibleLabel).toBe("Country of citizenship");
+  });
+
+  it("each handle reaches the element it claims, proven by a per-element canary", async () => {
+    const expected: Record<string, string> = {
+      applicant_email: "applicant-email",
+      emergency_email: "emergency-email",
+      desired_salary: "desired-salary",
+      current_salary: "current-salary",
+      work_country: "work-country",
+      citizenship_country: "citizenship-country",
+    };
+    for (const [name, canary] of Object.entries(expected)) {
+      const control = byDomName(result, name);
+      const locator = await resolveControl(page, result.handles, control.controlId);
+      expect(await locator.count(), name).toBe(1);
+      expect(await locator.getAttribute("data-canary"), name).toBe(canary);
+    }
+  });
+
+  it("the two duplicated selects keep their OWN option lists", () => {
+    expect(byDomName(result, "work_country").options?.map((option) => option.value)).toEqual([
+      "",
+      "US",
+      "CA",
+    ]);
+    expect(byDomName(result, "citizenship_country").options?.map((option) => option.value)).toEqual(
+      ["", "DE", "JP"],
+    );
+  });
+
+  it("duplicated OPTION ids do not cross-label the two radio groups", () => {
+    // Both groups' options are `id="yes"` / `id="no"`, so option labels
+    // cannot come from id association either.
+    const workAuth = byDomName(result, "work_auth");
+    const felony = byDomName(result, "felony");
+    expect(workAuth.kind).toBe("radio_group");
+    expect(workAuth.visibleLabel).toContain("authorised to work");
+    expect(workAuth.options?.map((option) => option.label)).toEqual(["Yes", "No"]);
+    expect(felony.visibleLabel).toContain("felony");
+    expect(felony.options?.map((option) => option.label)).toEqual(["Yes", "No"]);
+    // Four radio elements, two controls, four distinct handle members.
+    const selectors = [workAuth, felony].flatMap(
+      (control) =>
+        result.handles.get(control.controlId)?.members.map((member) => member.selector) ?? [],
+    );
+    expect(selectors).toHaveLength(4);
+    expect(new Set(selectors).size).toBe(4);
+  });
+
+  it("resolving an unknown control, or an unknown option, is a hard failure", async () => {
+    await expect(resolveControl(page, result.handles, "ctl-999")).rejects.toBeInstanceOf(
+      ControlUniquenessError,
+    );
+    const workAuth = byDomName(result, "work_auth");
+    await expect(resolveControl(page, result.handles, workAuth.controlId, "Maybe")).rejects.toThrow(
+      /has no option/,
+    );
+  });
+
+  it("a handle that no longer resolves is a stop, not a best guess", async () => {
+    const other = await browser.newPage();
+    try {
+      await other.goto(server.urlFor(EDGE_CASE_FORMS.duplicateIds));
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const control = byDomName(fresh, "desired_salary");
+      // The page changes underneath the plan.
+      await other.evaluate("document.querySelector('#application-form').remove()");
+      await expect(resolveControl(other, fresh.handles, control.controlId)).rejects.toThrow(
+        /now resolves to 0 elements/,
+      );
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("the generic adapter reads this page at all, which is design §3.1's degraded path working", async () => {
+    const probe = await probePage(page, genericAdapter);
+    expect(probe.matchedVendors).toEqual([]);
+    // Ten field ELEMENTS; eight controls, because the four radios are two
+    // questions. The gap is the grouping rule, and it is the only place
+    // this reader maps more than one element to one controlId.
+    expect(probe.fieldCount).toBe(10);
+    expect(result.inventory.controls).toHaveLength(8);
+    expect(result.inventory.vendor).toBeNull();
+  });
+});

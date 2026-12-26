@@ -56,13 +56,20 @@ const NEVER_HOST_SUFFIXES: readonly { suffix: string; reason: string }[] = [
  */
 export const AUTOMATE_ALLOWLIST: readonly string[] = [];
 
-export function destinationPolicy(
-  rawUrl: string,
-  vendor: AtsVendor | null,
-): DestinationDecision {
+export function destinationPolicy(rawUrl: string, vendor: AtsVendor | null): DestinationDecision {
   let host: string;
   try {
-    host = new URL(rawUrl).hostname.toLowerCase();
+    const url = new URL(rawUrl);
+    // Only http(s) reaches a form. A `file:`, `data:` or `about:` URL
+    // parses perfectly well and is not a destination -- and `about:blank`
+    // in particular is what a page reads as before anything has loaded.
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return {
+        policy: "never",
+        reason: `ApplyBot will not act on a ${url.protocol} destination; applications are http(s) pages.`,
+      };
+    }
+    host = url.hostname.toLowerCase();
   } catch {
     // A destination we cannot even parse is not one we automate.
     return {
