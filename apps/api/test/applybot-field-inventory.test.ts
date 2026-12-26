@@ -655,6 +655,48 @@ describe("ApplyBot inventory: duplicate page ids never collapse two controls (de
     }
   });
 
+  it("a shift between two UNNAMED controls is caught by the type alone", async () => {
+    // The narrowest case the fingerprint covers, and the one the rest of
+    // this file cannot reach: both controls have no id, no name and no
+    // value, so `name` and `id` are null on either side of the shift and
+    // only `type` separates them. Found by mutation -- dropping the type
+    // comparison survived every other test here.
+    //
+    // Written with `setContent` rather than as a committed fixture on
+    // purpose: it is a two-control probe of one mechanism, not a page
+    // shape any vendor ships, so it belongs beside the assertion rather
+    // than in the vendor/edge-case catalogue child #1 curates.
+    const other = await browser.newPage();
+    try {
+      await other.setContent(
+        '<form id="f"><div class="field"><label>Notes</label><input></div>' +
+          '<div class="field"><label>Agree</label><input type="checkbox"></div></form>',
+      );
+      const fresh = await readFieldInventory(other, genericAdapter);
+      expect(fresh.inventory.controls.map((control) => control.kind)).toEqual(["text", "checkbox"]);
+      const notes = fresh.inventory.controls[0];
+      const selector = fresh.handles.get(notes.controlId)?.members[0].selector;
+      expect(selector).toBeDefined();
+      if (!selector) return;
+
+      // A checkbox-shaped wrapper renders ahead of the text box.
+      await other.evaluate(
+        "document.querySelector('#f').insertAdjacentHTML('afterbegin', '<div class=\"field\"><label>Subscribe</label><input type=\"checkbox\"></div>')",
+      );
+      // Cardinality passes, and every attribute is null on both sides.
+      expect(await other.locator(selector).count()).toBe(1);
+      expect(await other.locator(selector).getAttribute("name")).toBeNull();
+      expect(await other.locator(selector).getAttribute("id")).toBeNull();
+      expect(await other.locator(selector).getAttribute("value")).toBeNull();
+      // Only the type says this is now a different control.
+      await expect(resolveControl(other, fresh.handles, notes.controlId)).rejects.toThrow(
+        /type "checkbox" \(expected "text"\)/,
+      );
+    } finally {
+      await other.close();
+    }
+  });
+
   it("a fieldset holding two radio groups lends its legend to NEITHER of them", () => {
     // Rung 2 takes a <legend> only when the fieldset holds exactly the
     // group being labelled. The fixture's "Availability" fieldset holds
