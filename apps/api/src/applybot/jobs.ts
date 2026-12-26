@@ -36,6 +36,22 @@ import { getPool } from "../db/client.js";
 //      constraint `status <> 'queued' OR phase = 'queued'` makes the row
 //      that would need filtering impossible to write in the first place.
 //
+//   2b. `submit_attempted_at`, and the fact that it is WRITE-ONCE (ticket
+//      a7c7578, design §5.3). The three guards above all key off `phase`,
+//      and `phase` is freely rewritable: a statement that sets
+//      `status='queued', phase='queued'` on a row that already submitted
+//      satisfies every constraint c71be74 added. The sweep's `requeue`
+//      branch is such a statement, correct only because of its CASE guard;
+//      pause-and-resume is a second, and an operator "retry this job"
+//      script would be a third. So the boundary now has a column of its
+//      own, two CHECKs tying it to both `status` and `phase`, and a
+//      BEFORE UPDATE trigger that refuses to change it once it is set.
+//      The last one is the load-bearing part: a CHECK cannot see the OLD
+//      row, so "once set, never cleared" is not expressible as a CHECK,
+//      and without it a statement that clears all three columns together
+//      passes both CHECKs and erases the fact of submission. See
+//      migrations/1798700000000_applybot-pause-resume.ts.
+//
 //   3. `lease_id` -- a fresh uuid per claim, required on every write a
 //      worker makes to its own job. A worker that hung long enough to be
 //      declared dead, and then woke up, finds all of its writes rejected
@@ -45,6 +61,24 @@ import { getPool } from "../db/client.js";
 // A crash before the boundary is retried (recoverAbandonedApplyJobs puts
 // the row back to 'queued'); a crash at or after it becomes 'needs_human',
 // which no worker will ever claim again.
+//
+// PAUSE AND RESUME (ticket a7c7578, design §5.3 and §6.8). `needs_human`
+// now means THREE things, told apart by the phase and never by the reason
+// string:
+//
+//   - pre-submit phase, submit_attempted_at NULL -> PAUSED. ApplyBot
+//     stopped to ask the user something it is not allowed to guess.
+//     Structurally resumable (resumeApplyJob), and a resume does NOT
+//     consume a retry attempt: `attempts` bounds the CRASH loop, and a
+//     user answering two questions in two rounds must not spend the
+//     application's budget on having been asked.
+//   - phase 'submitting' -> I may have submitted and I do not know.
+//   - phase 'submitted'  -> it did submit and I could not record it.
+//
+// The last two are NEVER resumable, which is why resumeApplyJob's
+// predicate names the pre-submit phases AND requires submit_attempted_at
+// to be NULL, and why it never mentions that column in its SET list: a
+// statement that cannot write the column cannot clear it.
 // --------------------------------------------------------------------------
 
 export type ApplyJobStatus = "queued" | "running" | "succeeded" | "failed" | "needs_human";
@@ -113,6 +147,15 @@ export interface ApplyJob {
   heartbeatAt: Date | null;
   /** The owning worker's token while status is 'running'; NULL otherwise. */
   leaseId: string | null;
+  /**
+   * When this job crossed the submit boundary, or NULL if it never has.
+   * WRITE-ONCE in the database: once set it can never be changed or
+   * cleared, so no code path -- crash recovery, resume, or an operator
+   * script written later -- can put a submitted application back on the
+   * queue. Non-NULL for exactly the phases isPastSubmitBoundary() calls
+   * past the boundary, which a CHECK enforces rather than a convention.
+   */
+  submitAttemptedAt: Date | null;
   result: ApplyJobResult | null;
   error: string | null;
 }
@@ -146,12 +189,13 @@ interface ApplyJobRow {
   finished_at: Date | null;
   heartbeat_at: Date | null;
   lease_id: string | null;
+  submit_attempted_at: Date | null;
   result: ApplyJobResult | null;
   error: string | null;
 }
 
 const JOB_COLUMNS = `id, user_id, application_id, status, phase, attempts, created_at,
-   started_at, finished_at, heartbeat_at, lease_id, result, error`;
+   started_at, finished_at, heartbeat_at, lease_id, submit_attempted_at, result, error`;
 
 function mapJobRow(row: ApplyJobRow): ApplyJob {
   return {
@@ -166,6 +210,7 @@ function mapJobRow(row: ApplyJobRow): ApplyJob {
     finishedAt: row.finished_at,
     heartbeatAt: row.heartbeat_at,
     leaseId: row.lease_id,
+    submitAttemptedAt: row.submit_attempted_at,
     result: row.result,
     error: row.error,
   };
@@ -264,6 +309,15 @@ export async function enqueueApplyJob(
  * ever relaxed, and test/applybot-crash-retry.test.ts drops the constraint
  * to prove the clause alone is load-bearing.
  *
+ * Ticket a7c7578 added two more backstops behind that one --
+ * applybot_jobs_submitted_never_requeued and
+ * applybot_jobs_submit_attempt_matches_phase -- plus a write-once trigger
+ * on submit_attempted_at, and test/applybot-pause-resume.test.ts drops ALL
+ * THREE together to show this clause still refuses the row on its own.
+ * Nothing here reads or writes submit_attempted_at: a claimed row was
+ * 'queued', and applybot_jobs_submitted_never_requeued makes the column
+ * NULL on every queued row, so there is nothing to clear.
+ *
  * job_url is read in the same statement, joined on BOTH application id and
  * user id, so a job can only ever open its own user's application URL.
  */
@@ -345,9 +399,30 @@ async function stepPhase(
   to: ApplyJobPhase,
 ): Promise<boolean> {
   const updated = await getPool().query(
-    `UPDATE applybot_jobs SET phase = $4, heartbeat_at = now()
+    `UPDATE applybot_jobs
+     SET phase = $4,
+         heartbeat_at = now(),
+         -- submit_attempted_at is DERIVED FROM THE TARGET PHASE, in the
+         -- same statement, rather than written by whichever step happens
+         -- to remember to. §5.3 says "beginApplyJobSubmit is the only
+         -- writer, set in the same statement as the phase step", and this
+         -- is that rule expressed so it cannot be forgotten: any step --
+         -- including one some later ticket adds -- lands a value that
+         -- satisfies applybot_jobs_submit_attempt_matches_phase by
+         -- construction, because the CASE below IS that constraint's left
+         -- side written as an assignment.
+         --
+         -- coalesce, not a bare now(): the 'submitting' -> 'submitted'
+         -- step must keep the instant the boundary was actually crossed.
+         -- Writing now() there would also be REFUSED, because the column
+         -- is write-once in the database (see the migration) -- so the
+         -- trigger makes this spelling the only one that works, instead
+         -- of the one you have to remember.
+         submit_attempted_at = CASE WHEN $4 = ANY ($5::text[])
+                                    THEN coalesce(submit_attempted_at, now())
+                                    ELSE NULL END
      WHERE id = $1 AND lease_id = $2 AND status = 'running' AND phase = $3`,
-    [jobId, leaseId, from, to],
+    [jobId, leaseId, from, to, [...SUBMIT_BOUNDARY_PHASES]],
   );
   return updated.rowCount === 1;
 }
@@ -437,6 +512,23 @@ export const UNKNOWN_SUBMIT_REASON =
 export const SUBMITTED_NOT_RECORDED_REASON =
   "ApplyBot submitted this application but stopped before it could record the outcome. It will NOT retry, because retrying would apply twice.";
 
+/**
+ * §5.4's THIRD boundary reason, and the first one with a writer. The design
+ * added it for the 4xx/5xx case -- where "I do not know" is true but
+ * unhelpful, because we know more than that -- and then nothing could write
+ * it: recordApplyJobError hardcoded UNKNOWN_SUBMIT_REASON as its prefix. It
+ * is a function rather than a constant because the status is the whole
+ * point of the message.
+ *
+ * Still `needs_human`, so the one-active-per-application index still blocks
+ * re-enqueue until the user resolves it. The only thing this changes is
+ * what the user is told, which is the difference between a useful question
+ * and a shrug.
+ */
+export function employerServerAnsweredReason(httpStatus: number): string {
+  return `The employer's server answered ${httpStatus}. ApplyBot did not retry, and does not know whether your application went through -- check before you try again.`;
+}
+
 export type ApplyJobErrorOutcome = "failed" | "needs_human" | "not-owned";
 
 /**
@@ -462,6 +554,16 @@ export async function recordApplyJobError(
   jobId: string,
   leaseId: string,
   error: string,
+  /**
+   * The user-facing sentence to prefix when the job is AT OR PAST the
+   * boundary. Defaults to UNKNOWN_SUBMIT_REASON, so no existing call site
+   * changes and the phase -> status decision stays in the one SQL
+   * statement below rather than being split across two recorders (§11.3
+   * item 9). Pass employerServerAnsweredReason(status) when the employer's
+   * server answered and we know what it said. Ignored for a pre-submit
+   * job, whose error is the raw reason and whose status is 'failed'.
+   */
+  boundaryReason: string = UNKNOWN_SUBMIT_REASON,
 ): Promise<ApplyJobErrorOutcome> {
   const updated = await getPool().query<{ status: ApplyJobStatus }>(
     `UPDATE applybot_jobs
@@ -473,7 +575,7 @@ export async function recordApplyJobError(
          heartbeat_at = NULL
      WHERE id = $1 AND lease_id = $2 AND status = 'running'
      RETURNING status`,
-    [jobId, leaseId, error.slice(0, 2000), [...PRE_SUBMIT_PHASES], UNKNOWN_SUBMIT_REASON],
+    [jobId, leaseId, error.slice(0, 2000), [...PRE_SUBMIT_PHASES], boundaryReason],
   );
   if (updated.rows.length === 0) {
     return "not-owned";
@@ -556,6 +658,26 @@ export async function recoverAbandonedApplyJobs(
                       ELSE 'needs_human'
                     END,
            phase = CASE a.action WHEN 'requeue' THEN 'queued' ELSE j.phase END,
+           -- Cleared alongside phase, DEFENSIVELY (§11.3 item 3). It is a
+           -- no-op today and a no-op cannot be rejected: the 'requeue'
+           -- action is only ever chosen for phase = ANY($2) rows, where
+           -- the column is already NULL, and NULL -> NULL is not a change
+           -- the write-once trigger sees.
+           --
+           -- §11.3 ITEM 3'S REASON FOR THIS LINE IS BACKWARDS, and the
+           -- instruction is right anyway -- see the migration's header (C)
+           -- for the full argument. In short: without the clear, a widened
+           -- predicate that swept a 'submitting' row in here would be
+           -- REJECTED by applybot_jobs_submit_attempt_matches_phase, which
+           -- is loud and safe; with it, that same widened predicate
+           -- silently produces a clean queued row. What makes the clear
+           -- safe is not this CASE but the write-once TRIGGER, which
+           -- refuses to clear a column that actually holds a value. Do not
+           -- remove the trigger and keep this line.
+           submit_attempted_at = CASE a.action
+                                   WHEN 'requeue' THEN NULL
+                                   ELSE j.submit_attempted_at
+                                 END,
            started_at = CASE a.action WHEN 'requeue' THEN NULL ELSE j.started_at END,
            finished_at = CASE a.action WHEN 'requeue' THEN NULL ELSE now() END,
            lease_id = NULL,
@@ -586,6 +708,289 @@ export async function recoverAbandonedApplyJobs(
     failed: counts.get("give-up") ?? 0,
     needsHuman: (counts.get("unknown-submit") ?? 0) + (counts.get("submitted-not-recorded") ?? 0),
   };
+}
+
+// --------------------------------------------------------------------------
+// PAUSE AND RESUME (ticket a7c7578, design §5.3 / §6.8).
+//
+// A pause is `needs_human` with a PRE-SUBMIT phase. It is told apart from
+// the two post-boundary needs_human cases by the phase and by
+// submit_attempted_at -- never by the reason string, which is a human
+// sentence and cannot be a discriminator.
+// --------------------------------------------------------------------------
+
+/**
+ * The USER-FACING control shapes a question can have (§6.8): what the user
+ * is being asked to DO. Deliberately not ControlKind from
+ * src/applybot/fields/types.ts, which describes what the extractor found in
+ * the DOM; collapsing one into the other belongs to the ticket that
+ * surfaces these. Must match applybot_job_questions' control_kind CHECK.
+ */
+export const APPLY_JOB_QUESTION_CONTROL_KINDS = [
+  "text",
+  "choice",
+  "multi_choice",
+  "file",
+  "date",
+] as const;
+
+export type ApplyJobQuestionControlKind = (typeof APPLY_JOB_QUESTION_CONTROL_KINDS)[number];
+
+export interface ApplyJobQuestionOption {
+  /** What the control carries for this choice. */
+  value: string;
+  /** What the user reads for this choice. */
+  label: string;
+}
+
+/** A question to ask, as the caller supplies it. */
+export interface ApplyJobQuestionDraft {
+  /**
+   * EXACTLY AS THE USER WOULD READ IT ON THE FORM (§6.8) -- not a
+   * paraphrase and not an internal field name. The point of a pause is
+   * that the user recognises what they are being asked.
+   */
+  questionText: string;
+  controlKind: ApplyJobQuestionControlKind;
+  /** The option list, for a choice; must be absent for anything else. */
+  options?: readonly ApplyJobQuestionOption[] | null;
+}
+
+export interface ApplyJobQuestion extends ApplyJobQuestionDraft {
+  id: string;
+  jobId: string;
+  userId: string;
+  askedAt: Date;
+  ordinal: number;
+  options: readonly ApplyJobQuestionOption[] | null;
+  answer: unknown;
+  answeredAt: Date | null;
+}
+
+interface ApplyJobQuestionRow {
+  id: string;
+  job_id: string;
+  user_id: string;
+  asked_at: Date;
+  ordinal: number;
+  question_text: string;
+  control_kind: ApplyJobQuestionControlKind;
+  options: ApplyJobQuestionOption[] | null;
+  answer: unknown;
+  answered_at: Date | null;
+}
+
+const QUESTION_COLUMNS = `id, job_id, user_id, asked_at, ordinal, question_text,
+   control_kind, options, answer, answered_at`;
+
+function mapQuestionRow(row: ApplyJobQuestionRow): ApplyJobQuestion {
+  return {
+    id: row.id,
+    jobId: row.job_id,
+    userId: row.user_id,
+    askedAt: row.asked_at,
+    ordinal: row.ordinal,
+    questionText: row.question_text,
+    controlKind: row.control_kind,
+    options: row.options,
+    answer: row.answer,
+    answeredAt: row.answered_at,
+  };
+}
+
+export type PauseApplyJobOutcome = "paused" | "not-owned";
+
+/**
+ * Stops a job to ask the user something, which is the only kind of stop
+ * that is resumable. The job becomes `needs_human` with its phase
+ * UNCHANGED -- so it stays pre-submit, so resumeApplyJob's predicate can
+ * find it -- and the questions are written to applybot_job_questions.
+ *
+ * Returns "not-owned" when the row did not move: the lease was recovered,
+ * the job is not running, or -- the case that matters -- the job is AT OR
+ * PAST THE SUBMIT BOUNDARY. A stop past the boundary is not a pause, it is
+ * an unknown submit, and it must go through recordApplyJobError so the
+ * user is told we do not know whether the application went through. The
+ * phase filter here is what makes the two impossible to confuse, and it is
+ * an allowlist for the same fail-closed reason the claim predicate is.
+ *
+ * `error` stays the one-line human summary that
+ * applybot_jobs_error_explains_status requires; the structured questions
+ * live in their own table (§6.8).
+ *
+ * ORDER INSIDE THE TRANSACTION IS LOAD-BEARING: the applybot_jobs row is
+ * updated FIRST and the question rows inserted SECOND -- parent before
+ * child, matching the order scripts/reset-user.ts takes its FOR UPDATE
+ * locks in. Inserting the children first would take a tuple lock on
+ * nothing and then want FOR KEY SHARE on the applybot_jobs row its FK
+ * references, which is exactly the child-then-parent shape that produced a
+ * measured 40P01 in ticket d09a192. Do not reorder these two statements.
+ *
+ * The question rows take their `user_id` from the UPDATE's own RETURNING,
+ * never from a caller-supplied argument: with the composite FK
+ * (job_id, user_id) -> applybot_jobs (id, user_id) a mismatched pair would
+ * be rejected anyway, but not being able to express one is better than
+ * being told off for it.
+ */
+export async function pauseApplyJobForQuestions(
+  jobId: string,
+  leaseId: string,
+  summary: string,
+  questions: readonly ApplyJobQuestionDraft[],
+): Promise<PauseApplyJobOutcome> {
+  if (questions.length === 0) {
+    // A pause with nothing to answer is a job the user can never release:
+    // needs_human blocks re-enqueue, and resume has no trigger. Caught
+    // here rather than in the schema because the schema cannot see "this
+    // job has no questions" at the moment the job row is written.
+    throw new Error(
+      "pauseApplyJobForQuestions needs at least one question: a pause with nothing to answer leaves the job needs_human with no way for the user to release it. Use recordApplyJobError for a stop that is not a question.",
+    );
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const paused = await client.query<{ user_id: string }>(
+      `UPDATE applybot_jobs
+       SET status = 'needs_human',
+           finished_at = now(),
+           error = $3,
+           lease_id = NULL,
+           heartbeat_at = NULL
+       WHERE id = $1 AND lease_id = $2 AND status = 'running'
+         AND phase = ANY ($4::text[])
+       RETURNING user_id`,
+      [jobId, leaseId, summary.slice(0, 2000), [...PRE_SUBMIT_PHASES]],
+    );
+    if (paused.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return "not-owned";
+    }
+    const userId = paused.rows[0].user_id;
+    // One statement for every question, through jsonb_to_recordset rather
+    // than parallel unnest() arrays: an array OF jsonb has to be encoded as
+    // a Postgres array literal containing escaped JSON, which is a second
+    // quoting layer to get wrong for no gain. `ordinal` is assigned here,
+    // 1-based, so the order the caller listed the questions in is the order
+    // the user is shown them in -- asked_at cannot express it, since all of
+    // these rows are written in the same statement at the same instant.
+    await client.query(
+      `INSERT INTO applybot_job_questions
+         (job_id, user_id, ordinal, question_text, control_kind, options)
+       SELECT $1, $2, q.ordinal, q.question_text, q.control_kind, q.options
+       FROM jsonb_to_recordset($3::jsonb)
+         AS q(ordinal integer, question_text text, control_kind text, options jsonb)`,
+      [
+        jobId,
+        userId,
+        JSON.stringify(
+          questions.map((question, index) => ({
+            ordinal: index + 1,
+            question_text: question.questionText,
+            control_kind: question.controlKind,
+            options: question.options ?? null,
+          })),
+        ),
+      ],
+    );
+    await client.query("COMMIT");
+    return "paused";
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** This user's questions for this job, oldest first. */
+export async function listApplyJobQuestions(
+  userId: string,
+  jobId: string,
+): Promise<ApplyJobQuestion[]> {
+  const result = await getPool().query<ApplyJobQuestionRow>(
+    `SELECT ${QUESTION_COLUMNS} FROM applybot_job_questions
+     WHERE job_id = $1 AND user_id = $2
+     ORDER BY ordinal`,
+    [jobId, userId],
+  );
+  return result.rows.map(mapQuestionRow);
+}
+
+export type ResumeApplyJobOutcome =
+  | { kind: "resumed"; job: ApplyJob }
+  /**
+   * No job of this user's with that id is in a resumable state. Covers
+   * "not yours", "does not exist", "not paused" and -- the one worth
+   * naming -- "paused past the submit boundary", which is not a pause at
+   * all. Deliberately one outcome: distinguishing them would tell a caller
+   * whether someone else's job id exists.
+   */
+  | { kind: "not-resumable" };
+
+/**
+ * Puts a paused job back on the queue after the user has answered.
+ *
+ * THE PREDICATE IS THE WHOLE FUNCTION (§5.3):
+ *
+ *     status = 'needs_human'
+ *     AND phase = ANY(PRE_SUBMIT_PHASES)
+ *     AND submit_attempted_at IS NULL
+ *
+ * ...plus `user_id`, so a job id belonging to someone else is simply not
+ * found. All three clauses are load-bearing and none is redundant:
+ * `status` keeps this from resurrecting a succeeded or failed job, `phase`
+ * is the same fail-closed allowlist the claim predicate uses, and
+ * `submit_attempted_at IS NULL` is the one that still holds if a phase is
+ * ever added to PRE_SUBMIT_PHASES by mistake.
+ *
+ * IT NEVER MENTIONS submit_attempted_at IN ITS SET LIST, and that is
+ * deliberate rather than an omission: a statement that does not write the
+ * column cannot clear it. Combined with the write-once trigger, there is
+ * no spelling of "resume" -- here or in any later operator script -- that
+ * can put a submitted application back on the queue.
+ *
+ * RESUME IS NOT AN ENQUEUE. It updates the existing row, so the
+ * one-active-per-application index is never challenged and the user cannot
+ * double-apply by pressing the button again while a job waits on them
+ * (ACTIVE_STATUSES includes 'needs_human' for exactly that reason).
+ *
+ * RESUME DOES NOT CONSUME AN ATTEMPT. `attempts` is incremented by
+ * claimNextApplyJob and bounded by MAX_APPLY_JOB_ATTEMPTS, and it exists
+ * to stop a posting that KILLS THE WORKER from cycling forever. A pause is
+ * not a failure, so the resume gives the attempt back: the next claim's
+ * +1 cancels this -1, and a user who answers three questions in three
+ * rounds still has the whole crash-retry budget. `greatest(..., 0)` keeps
+ * applybot_jobs_attempts_non_negative satisfied if this is ever reached
+ * with attempts already 0.
+ */
+export async function resumeApplyJob(
+  userId: string,
+  jobId: string,
+): Promise<ResumeApplyJobOutcome> {
+  const result = await getPool().query<ApplyJobRow>(
+    `UPDATE applybot_jobs
+     SET status = 'queued',
+         phase = 'queued',
+         attempts = greatest(attempts - 1, 0),
+         started_at = NULL,
+         finished_at = NULL,
+         error = NULL,
+         result = NULL,
+         lease_id = NULL,
+         heartbeat_at = NULL
+     WHERE id = $1
+       AND user_id = $2
+       AND status = 'needs_human'
+       AND phase = ANY ($3::text[])
+       AND submit_attempted_at IS NULL
+     RETURNING ${JOB_COLUMNS}`,
+    [jobId, userId, [...PRE_SUBMIT_PHASES]],
+  );
+  if (result.rows.length === 0) {
+    return { kind: "not-resumable" };
+  }
+  return { kind: "resumed", job: mapJobRow(result.rows[0]) };
 }
 
 export async function findApplyJob(jobId: string): Promise<ApplyJob | null> {
