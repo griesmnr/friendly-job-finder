@@ -81,6 +81,12 @@ export interface ControlFingerprint {
   type: string | null;
   domId: string | null;
   domName: string | null;
+  /**
+   * The `value` ATTRIBUTE. Compared at use time ONLY for a radio or
+   * checkbox, where it is the option's identity -- React 18 rewrites it
+   * on a controlled text input, so comparing it there fails a read-back
+   * that is perfectly fine. See `assertHandleIdentity`.
+   */
   optionValue: string | null;
 }
 
@@ -543,15 +549,18 @@ export async function readFieldInventory(
  * have returned 0. The four attributes below are what a shift can change
  * while the tag stays the same.
  *
- * RESIDUAL, AND CHILD #5 SHOULD WEIGH IT: two controls identical on all
- * five -- same tag, same type, no id, no name, same value -- can still
- * swap without being caught. Design §3 layer 2's first-named option, "the
- * live `ElementHandle`/`Locator`", closes that completely; a positional
- * path plus a fingerprint is the second option it offers, and this is how
- * far that one goes. Two unnamed text boxes in one form is a real shape,
- * so the gap is not theoretical -- it is just much narrower than the gap
- * cardinality alone leaves, and it is the kind of control the plan would
- * have had nothing to say about anyway.
+ * RESIDUAL, AND CHILD #5 SHOULD WEIGH IT: two controls that match on
+ * every field compared below can still swap without being caught. For a
+ * radio or checkbox that means all five; for everything else it means
+ * four, since `value` is not compared there (see the long note in the
+ * function). So two unnamed, id-less text boxes of the same type in one
+ * form are indistinguishable to this check -- a real shape, not a
+ * theoretical one. Design §3 layer 2's first-named option, "the live
+ * `ElementHandle`/`Locator`", closes that completely; a positional path
+ * plus a fingerprint is the second option it offers, and this is how far
+ * that one goes. It is much narrower than the gap cardinality alone
+ * leaves, and it is the kind of control the plan would have had nothing
+ * to say about anyway.
  */
 async function assertHandleIdentity(
   locator: Locator,
@@ -566,10 +575,13 @@ async function assertHandleIdentity(
     locator.getAttribute("value"),
   ]);
   const mismatches: string[] = [];
-  // Normalised exactly as dom-probe.ts normalised it, so a match here
-  // means the same bytes, not merely similar ones. `el.id || null` is why
-  // an empty id reads as absent; `getAttribute('name')` is taken verbatim.
-  const actualType = expected.tag === "input" ? (rawType ?? "text").toLowerCase() : null;
+  // Normalised EXACTLY as dom-probe.ts normalised it, so a match here
+  // means the same bytes rather than merely similar ones -- and "exactly"
+  // is literal: the page writes `(getAttribute('type') || 'text')`, so
+  // this must use `||` too. With `??` an `<input type="">` fingerprints
+  // as "text" while this side computes "", and an UNCHANGED page throws.
+  // One character, measured by review, not reasoned about.
+  const actualType = expected.tag === "input" ? (rawType || "text").toLowerCase() : null;
   const actualId = rawId === null || rawId === "" ? null : rawId;
   if (expected.tag === "input" && actualType !== expected.type) {
     mismatches.push(
@@ -584,7 +596,36 @@ async function assertHandleIdentity(
       `name ${JSON.stringify(rawName)} (expected ${JSON.stringify(expected.domName)})`,
     );
   }
-  if (rawValue !== expected.optionValue) {
+  // VALUE IS COMPARED ONLY FOR RADIOS AND CHECKBOXES, and this is the one
+  // rule here that was got wrong first and fixed by measurement.
+  //
+  // The first version compared it on every control, on the reasoning that
+  // the `value` ATTRIBUTE is the markup's value and only the PROPERTY
+  // moves when a user types -- so filling a box would not make it look
+  // like a different box. That is true of a static page, which is exactly
+  // what the committed fixtures are, so the test written to prove it
+  // passed while the production path failed.
+  //
+  // **React 18 syncs the `value` attribute of a controlled input on every
+  // re-render** (`disableInputAttributeSyncing` is off in open-source
+  // React), and Greenhouse and Ashby are React. Measured by this ticket's
+  // reviewer against this repo's own react-dom@18.3.1: a controlled
+  // `<input name="first_name">` fingerprinted with `value: ""`, filled,
+  // read back -> attribute "Nicole", and the identity check threw. Child
+  // #5's read-back on a controlled text box would therefore have failed
+  // CLOSED on every application to those two vendors -- the "a rule that
+  // stops a job that is fine" outage, arriving through the opposite door
+  // from the one it was written to guard. Textarea, uncontrolled input
+  // and `<select>` were unaffected.
+  //
+  // Narrowing it costs nothing, because `value` only ever separated
+  // anything on an option control. There it is genuinely load-bearing and
+  // nothing else covers it: prepend an option to a radio group and the
+  // "Yes" handle lands on "No" with the same `name`, no `id` and the same
+  // `type`. On a text-like control the attribute distinguishes nothing
+  // real -- two text boxes are told apart by `name`, `id` and `type`.
+  const comparesValue = expected.type === "radio" || expected.type === "checkbox";
+  if (comparesValue && rawValue !== expected.optionValue) {
     mismatches.push(
       `value ${JSON.stringify(rawValue)} (expected ${JSON.stringify(expected.optionValue)})`,
     );

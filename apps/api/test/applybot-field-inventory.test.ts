@@ -335,23 +335,46 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
     expect(checked).toBeGreaterThan(50);
   });
 
-  it("a control re-resolves after it has been FILLED -- child #5 fills in sequence", async () => {
-    // The identity check reads the `value` ATTRIBUTE, not the live value
-    // property, so typing into a box does not make it look like a
-    // different box. Without that distinction every fill would poison
-    // the next read-back on the same control, and design §3.1's
-    // read-back verification would be unreachable.
+  it("a text control re-resolves after a fill THAT REWROTE ITS value ATTRIBUTE -- React 18 does this", async () => {
+    // THE SECOND BLOCKER THIS TICKET HAD, and the reason this test is
+    // written the way it is rather than the obvious way.
+    //
+    // The first version of the identity check compared `value` on every
+    // control, reasoning that typing moves the PROPERTY and leaves the
+    // ATTRIBUTE alone. True of a static page -- and the committed
+    // fixtures are static, with every script sanitised out, so the test
+    // written to prove it passed while the production path failed.
+    //
+    // React 18 syncs the `value` attribute of a controlled input on every
+    // re-render, and Greenhouse and Ashby are React. This ticket's
+    // reviewer measured it against this repo's own react-dom@18.3.1: fill
+    // a controlled `<input name="first_name">` whose fingerprint recorded
+    // `value: ""`, and the attribute reads "Nicole" on the way back out.
+    // Child #5's read-back would then have failed CLOSED on every
+    // application to those two vendors.
+    //
+    // The suite carries no React runtime and does not need one: the sync
+    // is the measured fact, and what has to be pinned here is the RULE.
+    // So the attribute is rewritten explicitly, which is what React's
+    // sync does, on the real Greenhouse first-name field.
     await page.goto(server.urlFor(CAPTURED_FORMS.greenhouse));
     const greenhouse = extracted.get("greenhouse");
-    const adapter = adapters.get("greenhouse");
-    if (!greenhouse || !adapter) throw new Error("greenhouse not extracted");
+    if (!greenhouse) throw new Error("greenhouse not extracted");
     const firstName = byDomId(greenhouse, "first_name");
+    expect(firstName.kind).toBe("text");
     const locator = await resolveControl(page, greenhouse.handles, firstName.controlId);
     await locator.fill("Nicole");
-    expect(await locator.inputValue()).toBe("Nicole");
-    // Resolve again, after the write. Must not throw.
+    // Mimic React's attribute sync, and prove it really happened.
+    await page.evaluate("document.querySelector('#first_name').setAttribute('value', 'Nicole')");
+    expect(await locator.getAttribute("value")).toBe("Nicole");
+    const recorded = greenhouse.handles.get(firstName.controlId)?.members[0].fingerprint;
+    expect(recorded?.optionValue).not.toBe("Nicole");
+
+    // Must NOT throw: on a text-like control the value attribute
+    // distinguishes nothing real, so it is not compared.
     const again = await resolveControl(page, greenhouse.handles, firstName.controlId);
     expect(await again.inputValue()).toBe("Nicole");
+    expect(await again.getAttribute("name")).toBe(firstName.domName ?? null);
   });
 
   it("layer 1 against a live page: policy and apply-form resolution, end to end", async () => {
@@ -692,6 +715,107 @@ describe("ApplyBot inventory: duplicate page ids never collapse two controls (de
       await expect(resolveControl(other, fresh.handles, notes.controlId)).rejects.toThrow(
         /type "checkbox" \(expected "text"\)/,
       );
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("a shift between two RADIO OPTIONS is caught by the value alone", async () => {
+    // The other half of the value rule. `value` is not compared on a
+    // text-like control (React 18 rewrites it -- see the fill test
+    // above), and this is the case where it is the ONLY thing that
+    // separates two elements: prepend an option to a radio group and the
+    // "Yes" handle lands on the new option with the same `name`, the same
+    // `type`, no `id` on either, and a different `value`.
+    const other = await browser.newPage();
+    try {
+      await other.setContent(
+        '<form id="f"><fieldset><legend>Are you authorised to work here?</legend>' +
+          '<label><input type="radio" name="auth" value="Yes"> Yes</label>' +
+          '<label><input type="radio" name="auth" value="No"> No</label></fieldset></form>',
+      );
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const group = byDomName(fresh, "auth");
+      expect(group.kind).toBe("radio_group");
+      expect(group.options?.map((option) => option.value)).toEqual(["Yes", "No"]);
+      const yesSelector = fresh.handles
+        .get(group.controlId)
+        ?.members.find((member) => member.optionValue === "Yes")?.selector;
+      expect(yesSelector).toBeDefined();
+      if (!yesSelector) return;
+
+      await other.evaluate(
+        "document.querySelector('#f legend').insertAdjacentHTML('afterend', '<label><input type=\"radio\" name=\"auth\" value=\"Maybe\"> Maybe</label>')",
+      );
+      // Cardinality passes, and name/id/type are identical on both sides.
+      expect(await other.locator(yesSelector).count()).toBe(1);
+      expect(await other.locator(yesSelector).getAttribute("name")).toBe("auth");
+      expect(await other.locator(yesSelector).getAttribute("id")).toBeNull();
+      expect(await other.locator(yesSelector).getAttribute("type")).toBe("radio");
+      // Only the value says the "Yes" handle is now pointing at "Maybe".
+      await expect(resolveControl(other, fresh.handles, group.controlId, "Yes")).rejects.toThrow(
+        /value "Maybe" \(expected "Yes"\)/,
+      );
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("a shift between two controls differing only by ID is caught by the id alone", async () => {
+    // Two unnamed text boxes, told apart by nothing but their ids. Found
+    // by review: dropping the id comparison passed the whole suite,
+    // because every other shift scenario here differs by name or type.
+    const other = await browser.newPage();
+    try {
+      await other.setContent(
+        '<form id="f"><div class="field"><label for="alpha">Alpha</label>' +
+          '<input type="text" id="alpha"></div>' +
+          '<div class="field"><label for="beta">Beta</label>' +
+          '<input type="text" id="beta"></div></form>',
+      );
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const alpha = byDomId(fresh, "alpha");
+      expect(alpha.domName).toBeUndefined();
+      const selector = fresh.handles.get(alpha.controlId)?.members[0].selector;
+      expect(selector).toBeDefined();
+      if (!selector) return;
+
+      await other.evaluate(
+        'document.querySelector(\'#f\').insertAdjacentHTML(\'afterbegin\', \'<div class="field"><label for="gamma">Gamma</label><input type="text" id="gamma"></div>\')',
+      );
+      expect(await other.locator(selector).count()).toBe(1);
+      expect(await other.locator(selector).getAttribute("name")).toBeNull();
+      expect(await other.locator(selector).getAttribute("type")).toBe("text");
+      await expect(resolveControl(other, fresh.handles, alpha.controlId)).rejects.toThrow(
+        /id "gamma" \(expected "alpha"\)/,
+      );
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('an UNCHANGED `<input type="">` re-resolves -- the two sides normalise type identically', async () => {
+    // An empty `type` attribute is falsy, not absent. The page records
+    // `(getAttribute('type') || 'text')`; if the verifying side used `??`
+    // instead it would compute "" against a fingerprint of "text" and
+    // throw on a page that never changed at all. Measured by review.
+    const other = await browser.newPage();
+    try {
+      await other.setContent(
+        '<form id="f"><div class="field"><label for="odd">Oddly typed</label>' +
+          '<input type="" id="odd" name="odd"></div>' +
+          '<div class="field"><label for="plain">Plain</label>' +
+          '<input id="plain" name="plain"></div></form>',
+      );
+      const fresh = await readFieldInventory(other, genericAdapter);
+      // Positive control: the attribute really is the empty string, and
+      // both controls still read as plain text boxes.
+      expect(await other.locator("#odd").getAttribute("type")).toBe("");
+      expect(fresh.inventory.controls.map((control) => control.kind)).toEqual(["text", "text"]);
+      for (const control of fresh.inventory.controls) {
+        const locator = await resolveControl(other, fresh.handles, control.controlId);
+        expect(await locator.count(), control.controlId).toBe(1);
+      }
     } finally {
       await other.close();
     }
