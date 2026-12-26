@@ -316,7 +316,7 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   // A redaction either happened or it did not; there is no half-stamped
   // state, and `identity_redacted_at` is the only record of it.
   pgm.addConstraint(PLANS, PLAN_REDACTION_CHECK, {
-    check: `identity_redacted_at IS NULL OR identity_redacted_at >= created_at`,
+    check: "identity_redacted_at IS NULL OR identity_redacted_at >= created_at",
   });
 
   // The retention sweep's scan: plans still holding identity values,
@@ -375,7 +375,7 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   // outstanding one has neither. Written both ways so neither an
   // answer with no timestamp nor a timestamp with no answer can be stored.
   pgm.addConstraint(QUESTIONS, QUESTION_ANSWER_CHECK, {
-    check: `(answer IS NOT NULL) = (answered_at IS NOT NULL)`,
+    check: "(answer IS NOT NULL) = (answered_at IS NOT NULL)",
   });
 
   // Only a choice has choices. A text or file question with an option list

@@ -44,6 +44,13 @@
 //   voluntary_disclosures.user_id   -> users CASCADE (..._create-voluntary-disclosures.ts)
 //   applybot_jobs.user_id           -> users CASCADE (..._create-applybot-jobs.ts)
 //   applybot_jobs.application_id    -> applications CASCADE (same migration)
+//   applybot_job_plans.user_id      -> users CASCADE
+//                                       (..._applybot-pause-resume.ts)
+//   applybot_job_plans.(job_id, user_id) -> applybot_jobs (id, user_id) CASCADE
+//                                       (same migration)
+//   applybot_job_questions.user_id  -> users CASCADE (same migration)
+//   applybot_job_questions.(job_id, user_id) -> applybot_jobs (id, user_id)
+//                                       CASCADE (same migration)
 //   application_resume_scores.application_id -> applications CASCADE
 //                                       (..._create-application-resume-scores.ts)
 //   application_resume_scores.resume_id      -> resumes CASCADE (same migration)
@@ -71,6 +78,20 @@
 // tailored_resumes (ticket 64d0d83) is the same shape, for the same reason:
 // a tailored attempt belongs to an (application, source resume) pair, both
 // of which are the user's, and it has no user_id of its own either.
+//
+// applybot_job_plans and applybot_job_questions (ticket a7c7578) are a shape
+// no other table here has: each carries its own user_id AND a COMPOSITE
+// foreign key (job_id, user_id) -> applybot_jobs (id, user_id). The
+// composite one is deliberate -- it is what makes a plan or a question
+// unable to name a different owner than the job it belongs to, so scoping a
+// read by user_id is provably scoping it to the job's owner rather than
+// merely conventionally. For THIS script it means two things: the user path
+// is direct (so the counts below are plain `WHERE user_id = $1`, no
+// join-through-a-parent), and the composite key shows up in the live catalog
+// as TWO rows -- `<table>.job_id -> applybot_jobs` and
+// `<table>.user_id -> applybot_jobs` -- because assertExpectedForeignKeys
+// renders one line per referencing COLUMN. All three lines per table have to
+// be declared below or it refuses to run at all.
 //
 // email_import_messages (ticket d558d48) is the first table here with THREE
 // parents, and unlike the two above it DOES carry its own user_id -- so the
@@ -233,6 +254,20 @@ export interface UserDataCounts {
   applicationPreferences: number;
   voluntaryDisclosures: number;
   applybotJobs: number;
+  /**
+   * ApplyBot fill plans (ticket a7c7578): what the bot DECIDED to put in
+   * each control of one application's form. Normally 0 -- nothing writes
+   * this table yet (no fill step has landed) -- and the most
+   * identity-dense row in this list when it is not: a plan is a second copy
+   * of the user's name, phone, email and eligibility answers, indexed by
+   * employer. See the migration's RETENTION paragraph.
+   */
+  applybotJobPlans: number;
+  /**
+   * Questions a paused ApplyBot job is waiting on (ticket a7c7578), one row
+   * each, with the user's answer once they give one.
+   */
+  applybotJobQuestions: number;
   /** Email-import scans (ticket d558d48) -- one per press of "Import
    * applications from email", however many requests it took to finish. */
   emailImportScans: number;
@@ -265,6 +300,16 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "application_postings.application_id -> applications",
   "application_resume_scores.application_id -> applications",
   "application_resume_scores.resume_id -> resumes",
+  // Ticket a7c7578's two tables. THREE entries each, not two: `user_id`
+  // cascades to `users` directly, and the COMPOSITE key
+  // (job_id, user_id) -> applybot_jobs (id, user_id) is rendered one line
+  // per referencing column by assertExpectedForeignKeys. See the header.
+  "applybot_job_plans.job_id -> applybot_jobs",
+  "applybot_job_plans.user_id -> applybot_jobs",
+  "applybot_job_plans.user_id -> users",
+  "applybot_job_questions.job_id -> applybot_jobs",
+  "applybot_job_questions.user_id -> applybot_jobs",
+  "applybot_job_questions.user_id -> users",
   "applybot_jobs.application_id -> applications",
   "applybot_jobs.user_id -> users",
   "applications.user_id -> users",
@@ -339,6 +384,10 @@ const USER_DATA_TABLES = [
   "application_preferences",
   "voluntary_disclosures",
   "applybot_jobs",
+  // Ticket a7c7578's two ApplyBot tables, both children of applybot_jobs --
+  // listed AFTER it, parents first, matching the FOR UPDATE order below.
+  "applybot_job_plans",
+  "applybot_job_questions",
   // Ticket d558d48's email-import scans, and the per-message verdicts that
   // hang off them. Listed BEFORE sessions only to keep the printed order
   // roughly "biggest/most interesting first"; nothing depends on it.
@@ -570,6 +619,24 @@ async function lockUserData(
     ["application_preferences", null],
     ["voluntary_disclosures", null],
     ["applybot_jobs", "id"],
+    // Ticket a7c7578's plan and question tables, IMMEDIATELY AFTER their
+    // applybot_jobs parent, and that order is load-bearing for the same
+    // reason application_resume_scores is locked after both of its parents:
+    // pauseApplyJobForQuestions (src/applybot/jobs.ts) updates the
+    // applybot_jobs row and THEN inserts the question rows, whose FK check
+    // wants FOR KEY SHARE on that same applybot_jobs row. With the parent
+    // already held FOR UPDATE here, such an insert blocks on the parent
+    // while holding nothing this transaction still needs. Taking either of
+    // these BEFORE applybot_jobs would leave the window where that insert
+    // holds a child row and waits on the parent while this transaction
+    // waits on the child -- the inversion ticket d09a192 measured as 40P01.
+    //
+    // Both carry their own user_id (see the header on the composite key),
+    // so neither needs the join-through-a-parent form status_events and
+    // application_resume_scores use. PRIMARY KEY (job_id) on the plans
+    // table and (id) on the questions table are what each is ordered by.
+    ["applybot_job_plans", "job_id"],
+    ["applybot_job_questions", "id"],
     // Ticket d558d48's two email-import tables, as an ordered pair. See
     // EMAIL_IMPORT_TABLES above -- their relative order is load-bearing and
     // is spelled out there rather than here.
@@ -668,6 +735,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     application_preferences: number;
     voluntary_disclosures: number;
     applybot_jobs: number;
+    applybot_job_plans: number;
+    applybot_job_questions: number;
     email_import_scans: number;
     email_import_messages: number;
     sessions: number;
@@ -694,6 +763,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM application_preferences WHERE user_id = $1)::int AS application_preferences,
        (SELECT count(*) FROM voluntary_disclosures WHERE user_id = $1)::int AS voluntary_disclosures,
        (SELECT count(*) FROM applybot_jobs WHERE user_id = $1)::int AS applybot_jobs,
+       (SELECT count(*) FROM applybot_job_plans WHERE user_id = $1)::int AS applybot_job_plans,
+       (SELECT count(*) FROM applybot_job_questions WHERE user_id = $1)::int AS applybot_job_questions,
        (SELECT count(*) FROM email_import_scans WHERE user_id = $1)::int AS email_import_scans,
        (SELECT count(*) FROM email_import_messages WHERE user_id = $1)::int AS email_import_messages,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
@@ -714,6 +785,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applicationPreferences: row.application_preferences,
     voluntaryDisclosures: row.voluntary_disclosures,
     applybotJobs: row.applybot_jobs,
+    applybotJobPlans: row.applybot_job_plans,
+    applybotJobQuestions: row.applybot_job_questions,
     emailImportScans: row.email_import_scans,
     emailImportMessages: row.email_import_messages,
     sessions: row.sessions,
@@ -923,6 +996,8 @@ export function formatResult(result: ResetUserResult): string {
     ["application_preferences", counts.applicationPreferences],
     ["voluntary_disclosures", counts.voluntaryDisclosures],
     ["applybot_jobs", counts.applybotJobs],
+    ["applybot_job_plans", counts.applybotJobPlans],
+    ["applybot_job_questions", counts.applybotJobQuestions],
     ["email_import_scans", counts.emailImportScans],
     ["email_import_messages", counts.emailImportMessages],
     ["sessions", counts.sessions],

@@ -694,8 +694,16 @@ describe("the boundary this code draws is the boundary the database draws", () =
 
 describe("the submit boundary is enforced by the claim query itself", () => {
   const CONSTRAINT = "applybot_jobs_queued_is_pre_submit";
+  // Ticket a7c7578 added a second CHECK tying submit_attempted_at to the
+  // phase, so writing phase = 'submitting' by hand now violates TWO
+  // constraints, not one. The row this test needs leaves the new column
+  // NULL -- the boundary it is about is the PHASE -- so this one has to come
+  // off as well for the forbidden row to exist at all. See
+  // test/applybot-pause-resume.test.ts for the stronger version, which
+  // drops all three guards and keeps a real submit_attempted_at.
+  const PHASE_CONSTRAINT = "applybot_jobs_submit_attempt_matches_phase";
 
-  it("skips a queued row that is past the boundary even with the CHECK constraint removed", async () => {
+  it("skips a queued row that is past the boundary even with the CHECK constraints removed", async () => {
     // The CHECK makes such a row unwritable, which is the backstop. The
     // ticket asks for the boundary in the PREDICATE, so the only way to
     // show the predicate is load-bearing on its own is to take the backstop
@@ -708,6 +716,7 @@ describe("the submit boundary is enforced by the claim query itself", () => {
     const good = await makeJob("https://example.com/claimable");
 
     await pool.query(`ALTER TABLE applybot_jobs DROP CONSTRAINT ${CONSTRAINT}`);
+    await pool.query(`ALTER TABLE applybot_jobs DROP CONSTRAINT ${PHASE_CONSTRAINT}`);
     try {
       await pool.query("UPDATE applybot_jobs SET phase = 'submitting' WHERE id = $1", [past.jobId]);
       expect((await requireJob(past.jobId)).phase).toBe("submitting");
@@ -726,6 +735,9 @@ describe("the submit boundary is enforced by the claim query itself", () => {
       await pool.query("DELETE FROM applybot_jobs WHERE id = $1", [past.jobId]);
       await pool.query(
         `ALTER TABLE applybot_jobs ADD CONSTRAINT ${CONSTRAINT} CHECK (status <> 'queued' OR phase = 'queued')`,
+      );
+      await pool.query(
+        `ALTER TABLE applybot_jobs ADD CONSTRAINT ${PHASE_CONSTRAINT} CHECK ((submit_attempted_at IS NOT NULL) = (phase IN ('submitting', 'submitted')))`,
       );
     }
   });
