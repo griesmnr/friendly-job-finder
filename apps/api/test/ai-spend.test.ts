@@ -7,6 +7,10 @@ import {
   resolveWindow,
 } from "../scripts/ai-spend.js";
 import { closePool, getPool } from "../src/db/client.js";
+import {
+  PRICE_TABLE_DATING_CAVEAT,
+  PROMPT_VERSION_CAVEAT,
+} from "../src/integrations/anthropic/usage-report.js";
 import { createUser, recordAiUsageEvent } from "../src/db/queries.js";
 import type { AiUsageEvent } from "../src/integrations/anthropic/usage.js";
 import { createDbUsageRecorder } from "../src/integrations/anthropic/usage.js";
@@ -703,5 +707,27 @@ describe("parseAiSpendArgs", () => {
     await expect(
       resolveWindow(pool, parseAiSpendArgs(["--run", "00000000-0000-0000-0000-000000000000"])),
     ).rejects.toThrow(/No search_runs row/);
+  });
+
+  // Added by the PM at merge time, ticket 18aefc8. The opus review found that
+  // this file's header and usage-report.ts's three comments all claimed BOTH
+  // surfaces printed the caveats while only the admin endpoint did -- and the
+  // CLI is the surface Nicole named as preferred. The fix was four lines in
+  // formatSpendReport; this is what stops it silently regressing, since every
+  // other assertion here would stay green with the footer removed.
+  //
+  // Asserts the SHARED CONSTANTS by identity rather than matching prose, so a
+  // reworded caveat cannot pass while a deleted one fails.
+  it("prints the shared price-dating and prompt-version caveats whenever it prints a dollar figure", async () => {
+    // Seeded deliberately: the empty-window path returns BEFORE the footer and
+    // prints no caveats, which is correct -- with no calls there is no dollar
+    // figure to qualify. The defect was undisclosed TOTALS, so the assertion
+    // has to be made against a report that actually has one.
+    await recordAiUsageEvent(event({ occurredAt: AT }));
+    const window = await resolveWindow(pool, parseAiSpendArgs(["--since", "2026-12-01"]));
+    const report = formatSpendReport(window, await readUsageGroups(pool, window, null));
+    expect(report).toContain("TOTAL");
+    expect(report).toContain(PRICE_TABLE_DATING_CAVEAT);
+    expect(report).toContain(PROMPT_VERSION_CAVEAT);
   });
 });

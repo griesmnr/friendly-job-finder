@@ -6,6 +6,7 @@ import {
   isApplicationStatus,
 } from "@friendly-job-finder/shared";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import { registerAiSpendRoutes } from "./admin/ai-spend-routes.js";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
@@ -539,6 +540,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         : { messageBudget: options.emailImportMessageBudget }),
     },
   });
+  // Operator-only AI spend reporting (ticket 18aefc8, epic cc203ca). Always
+  // registered -- same lazy-configuration contract as Google sign-in above:
+  // OPERATOR_EMAIL is read at REQUEST time (operator.ts), not here, so
+  // leaving it unset never affects build, lint or the rest of the test
+  // suite. See ai-spend-routes.ts's header for why this is not on
+  // apps/web and not linked from anywhere a normal user reaches.
+  registerAiSpendRoutes(app);
 
   return app;
 }
