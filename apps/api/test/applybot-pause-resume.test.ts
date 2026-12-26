@@ -24,6 +24,7 @@ import {
 import type { ApplyJob, ApplyJobPhase, ClaimedApplyJob } from "../src/applybot/jobs.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { createApplication, createUser } from "../src/db/queries.js";
+import { withoutApplybotJobChecks } from "./helpers/applybot-job-constraints.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // --------------------------------------------------------------------------
@@ -73,67 +74,16 @@ const SUBMIT_ATTEMPT_MATCHES_PHASE = "applybot_jobs_submit_attempt_matches_phase
 const WRITE_ONCE_TRIGGER = "applybot_jobs_submit_attempt_write_once";
 
 /**
- * Drops the named CHECK constraints, runs `body`, and puts them back
- * whatever happens.
- *
- * IT READS EACH DEFINITION OUT OF THE LIVE CATALOG FIRST AND RESTORES THAT
- * EXACT TEXT, and that is not a detail. The first version of this helper
- * re-added the constraints from a hardcoded copy of what the migration
- * ought to say -- and a mutation run caught what that costs: changing
- * CHECK #2 in the migration to a weaker, one-directional form left the
- * whole file GREEN, because the first `withoutChecks` call in it dropped
- * the mutant and re-added the correct definition from the test's own copy,
- * for every later test to pass against. A helper that repairs the thing
- * under test cannot be in a file whose job is to find it broken. One
- * test's expectation (`REFUSES a boundary phase with a NULL timestamp`)
- * failed when run alone and passed in the file, which is the signature of
- * exactly this bug and is how it was found.
+ * This file's local name for the shared helper (see
+ * test/helpers/applybot-job-constraints.ts, and read its header -- the
+ * reason it is shared rather than copied is a measured defect, not tidiness).
  */
-async function withoutChecks(
+function withoutChecks(
   names: readonly string[],
   body: () => Promise<void>,
-  /**
-   * Puts any row the body deliberately made illegal back on the legal side
-   * BEFORE the constraints return. Runs in the `finally`, so it happens
-   * even when the body throws -- which matters more than it looks: a
-   * restore left undone makes ADD CONSTRAINT fail, the constraint stays
-   * dropped for the whole file, and one failing test becomes eleven
-   * failures in tests that have nothing wrong with them. That is exactly
-   * what this file did on its first run.
-   */
   restoreRows?: () => Promise<void>,
 ): Promise<void> {
-  const definitions = new Map<string, string>();
-  for (const name of names) {
-    const found = await pool.query<{ def: string }>(
-      "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1",
-      [name],
-    );
-    if (found.rows.length !== 1) {
-      throw new Error(
-        `withoutChecks: expected exactly one constraint named ${name}, found ${found.rows.length}. The migration has probably renamed or removed it.`,
-      );
-    }
-    definitions.set(name, found.rows[0].def);
-    await pool.query(`ALTER TABLE applybot_jobs DROP CONSTRAINT ${name}`);
-  }
-  try {
-    await body();
-  } finally {
-    try {
-      await restoreRows?.();
-    } finally {
-      for (const name of names) {
-        // pg_get_constraintdef returns the whole `CHECK (...)` clause, which
-        // is what ADD CONSTRAINT wants after the name -- so the constraint
-        // that comes back is byte-for-byte the one that was there, whatever
-        // that was.
-        await pool.query(
-          `ALTER TABLE applybot_jobs ADD CONSTRAINT ${name} ${definitions.get(name)}`,
-        );
-      }
-    }
-  }
+  return withoutApplybotJobChecks(pool, names, body, restoreRows);
 }
 
 let counter = 0;
@@ -558,6 +508,44 @@ describe("the column and the phase list cannot drift apart", () => {
     );
     expect(result.rows.length).toBeGreaterThan(0);
     expect(result.rows[0]).toEqual({ timing: "BEFORE", level: "ROW" });
+
+    // ENABLE ALWAYS ('A'), not the default ENABLE ('O'). See the next test
+    // for what 'O' would cost; this one says which byte is wrong when that
+    // one fails.
+    const enabled = await pool.query<{ tgenabled: string }>(
+      `SELECT t.tgenabled FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE c.relname = 'applybot_jobs' AND t.tgname = $1`,
+      [WRITE_ONCE_TRIGGER],
+    );
+    expect(enabled.rows[0]?.tgenabled).toBe("A");
+  });
+
+  it("still fires under session_replication_role = replica, which a default-enabled trigger would not", async () => {
+    // THE ONE-LINE BYPASS, found by this ticket's adversarial reviewer and
+    // measured succeeding before the migration said ENABLE ALWAYS. A
+    // trigger at the default tgenabled = 'O' fires for "origin" sessions
+    // only, and ANY session can leave that category with one SET -- no
+    // special privilege on this database. The guard that stands between a
+    // crash-recovery path and a second real application cannot be opt-out.
+    const { jobId } = await reachSubmitBoundary();
+    const crossedAt = (await requireJob(jobId)).submitAttemptedAt;
+
+    // A dedicated connection, and SET LOCAL inside a transaction, so the
+    // setting cannot leak into another test through the pool.
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL session_replication_role = replica");
+      await expect(
+        client.query("UPDATE applybot_jobs SET submit_attempted_at = NULL WHERE id = $1", [jobId]),
+      ).rejects.toThrow(/write-once/);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+
+    expect((await requireJob(jobId)).submitAttemptedAt).toEqual(crossedAt);
   });
 });
 

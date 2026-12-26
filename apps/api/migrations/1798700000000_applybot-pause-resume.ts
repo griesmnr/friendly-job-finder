@@ -270,6 +270,21 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     BEFORE UPDATE OF submit_attempted_at ON ${JOBS}
     FOR EACH ROW EXECUTE FUNCTION ${WRITE_ONCE_FUNCTION}()
   `);
+  // ENABLE ALWAYS, not the default ENABLE (which is "origin only").
+  //
+  // A trigger left at the default has pg_trigger.tgenabled = 'O' and is
+  // SKIPPED ENTIRELY while session_replication_role = 'replica' -- a
+  // setting any session can take with one statement, which the adversarial
+  // reviewer of this ticket measured succeeding against exactly the
+  // forbidden UPDATE. That is a one-line bypass of the only guard standing
+  // between a crash-recovery path and a second real application, so the
+  // trigger is marked 'A' and fires whatever the replication role says.
+  //
+  // The cost of ENABLE ALWAYS is the usual one -- a logical-replication
+  // subscriber applying rows into this table would also fire it -- and that
+  // is the behaviour we want here anyway: a replica that could clear
+  // submit_attempted_at is a replica that could requeue a submitted job.
+  pgm.sql(`ALTER TABLE ${JOBS} ENABLE ALWAYS TRIGGER ${WRITE_ONCE_TRIGGER}`);
 
   // Not a uniqueness claim -- `id` is already the primary key. It exists
   // only so (job_id, user_id) below has a legal composite FK target, which
