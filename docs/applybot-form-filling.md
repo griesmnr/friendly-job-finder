@@ -355,7 +355,7 @@ field is which.
   lists "sponsorship" under `direct` for this key), so it is not an example
   of "the thing nothing else can do" — that claim needs the inverted example,
   and whether it survives there is unexamined. Flagged, not fixed, here; see
-  ticket `c1828e0`.*
+  `c1828e0` (found) and `e50b366` (tracked).*
 - Failure mode, and this is the disqualifying one: **the raw DOM is the
   prompt-injection surface the epic already flagged.** A hostile or merely
   careless posting can put text in the page that reads as an instruction.
