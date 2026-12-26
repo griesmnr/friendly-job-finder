@@ -14,10 +14,14 @@ import {
   vendorFromUrl,
 } from "../src/applybot/ats/vendor.js";
 import {
+  type ControlFingerprint,
   type ControlHandle,
+  type ControlHandleMember,
   ControlUniquenessError,
+  MIN_FORM_CONTROLS,
   assertUniqueHandles,
   buildInventory,
+  formPresent,
   groupControlRecords,
   isFieldRecord,
   labelMarksRequired,
@@ -59,6 +63,24 @@ function record(overrides: Partial<RawControlRecord> = {}): RawControlRecord {
     selectOptions: null,
     accessibleName: null,
     ...overrides,
+  };
+}
+
+function member(
+  selector: string,
+  overrides: Partial<ControlFingerprint> = {},
+): ControlHandleMember {
+  return {
+    selector,
+    optionValue: null,
+    fingerprint: {
+      tag: "input",
+      type: "text",
+      domId: null,
+      domName: null,
+      optionValue: null,
+      ...overrides,
+    },
   };
 }
 
@@ -496,6 +518,32 @@ describe("ApplyBot inventory: requiredness", () => {
   });
 });
 
+describe("ApplyBot inventory: is the apply form on this page at all", () => {
+  const probe = { matchedVendors: [], rootMatched: true, applyLinkHref: null, fieldCount: 0 };
+
+  it("pins MIN_FORM_CONTROLS at exactly two, with literals rather than the constant", () => {
+    // A symbolic assertion (`fieldCount: MIN_FORM_CONTROLS`) cannot pin
+    // the constant -- it moves with it. Literals can. The bar matters in
+    // both directions: at 1 a posting page with a newsletter box reads as
+    // an application form and ApplyBot starts filling a mailing list; at
+    // 3 a genuinely short apply form (name, email, resume is already 3,
+    // but name + resume is 2) reads as "no form here" and the job stops
+    // with nothing to show.
+    expect(MIN_FORM_CONTROLS).toBe(2);
+    expect(formPresent({ ...probe, fieldCount: 0 })).toBe(false);
+    expect(formPresent({ ...probe, fieldCount: 1 })).toBe(false);
+    expect(formPresent({ ...probe, fieldCount: 2 })).toBe(true);
+    expect(formPresent({ ...probe, fieldCount: 26 })).toBe(true);
+  });
+
+  it("answers from the CONTROLS, not from whether a form root matched", () => {
+    // Ashby's real apply form has no <form> element, so `rootMatched`
+    // false has to be compatible with "the form is right here".
+    expect(formPresent({ ...probe, rootMatched: false, fieldCount: 17 })).toBe(true);
+    expect(formPresent({ ...probe, rootMatched: true, fieldCount: 1 })).toBe(false);
+  });
+});
+
 describe("ApplyBot inventory: controlId is the extractor's, and uniqueness is asserted", () => {
   it("two controls with the SAME page id get different controlIds", () => {
     const groups = groupControlRecords([
@@ -535,8 +583,8 @@ describe("ApplyBot inventory: controlId is the extractor's, and uniqueness is as
 
   it("two handles resolving to one element is a hard failure", () => {
     const handles = new Map<string, ControlHandle>([
-      ["ctl-1", { controlId: "ctl-1", members: [{ selector: "same", optionValue: null }] }],
-      ["ctl-2", { controlId: "ctl-2", members: [{ selector: "same", optionValue: null }] }],
+      ["ctl-1", { controlId: "ctl-1", members: [member("same")] }],
+      ["ctl-2", { controlId: "ctl-2", members: [member("same")] }],
     ]);
     expect(() => assertUniqueHandles(handles)).toThrow(ControlUniquenessError);
     expect(() => assertUniqueHandles(handles)).toThrow(/same element/);
@@ -544,11 +592,7 @@ describe("ApplyBot inventory: controlId is the extractor's, and uniqueness is as
 
   it("a handle with no selector, or no members at all, is a hard failure", () => {
     expect(() =>
-      assertUniqueHandles(
-        new Map([
-          ["ctl-1", { controlId: "ctl-1", members: [{ selector: "", optionValue: null }] }],
-        ]),
-      ),
+      assertUniqueHandles(new Map([["ctl-1", { controlId: "ctl-1", members: [member("")] }]])),
     ).toThrow(ControlUniquenessError);
     expect(() =>
       assertUniqueHandles(new Map([["ctl-1", { controlId: "ctl-1", members: [] }]])),

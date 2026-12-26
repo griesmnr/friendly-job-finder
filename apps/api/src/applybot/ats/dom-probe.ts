@@ -164,6 +164,30 @@ const PAGE_HELPERS = `
     if (found.length !== 1 || found[0] !== el) return null;
     return selector;
   }
+  // The extraction scope, resolved identically by BOTH scripts -- the
+  // enumerate pass and the label pass must agree on it, or the label
+  // ladder's scope boundary (rung 6) would stop somewhere the enumerate
+  // pass never scoped to. Returns null when no selector matched, which
+  // the callers read as "the whole document": Ashby's real apply form has
+  // no form element at all.
+  function resolveScopeRoot(selectors) {
+    for (const selector of selectors) {
+      const matches = Array.prototype.slice.call(document.querySelectorAll(selector));
+      if (matches.length === 0) continue;
+      // THE BIGGEST MATCH, not the first. The generic adapter's root
+      // selector is a bare form tag, and a page whose header carries a
+      // one-box search form before the apply form would otherwise scope
+      // the whole extraction to the search box. Vendor adapters pin an
+      // id, so they have one match and nothing changes for them.
+      return matches.reduce(function (best, candidate) {
+        return candidate.querySelectorAll('input, select, textarea').length >
+          best.querySelectorAll('input, select, textarea').length
+          ? candidate
+          : best;
+      });
+    }
+    return null;
+  }
   function ownLabelText(el) {
     if (el.id && idsNamed(el.id) === 1) {
       const forLabel = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
@@ -202,11 +226,7 @@ export function buildEnumerateScript(
     })
     .map(function (entry) { return entry.vendor; });
 
-  let root = null;
-  for (const selector of ${jsonLiteral(rules.formRootSelectors)}) {
-    const found = document.querySelector(selector);
-    if (found) { root = found; break; }
-  }
+  const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
   const rootMatched = root !== null;
   // Ashby's apply form has no <form> element at all, so "no root matched"
   // is a normal page, not a broken one: fall back to the document.
@@ -263,7 +283,11 @@ export function buildEnumerateScript(
       domName: el.getAttribute('name'),
       autocomplete: el.getAttribute('autocomplete'),
       requiredAttr: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
-      disabled: el.disabled === true,
+      // el.matches(':disabled'), not el.disabled: a control inside a
+      // <fieldset disabled> is disabled by the fieldset while its OWN
+      // .disabled property reads false, so the property alone lets a
+      // whole disabled section into the inventory as answerable fields.
+      disabled: el.matches(':disabled'),
       styleHidden: isStyleHidden(el) || el.closest('[hidden]') !== null,
       ariaHidden: el.closest('[aria-hidden="true"]') !== null,
       duplicateDomId: el.id ? idsNamed(el.id) > 1 : false,
@@ -310,6 +334,7 @@ export function buildLabelScript(
   const WRAPPER_SELECTOR = ${jsonLiteral(rules.fieldWrapperSelector)};
   const LABEL_SELECTOR = ${jsonLiteral(rules.fieldLabelSelector)};
   const GENERIC_WRAPPER_DEPTH = 5;
+  const SCOPE_ROOT = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
   const all = ${jsonLiteral(allControlSelectors)}
     .map(function (s) { return document.querySelector(s); })
     .filter(Boolean);
@@ -397,6 +422,16 @@ export function buildLabelScript(
         const text = visibleText(labelEl);
         if (text) return text;
       }
+      // STOP AT THE SCOPE ROOT. Without this the walk leaves the form and
+      // reaches <body>, where holdsExactly is trivially satisfied -- the
+      // 'all' list only ever contains controls from inside the scope, so
+      // a container holding every control in the DOCUMENT still "holds
+      // exactly this group" as far as this function can see -- and
+      // body.querySelector('label') then hands back the first label on
+      // the page, belonging to some other form entirely. Measured: a page
+      // with a header search box and an apply form below it labelled the
+      // search box "Name".
+      if (node === SCOPE_ROOT) break;
       node = node.parentElement;
     }
     return '';

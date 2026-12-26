@@ -36,7 +36,11 @@ import { BOT_CHECK_NAME_TOKENS, normalizeForOptionMatch } from "./vocabulary.js"
  *     make two controls share one.
  *  2. Every control keeps a positional path that was re-resolved and
  *     re-verified as unique IN THE PAGE (dom-probe.ts's `uniquePath`),
- *     and `resolveControl()` below re-verifies it again at use time.
+ *     plus a FINGERPRINT of the element that path pointed at.
+ *     `resolveControl()` re-checks both at use time: one element, and the
+ *     same element. Cardinality alone is not enough and the reason is
+ *     written out above `assertHandleIdentity` -- it was a real defect in
+ *     this ticket's first draft, not a precaution.
  *  3. Uniqueness is ASSERTED, not assumed: `assertUniqueHandles` throws
  *     if two controls ever share an element, and an element the page
  *     could not path uniquely throws rather than disappearing.
@@ -61,12 +65,33 @@ import { BOT_CHECK_NAME_TOKENS, normalizeForOptionMatch } from "./vocabulary.js"
  * convenience. A test pins the shape.
  */
 
+/**
+ * What the element at a handle's path WAS when the inventory was read.
+ * Re-checked every time the handle is used -- see `resolveControl`.
+ *
+ * All five are already in `RawControlRecord`; none of them is identity
+ * (the page's `id` and `name` are data, design §3 layer 2), and that is
+ * exactly why they work here: this is not "find the element by its name",
+ * it is "the element I am about to hand back had better still be the one
+ * I measured".
+ */
+export interface ControlFingerprint {
+  tag: "input" | "select" | "textarea";
+  /** Lowercased `type`, defaulted to "text" for an input; null otherwise. */
+  type: string | null;
+  domId: string | null;
+  domName: string | null;
+  optionValue: string | null;
+}
+
 /** The page-side address of one control, kept beside the inventory. */
 export interface ControlHandleMember {
   /** A `:nth-child` path, unique at extraction time. */
   selector: string;
   /** For a radio/checkbox group member, the option it carries. */
   optionValue: string | null;
+  /** What that path pointed AT. Verified again at use time. */
+  fingerprint: ControlFingerprint;
 }
 
 export interface ControlHandle {
@@ -82,11 +107,13 @@ export interface ExtractedInventory {
 }
 
 /**
- * The extractor could not address a control uniquely, or two controls
- * resolved to one element. A hard failure: design 3.1's read-back
+ * The extractor could not address a control uniquely, two controls
+ * resolved to one element, or a handle no longer reaches the element it
+ * was read from. A hard failure in every case: design §3.1's read-back
  * verification cannot catch a handle that resolved to the wrong element,
  * so an inventory that is not provably one-to-one must not be planned
- * against at all.
+ * against, and a handle that has stopped being one-to-one must not be
+ * filled through.
  */
 export class ControlUniquenessError extends Error {
   constructor(details: string) {
@@ -120,11 +147,12 @@ function isBotCheckRecord(record: RawControlRecord): boolean {
  * MEASURED CASES THIS HAS TO GET RIGHT, all three from the committed
  * fixtures:
  *
- *  - Greenhouse ships seven validation decoys of the shape
+ *  - Greenhouse ships NINE validation decoys of the shape
  *    `<input required tabindex="-1" aria-hidden="true">`, one per
- *    react-select combobox. Including them invents seven anonymous
- *    required fields, and the plan then stops the user seven times for
- *    questions that do not exist.
+ *    required react-select combobox (measured on the committed fixture;
+ *    an earlier draft of this comment said seven, which was a guess).
+ *    Including them invents nine anonymous required fields, and the plan
+ *    then stops the user nine times for questions that do not exist.
  *  - Greenhouse's and Ashby's RESUME inputs are visually hidden behind an
  *    "Attach" button -- Ashby's renders at one pixel square. They are
  *    real, they are the single most important control on the form, and a
@@ -276,6 +304,16 @@ function optionsFor(group: ControlGroup): InventoryOption[] | undefined {
   return undefined;
 }
 
+function fingerprintOf(record: RawControlRecord): ControlFingerprint {
+  return {
+    tag: record.tag,
+    type: record.tag === "input" ? (record.type ?? "text") : null,
+    domId: record.domId,
+    domName: record.domName,
+    optionValue: record.optionValue,
+  };
+}
+
 /**
  * Pure. Takes the grouped records and the one visible label per group
  * that the page resolved, and produces the inventory plus its handles.
@@ -332,6 +370,7 @@ export function buildInventory(
       members: group.members.map((member) => ({
         selector: member.selector,
         optionValue: member.optionValue,
+        fingerprint: fingerprintOf(member),
       })),
     });
   });
@@ -470,9 +509,100 @@ export async function readFieldInventory(
 }
 
 /**
- * Address a control by its handle, re-verifying uniqueness at use time.
- * This is the entry point child #5 fills through: every later step
- * addresses a control by `controlId`, never by the page's own id.
+ * Re-checks that the element a handle's path resolves to is still the one
+ * the inventory measured.
+ *
+ * WHY CARDINALITY IS NOT ENOUGH, and this was a real defect found by this
+ * ticket's adversarial review rather than a hypothetical. A `:nth-child`
+ * path is positional. If the page inserts a node BETWEEN two
+ * identically-shaped field wrappers, every later path still matches
+ * exactly one element -- the WRONG one, shifted by one wrapper:
+ *
+ *     form.prepend(<div class="field"><label>Why…</label><input name="why">)
+ *
+ *     desired_salary (ctl-1) -> count 1, and it is the `why` box
+ *     current_salary (ctl-2) -> count 1, and it is the desired-salary box
+ *
+ * Both pass a `count === 1` check. The plan then types the user's desired
+ * figure into a box the employer reads as something else, and read-back
+ * confirms the write -- because read-back checks "what I typed is in the
+ * element I typed into", never "that element is the one the plan meant".
+ * That is the exact sentence design §3 layer 2 is built around, arriving
+ * through the seam built to prevent it.
+ *
+ * Shifts INSIDE a wrapper (a validation `<p>` appearing before the input)
+ * already fail on cardinality. Shifts BETWEEN wrappers do not -- and
+ * vendor forms are made of identically-shaped wrappers. It is reachable:
+ * Greenhouse and Ashby render conditional custom questions on demand,
+ * Ashby re-renders after a resume attach, and child #5 fills in sequence,
+ * so the page can change between one `resolveControl` and the next.
+ *
+ * THE TAG NEEDS NO READ. The path's last segment names it
+ * (`… > input:nth-child(3)`), so an element of a different tag cannot
+ * match the selector at all and the cardinality check above would already
+ * have returned 0. The four attributes below are what a shift can change
+ * while the tag stays the same.
+ *
+ * RESIDUAL, AND CHILD #5 SHOULD WEIGH IT: two controls identical on all
+ * five -- same tag, same type, no id, no name, same value -- can still
+ * swap without being caught. Design §3 layer 2's first-named option, "the
+ * live `ElementHandle`/`Locator`", closes that completely; a positional
+ * path plus a fingerprint is the second option it offers, and this is how
+ * far that one goes. Two unnamed text boxes in one form is a real shape,
+ * so the gap is not theoretical -- it is just much narrower than the gap
+ * cardinality alone leaves, and it is the kind of control the plan would
+ * have had nothing to say about anyway.
+ */
+async function assertHandleIdentity(
+  locator: Locator,
+  controlId: string,
+  member: ControlHandleMember,
+): Promise<void> {
+  const expected = member.fingerprint;
+  const [rawType, rawId, rawName, rawValue] = await Promise.all([
+    locator.getAttribute("type"),
+    locator.getAttribute("id"),
+    locator.getAttribute("name"),
+    locator.getAttribute("value"),
+  ]);
+  const mismatches: string[] = [];
+  // Normalised exactly as dom-probe.ts normalised it, so a match here
+  // means the same bytes, not merely similar ones. `el.id || null` is why
+  // an empty id reads as absent; `getAttribute('name')` is taken verbatim.
+  const actualType = expected.tag === "input" ? (rawType ?? "text").toLowerCase() : null;
+  const actualId = rawId === null || rawId === "" ? null : rawId;
+  if (expected.tag === "input" && actualType !== expected.type) {
+    mismatches.push(
+      `type ${JSON.stringify(actualType)} (expected ${JSON.stringify(expected.type)})`,
+    );
+  }
+  if (actualId !== expected.domId) {
+    mismatches.push(`id ${JSON.stringify(actualId)} (expected ${JSON.stringify(expected.domId)})`);
+  }
+  if (rawName !== expected.domName) {
+    mismatches.push(
+      `name ${JSON.stringify(rawName)} (expected ${JSON.stringify(expected.domName)})`,
+    );
+  }
+  if (rawValue !== expected.optionValue) {
+    mismatches.push(
+      `value ${JSON.stringify(rawValue)} (expected ${JSON.stringify(expected.optionValue)})`,
+    );
+  }
+  if (mismatches.length > 0) {
+    throw new ControlUniquenessError(
+      `control ${controlId} resolves to a DIFFERENT element than the one it was read from -- ${mismatches.join(
+        ", ",
+      )} (${member.selector}). The page changed between reading the form and using it.`,
+    );
+  }
+}
+
+/**
+ * Address a control by its handle, re-verifying BOTH cardinality and
+ * identity at use time. This is the entry point child #5 fills through:
+ * every later step addresses a control by `controlId`, never by the
+ * page's own id.
  */
 export async function resolveControl(
   page: Page,
@@ -501,5 +631,7 @@ export async function resolveControl(
       `control ${controlId} now resolves to ${count} elements (${member.selector})`,
     );
   }
+  // One element is not the same claim as the RIGHT element. See above.
+  await assertHandleIdentity(locator, controlId, member);
   return locator;
 }

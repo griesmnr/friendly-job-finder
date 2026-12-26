@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Staff Engineer at ExampleCo</title>
+  </head>
+  <body>
+    <!--
+      A POSTING page, not an application page (ticket 4a812f0 review fix).
+
+      Child #1 captured three APPLY forms, so until this file nothing in
+      the suite had ever seen the other half of layer 1's job: deciding
+      that the form is NOT here and that the reader must either navigate
+      or stop. Two things are pinned against it:
+
+        1. `formPresent` is false. The page has exactly ONE control -- a
+           newsletter box -- which is below MIN_FORM_CONTROLS. A posting
+           page with a stray input must not read as an application form.
+        2. The label ladder stops at the SCOPE ROOT. The newsletter input
+           has no label of its own, and `<label>Full name</label>` sits
+           further down the page inside unrelated markup. A rung-6 walk
+           that leaves the form reaches <body>, finds that label, and
+           reports this box as asking for a full name.
+
+      No scripts, no iframes -- the same rules the captured fixtures are
+      sanitised to.
+    -->
+    <h1>Staff Engineer</h1>
+    <p>
+      ExampleCo is hiring a Staff Engineer. You will work on the platform team and report to the
+      Director of Engineering.
+    </p>
+
+    <form id="newsletter" method="post" action="/edge-cases/submit/2xx">
+      <input type="email" name="newsletter_email" placeholder="Get jobs like this by email" />
+      <button type="submit">Subscribe</button>
+    </form>
+
+    <p><a href="/edge-cases/duplicate-ids.html">Apply for this job</a></p>
+
+    <!--
+      Unrelated page furniture that happens to contain the first <label>
+      in the document after the newsletter form. This is the bait for the
+      scope-boundary rule above; real posting pages carry exactly this
+      kind of thing (a referral widget, a contact-the-recruiter box).
+    -->
+    <div id="refer-a-friend">
+      <h2>Know someone who would be great?</h2>
+      <label>Full name</label>
+      <p>Email the hiring manager and tell us who to talk to.</p>
+    </div>
+  </body>
+</html>

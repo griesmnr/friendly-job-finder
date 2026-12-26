@@ -72,6 +72,14 @@ export const EDGE_CASE_FORMS = {
    * form supplies one. See the fixture's own header for what it proves.
    */
   duplicateIds: "/edge-cases/duplicate-ids.html",
+  /**
+   * Also 4a812f0, added in its review-fix pass: layer 1's other half.
+   * Child #1 captured three APPLY forms, so nothing in the suite had seen
+   * a POSTING page -- the case where the reader must decide the form is
+   * not here. Each fixture's own header says what it pins.
+   */
+  postingNoApplyForm: "/edge-cases/posting-no-apply-form.html",
+  searchFormBeforeApplyForm: "/edge-cases/search-form-before-apply-form.html",
 } as const;
 
 export type CapturedFormName = keyof typeof CAPTURED_FORMS;

@@ -9,11 +9,13 @@ import type { AtsAdapter } from "../types.js";
  *
  * THE DECOYS THIS VENDOR SHIPS, both measured on the committed fixture:
  *
- *  - Seven `<input required tabindex="-1" aria-hidden="true">` elements,
- *    one per react-select combobox, carrying no label and no name. A
- *    reader that walks every input emits seven anonymous REQUIRED text
- *    boxes, and a plan built on that stops the user seven times for
- *    questions that do not exist. They are dropped by the GENERIC
+ *  - NINE `<input required tabindex="-1" aria-hidden="true">` elements,
+ *    one per required react-select combobox, carrying no label and no
+ *    name. A reader that walks every input emits nine anonymous REQUIRED
+ *    text boxes, and a plan built on that stops the user nine times for
+ *    questions that do not exist. (Counted on the committed fixture by a
+ *    test; an earlier draft of this comment said seven, from reading
+ *    rather than counting.) They are dropped by the GENERIC
  *    aria-hidden rule in fields/inventory.ts, not by a selector here --
  *    which is the better place for it, because the same framework ships
  *    the same decoy on other vendors.

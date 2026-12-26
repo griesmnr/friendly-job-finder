@@ -8,6 +8,7 @@ import type { AtsAdapter } from "../src/applybot/ats/types.js";
 import {
   ControlUniquenessError,
   type ExtractedInventory,
+  formPresent,
   probePage,
   readFieldInventory,
   resolveControl,
@@ -305,6 +306,54 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
     }
   });
 
+  it("every control on all three real forms re-resolves cleanly -- the identity check has no false positives", async () => {
+    // The counterweight to the identity check: a rule that stops the job
+    // is only useful if it does not stop a job that is fine. 58 controls
+    // across three real vendor forms, every one re-resolved from its
+    // handle, including each option of every radio and checkbox group.
+    let checked = 0;
+    for (const [name, route] of Object.entries(CAPTURED_FORMS)) {
+      await page.goto(server.urlFor(route));
+      const result = extracted.get(name);
+      const adapter = adapters.get(name);
+      if (!result || !adapter) throw new Error(`${name} not extracted`);
+      for (const control of result.inventory.controls) {
+        const handle = result.handles.get(control.controlId);
+        if (!handle) throw new Error(`${name}: no handle for ${control.controlId}`);
+        for (const member of handle.members) {
+          const locator = await resolveControl(
+            page,
+            result.handles,
+            control.controlId,
+            handle.members.length > 1 ? (member.optionValue ?? undefined) : undefined,
+          );
+          expect(await locator.count(), `${name} ${control.controlId}`).toBe(1);
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(50);
+  });
+
+  it("a control re-resolves after it has been FILLED -- child #5 fills in sequence", async () => {
+    // The identity check reads the `value` ATTRIBUTE, not the live value
+    // property, so typing into a box does not make it look like a
+    // different box. Without that distinction every fill would poison
+    // the next read-back on the same control, and design §3.1's
+    // read-back verification would be unreachable.
+    await page.goto(server.urlFor(CAPTURED_FORMS.greenhouse));
+    const greenhouse = extracted.get("greenhouse");
+    const adapter = adapters.get("greenhouse");
+    if (!greenhouse || !adapter) throw new Error("greenhouse not extracted");
+    const firstName = byDomId(greenhouse, "first_name");
+    const locator = await resolveControl(page, greenhouse.handles, firstName.controlId);
+    await locator.fill("Nicole");
+    expect(await locator.inputValue()).toBe("Nicole");
+    // Resolve again, after the write. Must not throw.
+    const again = await resolveControl(page, greenhouse.handles, firstName.controlId);
+    expect(await again.inputValue()).toBe("Nicole");
+  });
+
   it("layer 1 against a live page: policy and apply-form resolution, end to end", async () => {
     for (const [name, route] of Object.entries(CAPTURED_FORMS)) {
       await page.goto(server.urlFor(route));
@@ -523,6 +572,119 @@ describe("ApplyBot inventory: duplicate page ids never collapse two controls (de
     );
   });
 
+  it("A LATE-RENDERED QUESTION SHIFTS EVERY HANDLE BY ONE WRAPPER, and that is caught", async () => {
+    // THE DEFECT THIS TEST EXISTS FOR, found by this ticket's adversarial
+    // review. A `:nth-child` path is positional. Insert a node BETWEEN
+    // two identically-shaped field wrappers -- a conditional question
+    // appearing, which Greenhouse and Ashby both do -- and every later
+    // path still matches EXACTLY ONE element: the wrong one, shifted by
+    // one wrapper. A `count === 1` check passes it, read-back then
+    // confirms the write, and the user's answer is in the wrong box with
+    // nothing in the system able to see it.
+    const other = await browser.newPage();
+    try {
+      await other.goto(server.urlFor(EDGE_CASE_FORMS.duplicateIds));
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const email = byDomName(fresh, "applicant_email");
+      const selector = fresh.handles.get(email.controlId)?.members[0].selector;
+      expect(selector).toBeDefined();
+      if (!selector) return;
+
+      // Sanity first: the handle reaches the right element right now.
+      expect(
+        await (await resolveControl(other, fresh.handles, email.controlId)).getAttribute(
+          "data-canary",
+        ),
+      ).toBe("applicant-email");
+
+      // A conditional question renders between the heading and the first
+      // field, exactly the shape of a real "why do you want this job?"
+      // follow-up, with the same wrapper markup as its neighbours.
+      await other.evaluate(
+        'document.querySelector(\'#application-form section h2\').insertAdjacentHTML(\'afterend\', \'<div class="field"><label for="why">Why do you want this job?</label><input type="text" id="why" name="why" data-canary="why-this-job"></div>\')',
+      );
+
+      // CARDINALITY STILL PASSES -- this is the whole point. The stored
+      // path resolves to one element, and that element is the new box.
+      expect(await other.locator(selector).count()).toBe(1);
+      expect(await other.locator(selector).getAttribute("data-canary")).toBe("why-this-job");
+
+      // IDENTITY DOES NOT. The fingerprint recorded at extraction says
+      // this path pointed at `applicant_email`; it now points at `why`.
+      await expect(resolveControl(other, fresh.handles, email.controlId)).rejects.toThrow(
+        ControlUniquenessError,
+      );
+      await expect(resolveControl(other, fresh.handles, email.controlId)).rejects.toThrow(
+        /DIFFERENT element/,
+      );
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("the shift lands the NEXT control on its neighbour, and that is caught too", async () => {
+    // The reviewer's second row: with everything shifted by one wrapper,
+    // `current_salary` resolves to the `desired_salary` box -- the two
+    // fields whose confusion this fixture exists to make concrete. Both
+    // are `<input type="number">` with the same duplicated `id`, so the
+    // `name` is the only one of the five fingerprint fields that
+    // separates them. It is enough.
+    const other = await browser.newPage();
+    try {
+      await other.goto(server.urlFor(EDGE_CASE_FORMS.duplicateIds));
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const desired = byDomName(fresh, "desired_salary");
+      const desiredSelector = fresh.handles.get(desired.controlId)?.members[0].selector;
+      expect(desiredSelector).toBeDefined();
+      if (!desiredSelector) return;
+
+      await other.evaluate(
+        'document.querySelector(\'#application-form section h2\').insertAdjacentHTML(\'afterend\', \'<div class="field"><label for="why">Why do you want this job?</label><input type="text" id="why" name="why" data-canary="why-this-job"></div>\')',
+      );
+      // The desired-salary path now points at the box that WAS the email
+      // field's neighbour -- one wrapper along, same shape.
+      expect(await other.locator(desiredSelector).count()).toBe(1);
+      expect(await other.locator(desiredSelector).getAttribute("data-canary")).toBe(
+        "applicant-email",
+      );
+      await expect(resolveControl(other, fresh.handles, desired.controlId)).rejects.toThrow(
+        /name "applicant_email" \(expected "desired_salary"\)/,
+      );
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("a fieldset holding two radio groups lends its legend to NEITHER of them", () => {
+    // Rung 2 takes a <legend> only when the fieldset holds exactly the
+    // group being labelled. The fixture's "Availability" fieldset holds
+    // two questions, so each falls through to its own wrapper's label.
+    // Without the guard both read "Availability" -- one container's text
+    // standing in for two different questions, which is the same class of
+    // mistake as the duplicate ids this file is named for.
+    expect(byDomName(result, "start_30").visibleLabel).toBe("Can you start within 30 days?");
+    expect(byDomName(result, "relocate").visibleLabel).toBe("Are you willing to relocate?");
+    // And the two single-group fieldsets DO still take their legends --
+    // the guard narrows rung 2, it does not switch it off.
+    expect(byDomName(result, "work_auth").visibleLabel).toBe(
+      "Are you authorised to work in the United States?",
+    );
+  });
+
+  it("a <fieldset disabled> keeps its three controls out of the inventory", async () => {
+    // Positive control: the controls really are there, and their OWN
+    // `disabled` property really does read false -- which is what makes
+    // `el.disabled` the wrong check and `el.matches(':disabled')` the
+    // right one.
+    expect(await page.locator("#relocation_city").count()).toBe(1);
+    expect(await page.evaluate("document.querySelector('#relocation_city').disabled")).toBe(false);
+    expect(await page.locator("#relocation_city").isDisabled()).toBe(true);
+    const names = result.inventory.controls.map((control) => control.domName);
+    for (const name of ["relocation_city", "relocation_date", "relocation_notes"]) {
+      expect(names, name).not.toContain(name);
+    }
+  });
+
   it("a handle that no longer resolves is a stop, not a best guess", async () => {
     const other = await browser.newPage();
     try {
@@ -539,14 +701,72 @@ describe("ApplyBot inventory: duplicate page ids never collapse two controls (de
     }
   });
 
+  it("a POSTING page is not an apply form, and the reader says so rather than reading one", async () => {
+    const other = await browser.newPage();
+    try {
+      await other.goto(server.urlFor(EDGE_CASE_FORMS.postingNoApplyForm));
+      const probe = await probePage(other, genericAdapter);
+      // One newsletter box. MIN_FORM_CONTROLS is 2, so this is not a form.
+      expect(probe.fieldCount).toBe(1);
+      expect(formPresent(probe)).toBe(false);
+
+      const context = await readAtsContext(other);
+      expect(context.applyForm.kind).toBe("not-found");
+      // Generic path: no vendor, so no apply URL to construct. Failing
+      // clearly is the answer, not a guessed navigation.
+      expect(context.resolution.vendor).toBeNull();
+
+      // And the label ladder stopped at the form: the newsletter box has
+      // no label of its own, and `<label>Full name</label>` further down
+      // the page belongs to the refer-a-friend widget. A walk that left
+      // the scope would report this box as asking for a full name.
+      const read = await readFieldInventory(other, genericAdapter);
+      expect(read.inventory.controls).toHaveLength(1);
+      expect(read.inventory.controls[0].domName).toBe("newsletter_email");
+      expect(read.inventory.controls[0].visibleLabel).toBe("");
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("with a search form before the apply form, the generic adapter scopes to the BIGGER one", async () => {
+    const other = await browser.newPage();
+    try {
+      await other.goto(server.urlFor(EDGE_CASE_FORMS.searchFormBeforeApplyForm));
+      // Positive control: the search form really is first in the document.
+      const firstFormId = await other.evaluate("document.querySelector('form').id");
+      expect(firstFormId).toBe("site-search");
+
+      const read = await readFieldInventory(other, genericAdapter);
+      const names = read.inventory.controls.map((control) => control.domName);
+      expect(names).toEqual([
+        "applicant_name",
+        "applicant_email",
+        "applicant_phone",
+        "applicant_resume",
+      ]);
+      // The search box is furniture, not a field on this application.
+      expect(names).not.toContain("q");
+      // And nothing on the apply form borrowed the header's label.
+      expect(byDomName(read, "applicant_name").visibleLabel).toBe("Full name");
+    } finally {
+      await other.close();
+    }
+  });
+
   it("the generic adapter reads this page at all, which is design §3.1's degraded path working", async () => {
     const probe = await probePage(page, genericAdapter);
     expect(probe.matchedVendors).toEqual([]);
     // Ten field ELEMENTS; eight controls, because the four radios are two
     // questions. The gap is the grouping rule, and it is the only place
     // this reader maps more than one element to one controlId.
-    expect(probe.fieldCount).toBe(10);
-    expect(result.inventory.controls).toHaveLength(8);
+    // Fourteen field ELEMENTS; ten controls, because the eight radios are
+    // four questions. The gap is the grouping rule, and it is the only
+    // place this reader maps more than one element to one controlId. The
+    // three controls inside the `<fieldset disabled>` are in NEITHER
+    // figure -- they are not answerable, so they are not fields.
+    expect(probe.fieldCount).toBe(14);
+    expect(result.inventory.controls).toHaveLength(10);
     expect(result.inventory.vendor).toBeNull();
   });
 });

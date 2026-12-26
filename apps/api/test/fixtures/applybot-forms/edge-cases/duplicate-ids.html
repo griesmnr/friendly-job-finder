@@ -100,6 +100,52 @@
         </fieldset>
       </section>
 
+      <!--
+        A fieldset holding TWO radio groups. Its <legend> belongs to
+        NEITHER of them: rung 2 of the label ladder only takes a legend
+        when the fieldset holds exactly the group being labelled, so each
+        group falls through to its own wrapper's label. Without that guard
+        both questions come out labelled "Availability", which is the same
+        class of mistake as the duplicate ids above -- one container's
+        text standing in for two different questions.
+      -->
+      <fieldset class="field">
+        <legend>Availability</legend>
+        <div class="field">
+          <label>Can you start within 30 days?</label>
+          <label><input type="radio" name="start_30" value="Yes" /> Yes</label>
+          <label><input type="radio" name="start_30" value="No" /> No</label>
+        </div>
+        <div class="field">
+          <label>Are you willing to relocate?</label>
+          <label><input type="radio" name="relocate" value="Yes" /> Yes</label>
+          <label><input type="radio" name="relocate" value="No" /> No</label>
+        </div>
+      </fieldset>
+
+      <!--
+        A section the form has switched off. Its inputs' own `.disabled`
+        property reads FALSE -- the fieldset is what disables them -- so a
+        reader checking `el.disabled` carries all three into the inventory
+        as answerable fields, and the plan then stops the user for
+        questions the form will not accept an answer to.
+      -->
+      <fieldset class="field" disabled>
+        <legend>Relocation package (only if you selected relocate)</legend>
+        <div class="field">
+          <label for="relocation_city">Which city?</label>
+          <input type="text" id="relocation_city" name="relocation_city" />
+        </div>
+        <div class="field">
+          <label for="relocation_date">Earliest move date</label>
+          <input type="date" id="relocation_date" name="relocation_date" />
+        </div>
+        <div class="field">
+          <label for="relocation_notes">Anything we should know?</label>
+          <textarea id="relocation_notes" name="relocation_notes"></textarea>
+        </div>
+      </fieldset>
+
       <button type="submit">Submit application</button>
     </form>
   </body>
