@@ -1818,8 +1818,10 @@ export interface ApplyBotPausedQuestionResponse {
   /**
    * The option list, where there is one, verbatim from the form. `null`
    * means a plain yes/no -- the dashboard renders Yes/No itself, since
-   * the form gave no option LABELS to show. An empty array specifically
-   * marks a STRUCTURAL pause; see `structural`.
+   * the form gave no option LABELS to show. A structural pause's
+   * `options` is conventionally an empty array (nothing to render a
+   * choice from), but -- ticket fa0a422 -- that is presentation only now:
+   * see `structural` for the actual discriminant.
    */
   options: readonly ApplyBotQuestionOption[] | null;
   /**
@@ -1831,11 +1833,13 @@ export interface ApplyBotPausedQuestionResponse {
    * this case; `structural` is what lets the dashboard render it as a
    * notice about the application rather than as a malformed form field.
    *
-   * Computed server-side from `controlKind === "choice" && options !==
-   * null && options.length === 0` -- apps/api's isStructuralPauseQuestion
-   * is the one place that rule lives (see its own comment in jobs.ts for
-   * why that specific combination is the signal); this field exists so
-   * apps/web never has to re-derive it or know the convention.
+   * Computed server-side from `applybot_job_questions.kind ===
+   * 'structural'` (ticket fa0a422; previously `controlKind === "choice"
+   * && options !== null && options.length === 0`, a convention that could
+   * not tell a mistakenly-empty field question apart from a real
+   * structural one). apps/api's isStructuralPauseQuestion is the one
+   * place the rule lives; this field exists so apps/web never has to
+   * re-derive it or know the column.
    */
   structural: boolean;
   /**

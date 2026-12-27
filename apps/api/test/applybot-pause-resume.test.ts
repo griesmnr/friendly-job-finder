@@ -153,6 +153,7 @@ const ONE_QUESTION = [
   {
     questionText: "How many years of Kubernetes experience do you have?",
     controlKind: "text",
+    kind: "field",
   },
 ] as const;
 
@@ -570,7 +571,7 @@ describe("resume does not consume an attempt", () => {
 
       expect(
         await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, `question ${cycle}`, [
-          { questionText: `Question ${cycle}?`, controlKind: "text" },
+          { questionText: `Question ${cycle}?`, controlKind: "text", kind: "field" },
         ]),
         `cycle ${cycle} pause`,
       ).toBe("paused");
@@ -777,7 +778,11 @@ describe("pauseApplyJobForQuestions", () => {
     const claimed = await claimOne();
     expect(
       await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Two questions", [
-        { questionText: "Are you authorised to work in the US?", controlKind: "text" },
+        {
+          questionText: "Are you authorised to work in the US?",
+          controlKind: "text",
+          kind: "field",
+        },
         {
           questionText: "How did you hear about us?",
           controlKind: "choice",
@@ -785,6 +790,7 @@ describe("pauseApplyJobForQuestions", () => {
             { value: "li", label: "LinkedIn" },
             { value: "fr", label: "A friend" },
           ],
+          kind: "field",
         },
       ]),
     ).toBe("paused");
@@ -878,8 +884,8 @@ describe("applybot_job_plans and applybot_job_questions", () => {
     ).rejects.toMatchObject({ code: "23503" });
     await expect(
       pool.query(
-        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind)
-         VALUES ($1, $2, 1, 'Whose job is this?', 'text')`,
+        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind, kind)
+         VALUES ($1, $2, 1, 'Whose job is this?', 'text', 'field')`,
         [jobId, stranger.id],
       ),
     ).rejects.toMatchObject({ code: "23503" });
@@ -941,15 +947,15 @@ describe("applybot_job_plans and applybot_job_questions", () => {
     const { jobId, userId } = await makeJob();
     await expect(
       pool.query(
-        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind, options)
-         VALUES ($1, $2, 1, 'Upload your portfolio', 'file', '[{"value":"a","label":"A"}]'::jsonb)`,
+        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind, options, kind)
+         VALUES ($1, $2, 1, 'Upload your portfolio', 'file', '[{"value":"a","label":"A"}]'::jsonb, 'field')`,
         [jobId, userId],
       ),
     ).rejects.toThrow(/options_need_a_choice/);
     await expect(
       pool.query(
-        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind)
-         VALUES ($1, $2, 1, 'Solve this CAPTCHA', 'bot_check')`,
+        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind, kind)
+         VALUES ($1, $2, 1, 'Solve this CAPTCHA', 'bot_check', 'field')`,
         [jobId, userId],
       ),
     ).rejects.toMatchObject({ code: "23514" });
@@ -959,8 +965,8 @@ describe("applybot_job_plans and applybot_job_questions", () => {
     const { jobId, userId } = await makeJob();
     const insert = (ordinal: number) =>
       pool.query(
-        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind)
-         VALUES ($1, $2, $3, 'Same slot', 'text')`,
+        `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind, kind)
+         VALUES ($1, $2, $3, 'Same slot', 'text', 'field')`,
         [jobId, userId, ordinal],
       );
     await insert(1);

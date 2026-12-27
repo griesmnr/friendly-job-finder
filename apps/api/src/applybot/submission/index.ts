@@ -201,6 +201,13 @@ export async function chooseResume(userId: string, applicationId: string): Promi
     question: {
       questionText: "Which resume should ApplyBot send with this application?",
       controlKind: "choice",
+      // A FIELD question (ticket fa0a422): the user genuinely answers
+      // this -- which resume to send -- unlike the structural notices in
+      // submission/plan.ts's submitRefusalQuestion. A real, non-empty
+      // option list already makes this read as `field` under the old
+      // `options.length === 0` convention too; `kind` just says so
+      // directly now.
+      kind: "field",
       options: resumes.map((resume) => {
         const score = scores?.find((entry) => entry.resumeId === resume.id)?.matchScore ?? null;
         return {

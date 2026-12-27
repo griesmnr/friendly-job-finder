@@ -736,6 +736,27 @@ export const APPLY_JOB_QUESTION_CONTROL_KINDS = [
 
 export type ApplyJobQuestionControlKind = (typeof APPLY_JOB_QUESTION_CONTROL_KINDS)[number];
 
+/**
+ * The real discriminant between the two things this table stores (ticket
+ * fa0a422, replacing the `options.length === 0` convention -- see
+ * `isStructuralPauseQuestion` below and migration
+ * 1798900000000_applybot-question-kind.ts):
+ *
+ *   - `field`      -- a question with a control shape and (where relevant)
+ *                      options, which the user answers and ApplyBot
+ *                      resumes with.
+ *   - `structural` -- a notice about the FORM, not one of its fields (a
+ *                      multi-page flow, an unresolvable submit control):
+ *                      no answer exists for it at all.
+ *
+ * Every caller of `pauseApplyJobForQuestions` must say which one a
+ * question is; there is no default, in code or in the schema (the column
+ * is NOT NULL with no default past this migration).
+ */
+export const APPLY_JOB_QUESTION_KINDS = ["field", "structural"] as const;
+
+export type ApplyJobQuestionKind = (typeof APPLY_JOB_QUESTION_KINDS)[number];
+
 export interface ApplyJobQuestionOption {
   /** What the control carries for this choice. */
   value: string;
@@ -754,6 +775,12 @@ export interface ApplyJobQuestionDraft {
   controlKind: ApplyJobQuestionControlKind;
   /** The option list, for a choice; must be absent for anything else. */
   options?: readonly ApplyJobQuestionOption[] | null;
+  /**
+   * `field` or `structural` -- see ApplyJobQuestionKind's own comment.
+   * Required, not defaulted: the caller is the one place that knows which
+   * of the two it is building.
+   */
+  kind: ApplyJobQuestionKind;
 }
 
 export interface ApplyJobQuestion extends ApplyJobQuestionDraft {
@@ -776,12 +803,13 @@ interface ApplyJobQuestionRow {
   question_text: string;
   control_kind: ApplyJobQuestionControlKind;
   options: ApplyJobQuestionOption[] | null;
+  kind: ApplyJobQuestionKind;
   answer: unknown;
   answered_at: Date | null;
 }
 
 const QUESTION_COLUMNS = `id, job_id, user_id, asked_at, ordinal, question_text,
-   control_kind, options, answer, answered_at`;
+   control_kind, options, kind, answer, answered_at`;
 
 function mapQuestionRow(row: ApplyJobQuestionRow): ApplyJobQuestion {
   return {
@@ -793,6 +821,7 @@ function mapQuestionRow(row: ApplyJobQuestionRow): ApplyJobQuestion {
     questionText: row.question_text,
     controlKind: row.control_kind,
     options: row.options,
+    kind: row.kind,
     answer: row.answer,
     answeredAt: row.answered_at,
   };
@@ -888,13 +917,13 @@ export async function pauseApplyJobForQuestions(
     // there is no interleaving that could hand out the same ordinal twice.
     await client.query(
       `INSERT INTO applybot_job_questions
-         (job_id, user_id, ordinal, question_text, control_kind, options)
+         (job_id, user_id, ordinal, question_text, control_kind, options, kind)
        SELECT $1, $2,
               (SELECT coalesce(max(ordinal), 0) FROM applybot_job_questions WHERE job_id = $1)
                 + q.ordinal,
-              q.question_text, q.control_kind, q.options
+              q.question_text, q.control_kind, q.options, q.kind
        FROM jsonb_to_recordset($3::jsonb)
-         AS q(ordinal integer, question_text text, control_kind text, options jsonb)`,
+         AS q(ordinal integer, question_text text, control_kind text, options jsonb, kind text)`,
       [
         jobId,
         userId,
@@ -904,6 +933,7 @@ export async function pauseApplyJobForQuestions(
             question_text: question.questionText,
             control_kind: question.controlKind,
             options: question.options ?? null,
+            kind: question.kind,
           })),
         ),
       ],
@@ -964,54 +994,42 @@ export async function listApplyJobsNeedingInputForUser(userId: string): Promise<
  * form or an unresolvable submit control is about the form's SHAPE, not
  * one of its fields).
  *
- * THE PROBLEM THIS WORKS AROUND: `applybot_job_questions` has no column
- * saying "this row is not really about a form field". `control_kind =
- * 'choice'` with no options is ALREADY the encoding submission/types.ts's
- * questionDraftFor uses for an ordinary yes/no FIELD question (a boolean
- * control -- "child #6 renders the two answers" is that file's own
- * comment), so a bare "no options" cannot be the signal: it would
- * misclassify a real yes/no field question as structural.
+ * SUPERSEDED BY TICKET fa0a422: `isStructuralPauseQuestion` below used to
+ * tell a structural notice apart from a field question by a CONVENTION --
+ * `control_kind = 'choice'` with a PRESENT, EMPTY `options` array -- which
+ * was never expressible in the schema. `b1f1a40`'s own review found the
+ * gap by mutation: deleting questionDraftFor's `&& question.options.length
+ * > 0` guard (which is what keeps an ordinary boolean field question from
+ * being written with `options: []`) survived every apps/api test, because
+ * nothing pinned the one invariant the old `isStructuralPauseQuestion`
+ * depended on.
  *
- * What IS free, because nothing has ever written it: an EMPTY array is
- * schema-legal for a choice question (the CHECK only forbids options on a
- * NON-choice kind; it says nothing about an empty one) and no existing
- * writer produces it -- a boolean field question leaves `options` absent
- * (-> NULL), and a real choice/multi_choice field question always has at
- * least one option. So `options: []` (a present, empty array -- NOT null)
- * is free to mean "structural" without colliding with anything already
- * written. `isStructuralPauseQuestion` below is the one place that reads
- * the signal back; `submission/plan.ts`'s `submitRefusalQuestion` is the
- * only writer.
+ * fa0a422 replaced the convention with a real column,
+ * `applybot_job_questions.kind` (`'field' | 'structural'`, NOT NULL, CHECK-
+ * constrained -- see migration 1798900000000_applybot-question-kind.ts).
+ * `isStructuralPauseQuestion` now reads `kind` and nothing else: the two
+ * signals CAN disagree (a structural row with a non-empty `options`, or a
+ * field row with an empty one) and `kind` always wins.
  *
- * THIS IS A CONVENTION, NOT A SCHEMA GUARANTEE, and that is a real gap:
- * nothing stops a future writer from passing `options: []` for an
- * ordinary field question by accident, and nothing stops a future reader
- * from treating null and `[]` as the same "no options" case the way an
- * `??` almost always should. A real discriminator -- a `kind: 'field' |
- * 'structural'` column on `applybot_job_questions` -- is the clean fix and
- * was deliberately NOT added here: CLAUDE.md requires the PM to allocate a
- * migration timestamp before one is written, and this ticket's dispatch
- * said no migration was expected. Flagged in this ticket's report as a
- * recommended fast-follow rather than added unasked.
+ * `STRUCTURAL_PAUSE_OPTIONS` stays as the PRESENTATION choice it always
+ * was for a structural notice's `options` -- a present, empty array reads
+ * more honestly on the wire than an absent one for something that is a
+ * `controlKind: "choice"` with no choices to render -- but it is no
+ * longer load-bearing for telling the two kinds apart. `kind` is.
  */
 export const STRUCTURAL_PAUSE_OPTIONS: readonly ApplyJobQuestionOption[] = [];
 
 /**
  * True for a pause "question" that is not about one of the form's fields
- * at all -- see STRUCTURAL_PAUSE_OPTIONS above for the full argument. A
- * plain yes/no field question (`choice`, options absent/null) reads
- * false; a real choice/multi_choice field question (options non-empty)
- * reads false; only `choice` with a PRESENT, EMPTY option list reads true.
+ * at all. Reads `kind` ONLY (ticket fa0a422) -- `controlKind` and `options`
+ * are deliberately not inspected here any more, so a row where the two
+ * signals disagree (a `structural` row with a non-empty `options` array,
+ * or a `field` row with an empty one) still reads correctly from `kind`
+ * alone. See STRUCTURAL_PAUSE_OPTIONS' comment above for how this used to
+ * work and why that was a real gap.
  */
-export function isStructuralPauseQuestion(
-  question: Pick<ApplyJobQuestionDraft, "controlKind" | "options">,
-): boolean {
-  return (
-    question.controlKind === "choice" &&
-    question.options !== null &&
-    question.options !== undefined &&
-    question.options.length === 0
-  );
+export function isStructuralPauseQuestion(question: Pick<ApplyJobQuestionDraft, "kind">): boolean {
+  return question.kind === "structural";
 }
 
 export interface ApplyJobQuestionAnswerInput {

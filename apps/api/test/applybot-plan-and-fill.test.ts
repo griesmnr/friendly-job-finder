@@ -792,6 +792,7 @@ describe("plan, against a real page", () => {
               { value: "a", label: "Backend (match 82)" },
               { value: "b", label: "Frontend" },
             ],
+            kind: "field",
           },
         },
       }),
@@ -826,7 +827,7 @@ describe("plan, against a real page", () => {
         deps: testDeps({
           resumeChoice: {
             kind: "ask",
-            question: { questionText: "Which resume?", controlKind: "choice" },
+            question: { questionText: "Which resume?", controlKind: "choice", kind: "field" },
           },
         }),
         submissionMode: "prep_only",
@@ -1013,6 +1014,7 @@ describe("fill, against a real page", () => {
         { value: "Yes", label: "Yes" },
         { value: "No", label: "No" },
       ],
+      kind: "field",
     });
   });
 

@@ -63,6 +63,8 @@ function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionR
     questionText: question.questionText,
     controlKind: question.controlKind,
     options: question.options,
+    // Computed from the row's own `kind` column (ticket fa0a422), not
+    // from `options` -- see isStructuralPauseQuestion's own comment.
     structural: isStructuralPauseQuestion(question),
     // `answer` is `unknown` end to end (jsonb) -- this route is the one
     // place it is asserted into the wire shape every writer here actually

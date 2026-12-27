@@ -318,8 +318,8 @@ async function seedUser(email: string, applicationCount: number): Promise<string
       ],
     );
     await pool.query(
-      `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind)
-       VALUES ($1, $2, 1, $3, 'text')`,
+      `INSERT INTO applybot_job_questions (job_id, user_id, ordinal, question_text, control_kind, kind)
+       VALUES ($1, $2, 1, $3, 'text', 'field')`,
       [job.id, user.id, "Why do you want to work here?"],
     );
   }

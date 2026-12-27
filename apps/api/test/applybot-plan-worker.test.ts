@@ -463,7 +463,9 @@ describe("the worker enforces the order, and cannot fill what it was not handed"
         return {
           kind: "pause",
           summary: "ApplyBot needs one answer before it can fill this application in.",
-          questions: [{ questionText: "How did you hear about us?", controlKind: "text" }],
+          questions: [
+            { questionText: "How did you hear about us?", controlKind: "text", kind: "field" },
+          ],
         };
       },
       async submit(): Promise<void> {
