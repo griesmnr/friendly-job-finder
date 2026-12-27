@@ -652,6 +652,40 @@ describe("plan, against a real page", () => {
     expect(record.plan.questions).toEqual([]);
   });
 
+  it("touches the page for the LAST time before it reads any user data at all", () => {
+    /**
+     * A STRUCTURAL VERSION OF THE TEST BELOW, and strictly stronger than
+     * it. The sentinel scan proves no stored value is in the DOM or in a
+     * request; it cannot see a shadow root or a cross-origin frame. This
+     * one proves the user's data is not even IN SCOPE when `plan` last
+     * touches the page: every page interaction -- the two ATS reads, the
+     * one apply-link hop, the inventory read and the submit-control
+     * search -- is written ABOVE `deps.loadAnswers`, which is the first
+     * line in the whole module that holds anything of the user's.
+     *
+     * Found by this ticket's reviewer, which is why it is asserted rather
+     * than merely true. Source order is a crude instrument, but it is the
+     * right one here: it fails if a later edit moves the answers load up,
+     * which is exactly the change that would quietly reopen the question.
+     */
+    const source = readFileSync(path.join(API_DIR, "src/applybot/submission/plan.ts"), "utf8");
+    const loadsAnswers = source.indexOf("await deps.loadAnswers(job.userId)");
+    expect(loadsAnswers).toBeGreaterThan(0);
+    for (const interaction of [
+      "await readAtsContext(page)",
+      "await page.goto(",
+      "await readFieldInventory(page, adapter)",
+      "await locateSubmitControl(page, adapter)",
+    ]) {
+      // lastIndexOf, not indexOf: `readAtsContext` appears twice (once
+      // before the hop loop and once inside it) and it is the LAST
+      // occurrence that has to precede the load.
+      expect(source.lastIndexOf(interaction), interaction).toBeLessThan(loadsAnswers);
+    }
+    // And nothing else in the module reaches for the page after that point.
+    expect(source.slice(loadsAnswers)).not.toMatch(/\bpage\.[a-z]/);
+  });
+
   it("PUTS NO USER DATA INTO THE PAGE -- not in the markup, not in a value, not in a request", async () => {
     await page.goto(`${server.origin}/fillable`);
     const before = server.requests.length;
@@ -998,7 +1032,30 @@ describe("fill, against a real page", () => {
     await page.evaluate(
       "document.getElementById('ai').addEventListener('change', function () { this.options[2].selected = false; })",
     );
-    await expect(fill(page, prepared.job, prepared)).rejects.toBeInstanceOf(ReadBackMismatchError);
+    const error = await fill(page, prepared.job, prepared).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ReadBackMismatchError);
+    // THE READ-BACK's OWN SENTENCE. `assertNothingInvalid` throws the same
+    // class, so an instanceof check alone can be satisfied by step 9 when
+    // step 8 is what is under test -- which is exactly how mutation M3
+    // survived its first round on the text-box case.
+    expect((error as Error).message).toMatch(/not the ones selected now/);
+  });
+
+  it("reads the file back against what it attached, not against the plan's older copy", async () => {
+    // A user who renames or replaces their resume between `plan` and
+    // `fill` is a normal thing, not an attack: `fill` loads the row again
+    // and attaches what is there now. Comparing that against the name
+    // `plan` recorded would fail a job that attached exactly the right
+    // file.
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page, { resumeFileName: "the-old-name.docx" });
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+    expect(outcome).toEqual({ kind: "filled" });
+    const attached = (await page.evaluate(
+      "document.getElementById('resume').files[0].name",
+    )) as string;
+    expect(attached).toBe(SENTINEL_RESUME_NAME);
+    expect(prepared.resume?.fileName).toBe("the-old-name.docx");
   });
 
   it("stops rather than guessing when the chosen resume has gone", async () => {
@@ -1050,22 +1107,43 @@ describe("plan, against the three captured vendor forms", () => {
   });
 
   /**
-   * THE RESIDUAL CHILD #4 COULD NOT CLOSE, MEASURED RATHER THAN ARGUED.
+   * THE RESIDUAL CHILD #4 COULD NOT CLOSE, MEASURED RATHER THAN ARGUED --
+   * AND THE DECISION NOT TO CLOSE IT, WRITTEN WHERE IT SURVIVES.
    *
    * `resolveControl` fingerprints a control by tag, type, `id`, `name` and
    * -- for radios and checkboxes only -- `value`. Two controls identical on
    * all of those can still swap positions without the check noticing, and
    * `assertHandleIdentity`'s own comment hands that residual to this
-   * ticket. Design §3's first-named option, holding a live
-   * `ElementHandle`, closes it.
+   * ticket. Design §3's first-named option is "the live
+   * `ElementHandle`/`Locator`".
    *
-   * This ticket does NOT adopt that option, and this test is the first half
-   * of the reason: across the three captured vendor forms -- 58 controls --
-   * NOT ONE PAIR shares a fingerprint, so the residual is not reachable on
-   * any ATS ApplyBot has measured. The argument in full is in the ticket's
-   * report; what belongs in the suite is the alarm. If a fixture re-capture
-   * ever introduces a colliding pair, this fails, and the trade-off has to
-   * be re-decided with a real example in hand instead of in the abstract.
+   * THIS TICKET KEEPS THE POSITIONAL PATH PLUS THE FINGERPRINT. Four
+   * reasons, in the order they decided it:
+   *
+   *  1. The residual is NOT REACHABLE on any ATS ApplyBot has measured,
+   *     which is what this test asserts: 58 controls across the three
+   *     captured vendor forms, not one colliding pair. Every field control
+   *     on those forms carries a distinguishing `id` or `name`.
+   *  2. §3 conflates two different things. A Playwright `Locator` is NOT a
+   *     live reference -- its own typings say "every time the element is
+   *     used, up-to-date DOM element is located" -- so "hold a Locator" is
+   *     exactly what this code already does. Only an `ElementHandle`
+   *     ("represents an in-page DOM element") is live.
+   *  3. An `ElementHandle` trades this failure for a different one: a
+   *     handle whose element is unmounted and remounted is DETACHED, and
+   *     operating it throws. That fails closed, like the value-attribute
+   *     issue child #4 found, so it is not a disaster -- but it is a new
+   *     class of stop on vendors that re-render (Ashby re-renders after a
+   *     resume attach), traded for a collision that does not occur.
+   *  4. The cost is a child-#4-sized rewrite: `page.evaluate` cannot return
+   *     element handles, so the probe would need `evaluateHandle` plus
+   *     per-element property reads, dismantling the "facts in the page,
+   *     decisions in Node" split that makes the untyped half safe.
+   *
+   * What belongs in the suite is the ALARM for reason 1. If a fixture
+   * re-capture ever introduces a colliding pair, this fails, and the
+   * trade-off gets re-decided with a real example in hand instead of in the
+   * abstract.
    */
   it("no two controls on any captured vendor form share an identity fingerprint", async () => {
     for (const vendor of ["greenhouse", "lever", "ashby"] as const) {

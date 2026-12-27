@@ -61,6 +61,17 @@ export function createFillStep(
     const controls = new Map(
       prepared.inventory.controls.map((control) => [control.controlId, control]),
     );
+    /**
+     * controlId -> the file name `fill` actually attached.
+     *
+     * NOT `prepared.resume.fileName`, which is the name `plan` recorded.
+     * The two differ when the user renames or replaces the resume between
+     * the two steps, and reading back against the stale copy would fail a
+     * job that attached exactly the right file. `./index.ts` already takes
+     * the CONTENT TYPE from the row for the same reason; this is the other
+     * half of it.
+     */
+    const attached = new Map<string, string>();
 
     // ---- Step 6. ANY ask pauses, and pauses BEFORE anything is typed.
     // The plan's questions are the whole list, in form order; §4.4 item 2's
@@ -92,7 +103,7 @@ export function createFillStep(
           "it is not in the inventory this plan was built from",
         );
       }
-      await applyValue(page, prepared, control, entry, deps, job);
+      await applyValue(page, prepared, control, entry, deps, job, attached);
     }
 
     // ---- Step 8. READ BACK every filled value FROM THE HANDLE IT WAS
@@ -103,7 +114,7 @@ export function createFillStep(
     for (const entry of filled) {
       const control = controls.get(entry.controlId);
       if (control === undefined) continue;
-      await readBack(page, prepared, control, entry);
+      await readBack(page, prepared, control, entry, attached);
     }
 
     // ---- Step 9. The pre-submit validation sweep, asked of the BROWSER
@@ -178,6 +189,7 @@ async function applyValue(
   entry: ApplyBotFillEntry,
   deps: SubmissionDependencies,
   job: ClaimedApplyJob,
+  attached: Map<string, string>,
 ): Promise<void> {
   const value = entry.value;
   try {
@@ -209,7 +221,7 @@ async function applyValue(
         await setManyOptions(page, prepared, control, value.options);
         return;
       case "file":
-        await attachResume(page, prepared, control, deps, job);
+        await attachResume(page, prepared, control, deps, job, attached);
         return;
     }
   } catch (err) {
@@ -332,6 +344,7 @@ async function attachResume(
   control: InventoryControl,
   deps: SubmissionDependencies,
   job: ClaimedApplyJob,
+  attached: Map<string, string>,
 ): Promise<void> {
   const chosen = prepared.resume;
   if (chosen === null) {
@@ -356,6 +369,7 @@ async function attachResume(
     { name: file.fileName, mimeType: file.contentType, buffer: file.bytes },
     { timeout: CONTROL_ACTION_TIMEOUT_MS },
   );
+  attached.set(control.controlId, file.fileName);
 }
 
 // --------------------------------------------------------------------------
@@ -385,6 +399,7 @@ async function readBack(
   prepared: PreparedApplication,
   control: InventoryControl,
   entry: ApplyBotFillEntry,
+  attached: Map<string, string>,
 ): Promise<void> {
   const value = entry.value;
   const mismatch = async (detail: string): Promise<never> => {
@@ -464,7 +479,11 @@ async function readBack(
       return;
     }
     case "file": {
-      const expectedName = prepared.resume?.fileName ?? "";
+      // The name `fill` ACTUALLY ATTACHED, falling back to the plan's copy
+      // only if nothing was recorded -- which would itself be a bug, and
+      // the empty-string guard below turns it into a stop rather than a
+      // pass.
+      const expectedName = attached.get(control.controlId) ?? prepared.resume?.fileName ?? "";
       // A file input's own value is `C:\fakepath\<name>` in every browser --
       // the path is fiction, the NAME is the browser's own report of what is
       // attached, which is exactly the read-back this step wants. No page

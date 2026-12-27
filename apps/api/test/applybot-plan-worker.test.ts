@@ -14,6 +14,7 @@ import {
   createApplyBotSubmissionFor,
 } from "../src/applybot/submission/index.js";
 import { findApplyJobPlan } from "../src/applybot/submission/store.js";
+import { ReadBackMismatchError } from "../src/applybot/submission/types.js";
 import type {
   ApplyBotFillOutcome,
   ApplyBotPlanOutcome,
@@ -365,6 +366,55 @@ describe("the worker enforces the order, and cannot fill what it was not handed"
       // step. Reverse any pair and this list changes.
       expect(phasesSeen).toEqual(["running/navigating", "running/filling", "running/submitting"]);
       expect(job.submitAttemptedAt).not.toBeNull();
+    } finally {
+      await running.stop();
+    }
+  }, 120_000);
+
+  it("turns a read-back mismatch from `fill` into a failed job, pre-submit, with the control named", async () => {
+    // Design §5.1 step 8: "Any mismatch -> stop, pre-submit, with the plan
+    // and the mismatch recorded." The STOP is a thrown error, so the path
+    // it takes to the row is `execute`'s generic catch and
+    // recordApplyJobError's phase-decides-status SQL -- which nothing
+    // asserted until this test. `failed` and not `needs_human` is the
+    // point: a mismatch is not a question the user can answer, and the job
+    // never crossed the boundary.
+    const jobUrl = `${server.origin}/apply-form`;
+    const { userId, jobId } = await makeUser({ jobUrl, submissionMode: "submit_on_behalf" });
+    let submitted = false;
+    const mismatching: ApplyBotSubmission<null> = {
+      async plan(): Promise<ApplyBotPlanOutcome<null>> {
+        return { kind: "fill", prepared: null };
+      },
+      async fill(): Promise<ApplyBotFillOutcome> {
+        throw new ReadBackMismatchError(
+          "ctl-3",
+          "Email *",
+          "the box holds 3 character(s) and ApplyBot typed 24",
+        );
+      },
+      async submit(): Promise<void> {
+        submitted = true;
+      },
+    };
+    const running = workerWith(mismatching, new URL(server.origin).host);
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+      expect(job.status).toBe("failed");
+      expect(job.phase).toBe("filling");
+      expect(job.submitAttemptedAt).toBeNull();
+      expect(submitted).toBe(false);
+      // The row carries the control's own label, so a human can see WHICH
+      // question went wrong...
+      expect(job.error).toContain("Email *");
+      expect(job.error).toMatch(/stopped before submitting/);
+      // ...and carries no stored VALUE, because `applybot_jobs.error` is a
+      // human sentence column and not a PII store.
+      expect(job.error).not.toContain("@example.com");
+      // Nothing was asked of the user, so nothing blocks a re-queue: a
+      // mismatch is ours to fix, not theirs to answer.
+      expect(await listApplyJobQuestions(userId, jobId)).toEqual([]);
     } finally {
       await running.stop();
     }
