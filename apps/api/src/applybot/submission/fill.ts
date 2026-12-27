@@ -115,7 +115,7 @@ export function createFillStep(
     // Re-resolving it here, pre-submit, is what lets §5.2's `submit` be a
     // single click with no searching: if the page moved it while the form
     // was being filled, this job stops on THIS side of the boundary.
-    await resolveSubmitControl(page, prepared.submitControl);
+    await resolveSubmitControl(page, prepared.adapter, prepared.submitControl);
 
     return { kind: "filled" };
   };

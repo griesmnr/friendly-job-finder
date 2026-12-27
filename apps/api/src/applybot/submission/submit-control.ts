@@ -98,7 +98,17 @@ export function decideSubmitControl(probe: SubmitProbeResult): SubmitControlDeci
   }
 
   const visible = probe.candidates.filter((candidate) => !candidate.ariaHidden);
-  const submits = visible.filter((candidate) =>
+  // IN THE FORM FIRST, THE WHOLE PAGE ONLY IF THE FORM HAS NONE. Measured:
+  // Ashby's submit button sits outside its form root (see
+  // `RawSubmitCandidate.inFormRoot`), so a form-scoped-only rule cannot
+  // submit on one of the three vendors with an adapter -- while widening
+  // unconditionally would let a page's own furniture ("Submit feedback" in
+  // a footer) compete with the real control on the other two.
+  const inForm = visible.filter((candidate) => candidate.inFormRoot);
+  const scoped = inForm.some((candidate) => labelMatches(candidate.label, SUBMIT_CONTROL_PHRASES))
+    ? inForm
+    : visible;
+  const submits = scoped.filter((candidate) =>
     labelMatches(candidate.label, SUBMIT_CONTROL_PHRASES),
   );
 
@@ -131,7 +141,7 @@ export function decideSubmitControl(probe: SubmitProbeResult): SubmitControlDeci
     };
   }
 
-  const continues = visible.filter((candidate) =>
+  const continues = scoped.filter((candidate) =>
     labelMatches(candidate.label, CONTINUE_CONTROL_PHRASES),
   );
   if (continues.length > 0) {
@@ -216,6 +226,7 @@ export class SubmitControlMovedError extends Error {
  */
 export async function resolveSubmitControl(
   page: SubmissionPage,
+  adapter: AtsAdapter,
   control: SubmitControlHandle,
 ): Promise<Locator> {
   const locator = page.locator(control.selector);
@@ -225,32 +236,40 @@ export async function resolveSubmitControl(
       `its path now matches ${count} elements (${control.selector})`,
     );
   }
-  const [rawType, rawId, rawName, rawText, rawValue, rawAria] = await Promise.all([
-    locator.getAttribute("type"),
-    locator.getAttribute("id"),
-    locator.getAttribute("name"),
-    locator.innerText(),
-    locator.getAttribute("value"),
-    locator.getAttribute("aria-label"),
-  ]);
-  const actualType = rawType === null ? null : rawType.toLowerCase();
-  const actualId = rawId === null || rawId === "" ? null : rawId;
-  // Same fallback ladder the probe used, so "the label" means one thing on
-  // both sides of this comparison.
-  const actualLabel = normalizeLabel(rawText || (rawValue ?? "") || (rawAria ?? ""));
+  // RE-READ THROUGH THE SAME PROBE `plan` USED, and compare the facts it
+  // reports rather than re-deriving them here. A second reading written by
+  // hand would differ in exactly the way that produces false alarms:
+  // Playwright's `innerText` includes `aria-hidden` subtrees and applies
+  // `text-transform` (Lever's button reads "SUBMIT APPLICATION" through it
+  // and "Submit application" through the probe's own `visibleText`), so two
+  // spellings of "the label" would disagree on an unchanged page. One code
+  // path, compared against itself.
+  const probe = (await page.evaluate(buildSubmitProbeScript(adapter))) as SubmitProbeResult;
+  const found = probe.candidates.filter((candidate) => candidate.selector === control.selector);
+  if (found.length !== 1) {
+    throw new SubmitControlMovedError(
+      `${found.length} button(s) are now at its path (${control.selector})`,
+    );
+  }
+  const actual = found[0];
   const mismatches: string[] = [];
-  if (actualType !== control.type) {
-    mismatches.push(`type ${JSON.stringify(actualType)} (expected ${JSON.stringify(control.type)})`);
+  if (actual.tag !== control.tag) {
+    mismatches.push(`tag ${JSON.stringify(actual.tag)} (expected ${JSON.stringify(control.tag)})`);
   }
-  if (actualId !== control.domId) {
-    mismatches.push(`id ${JSON.stringify(actualId)} (expected ${JSON.stringify(control.domId)})`);
+  if (actual.type !== control.type) {
+    mismatches.push(`type ${JSON.stringify(actual.type)} (expected ${JSON.stringify(control.type)})`);
   }
-  if (rawName !== control.domName) {
-    mismatches.push(`name ${JSON.stringify(rawName)} (expected ${JSON.stringify(control.domName)})`);
+  if (actual.domId !== control.domId) {
+    mismatches.push(`id ${JSON.stringify(actual.domId)} (expected ${JSON.stringify(control.domId)})`);
   }
-  if (actualLabel !== control.label) {
+  if (actual.domName !== control.domName) {
     mismatches.push(
-      `label ${JSON.stringify(actualLabel)} (expected ${JSON.stringify(control.label)})`,
+      `name ${JSON.stringify(actual.domName)} (expected ${JSON.stringify(control.domName)})`,
+    );
+  }
+  if (normalizeLabel(actual.label) !== control.label) {
+    mismatches.push(
+      `label ${JSON.stringify(normalizeLabel(actual.label))} (expected ${JSON.stringify(control.label)})`,
     );
   }
   if (mismatches.length > 0) {

@@ -474,6 +474,18 @@ export interface RawSubmitCandidate {
    * button has.
    */
   label: string;
+  /**
+   * Is this button inside the adapter's form root?
+   *
+   * MEASURED, AND THE REASON THIS PROBE IS DOCUMENT-WIDE: Ashby's real
+   * submit button is OUTSIDE its form root -- confirmed on the committed
+   * fixture, where a form-scoped search finds a file-upload button and four
+   * yes/no buttons and no submit at all. A form-scoped probe therefore
+   * cannot submit on one of the three vendors we ship adapters for. The
+   * caller prefers in-form candidates and only widens when there are none,
+   * so Greenhouse and Lever are unaffected.
+   */
+  inFormRoot: boolean;
   disabled: boolean;
   /** `display:none` / `visibility:hidden` / `[hidden]` on it or an ancestor. */
   styleHidden: boolean;
@@ -486,8 +498,8 @@ export interface SubmitProbeResult {
    * A step indicator ANYWHERE IN THE DOCUMENT (design §6.5's third
    * signal). Document-wide and not form-scoped on purpose: the committed
    * multi-page fixture renders `role="progressbar"` as a sibling of the
-   * form, not inside it, and so does every real wizard this design
-   * looked at -- a progress bar belongs to the page, not to the form.
+   * form, not inside it, and so does every real wizard this design looked
+   * at -- a progress bar belongs to the page, not to the form.
    */
   stepIndicatorText: string | null;
   /** Did one of the adapter's `formRootSelectors` match? */
@@ -495,13 +507,23 @@ export interface SubmitProbeResult {
 }
 
 /**
- * Script 3: every button-shaped control inside the adapter's form root,
- * plus the step indicator.
+ * Script 3: every button-shaped control in the document, each marked with
+ * whether it is inside the adapter's form root, plus the step indicator.
  *
  * `[role="button"]` is included because Ashby's yes/no answers are
  * `<button>`s and a vendor may render its submit as a div -- the caller
  * then has to tell nine option buttons from one submit, which is exactly
  * the decision that belongs in Node.
+ *
+ * A STEP INDICATOR MUST LOOK LIKE ONE, which is a MEASURED NARROWING of
+ * design §6.5's detection list rather than an interpretation of it. §6.5
+ * names `role="progressbar"` as a signal on its own; the committed Ashby
+ * fixture ships `<span role="progressbar" aria-label="Loading...">`, a
+ * loading spinner, so that signal alone declares every Ashby application a
+ * multi-page flow and pauses it. The element must therefore also SAY
+ * something about steps -- "Step 1 of 3", "Page 2 of 4", or the word
+ * "step" -- which the committed multi-page fixture does and the spinner
+ * does not.
  */
 export function buildSubmitProbeScript(adapter: AtsAdapter): string {
   const rules = adapter.domRules;
@@ -512,14 +534,14 @@ export function buildSubmitProbeScript(adapter: AtsAdapter): string {
   // false multi-page verdict stops a single-page application that would
   // have worked, so this vocabulary is the design's, not an improvisation.
   const STEP_INDICATOR_SELECTOR = '[role="progressbar"], [aria-label*="step" i]';
-  const STEP_TEXT = /(?:step|page)\\s+\\d+\\s+of\\s+\\d+/i;
+  const STEP_COUNT_TEXT = /(?:step|page)\s+\d+\s+of\s+\d+/i;
+  const STEP_WORD = /(?:^|[^a-z])steps?(?:[^a-z]|$)/i;
 
   const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
-  const scope = root || document;
   const excludeSelectors = ${jsonLiteral(rules.excludeSelectors ?? [])};
 
   const candidates = [];
-  for (const el of scope.querySelectorAll(CANDIDATE_SELECTOR)) {
+  for (const el of document.querySelectorAll(CANDIDATE_SELECTOR)) {
     if (excludeSelectors.some(function (s) { return el.matches(s); })) continue;
     const selector = uniquePath(el);
     // An unaddressable button is DROPPED rather than reported: unlike a
@@ -527,14 +549,14 @@ export function buildSubmitProbeScript(adapter: AtsAdapter): string {
     // can only ever reduce the candidate list, and the caller refuses to
     // act on an empty or ambiguous one.
     if (selector === null) continue;
-    const tag = el.tagName.toLowerCase();
     candidates.push({
       selector: selector,
-      tag: tag,
+      tag: el.tagName.toLowerCase(),
       type: el.getAttribute('type') ? el.getAttribute('type').toLowerCase() : null,
       domId: el.id || null,
       domName: el.getAttribute('name'),
       label: visibleText(el) || (el.getAttribute('value') || '').trim() || (el.getAttribute('aria-label') || '').trim(),
+      inFormRoot: root !== null && root.contains(el),
       disabled: el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true',
       styleHidden: isStyleHidden(el) || el.closest('[hidden]') !== null,
       ariaHidden: el.closest('[aria-hidden="true"]') !== null,
@@ -545,11 +567,14 @@ export function buildSubmitProbeScript(adapter: AtsAdapter): string {
   for (const el of document.querySelectorAll(STEP_INDICATOR_SELECTOR)) {
     if (isAriaHidden(el)) continue;
     const text = visibleText(el) || (el.getAttribute('aria-label') || '').trim();
-    if (text) { stepIndicatorText = text; break; }
+    if (text && (STEP_COUNT_TEXT.test(text) || STEP_WORD.test(text))) {
+      stepIndicatorText = text;
+      break;
+    }
   }
   if (stepIndicatorText === null) {
     const bodyText = visibleText(document.body);
-    const match = bodyText ? bodyText.match(STEP_TEXT) : null;
+    const match = bodyText ? bodyText.match(STEP_COUNT_TEXT) : null;
     if (match) stepIndicatorText = match[0];
   }
 
