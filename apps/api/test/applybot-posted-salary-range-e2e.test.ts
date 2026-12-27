@@ -300,6 +300,54 @@ describe("a live-search application's salary range reaches the fill plan (ticket
     expect(entry).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
   });
 
+  it("a NON-FINITE range degrades to absent too -- the half of the guard nothing else pins (PM, at merge)", async () => {
+    // Added at merge time. The re-review found that deleting
+    // `!Number.isFinite(min) || !Number.isFinite(max)` from the sanitizer
+    // left all eight tests in this file GREEN, because every other case
+    // is caught by the `min > max` half instead. Defensible -- JSON has
+    // no literal for NaN or Infinity and recruitee.ts guards explicitly
+    // -- but an unpinned guard is one a future edit removes silently.
+    //
+    // It matters more than "unreachable today" suggests, and this is the
+    // measurement that changes the framing: ALL FOUR CHECK CONSTRAINTS
+    // ACCEPT NaN. Postgres numeric holds the value 'NaN', and there
+    // `NaN >= 0` is TRUE and `NaN <= NaN` is TRUE -- both verified
+    // directly against postgres-test. So the constraints are strictly
+    // WEAKER than this guard and do not express the invariant; the write
+    // boundary does. Without the finiteness check a NaN range stores,
+    // reads back NON-NULL, and plan.ts carries it through
+    // Math.round((NaN+NaN)/2) past all three bound checks (each of which
+    // is false for NaN) into `{ kind: "number", number: NaN }` in a real
+    // employer's salary field.
+    const user = await searcherWithPreferences("salary-e2e-nonfinite@example.com");
+    const ashby = new FakeSource("ashby", [
+      posting("ashby", {
+        title: "Software Engineer",
+        salaryRange: { min: Number.NaN, max: Number.NaN, currency: "USD" },
+      }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { ashby } });
+    expect(outcome.newApplicationIds).toHaveLength(1);
+    expect(outcome.sources.ashby.failedCount).toBe(0);
+    const [applicationId] = outcome.newApplicationIds;
+
+    const row = await pool.query<{
+      salary_range_min: string | null;
+      salary_range_max: string | null;
+    }>(
+      "SELECT salary_range_min, salary_range_max FROM application_postings WHERE application_id = $1",
+      [applicationId],
+    );
+    // Not the string "NaN", which is what numeric stores when the guard is gone.
+    expect(row.rows[0]).toEqual({ salary_range_min: null, salary_range_max: null });
+
+    const range = await findPostedSalaryRangeForApplication(applicationId);
+    expect(range).toBeNull();
+    const entry = planSalary(range, "range_midpoint").entries.find((e) => e.controlId === "salary");
+    expect(entry).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
+  });
+
   it("a currency carrying a NUL byte (free text off a third-party payload) still creates the application -- sanitized like every sibling column (opus review fix)", async () => {
     const user = await searcherWithPreferences("salary-e2e-nul-currency@example.com");
     const ashby = new FakeSource("ashby", [

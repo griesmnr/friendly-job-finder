@@ -1145,8 +1145,8 @@ function nullableSnapshotText(value: unknown): string | null {
  * column on this table -- it is free text off a third-party payload
  * (every adapter does `typeof x === "string" ? x : undefined`, no
  * further validation), not a value this app controls the shape of.
- * Measured: `currency: "US D"` (a plain space, which third-party JSON can
- * legally encode) reached the database as a raw string containing a NUL
+ * Measured: `currency: "US\u0000D"` (a NUL byte, which third-party JSON can
+ * legally encode as `\u0000`) reached the database as a raw string containing a NUL
  * byte and failed with Postgres's own encoding error (SQLSTATE 22021),
  * which also matches `isPostingDataError` -- the same lost-application
  * failure mode as the ordering bug, just via the currency column instead
