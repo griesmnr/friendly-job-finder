@@ -11,6 +11,7 @@ import { motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { ApplyBotNeedsInputSection } from "@/components/dashboard/ApplyBotNeedsInputSection";
 import { DeleteApplicationDialog } from "@/components/dashboard/DeleteApplicationDialog";
 import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
@@ -2743,6 +2744,19 @@ export default function DashboardPage() {
             </div>
           </div>
         </motion.div>
+
+        {/*
+          "Needs your input" (ticket b1f1a40, ApplyBot child #6): every
+          ApplyBot job of this user's currently waiting on them. Unlike the
+          nudge just below, this is not conditioned on
+          applicationPreferencesConfigured/applications.length -- a paused
+          job cannot exist without an application, so there is no "zero
+          applications" case to collide with EmptyState over, and the
+          component itself renders nothing while loading or when there is
+          nothing paused. Gated on APPLYBOT_UI_ENABLED like every other
+          ApplyBot surface.
+        */}
+        {APPLYBOT_UI_ENABLED && <ApplyBotNeedsInputSection applications={applications} />}
 
         {/*
           Dashboard nudge (ticket 476f4a3): a DIFFERENT, separate nudge from

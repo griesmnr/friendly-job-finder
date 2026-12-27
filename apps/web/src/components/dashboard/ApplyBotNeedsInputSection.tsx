@@ -1,0 +1,404 @@
+import type {
+  ApplicationResponse,
+  ApplyBotAnswerInput,
+  ApplyBotPausedJobResponse,
+  ApplyBotPausedQuestionResponse,
+} from "@friendly-job-finder/shared";
+import { useEffect, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  answerApplyBotJobQuestions,
+  listApplyBotJobsNeedingInput,
+  resumeApplyBotJob,
+} from "@/lib/api";
+import { roleLabel } from "@/lib/unknownRole";
+
+/**
+ * "Needs your input" (ticket b1f1a40, ApplyBot epic 7dfa30b, child #6).
+ *
+ * The half of ApplyBot the user actually sees: children #1-#5 can read a
+ * form, decide what it can answer, fill it, and pause when it cannot --
+ * but nothing surfaced that pause until this ticket. This section is that
+ * surface: every job of the signed-in user currently waiting on them, the
+ * plan ApplyBot built before it got stuck, a way to answer, and a way to
+ * resume.
+ *
+ * SELF-CONTAINED, like EmailToolsSection -- fetches its own data on mount
+ * rather than taking it as a prop, since nothing else on the dashboard
+ * needs to react to it. `applications` IS a prop, though: the API
+ * deliberately returns only `applicationId` (see routes.ts's comment),
+ * so this section looks up the company/role label from the SAME
+ * applications list DashboardPage already has in state, rather than the
+ * backend joining it a second way.
+ *
+ * NOT AN ANNOUNCEMENT (ticket 633c31a, Nicole's "pretty unsettling"
+ * verdict on a prototype banner). This renders as a calm, collapsed-by-
+ * default list the user can act on whenever they want -- nothing pops up,
+ * nothing auto-expands, and a job that is still paused tomorrow looks
+ * exactly the same as it does today. Gated behind APPLYBOT_UI_ENABLED by
+ * its caller, same as every other ApplyBot surface.
+ */
+
+/** Renders nothing while this hasn't resolved yet, same posture as the
+ * application-preferences nudge's tri-state flags: a fetch that is merely
+ * slow must not flash an empty section into existence and then fill it. */
+type LoadState =
+  | { phase: "loading" }
+  | { phase: "loaded"; jobs: ApplyBotPausedJobResponse[] }
+  | { phase: "error" };
+
+const INPUT_CLASS =
+  "w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+/** What this job's company/role label should read, falling back honestly when the application isn't in the list this render has. */
+function applicationLabel(
+  applicationId: string,
+  applications: readonly Pick<ApplicationResponse, "id" | "company" | "role">[],
+): string {
+  const application = applications.find((app) => app.id === applicationId);
+  if (application === undefined) return "an application";
+  return `${application.company} — ${roleLabel(application.role)}`;
+}
+
+/** A draft answer per question, keyed by questionId, scoped to one job. */
+type AnswerDrafts = Record<string, string | string[]>;
+
+function isBlankDraft(value: string | string[] | undefined): boolean {
+  if (value === undefined) return true;
+  return Array.isArray(value) ? value.length === 0 : value.trim().length === 0;
+}
+
+/** Seeds a job's drafts from whatever it has already answered, so a reopened section shows the user's own prior answer rather than a blank box. */
+function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
+  const drafts: AnswerDrafts = {};
+  for (const question of job.questions) {
+    if (question.answer !== null) drafts[question.id] = question.answer;
+  }
+  return drafts;
+}
+
+export function ApplyBotNeedsInputSection({
+  applications,
+}: {
+  applications: readonly Pick<ApplicationResponse, "id" | "company" | "role">[];
+}) {
+  const [state, setState] = useState<LoadState>({ phase: "loading" });
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [drafts, setDrafts] = useState<Record<string, AnswerDrafts>>({});
+  const [saving, setSaving] = useState<Record<string, boolean>>({});
+  const [resuming, setResuming] = useState<Record<string, boolean>>({});
+  const [actionError, setActionError] = useState<Record<string, string | null>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const result = await listApplyBotJobsNeedingInput();
+      if (cancelled) return;
+      if (!result.ok) {
+        setState({ phase: "error" });
+        return;
+      }
+      setState({ phase: "loaded", jobs: result.data.jobs });
+      setDrafts((prev) => {
+        const next = { ...prev };
+        for (const job of result.data.jobs) {
+          if (next[job.jobId] === undefined) next[job.jobId] = seedDrafts(job);
+        }
+        return next;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function setDraft(jobId: string, questionId: string, value: string | string[]) {
+    setDrafts((prev) => ({ ...prev, [jobId]: { ...(prev[jobId] ?? {}), [questionId]: value } }));
+  }
+
+  async function handleSaveAnswers(jobId: string) {
+    const jobDrafts = drafts[jobId] ?? {};
+    const answers: ApplyBotAnswerInput[] = Object.entries(jobDrafts)
+      .filter(([, value]) => !isBlankDraft(value))
+      .map(([questionId, answer]) => ({ questionId, answer }));
+    if (answers.length === 0) return;
+
+    setSaving((prev) => ({ ...prev, [jobId]: true }));
+    setActionError((prev) => ({ ...prev, [jobId]: null }));
+    const result = await answerApplyBotJobQuestions(jobId, answers);
+    setSaving((prev) => ({ ...prev, [jobId]: false }));
+    if (!result.ok) {
+      setActionError((prev) => ({
+        ...prev,
+        [jobId]: "Couldn't save your answers just now. Try again.",
+      }));
+      return;
+    }
+    setState((prev) =>
+      prev.phase === "loaded"
+        ? {
+            phase: "loaded",
+            jobs: prev.jobs.map((job) =>
+              job.jobId === jobId ? { ...job, questions: result.data.questions } : job,
+            ),
+          }
+        : prev,
+    );
+  }
+
+  async function handleResume(jobId: string) {
+    setResuming((prev) => ({ ...prev, [jobId]: true }));
+    setActionError((prev) => ({ ...prev, [jobId]: null }));
+    const result = await resumeApplyBotJob(jobId);
+    setResuming((prev) => ({ ...prev, [jobId]: false }));
+    if (!result.ok) {
+      setActionError((prev) => ({
+        ...prev,
+        [jobId]: "Couldn't resume this application just now. Try again.",
+      }));
+      return;
+    }
+    setState((prev) =>
+      prev.phase === "loaded"
+        ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+        : prev,
+    );
+  }
+
+  if (state.phase === "loading") return null;
+
+  if (state.phase === "error") {
+    return (
+      <Card data-testid="applybot-needs-input-error" className="mb-4">
+        <CardContent className="py-4 text-sm text-muted-foreground">
+          Couldn't check whether any applications need your input right now.
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (state.jobs.length === 0) return null;
+
+  return (
+    <Card data-testid="applybot-needs-input" className="mb-4">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base font-medium">Needs your input</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col divide-y divide-border p-0">
+        {state.jobs.map((job) => {
+          const isOpen = expanded[job.jobId] === true;
+          return (
+            <div
+              key={job.jobId}
+              data-testid={`applybot-paused-job-${job.jobId}`}
+              className="px-6 py-3"
+            >
+              <button
+                type="button"
+                data-testid={`applybot-paused-job-toggle-${job.jobId}`}
+                onClick={() => setExpanded((prev) => ({ ...prev, [job.jobId]: !isOpen }))}
+                className="flex w-full items-start justify-between gap-3 text-left"
+              >
+                <div>
+                  <p className="text-sm font-medium text-foreground">
+                    {applicationLabel(job.applicationId, applications)}
+                  </p>
+                  <p className="text-sm text-muted-foreground">{job.summary}</p>
+                </div>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {isOpen ? "Hide" : "Review"}
+                </span>
+              </button>
+
+              {isOpen ? (
+                <div className="mt-3 flex flex-col gap-3">
+                  {job.plan?.applyFormUrl ? (
+                    <a
+                      href={job.plan.applyFormUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      data-testid={`applybot-apply-link-${job.jobId}`}
+                      className="text-sm font-medium underline-offset-4 hover:underline"
+                    >
+                      Open the application
+                    </a>
+                  ) : null}
+
+                  {job.questions.map((question) => (
+                    <QuestionField
+                      key={question.id}
+                      jobId={job.jobId}
+                      question={question}
+                      value={drafts[job.jobId]?.[question.id]}
+                      onChange={(value) => setDraft(job.jobId, question.id, value)}
+                    />
+                  ))}
+
+                  {actionError[job.jobId] ? (
+                    <p
+                      data-testid={`applybot-action-error-${job.jobId}`}
+                      className="text-sm text-destructive"
+                    >
+                      {actionError[job.jobId]}
+                    </p>
+                  ) : null}
+
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid={`applybot-save-answers-${job.jobId}`}
+                      disabled={saving[job.jobId] === true}
+                      onClick={() => handleSaveAnswers(job.jobId)}
+                    >
+                      {saving[job.jobId] === true ? "Saving…" : "Save answers"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid={`applybot-resume-${job.jobId}`}
+                      disabled={resuming[job.jobId] === true}
+                      onClick={() => handleResume(job.jobId)}
+                    >
+                      {resuming[job.jobId] === true ? "Resuming…" : "Resume"}
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </CardContent>
+    </Card>
+  );
+}
+
+/**
+ * One question's input, shaped by `controlKind` and by `structural` (§6.8,
+ * af70329's stretched contract made visible). A structural pause is about
+ * the form's SHAPE, not a field -- there is nothing to type, so this
+ * renders it as a plain notice instead of a malformed text box or a
+ * yes/no with no options to show.
+ */
+function QuestionField({
+  jobId,
+  question,
+  value,
+  onChange,
+}: {
+  jobId: string;
+  question: ApplyBotPausedQuestionResponse;
+  value: string | string[] | undefined;
+  onChange: (value: string | string[]) => void;
+}) {
+  const testIdBase = `applybot-question-${jobId}-${question.id}`;
+
+  if (question.structural) {
+    return (
+      <div
+        data-testid={`${testIdBase}-structural`}
+        className="rounded-md border border-dashed border-border bg-muted/50 px-3 py-2 text-sm"
+      >
+        <p className="font-medium text-foreground">{question.questionText}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          This is about how the application itself is built, not something on it ApplyBot couldn't
+          answer.
+        </p>
+      </div>
+    );
+  }
+
+  if (question.controlKind === "file") {
+    return (
+      <div data-testid={`${testIdBase}-file`} className="text-sm">
+        <p className="text-foreground">{question.questionText}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          ApplyBot can't upload a file for you here -- open the application and attach this
+          yourself.
+        </p>
+      </div>
+    );
+  }
+
+  if (question.controlKind === "choice" && question.options === null) {
+    // A plain yes/no -- the form gave no option LABELS, so these two are
+    // the only answers that could ever be right (questionDraftFor's own
+    // comment in submission/types.ts).
+    const current = typeof value === "string" ? value : null;
+    return (
+      <fieldset data-testid={`${testIdBase}-boolean`} className="text-sm">
+        <legend className="text-foreground">{question.questionText}</legend>
+        <div className="mt-1 flex gap-2">
+          {["Yes", "No"].map((option) => (
+            <Button
+              key={option}
+              type="button"
+              size="sm"
+              variant={current === option ? "default" : "outline"}
+              data-testid={`${testIdBase}-boolean-${option.toLowerCase()}`}
+              onClick={() => onChange(option)}
+            >
+              {option}
+            </Button>
+          ))}
+        </div>
+      </fieldset>
+    );
+  }
+
+  if (question.controlKind === "choice" || question.controlKind === "multi_choice") {
+    const options = question.options ?? [];
+    const multi = question.controlKind === "multi_choice";
+    const selected = Array.isArray(value) ? value : value !== undefined ? [value] : [];
+    return (
+      <fieldset data-testid={`${testIdBase}-choice`} className="text-sm">
+        <legend className="text-foreground">{question.questionText}</legend>
+        <div className="mt-1 flex flex-col gap-1">
+          {options.map((option) => (
+            <label key={option.value} className="flex items-center gap-2">
+              <input
+                type={multi ? "checkbox" : "radio"}
+                name={question.id}
+                checked={selected.includes(option.value)}
+                onChange={(event) => {
+                  if (!multi) {
+                    onChange(option.value);
+                    return;
+                  }
+                  onChange(
+                    event.target.checked
+                      ? [...selected, option.value]
+                      : selected.filter((v) => v !== option.value),
+                  );
+                }}
+                className="h-4 w-4"
+              />
+              <span>{option.label}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    );
+  }
+
+  // "text" and "date".
+  const textValue = typeof value === "string" ? value : "";
+  return (
+    <div className="text-sm">
+      <label className="flex flex-col gap-1" htmlFor={testIdBase}>
+        <span className="text-foreground">{question.questionText}</span>
+        <input
+          id={testIdBase}
+          data-testid={testIdBase}
+          type={question.controlKind === "date" ? "date" : "text"}
+          value={textValue}
+          onChange={(event) => onChange(event.target.value)}
+          className={INPUT_CLASS}
+        />
+      </label>
+    </div>
+  );
+}
