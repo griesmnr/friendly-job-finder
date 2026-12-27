@@ -5,6 +5,7 @@ import type {
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
   ApplyBotPlanEntry,
+  ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
 import { useEffect, useState } from "react";
 
@@ -74,6 +75,20 @@ function applicationLabel(
 }
 
 /**
+ * Review fix (b1f1a40, second pass): true unless `destination.reason` is
+ * the exact same sentence as `fillPermission.reason` -- see the call
+ * site's comment for why that collision happens (plan.ts's `permissionFor`
+ * copies `destination.reason` verbatim into the `destination_policy`
+ * branch). When `fillPermission` is permitted there is no
+ * `fillPermission.reason` to collide with, so `destination.reason` always
+ * shows.
+ */
+function shouldShowDestinationReason(plan: ApplyBotPlanRecord): boolean {
+  if (plan.fillPermission.permitted) return true;
+  return plan.destination.reason !== plan.fillPermission.reason;
+}
+
+/**
  * A fill value in plain English -- review fix (b1f1a40): the plan's
  * entries were recorded by the backend from day one but the dashboard
  * only ever read `applyFormUrl` off it, which meant §7.2's "every answer
@@ -101,28 +116,59 @@ function renderFillValue(value: ApplyBotFillValue): string {
 /**
  * What ApplyBot decided for every control that was NOT a pause question
  * (design §6.8's last bullet: "the user sees what ApplyBot did decide,
- * not only what it got stuck on"). `ask` entries are deliberately skipped
- * here -- those are exactly `job.questions`, rendered by `QuestionField`
- * below; showing them again here would just be the same list twice.
+ * not only what it got stuck on").
+ *
+ * REVIEW FIX (b1f1a40, second pass): an `ask` entry is skipped here ONLY
+ * when its question text is already in `questionTexts` -- i.e. it is
+ * ALSO one of `job.questions`, rendered by `QuestionField` below. That
+ * 1:1 correspondence holds for the fill.ts producer
+ * (`questions: prepared.plan.questions.map(questionDraftFor)`), but NOT
+ * for the other two pause producers: a submit refusal's `questions` is a
+ * literal one-element array (`[submitRefusalQuestion(...)]`) and a
+ * resume-choice ambiguity's is `[resumeChoice.question]` -- both can
+ * coexist with a `fillPlan` that has its OWN real `ask` entries from
+ * fields the form asked about, and those never reached
+ * `applybot_job_questions` at all. An unmatched `ask` is rendered
+ * read-only ("left for you to answer") rather than silently dropped --
+ * the earlier version of this comment claimed the two lists were always
+ * the same list, which was false on exactly the two pause kinds this
+ * ticket was told to make render sensibly.
  */
-function PlanSummary({ jobId, entries }: { jobId: string; entries: ApplyBotPlanEntry[] }) {
-  const decided = entries.filter((entry) => entry.action !== "ask");
-  if (decided.length === 0) return null;
+function PlanSummary({
+  jobId,
+  entries,
+  questionTexts,
+}: {
+  jobId: string;
+  entries: ApplyBotPlanEntry[];
+  questionTexts: ReadonlySet<string>;
+}) {
+  const rows = entries.filter(
+    (entry) => entry.action !== "ask" || !questionTexts.has(entry.question.text),
+  );
+  if (rows.length === 0) return null;
   return (
     <ul data-testid={`applybot-plan-entries-${jobId}`} className="flex flex-col gap-1 text-sm">
-      {decided.map((entry) => (
+      {rows.map((entry) => (
         <li key={entry.controlId} className="text-foreground">
           <span className="font-medium">{entry.label}:</span>{" "}
           {entry.action === "fill" ? (
             <span data-testid={`applybot-plan-entry-fill-${jobId}-${entry.controlId}`}>
               {renderFillValue(entry.value)}
             </span>
-          ) : (
+          ) : entry.action === "skip" ? (
             <span
               data-testid={`applybot-plan-entry-skip-${jobId}-${entry.controlId}`}
               className="text-muted-foreground"
             >
               left blank
+            </span>
+          ) : (
+            <span
+              data-testid={`applybot-plan-entry-ask-${jobId}-${entry.controlId}`}
+              className="text-muted-foreground"
+            >
+              left for you to answer
             </span>
           )}
         </li>
@@ -293,6 +339,18 @@ export function ApplyBotNeedsInputSection({
                     already wrote for the dashboard to show verbatim
                     (ApplyBotFillPermission's own doc comment) -- neither
                     reached a render target before this fix.
+
+                    REVIEW FIX, second pass: `destination.reason` is
+                    skipped when it is the SAME STRING as
+                    `fillPermission.reason` -- `permissionFor`'s
+                    `destination_policy` branch sets
+                    `{ source: "destination_policy", reason: policy.reason }`,
+                    i.e. copies `destination.reason` verbatim, and showing
+                    both unconditionally duplicated that one sentence on
+                    screen. `destination.reason` carries no "safe to show
+                    verbatim" guarantee of its own in shared (unlike
+                    `fillPermission.reason`), so it is shown only when it
+                    adds information the other line does not already give.
                   */}
                   {job.plan && !job.plan.fillPermission.permitted ? (
                     <p
@@ -302,7 +360,7 @@ export function ApplyBotNeedsInputSection({
                       {job.plan.fillPermission.reason}
                     </p>
                   ) : null}
-                  {job.plan ? (
+                  {job.plan && shouldShowDestinationReason(job.plan) ? (
                     <p
                       data-testid={`applybot-destination-reason-${job.jobId}`}
                       className="text-sm text-muted-foreground"
@@ -318,7 +376,13 @@ export function ApplyBotNeedsInputSection({
                     component but which nothing ever rendered.
                   */}
                   {job.plan ? (
-                    <PlanSummary jobId={job.jobId} entries={job.plan.plan.entries} />
+                    <PlanSummary
+                      jobId={job.jobId}
+                      entries={job.plan.plan.entries}
+                      questionTexts={
+                        new Set(job.questions.map((question) => question.questionText))
+                      }
+                    />
                   ) : null}
 
                   {job.questions.map((question) => (

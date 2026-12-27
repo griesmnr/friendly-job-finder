@@ -286,10 +286,27 @@ describe("ApplyBotNeedsInputSection", () => {
                     action: "fill",
                     controlId: "c-number",
                     preferenceKey: "yearsOfExperience",
-                    value: { kind: "number", number: 5 },
+                    // A value that WOULD get a thousands separator from
+                    // `toLocaleString()` -- review fix (b1f1a40, second
+                    // pass, FIX B): the earlier fixture used `5`, which
+                    // can't distinguish String(5) from (5).toLocaleString().
+                    // fields/plan.ts emits salary-midpoint numbers in
+                    // exactly this range.
+                    value: { kind: "number", number: 125000 },
                     derivation: "stored",
                     polarity: "direct",
                     label: "Years of experience",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-text-padded",
+                    preferenceKey: "firstName",
+                    // Padding on purpose (FIX B): pins that the value is
+                    // rendered VERBATIM, not `.trim()`'d.
+                    value: { kind: "text", text: "  Nicole  " },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "First name",
                   },
                   {
                     action: "fill",
@@ -299,6 +316,19 @@ describe("ApplyBotNeedsInputSection", () => {
                     derivation: "stored",
                     polarity: "direct",
                     label: "Willing to relocate?",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-bool-false",
+                    preferenceKey: "backgroundCheckConsent",
+                    // FIX B: a `false` case, distinguishable from the
+                    // mutation `return "Yes"` (drop the ternary's other
+                    // branch), which the `checked: true` case above
+                    // cannot catch on its own.
+                    value: { kind: "boolean", checked: false },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "Consent to a background check?",
                   },
                   {
                     action: "fill",
@@ -339,10 +369,21 @@ describe("ApplyBotNeedsInputSection", () => {
     render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
     fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
 
-    expect(await screen.findByTestId("applybot-plan-entry-fill-job-1-c-number")).toHaveTextContent(
-      "5",
+    // Exact `.textContent` (not `toHaveTextContent`, which normalizes
+    // whitespace and would hide both an added `.trim()` and the leading/
+    // trailing padding itself) -- review fix (b1f1a40, second pass, FIX
+    // B). `125000`, not `125,000`: pins that a `toLocaleString()` edit
+    // would be caught, since both render as "125000" only without it.
+    expect((await screen.findByTestId("applybot-plan-entry-fill-job-1-c-number")).textContent).toBe(
+      "125000",
     );
-    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-bool")).toHaveTextContent("Yes");
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-text-padded").textContent).toBe(
+      "  Nicole  ",
+    );
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-bool").textContent).toBe("Yes");
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-bool-false").textContent).toBe(
+      "No",
+    );
     expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-option")).toHaveTextContent("Yes");
     expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-options")).toHaveTextContent(
       "Claude, Cursor",
@@ -393,6 +434,69 @@ describe("ApplyBotNeedsInputSection", () => {
     expect(screen.queryByTestId("applybot-plan-entries-job-1")).not.toBeInTheDocument();
   });
 
+  /**
+   * Review fix (b1f1a40, second pass -- FIX A): a structural pause's
+   * `questions` is a literal one-element array (`[submitRefusalQuestion(
+   * ...)]`), not the plan's own `ask` entries. So a real ask entry the
+   * plan recorded (a field the form asked about, e.g. "Are you willing to
+   * relocate?") is NOT among `job.questions` here and must still render
+   * -- read-only, since there is nowhere on this pause to answer it.
+   */
+  it("renders an ask entry NOT among job.questions as read-only 'left for you to answer' (structural pause case)", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            questions: [
+              makeQuestion({
+                id: "q-structural",
+                questionText:
+                  "This application has more than one page, so ApplyBot did not fill it in. Open the application and finish it yourself.",
+                controlKind: "choice",
+                options: [],
+                structural: true,
+              }),
+            ],
+            plan: makePlan({
+              plan: {
+                entries: [
+                  {
+                    action: "ask",
+                    controlId: "c-relocate",
+                    preferenceKey: null,
+                    reason: "no_stored_answer",
+                    question: {
+                      controlId: "c-relocate",
+                      text: "Are you willing to relocate?",
+                      shape: "boolean",
+                      options: [],
+                      required: false,
+                      reason: "no_stored_answer",
+                      preferenceKey: "willingToRelocate",
+                    },
+                    polarity: null,
+                    label: "Are you willing to relocate?",
+                  },
+                ],
+                questions: [],
+                rejectedMappings: [],
+              },
+            }),
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const askEntry = await screen.findByTestId("applybot-plan-entry-ask-job-1-c-relocate");
+    expect(askEntry).toHaveTextContent("left for you to answer");
+    expect(screen.getByTestId("applybot-plan-entries-job-1")).toHaveTextContent(
+      "Are you willing to relocate?",
+    );
+  });
+
   it("renders nothing for the plan summary when there is nothing decided (no non-ask entries)", async () => {
     mockList.mockResolvedValue({
       ok: true,
@@ -415,7 +519,7 @@ describe("ApplyBotNeedsInputSection", () => {
    * the dashboard can show verbatim (ApplyBotFillPermission's own doc
    * comment for `reason`); neither reached a render target before this.
    */
-  it("shows fillPermission.reason when ApplyBot was not permitted to fill, and destination.reason always", async () => {
+  it("shows fillPermission.reason when ApplyBot was not permitted to fill, and destination.reason when it differs", async () => {
     mockList.mockResolvedValue({
       ok: true,
       data: {
@@ -445,7 +549,7 @@ describe("ApplyBotNeedsInputSection", () => {
     );
   });
 
-  it("does not show fillPermission.reason when ApplyBot WAS permitted to fill", async () => {
+  it("does not show fillPermission.reason when ApplyBot WAS permitted to fill, but still shows destination.reason", async () => {
     mockList.mockResolvedValue({
       ok: true,
       data: { jobs: [makeJob({ plan: makePlan({ fillPermission: { permitted: true } }) })] },
@@ -454,6 +558,45 @@ describe("ApplyBotNeedsInputSection", () => {
     fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
     await screen.findByTestId("applybot-apply-link-job-1");
     expect(screen.queryByTestId("applybot-fill-permission-reason-job-1")).not.toBeInTheDocument();
+    // No fillPermission.reason exists to collide with when permitted --
+    // review fix (b1f1a40, second pass, FIX C) -- so destination.reason
+    // still shows.
+    expect(screen.getByTestId("applybot-destination-reason-job-1")).toBeInTheDocument();
+  });
+
+  /**
+   * Review fix (b1f1a40, second pass -- FIX C): `permissionFor`'s
+   * `destination_policy` branch sets `fillPermission.reason` to the SAME
+   * STRING as `destination.reason` (plan.ts: `{ source:
+   * "destination_policy", reason: policy.reason }`). Rendering both
+   * unconditionally showed that one sentence twice.
+   */
+  it("does not render destination.reason a second time when it is identical to fillPermission.reason", async () => {
+    const sameSentence = "example.com is on the prepare_only list.";
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            plan: makePlan({
+              fillPermission: {
+                permitted: false,
+                source: "destination_policy",
+                reason: sameSentence,
+              },
+              destination: { policy: "prepare_only", reason: sameSentence },
+            }),
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    expect(await screen.findByTestId("applybot-fill-permission-reason-job-1")).toHaveTextContent(
+      sameSentence,
+    );
+    expect(screen.queryByTestId("applybot-destination-reason-job-1")).not.toBeInTheDocument();
   });
 
   it("saves a text answer and keeps it filled in afterward", async () => {
