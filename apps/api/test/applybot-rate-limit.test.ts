@@ -22,12 +22,21 @@ describe("DomainRateLimiter: a burst to one host is spread", () => {
     expect(limiter.reserveDelayMs("jobs.lever.co")).toBe(3000);
   });
 
-  it("a later reservation made after the interval has actually elapsed owes nothing extra", () => {
+  it("a later reservation made after the interval has actually elapsed owes nothing extra, and its slot advances to NOW rather than staying stale", () => {
     let now = 0;
     const limiter = new DomainRateLimiter({ minIntervalMs: 1000, now: () => now });
     expect(limiter.reserveDelayMs("jobs.lever.co")).toBe(0);
     now = 5000; // well past the 1000ms interval
     expect(limiter.reserveDelayMs("jobs.lever.co")).toBe(0);
+    // THE PART A RETURNED-0 CHECK ALONE CANNOT PIN: if the host's internal
+    // slot were left at the stale 1000 (the first reservation's
+    // priorSlot + interval) instead of being advanced to the real `now`
+    // of 5000, THIS call would still read 0 -- `Math.max(0, 1000 - 5000)`
+    // clamps to 0 exactly like the correct `Math.max(0, 5000 - 5000)`
+    // does. A third reservation at the SAME instant is what tells them
+    // apart: correct code owes the full interval from 5000 (-> 1000);
+    // stale internal state owes it from the long-expired 1000 (-> 0).
+    expect(limiter.reserveDelayMs("jobs.lever.co")).toBe(1000);
   });
 
   it("a reservation made just inside the interval owes exactly the remainder, not the full interval again", () => {
