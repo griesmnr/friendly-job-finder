@@ -186,13 +186,15 @@ export interface SubmissionDependencies {
   chooseResume(userId: string, applicationId: string): Promise<ResumeChoice>;
   loadResumeFile(userId: string, resumeId: string): Promise<ResumeFile | null>;
   /**
-   * The pay range parsed from THIS posting (design §4.4).
+   * The pay range stored for THIS posting (design §4.4), or null when none
+   * was captured -- a tracker import and a hand-added application have no
+   * `application_postings` row at all, and a live-search posting that
+   * published no range has the columns NULL.
    *
-   * ALWAYS NULL TODAY, and that is a fact about the schema rather than a
-   * stub: nothing stores a posting's salary range, so every range-relative
-   * preference reaches `salary_no_posting_range`. Ticket `13990ad` adds the
-   * storage; when it lands this becomes a one-line wire-up and §4.4's
-   * range rows become reachable and testable for the first time.
+   * Production passes `findPostedSalaryRangeForApplication` (ticket
+   * `13990ad`). Before that query existed this was a documented constant
+   * `null` and all three of §4.4's range-relative answers were unreachable;
+   * `./index.ts` says what changed.
    */
   postedSalaryRange(applicationId: string): Promise<PostedSalaryRange | null>;
   /** Writes applybot_job_plans. See ./store.ts. */

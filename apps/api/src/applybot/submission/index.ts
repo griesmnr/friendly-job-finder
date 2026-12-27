@@ -5,6 +5,7 @@ import {
 } from "../../application-preferences/routes.js";
 import {
   findApplicationPreferences,
+  findPostedSalaryRangeForApplication,
   findResumeFileForUser,
   findVoluntaryDisclosures,
   listResumeScoresForApplications,
@@ -153,15 +154,17 @@ export function buildSubmissionDependencies(options: {
       if (row === undefined) return null;
       return { fileName: file.fileName, contentType: row.contentType, bytes: file.fileBytes };
     },
-    // DESIGN §4.4's POSTING-RELATIVE ROWS ARE UNREACHABLE, and this is not
-    // a stub: nothing in the schema stores a posting's salary range
-    // (application_postings stores description/location/pay TYPE, never a
-    // range), so `buildFillPlan` returns `salary_no_posting_range` for
-    // every range-relative preference. Ticket `13990ad` adds the storage;
-    // this is the one line that changes when it lands.
-    async postedSalaryRange() {
-      return null;
-    },
+    // DESIGN §4.4's POSTING-RELATIVE ROWS, WIRED (ticket `13990ad`, merged).
+    //
+    // Three of `a2830b9`'s four salary answers are range-relative, and
+    // until `13990ad` stored `application_postings.salary_range_min/max`
+    // there was nothing for them to be relative TO -- so `buildFillPlan`
+    // answered `salary_no_posting_range` for every one of them, always.
+    // This line is what makes those three rows reachable for the first
+    // time, and `findPostedSalaryRangeForApplication` is the only reader:
+    // it owns the NULL-half, non-USD and `numeric`-as-string handling, so
+    // nothing about a stored range is re-interpreted here.
+    postedSalaryRange: findPostedSalaryRangeForApplication,
     recordPlan: recordApplyJobPlan,
   };
 }

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
@@ -275,7 +273,6 @@ describe("the worker enforces the order, and cannot fill what it was not handed"
 
   afterAll(async () => {
     await server?.close();
-    await closePool();
   });
 
   beforeEach(async () => {
@@ -416,53 +413,75 @@ describe("the worker enforces the order, and cannot fill what it was not handed"
 // The one promise in this ticket that a comment cannot keep.
 // ==========================================================================
 
-describe("the posted-salary-range seam is wired as soon as anything stores a range", () => {
+describe("the production dependency reads the posting's stored salary range", () => {
+  // LAST BLOCK IN THE FILE, so this is where the pool is closed: an
+  // `afterAll` runs when its own describe finishes, not when the file does,
+  // so closing it in an earlier block would pull the connection out from
+  // under this one.
+  afterAll(async () => {
+    await closePool();
+  });
+
+  beforeEach(async () => {
+    await truncateTestTables(pool, ["users", "applications", "application_postings"]);
+  });
+
   /**
-   * `buildSubmissionDependencies`'s `postedSalaryRange` returns a constant
-   * `null`, because nothing in the schema stores a posting's pay range --
-   * so design §4.4's three range-relative preferences all degrade to
-   * `salary_no_posting_range`, always. Ticket `13990ad` adds the storage,
-   * and the comment beside that line calls itself "the one line that
-   * changes when it lands".
+   * WHY THIS TEST LOOKS SO SMALL AND IS NOT OPTIONAL.
    *
-   * THIS TEST IS WHAT MAKES THAT CHANGE NON-OPTIONAL. The failure mode it
-   * guards is silent and has happened here before: child #2's salary rules
-   * were correct and tested for days while their input never arrived, which
-   * is why `13990ad` exists at all. If both branches merge and this stub
-   * stays, the exact defect `13990ad` was filed to fix reappears one layer
-   * up, with nothing red anywhere.
+   * `buildSubmissionDependencies`'s `postedSalaryRange` used to be a
+   * documented constant `null`, because nothing stored a posting's pay
+   * range -- so all three of design §4.4's range-relative answers were
+   * unreachable and `buildFillPlan` answered `salary_no_posting_range`
+   * every time. Ticket `13990ad` added the storage and the query; this
+   * dependency is the join between them.
    *
-   * It is deliberately CONDITIONAL, and that is the point rather than a
-   * weakness: green before the storage lands (the stub is the honest answer
-   * then), green after it is wired, and RED in the gap between the two.
-   * test/applybot-plan-and-fill.test.ts's own §4.4 block pins the other
-   * half -- that the seam is consulted at all, per application, and that
-   * its answer reaches `buildFillPlan`.
+   * Until `13990ad` merged, the guard that stood here was conditional: it
+   * failed the moment `src/db/queries.ts` could read a range while this
+   * dependency still returned null. It did exactly that, which is why the
+   * wiring above exists -- and it is now REPLACED rather than deleted,
+   * because deleting it would leave the join itself unpinned, which is how
+   * this whole class of gap started. `13990ad`'s own end-to-end test covers
+   * the storage and `buildFillPlan`; nothing else covers the one line
+   * between them.
    */
-  it("either nothing stores a range yet, or the dependency reads it", () => {
-    const apiDir = new URL("..", import.meta.url).pathname;
-    const queries = readFileSync(path.join(apiDir, "src/db/queries.ts"), "utf8");
-    const wiring = readFileSync(path.join(apiDir, "src/applybot/submission/index.ts"), "utf8");
-    const stillAStub = /async postedSalaryRange\(\) \{\s*\n\s*return null;\s*\n\s*\},/.test(wiring);
+  it("returns the stored range for THIS application, and null for an application with none", async () => {
+    const user = await createUser("applybot-salary-dep@example.com");
+    const withRange = await createApplication({
+      userId: user.id,
+      company: "Range Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/with-range",
+    });
+    const withoutRange = await createApplication({
+      userId: user.id,
+      company: "No Range Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/no-range",
+    });
+    // Written with SQL on purpose: the writer is private to queries.ts and
+    // `13990ad` owns testing it. What this test is about is whether the
+    // ApplyBot dependency READS what is there.
+    await pool.query(
+      `INSERT INTO application_postings
+         (application_id, description, salary_range_min, salary_range_max, salary_range_currency)
+       VALUES ($1, 'A posting', 150000, 190000, 'USD')`,
+      [withRange.id],
+    );
+    await pool.query(
+      "INSERT INTO application_postings (application_id, description) VALUES ($1, 'A posting')",
+      [withoutRange.id],
+    );
 
-    // Any of these in queries.ts means a posting's pay range is now
-    // readable. Several spellings, because the reader's exact name is
-    // `13990ad`'s to choose and this guard must not depend on guessing it.
-    const storageLanded =
-      /PostedSalaryRange|SalaryRangeForApplication|salary_range|salary_min_usd|salary_max_usd/i.test(
-        queries,
-      );
+    const deps = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
 
-    if (!storageLanded) {
-      expect(
-        stillAStub,
-        "nothing stores a posting's salary range yet, so buildSubmissionDependencies.postedSalaryRange should still be the documented stub",
-      ).toBe(true);
-      return;
-    }
-    expect(
-      stillAStub,
-      "src/db/queries.ts can now read a posting's salary range, so buildSubmissionDependencies.postedSalaryRange must call it instead of returning null -- otherwise every range-relative salary preference silently degrades to salary_no_posting_range (design §4.4). Wire it up and delete this guard.",
-    ).toBe(false);
+    expect(await deps.postedSalaryRange(withRange.id)).toEqual({
+      minUsd: 150_000,
+      maxUsd: 190_000,
+    });
+    // The other half of the same assertion: a dependency that returned a
+    // constant range would pass the first expectation and fail this one,
+    // and the constant `null` it used to be would do the reverse.
+    expect(await deps.postedSalaryRange(withoutRange.id)).toBeNull();
   });
 });
