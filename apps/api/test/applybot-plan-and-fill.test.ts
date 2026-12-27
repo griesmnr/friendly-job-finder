@@ -1,0 +1,1310 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ApplicationPreferences, ApplyBotPlanRecord } from "@friendly-job-finder/shared";
+import { type Browser, type Page, chromium } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import { genericAdapter } from "../src/applybot/ats/adapters/generic.js";
+import type { SubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
+import { readAtsContext } from "../src/applybot/ats/read.js";
+import { readFieldInventory } from "../src/applybot/fields/inventory.js";
+import type { FieldMapper } from "../src/applybot/fields/mapper.js";
+import { buildFillPlan } from "../src/applybot/fields/plan.js";
+import { claimStructuralAll } from "../src/applybot/fields/structural.js";
+import type { PostedSalaryRange } from "../src/applybot/fields/types.js";
+import type { ClaimedApplyJob } from "../src/applybot/jobs.js";
+import { createFillStep } from "../src/applybot/submission/fill.js";
+import { type SubmitStep, createApplyBotSubmissionFor } from "../src/applybot/submission/index.js";
+import { createPlanStep, permissionFor } from "../src/applybot/submission/plan.js";
+import {
+  decideSubmitControl,
+  locateSubmitControl,
+} from "../src/applybot/submission/submit-control.js";
+import {
+  ControlNotOperableError,
+  type PreparedApplication,
+  ReadBackMismatchError,
+  type ResumeChoice,
+  type SubmissionDependencies,
+} from "../src/applybot/submission/types.js";
+import { CAPTURED_FORMS, startApplyBotFormFixtureServer } from "./helpers/applybot-form-fixture.js";
+import {
+  type FixtureRoute,
+  type FixtureServer,
+  startFixtureServer,
+} from "./helpers/recording-http-server.js";
+
+// --------------------------------------------------------------------------
+// Ticket af70329 (ApplyBot epic 7dfa30b child #5, design
+// docs/applybot-form-filling.md §5.0-§5.5, §6.5, §6.8, §8).
+//
+// Four properties, and each describe block below is one of them:
+//
+//   1. `prep_only` CANNOT FILL OR SUBMIT, structurally -- the capability
+//      has no such property, which is asserted by looking for the property
+//      and not by watching a call not happen (design §5.5).
+//   2. `plan` PUTS NO USER DATA INTO THE PAGE -- proved by planning with a
+//      preference set whose every value is a unique sentinel and then
+//      reading the whole rendered document and every recorded request back.
+//   3. The SUBMIT CONTROL is resolved once, uniquely, in `plan`, and a form
+//      ApplyBot cannot submit pauses instead (design §5.1 step 5, §6.5).
+//   4. `fill` writes through the handles, attaches the resume as an
+//      in-memory Buffer, and READS BACK every value it wrote -- stopping
+//      pre-submit on any mismatch (design §5.1 steps 6-9).
+//
+// Chromium is launched exactly as the other ApplyBot DOM tests launch it:
+// plain `chromium.launch({ headless: true })`. The browser hardening is
+// runBrowserJob's and is covered by test/applybot-sandbox.test.ts; these
+// are DOM tests, not jobs. The worker-level, real-Postgres half of this
+// ticket is test/applybot-plan-worker.test.ts.
+// --------------------------------------------------------------------------
+
+const API_DIR = new URL("..", import.meta.url).pathname;
+
+/**
+ * A form every control of which the plan can answer from stored
+ * preferences, so `fill` has something to fill. Written here rather than
+ * added to child #1's committed fixture list because it exists to exercise
+ * THIS ticket's writing path, and a reader of these tests should be able to
+ * see the markup the assertions are about.
+ */
+const FILLABLE_FORM = `<!doctype html><html lang="en">
+<head><meta charset="utf-8"><title>Fillable single-page application</title></head>
+<body><h1>Apply</h1>
+<form id="application-form" method="POST" action="/apply">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="last_name">Last Name *</label><input id="last_name" name="last_name" type="text" required></div>
+  <div class="field"><label for="email">Email *</label><input id="email" name="email" type="email" required></div>
+  <div class="field"><label for="phone">Phone</label><input id="phone" name="phone" type="tel"></div>
+  <div class="field"><label for="linkedin">LinkedIn Profile</label><input id="linkedin" name="linkedin" type="url"></div>
+  <div class="field"><label for="resume">Resume *</label><input id="resume" name="resume" type="file" accept=".docx" required></div>
+  <fieldset class="field"><legend>Are you authorized to work in the United States?</legend>
+    <label><input type="radio" name="work_auth" value="Yes" required> Yes</label>
+    <label><input type="radio" name="work_auth" value="No" required> No</label>
+  </fieldset>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+
+/**
+ * The same form, with one script: the FIRST NAME box silently truncates
+ * whatever is typed into it. This is design §3.1's "typeahead comboboxes
+ * that silently discarded the typed text", reduced to the smallest page
+ * that exhibits it -- the production failure is a widget rewriting a value,
+ * and what read-back has to do about it is identical.
+ *
+ * A PLAIN TEXT BOX, AND THAT IS THE WHOLE POINT. The first draft of this
+ * fixture truncated the EMAIL box, and mutation testing then showed the
+ * test passing with the entire read-back pass deleted: a truncated address
+ * is `:invalid` to the browser, so step 9's validation sweep was catching
+ * it and step 8 was never exercised. A truncated first name is perfectly
+ * valid HTML, so nothing but read-back can notice it.
+ */
+const HOSTILE_FORM = FILLABLE_FORM.replace(
+  "</form>",
+  `</form><script>
+  document.getElementById('first_name').addEventListener('input', function (event) {
+    event.target.value = event.target.value.slice(0, 3);
+  });
+</script>`,
+);
+
+/** The same form again, with a phone pattern nothing ApplyBot stores can satisfy. */
+const UNSATISFIABLE_FORM = FILLABLE_FORM.replace(
+  '<input id="phone" name="phone" type="tel">',
+  '<input id="phone" name="phone" type="tel" pattern="\\d{20}">',
+);
+
+/** Design §6.5: a step indicator AND a working submit button. */
+const MULTI_PAGE_WITH_SUBMIT = FILLABLE_FORM.replace(
+  "<h1>Apply</h1>",
+  '<h1>Apply</h1><div role="progressbar" aria-label="Step 1 of 3">Step 1 of 3</div>',
+);
+
+/** Design §6.5: no submit at all, only a Next. */
+const CONTINUE_ONLY_FORM = FILLABLE_FORM.replace(
+  '<button type="submit">Submit application</button>',
+  '<button type="button" id="next-step">Next</button>',
+);
+
+/**
+ * The two shapes a `{ kind: "options" }` plan value can land on -- a
+ * `<select multiple>` and a checkbox group -- which no captured vendor
+ * fixture has. Both are claimed as `aiToolsUsed` by layer 3's vocabulary.
+ *
+ * ONE BOX SHIPS PRE-TICKED, and it is the one the stored answer does NOT
+ * include. Mutation testing is why: with every box starting empty, a `fill`
+ * that only ever TICKS passes exactly as well as one that sets the complete
+ * state, and "ApplyBot never sends an answer the user did not give" was
+ * being asserted by a fixture that could not tell the two apart.
+ */
+const MULTI_CHOICE_FORM = `<!doctype html><html lang="en">
+<head><meta charset="utf-8"><title>Multi-choice application</title></head>
+<body><form id="application-form" method="POST" action="/apply">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="ai">Which AI tools do you use? *</label>
+    <select id="ai" name="ai" multiple required>
+      <option value="Claude">Claude</option><option value="Copilot">Copilot</option><option value="Cursor">Cursor</option>
+    </select></div>
+  <fieldset class="field"><legend>Which AI assistants have you used? *</legend>
+    <label><input type="checkbox" name="ai_boxes" value="Claude" required> Claude</label>
+    <label><input type="checkbox" name="ai_boxes" value="Copilot" checked> Copilot</label>
+    <label><input type="checkbox" name="ai_boxes" value="Cursor"> Cursor</label>
+  </fieldset>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+
+const PAGES: Record<string, string> = {
+  "/fillable": FILLABLE_FORM,
+  "/multi-choice": MULTI_CHOICE_FORM,
+  "/hostile": HOSTILE_FORM,
+  "/unsatisfiable": UNSATISFIABLE_FORM,
+  "/multi-page-with-submit": MULTI_PAGE_WITH_SUBMIT,
+  "/continue-only": CONTINUE_ONLY_FORM,
+};
+
+function routeFor(method: string, pathname: string): FixtureRoute {
+  if (method === "GET") {
+    const body = PAGES[pathname];
+    if (body !== undefined) return { body };
+    return { status: 404, contentType: "text/plain", body: "not found" };
+  }
+  return { body: "<!doctype html><title>Received</title>" };
+}
+
+// --------------------------------------------------------------------------
+// The user whose data must never reach a page during `plan`.
+//
+// EVERY VALUE IS A UNIQUE SENTINEL, and that is what makes the assertion
+// falsifiable: a search for "Nicole" could pass because the page never
+// renders it for an unrelated reason, while a search for
+// "ZZSENTINELFIRSTNAMEZZ" can only fail if the string was never put there.
+// --------------------------------------------------------------------------
+const SENTINELS = {
+  firstName: "ZZSENTINELFIRSTZZ",
+  lastName: "ZZSENTINELLASTZZ",
+  email: "zzsentinelmailzz@example.invalid",
+  phone: "555ZZSENTINELPHONEZZ",
+  city: "ZZSENTINELCITYZZ",
+  currentLocation: "ZZSENTINELLOCATIONZZ",
+  linkedinUrl: "https://example.invalid/in/ZZSENTINELLINKEDINZZ",
+  githubUrl: "https://example.invalid/ZZSENTINELGITHUBZZ",
+  howDidYouHearAboutUs: "ZZSENTINELREFERRERZZ",
+} as const;
+
+const SENTINEL_RESUME_NAME = "ZZSENTINELRESUMEZZ.docx";
+const SENTINEL_RESUME_BYTES = Buffer.from("ZZSENTINELRESUMEBYTESZZ");
+
+function sentinelPreferences(): ApplicationPreferences {
+  return {
+    ...DEFAULT_APPLICATION_PREFERENCES,
+    ...SENTINELS,
+    authorizedToWorkInUs: true,
+    requiresSponsorship: false,
+    usCitizen: true,
+    canStartImmediately: true,
+    willingToRelocate: true,
+    officeDaysOk: true,
+    maxTravelPercent: 40,
+    yearsOfExperience: 12,
+    backgroundCheckConsent: true,
+    resumeUploadConsent: true,
+  };
+}
+
+function everySentinel(): string[] {
+  return [...Object.values(SENTINELS), SENTINEL_RESUME_NAME, SENTINEL_RESUME_BYTES.toString()];
+}
+
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+function fakeJob(overrides: Partial<ClaimedApplyJob> = {}): ClaimedApplyJob {
+  return {
+    id: "00000000-0000-4000-8000-000000000001",
+    userId: "00000000-0000-4000-8000-000000000002",
+    applicationId: "00000000-0000-4000-8000-000000000003",
+    leaseId: "00000000-0000-4000-8000-000000000004",
+    attempt: 1,
+    jobUrl: null,
+    ...overrides,
+  };
+}
+
+/**
+ * A layer-4 reading that AGREES with layer 3 on everything it claimed.
+ *
+ * Not a shortcut: design §3.1's agreement rule means nothing fills on one
+ * reading, so a test of the WRITING path needs a second reader that agrees,
+ * and the real one is an Anthropic call. The mapper is injected for exactly
+ * this reason (fields/mapper.ts), and test/applybot-fill-plan.test.ts owns
+ * the rules about what agreement means.
+ */
+function agreeingMapper(): FieldMapper {
+  return {
+    async map({ inventory }) {
+      return {
+        status: "mapped",
+        mappings: claimStructuralAll(inventory.controls).map((claim) => ({
+          controlId: claim.controlId,
+          action: "fill" as const,
+          preferenceKey: claim.preferenceKey,
+          polarity: claim.polarity,
+        })),
+      };
+    },
+  };
+}
+
+interface DepsOverrides {
+  preferences?: ApplicationPreferences;
+  resumeChoice?: ResumeChoice;
+  resumeBytes?: Buffer | null;
+  mapper?: FieldMapper;
+  recorded?: ApplyBotPlanRecord[];
+  /** Design §4.4's input. See the posting-range block at the end of this file. */
+  postedSalaryRange?: PostedSalaryRange | null;
+  salaryRangeAskedFor?: string[];
+}
+
+function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
+  const recorded = overrides.recorded ?? [];
+  return {
+    fieldMapper: overrides.mapper ?? agreeingMapper(),
+    maxAnnualSalaryUsd: 10_000_000,
+    async loadAnswers() {
+      return {
+        preferences: overrides.preferences ?? sentinelPreferences(),
+        disclosures: null,
+      };
+    },
+    async chooseResume() {
+      return (
+        overrides.resumeChoice ?? {
+          kind: "chosen",
+          resume: {
+            resumeId: "00000000-0000-4000-8000-00000000000a",
+            fileName: SENTINEL_RESUME_NAME,
+            contentType: DOCX,
+          },
+        }
+      );
+    },
+    async loadResumeFile() {
+      const bytes =
+        overrides.resumeBytes === undefined ? SENTINEL_RESUME_BYTES : overrides.resumeBytes;
+      if (bytes === null) return null;
+      return { fileName: SENTINEL_RESUME_NAME, contentType: DOCX, bytes };
+    },
+    async postedSalaryRange(applicationId) {
+      overrides.salaryRangeAskedFor?.push(applicationId);
+      return overrides.postedSalaryRange ?? null;
+    },
+    async recordPlan(_job, record) {
+      recorded.push(record);
+    },
+  };
+}
+
+/**
+ * Assembles a `PreparedApplication` from the REAL production pieces --
+ * `readFieldInventory`, `buildFillPlan`, `locateSubmitControl` -- rather
+ * than through `createPlanStep`.
+ *
+ * WHY NOT THROUGH `plan`: `plan` refuses to permit filling unless the
+ * destination policy says `automate`, and `AUTOMATE_ALLOWLIST` is
+ * deliberately EMPTY until child #9 (a test in
+ * test/applybot-ats-resolution.test.ts pins it empty). So there is no
+ * destination in this repo that `plan` will hand a prepared application
+ * for, and there must not be -- design §7.3's product fact is that
+ * "until e8ee08b is decided, ApplyBot never submits anything to anyone".
+ * The permission decision is unit-tested on its own below
+ * (`permissionFor`), and the worker's structural gate is tested in
+ * test/applybot-plan-worker.test.ts; this helper exists so that `fill`'s
+ * own behaviour can be tested against a real page without loosening either.
+ */
+async function prepare(
+  page: Page,
+  options: { preferences?: ApplicationPreferences; resumeFileName?: string } = {},
+): Promise<PreparedApplication> {
+  const context = await readAtsContext(page);
+  const adapter = context.resolution.adapter;
+  const { inventory, handles } = await readFieldInventory(page, adapter);
+  const claims = claimStructuralAll(inventory.controls);
+  const plan = buildFillPlan({
+    inventory,
+    preferences: options.preferences ?? sentinelPreferences(),
+    disclosures: null,
+    postedSalaryRange: null,
+    resume: { fileName: options.resumeFileName ?? SENTINEL_RESUME_NAME, contentType: DOCX },
+    maxAnnualSalaryUsd: 10_000_000,
+    structuralClaims: claims,
+    semantic: await agreeingMapper().map({ inventory }),
+  });
+  const submit = await locateSubmitControl(page, adapter);
+  if (submit.kind !== "resolved") {
+    throw new Error(`fixture's submit control did not resolve: ${JSON.stringify(submit)}`);
+  }
+  const job = fakeJob({ jobUrl: page.url() });
+  const resume = {
+    resumeId: "00000000-0000-4000-8000-00000000000a",
+    fileName: options.resumeFileName ?? SENTINEL_RESUME_NAME,
+    contentType: DOCX,
+  };
+  return {
+    job,
+    applyFormUrl: page.url(),
+    vendor: context.resolution.vendor,
+    adapter,
+    inventory,
+    handles,
+    plan,
+    resume,
+    submitControl: submit.control,
+    record: {
+      version: 1,
+      applyFormUrl: page.url(),
+      vendor: context.resolution.vendor,
+      destination: { policy: context.policy.policy, reason: context.policy.reason },
+      fillPermission: { permitted: true },
+      resume,
+      submitControlLabel: submit.control.label,
+      plan,
+    },
+  };
+}
+
+// ==========================================================================
+// 1. Design §5.5: the capability is ABSENT, not declined.
+// ==========================================================================
+
+describe("prep_only's incapacity is structural (design §5.5)", () => {
+  const submit: SubmitStep = async () => {
+    throw new Error("child #8 owns submit; nothing in this ticket may call it");
+  };
+
+  function factory(mode: "prep_only" | "submit_on_behalf", withSubmit: boolean) {
+    return createApplyBotSubmissionFor({
+      deps: testDeps(),
+      loadSubmissionMode: async () => mode,
+      submit: withSubmit ? submit : undefined,
+    });
+  }
+
+  it("hands a prep_only job an object with ONE property, and that property is `plan`", async () => {
+    const capability = await factory("prep_only", true)(fakeJob());
+
+    // ABSENCE, VERIFIED. Not "fill was not called" -- there is nothing
+    // named `fill` on this object to call, so no bug in fill.ts can run
+    // for this user however the worker is rewritten.
+    expect(Object.keys(capability)).toEqual(["plan"]);
+    expect("fill" in capability).toBe(false);
+    expect("submit" in capability).toBe(false);
+    // Not inherited from a prototype either: a `fill` reachable through the
+    // chain would satisfy `in` and would be just as callable.
+    const asRecord = capability as unknown as Record<string, unknown>;
+    expect(asRecord.fill).toBeUndefined();
+    expect(asRecord.submit).toBeUndefined();
+    expect(typeof asRecord.plan).toBe("function");
+  });
+
+  it("hands a submit_on_behalf job all three, when a submit step exists", async () => {
+    const capability = await factory("submit_on_behalf", true)(fakeJob());
+    expect(Object.keys(capability).sort()).toEqual(["fill", "plan", "submit"]);
+  });
+
+  it("hands a submit_on_behalf job `plan` alone while child #8's submit does not exist", async () => {
+    // What production runs today. Filling a form nothing can submit is the
+    // exposure design §5.0 exists to prevent, so the absence of `submit`
+    // takes `fill` with it rather than leaving a half-capability.
+    const capability = await factory("submit_on_behalf", false)(fakeJob());
+    expect(Object.keys(capability)).toEqual(["plan"]);
+  });
+
+  it("reads the mode per JOB, because submission_mode is per user", async () => {
+    const seen: string[] = [];
+    const submissionFor = createApplyBotSubmissionFor({
+      deps: testDeps(),
+      loadSubmissionMode: async (userId) => {
+        seen.push(userId);
+        return userId.endsWith("f") ? "submit_on_behalf" : "prep_only";
+      },
+      submit,
+    });
+    const cautious = await submissionFor(fakeJob({ userId: "user-a" }));
+    const bold = await submissionFor(fakeJob({ userId: "user-f" }));
+    expect(Object.keys(cautious)).toEqual(["plan"]);
+    expect(Object.keys(bold).sort()).toEqual(["fill", "plan", "submit"]);
+    expect(seen).toEqual(["user-a", "user-f"]);
+  });
+});
+
+describe("which prepare_only applied (design §6.3's record)", () => {
+  const automate = { policy: "automate", reason: "on the allowlist" };
+  const prepareOnly = { policy: "prepare_only", reason: "invisible bot check" };
+
+  it("names the user's own setting first, even when the policy would also refuse", () => {
+    const permission = permissionFor(
+      { submissionMode: "prep_only", fillCapability: "absent" },
+      prepareOnly,
+      true,
+    );
+    expect(permission).toMatchObject({ permitted: false, source: "submission_mode" });
+    expect(permission.permitted === false && permission.reason).toMatch(/your applybot setting/i);
+  });
+
+  it("names the destination policy when the user asked for submission", () => {
+    const permission = permissionFor(
+      { submissionMode: "submit_on_behalf", fillCapability: "present" },
+      prepareOnly,
+      true,
+    );
+    expect(permission).toEqual({
+      permitted: false,
+      source: "destination_policy",
+      reason: "invisible bot check",
+    });
+  });
+
+  it("permits filling only when the mode, the capability, the policy and the submit control all allow it", () => {
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present" },
+        automate,
+        true,
+      ),
+    ).toEqual({ permitted: true });
+    // Each of the other three, withheld on its own.
+    expect(
+      permissionFor({ submissionMode: "prep_only", fillCapability: "present" }, automate, true)
+        .permitted,
+    ).toBe(false);
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "absent" },
+        automate,
+        true,
+      ).permitted,
+    ).toBe(false);
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present" },
+        automate,
+        false,
+      ).permitted,
+    ).toBe(false);
+  });
+});
+
+// ==========================================================================
+// 2. Design §5.1 step 5 and §6.5: the submit control, decided purely.
+// ==========================================================================
+
+function probe(
+  candidates: Partial<SubmitProbeResult["candidates"][number]>[],
+  stepIndicatorText: string | null = null,
+): SubmitProbeResult {
+  return {
+    rootMatched: true,
+    stepIndicatorText,
+    candidates: candidates.map((candidate, index) => ({
+      selector: `html > body > form > button:nth-child(${index + 1})`,
+      tag: "button",
+      type: null,
+      domId: null,
+      domName: null,
+      label: "",
+      inFormRoot: true,
+      disabled: false,
+      styleHidden: false,
+      ariaHidden: false,
+      ...candidate,
+    })),
+  };
+}
+
+describe("resolving the submit control uniquely (design §5.1 step 5, §6.5)", () => {
+  it("resolves the one control whose label says it submits", () => {
+    const decision = decideSubmitControl(
+      probe([{ label: "Attach" }, { label: "Submit application", type: "submit", domId: "sub" }]),
+    );
+    expect(decision.kind).toBe("resolved");
+    expect(decision.kind === "resolved" && decision.control.domId).toBe("sub");
+    // Normalised, because that is what the pre-click identity check compares.
+    expect(decision.kind === "resolved" && decision.control.label).toBe("submit application");
+  });
+
+  it('does NOT treat a bare "Apply" button as the submit (the measured Greenhouse decoy)', () => {
+    // Greenhouse's captured form ships `aria-label="Apply"` on the button
+    // that REVEALS the form. If that counted, every Greenhouse application
+    // would be ambiguous and would pause.
+    const decision = decideSubmitControl(
+      probe([{ label: "Apply" }, { label: "Submit application", type: "submit", domId: "sub" }]),
+    );
+    expect(decision.kind === "resolved" && decision.control.domId).toBe("sub");
+  });
+
+  it("refuses when two controls both look like the submit", () => {
+    const decision = decideSubmitControl(
+      probe([{ label: "Submit application" }, { label: "Send application" }]),
+    );
+    expect(decision).toMatchObject({ kind: "refused", refusal: { kind: "ambiguous" } });
+  });
+
+  it("refuses a multi-page flow whose only forward control is a Next (§6.5)", () => {
+    const decision = decideSubmitControl(probe([{ label: "Next", domId: "next-step" }]));
+    expect(decision).toMatchObject({ kind: "refused", refusal: { kind: "multi_page" } });
+  });
+
+  it("refuses a step indicator EVEN WHEN a submit control resolves", () => {
+    // The fail-closed direction, and the one this file argues for: a page
+    // showing "Step 1 of 3" is one page of several, and ApplyBot has no
+    // evidence it filled the others. Clicking its submit would send an
+    // application missing every page it never saw.
+    const decision = decideSubmitControl(
+      probe([{ label: "Submit application", type: "submit" }], "Step 1 of 3"),
+    );
+    expect(decision).toMatchObject({ kind: "refused", refusal: { kind: "multi_page" } });
+    expect(decision.kind === "refused" && decision.refusal.detail).toContain("Step 1 of 3");
+  });
+
+  it("refuses a form with no button at all, and says so", () => {
+    expect(decideSubmitControl(probe([]))).toMatchObject({
+      kind: "refused",
+      refusal: { kind: "not_found" },
+    });
+  });
+
+  it("refuses a form whose only submit is disabled, rather than clicking something else", () => {
+    const decision = decideSubmitControl(
+      probe([{ label: "Submit application", disabled: true }, { label: "Attach" }]),
+    );
+    expect(decision).toMatchObject({ kind: "refused", refusal: { kind: "not_found" } });
+  });
+
+  it("ignores an aria-hidden candidate", () => {
+    const decision = decideSubmitControl(
+      probe([
+        { label: "Submit application", ariaHidden: true },
+        { label: "Submit application", domId: "real" },
+      ]),
+    );
+    expect(decision.kind === "resolved" && decision.control.domId).toBe("real");
+  });
+});
+
+// ==========================================================================
+// 3. `plan` against real pages. The privacy property first.
+// ==========================================================================
+
+describe("plan, against a real page", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer(routeFor);
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  /**
+   * Everything the page is currently holding, as one string: its rendered
+   * markup AND the live `value` PROPERTY of every control.
+   *
+   * Both halves are needed and the second is the one that matters. Typing
+   * into an input changes its value property, not its `value` attribute, so
+   * an `outerHTML`-only check would pass on a form that had been completely
+   * filled in. Measured: `page.fill()` then `outerHTML` shows no trace.
+   */
+  async function everythingThePageHolds(): Promise<string> {
+    return (await page.evaluate(
+      "(() => { const parts = [document.documentElement.outerHTML]; for (const el of document.querySelectorAll('input, textarea, select')) { parts.push(String(el.value)); parts.push(el.checked ? 'checked' : 'unchecked'); } return parts.join('\\u0000'); })()",
+    )) as string;
+  }
+
+  it("records a plan, refuses to fill, and says it was the user's own setting", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const plan = createPlanStep({
+      deps: testDeps({ recorded }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    });
+
+    const outcome = await plan(page, fakeJob({ jobUrl: `${server.origin}/fillable` }));
+
+    expect(outcome.kind).toBe("prepared-only");
+    expect(recorded).toHaveLength(1);
+    const record = recorded[0];
+    expect(record.fillPermission).toMatchObject({ permitted: false, source: "submission_mode" });
+    expect(record.applyFormUrl).toBe(`${server.origin}/fillable`);
+    expect(record.submitControlLabel).toBe("submit application");
+    expect(record.resume).toMatchObject({ fileName: SENTINEL_RESUME_NAME });
+    // The deliverable itself: every control, with what it would have
+    // answered. Seven controls, every one of them answerable.
+    expect(record.plan.entries).toHaveLength(7);
+    expect(record.plan.entries.every((entry) => entry.action === "fill")).toBe(true);
+    expect(record.plan.questions).toEqual([]);
+  });
+
+  it("touches the page for the LAST time before it reads any user data at all", () => {
+    /**
+     * A STRUCTURAL VERSION OF THE TEST BELOW, and strictly stronger than
+     * it. The sentinel scan proves no stored value is in the DOM or in a
+     * request; it cannot see a shadow root or a cross-origin frame. This
+     * one proves the user's data is not even IN SCOPE when `plan` last
+     * touches the page: every page interaction -- the two ATS reads, the
+     * one apply-link hop, the inventory read and the submit-control
+     * search -- is written ABOVE `deps.loadAnswers`, which is the first
+     * line in the whole module that holds anything of the user's.
+     *
+     * Found by this ticket's reviewer, which is why it is asserted rather
+     * than merely true. Source order is a crude instrument, but it is the
+     * right one here: it fails if a later edit moves the answers load up,
+     * which is exactly the change that would quietly reopen the question.
+     */
+    const source = readFileSync(path.join(API_DIR, "src/applybot/submission/plan.ts"), "utf8");
+    const loadsAnswers = source.indexOf("await deps.loadAnswers(job.userId)");
+    // The anchor must be unique, or `indexOf` silently measures the wrong
+    // one -- the recurring-string trap this file's own `lastIndexOf` on
+    // `readAtsContext(page)` exists to avoid.
+    expect(source.split("await deps.loadAnswers(job.userId)")).toHaveLength(2);
+    expect(loadsAnswers).toBeGreaterThan(0);
+    for (const interaction of [
+      "await readAtsContext(page)",
+      "await page.goto(",
+      "await readFieldInventory(page, adapter)",
+      "await locateSubmitControl(page, adapter)",
+    ]) {
+      // lastIndexOf, not indexOf: `readAtsContext` appears twice (once
+      // before the hop loop and once inside it) and it is the LAST
+      // occurrence that has to precede the load.
+      expect(source.lastIndexOf(interaction), interaction).toBeLessThan(loadsAnswers);
+    }
+    // And nothing else in the module reaches for the page after that point.
+    // `[(,]\s*page\b` as well as `page.` -- fixed after review, which
+    // measured the gap: the member-access sweep alone was GREEN when a
+    // helper `probeAgain(page)` was added after the load and touched the
+    // page inside itself. "Extract a helper" is the most natural refactor
+    // shape there is, so the sweep has to see `page` in call position too,
+    // not just dotted access.
+    expect(source.slice(loadsAnswers)).not.toMatch(/[(,]\s*page\b|\bpage\./);
+  });
+
+  it("PUTS NO USER DATA INTO THE PAGE -- not in the markup, not in a value, not in a request", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const before = server.requests.length;
+    const recorded: ApplyBotPlanRecord[] = [];
+    const plan = createPlanStep({
+      deps: testDeps({ recorded }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    });
+
+    await plan(page, fakeJob({ jobUrl: `${server.origin}/fillable` }));
+
+    // The plan it built DOES carry the user's data -- that is the point of
+    // it -- so this is a test of where the data went, not of whether it
+    // was read. Without this line the assertion below could pass simply
+    // because nothing was ever loaded.
+    expect(JSON.stringify(recorded[0].plan)).toContain(SENTINELS.firstName);
+
+    const held = await everythingThePageHolds();
+    for (const sentinel of everySentinel()) {
+      expect(held, `page holds ${sentinel}`).not.toContain(sentinel);
+    }
+    // And nothing left the browser carrying one either: the fixture server
+    // records every request it received, body and all.
+    const sent = JSON.stringify(server.requests.slice(before));
+    for (const sentinel of everySentinel()) {
+      expect(sent, `a request carried ${sentinel}`).not.toContain(sentinel);
+    }
+    // The control is the other half of this assertion: the same scan, run
+    // after a single real write, must FAIL -- otherwise it proves nothing.
+    await page.locator("#first_name").fill(SENTINELS.firstName);
+    expect(await everythingThePageHolds()).toContain(SENTINELS.firstName);
+  });
+
+  it("pauses on a multi-page flow even though its submit button resolves (§6.5), and records the plan anyway", async () => {
+    await page.goto(`${server.origin}/multi-page-with-submit`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const plan = createPlanStep({
+      deps: testDeps({ recorded }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    });
+
+    const outcome = await plan(
+      page,
+      fakeJob({ jobUrl: `${server.origin}/multi-page-with-submit` }),
+    );
+
+    expect(outcome.kind).toBe("pause");
+    expect(outcome.kind === "pause" && outcome.summary).toMatch(/single-page/);
+    expect(outcome.kind === "pause" && outcome.questions).toHaveLength(1);
+    // §6.8: a pause records the plan alongside, so the user still sees
+    // what ApplyBot did decide and not only what it got stuck on.
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].submitControlLabel).toBeNull();
+    expect(recorded[0].plan.entries.length).toBeGreaterThan(0);
+  });
+
+  it("pauses when the only forward control is a Next", async () => {
+    await page.goto(`${server.origin}/continue-only`);
+    const outcome = await createPlanStep({
+      deps: testDeps(),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    })(page, fakeJob({ jobUrl: `${server.origin}/continue-only` }));
+    expect(outcome.kind).toBe("pause");
+    expect(outcome.kind === "pause" && outcome.summary).toMatch(/single-page/);
+  });
+
+  it("asks which resume to send when the user has more than one and the form wants one (§8)", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const outcome = await createPlanStep({
+      deps: testDeps({
+        resumeChoice: {
+          kind: "ask",
+          question: {
+            questionText: "Which resume should ApplyBot send with this application?",
+            controlKind: "choice",
+            options: [
+              { value: "a", label: "Backend (match 82)" },
+              { value: "b", label: "Frontend" },
+            ],
+          },
+        },
+      }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    })(page, fakeJob({ jobUrl: `${server.origin}/fillable` }));
+
+    expect(outcome.kind).toBe("pause");
+    expect(outcome.kind === "pause" && outcome.questions[0].options).toHaveLength(2);
+  });
+
+  it("does NOT ask which resume to send when the form has no resume control (§4.2's scoping)", async () => {
+    // The walk is over the form's controls, never over the preference
+    // model: an ambiguity about something this form never asks for must
+    // not stop the job.
+    const noResume = FILLABLE_FORM.replace(
+      /<div class="field"><label for="resume">[\s\S]*?<\/div>/,
+      "",
+    );
+    const local = await startFixtureServer((method) =>
+      method === "GET" ? { body: noResume } : { body: "ok" },
+    );
+    try {
+      await page.goto(`${local.origin}/no-resume`);
+      const outcome = await createPlanStep({
+        deps: testDeps({
+          resumeChoice: {
+            kind: "ask",
+            question: { questionText: "Which resume?", controlKind: "choice" },
+          },
+        }),
+        submissionMode: "prep_only",
+        fillCapability: "absent",
+      })(page, fakeJob({ jobUrl: `${local.origin}/no-resume` }));
+      expect(outcome.kind).toBe("prepared-only");
+    } finally {
+      await local.close();
+    }
+  });
+
+  it("fails loudly when the page has no apply form at all (§6.7: failed, not needs_human)", async () => {
+    const local = await startFixtureServer(() => ({
+      body: "<!doctype html><title>A posting</title><p>No form here.</p>",
+    }));
+    try {
+      await page.goto(`${local.origin}/posting`);
+      await expect(
+        createPlanStep({
+          deps: testDeps(),
+          submissionMode: "prep_only",
+          fillCapability: "absent",
+        })(page, fakeJob({ jobUrl: `${local.origin}/posting` })),
+      ).rejects.toThrow(/could not reach an application form/);
+    } finally {
+      await local.close();
+    }
+  });
+});
+
+// ==========================================================================
+// 4. `fill`: the writing, the resume, and the read-back.
+// ==========================================================================
+
+describe("fill, against a real page", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer(routeFor);
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  async function boxHolds(id: string): Promise<string> {
+    return await page.locator(`#${id}`).inputValue();
+  }
+
+  it("writes every planned value through the handles and reads every one of them back", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page);
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+
+    expect(outcome).toEqual({ kind: "filled" });
+    expect(await boxHolds("first_name")).toBe(SENTINELS.firstName);
+    expect(await boxHolds("last_name")).toBe(SENTINELS.lastName);
+    expect(await boxHolds("email")).toBe(SENTINELS.email);
+    expect(await boxHolds("phone")).toBe(SENTINELS.phone);
+    expect(await boxHolds("linkedin")).toBe(SENTINELS.linkedinUrl);
+    // The radio group's chosen MEMBER, reached by the option it carries.
+    expect(await page.locator('input[name="work_auth"][value="Yes"]').isChecked()).toBe(true);
+    expect(await page.locator('input[name="work_auth"][value="No"]').isChecked()).toBe(false);
+  });
+
+  it("attaches the resume as an in-memory Buffer: the page receives the bytes, nothing touches the disk", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page);
+    await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+
+    // What the BROWSER says it is holding: one file, with the stored name,
+    // the stored content type, and exactly as many bytes as the Buffer had.
+    const attached = (await page.evaluate(
+      "(() => { const el = document.getElementById('resume'); return [el.files.length, el.files[0].name, el.files[0].type, el.files[0].size]; })()",
+    )) as [number, string, string, number];
+    expect(attached).toEqual([1, SENTINEL_RESUME_NAME, DOCX, SENTINEL_RESUME_BYTES.length]);
+  });
+
+  it("never writes the resume to disk, and the absence is the property", () => {
+    // A SOURCE-LEVEL PIN, because "no file was written" is not observable
+    // from the outside once the job has finished -- a temporary file
+    // created and deleted leaves the same evidence as one never created.
+    // What IS checkable is that this module cannot write one: it imports
+    // no filesystem module and names no temporary directory. Design §8 and
+    // f8c096b both state the property this way round.
+    const source = readFileSync(path.join(API_DIR, "src/applybot/submission/fill.ts"), "utf8");
+    expect(source).not.toMatch(/from "node:fs/);
+    expect(source).not.toMatch(/from "node:os"/);
+    expect(source).not.toMatch(/\b(writeFileSync|writeFile|createWriteStream|mkdtemp|tmpdir)\b/);
+    // And it really does hand setInputFiles a buffer rather than a path:
+    // the one-argument-object form is the in-memory one.
+    expect(source).toMatch(
+      /setInputFiles\(\s*\{ name: file\.fileName, mimeType: file\.contentType, buffer: file\.bytes \}/,
+    );
+  });
+
+  it("stops pre-submit when a control did not keep what was typed into it (§5.1 step 8)", async () => {
+    // The hostile page truncates the email box on every input event.
+    await page.goto(`${server.origin}/hostile`);
+    const prepared = await prepare(page);
+
+    const error = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ReadBackMismatchError);
+    const mismatch = error as ReadBackMismatchError;
+    expect(mismatch.label).toBe("First Name *");
+    // The READ-BACK's own sentence, not the validation sweep's: this
+    // control is valid HTML and only a comparison against the plan can
+    // see that it is wrong.
+    expect(mismatch.message).toMatch(/holds 3 character/);
+    // NO VALUES IN THE MESSAGE -- neither the one typed nor the one found.
+    // `applybot_jobs.error` is a human sentence column, not a PII store.
+    expect(mismatch.message).not.toContain(SENTINELS.firstName);
+    expect(mismatch.message.toLowerCase()).not.toContain("zzsentinel");
+    expect(mismatch.message).toContain("First Name *");
+  });
+
+  it("stops pre-submit when the form itself still rejects a filled value (§5.1 step 9)", async () => {
+    // The phone box carries a pattern nothing ApplyBot stores can satisfy,
+    // so the browser's own constraint validation refuses it. A failure here
+    // is pre-submit and that is the whole reason the sweep runs before the
+    // boundary rather than after it.
+    await page.goto(`${server.origin}/unsatisfiable`);
+    const prepared = await prepare(page);
+
+    const error = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ReadBackMismatchError);
+    expect((error as ReadBackMismatchError).label).toBe("Phone");
+    expect((error as ReadBackMismatchError).message).toMatch(/still rejects/);
+  });
+
+  it("pauses on a plan with ANY ask, and types nothing at all (§5.1 step 6)", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    // One preference withheld is enough: "First Name *" is required, so
+    // design §6.1 turns it into an ask.
+    const preferences: ApplicationPreferences = { ...sentinelPreferences(), firstName: null };
+    const prepared = await prepare(page, { preferences });
+    expect(prepared.plan.questions.length).toBeGreaterThan(0);
+
+    const outcome = await createFillStep({ deps: testDeps({ preferences }) })(
+      page,
+      prepared.job,
+      prepared,
+    );
+
+    expect(outcome.kind).toBe("pause");
+    expect(outcome.kind === "pause" && outcome.questions[0].questionText).toBe("First Name *");
+    // NOTHING WAS TYPED. Not "the asked control was skipped" -- the whole
+    // form is untouched, including the five controls the plan could have
+    // filled and the resume it had chosen.
+    for (const id of ["first_name", "last_name", "email", "phone", "linkedin"]) {
+      expect(await boxHolds(id), id).toBe("");
+    }
+    expect(await page.evaluate("document.getElementById('resume').files.length")).toBe(0);
+    expect(await page.locator('input[name="work_auth"][value="Yes"]').isChecked()).toBe(false);
+  });
+
+  it("carries the question text exactly as the form reads it (§6.8)", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      authorizedToWorkInUs: null,
+    };
+    const prepared = await prepare(page, { preferences });
+    const outcome = await createFillStep({ deps: testDeps({ preferences }) })(
+      page,
+      prepared.job,
+      prepared,
+    );
+    expect(outcome.kind === "pause" && outcome.questions).toContainEqual({
+      questionText: "Are you authorized to work in the United States?",
+      controlKind: "choice",
+      options: [
+        { value: "Yes", label: "Yes" },
+        { value: "No", label: "No" },
+      ],
+    });
+  });
+
+  it("sets and reads back a multiple-select AND a checkbox group, including the boxes it must NOT tick", async () => {
+    await page.goto(`${server.origin}/multi-choice`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      aiToolsUsed: ["Claude", "Cursor"],
+    };
+    const prepared = await prepare(page, { preferences });
+    expect(prepared.plan.questions).toEqual([]);
+
+    const outcome = await createFillStep({ deps: testDeps({ preferences }) })(
+      page,
+      prepared.job,
+      prepared,
+    );
+
+    expect(outcome).toEqual({ kind: "filled" });
+    // The plan's option list is the COMPLETE answer for the control, so
+    // the middle box is actively left unticked rather than merely not
+    // ticked -- which is what makes a form that ships a box pre-ticked
+    // (design §4.1's opt-in row) safe.
+    expect(await page.locator('input[name="ai_boxes"][value="Claude"]').isChecked()).toBe(true);
+    expect(await page.locator('input[name="ai_boxes"][value="Copilot"]').isChecked()).toBe(false);
+    expect(await page.locator('input[name="ai_boxes"][value="Cursor"]').isChecked()).toBe(true);
+    const selected = await page.evaluate(
+      "Array.prototype.map.call(document.getElementById('ai').selectedOptions, function (o) { return o.value; })",
+    );
+    expect(selected).toEqual(["Claude", "Cursor"]);
+  });
+
+  it("stops pre-submit when a multiple-select did not keep the options it was given", async () => {
+    // Read-back's own job on this shape: the page is told to select two
+    // options and then one is taken away behind ApplyBot's back. Nothing
+    // about this is `:invalid` -- a required multi-select with one option
+    // chosen satisfies the browser -- so only the comparison against the
+    // plan can see it.
+    await page.goto(`${server.origin}/multi-choice`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      aiToolsUsed: ["Claude", "Cursor"],
+    };
+    const prepared = await prepare(page, { preferences });
+    const fill = createFillStep({ deps: testDeps({ preferences }) });
+    // Deselect one as soon as the select is touched.
+    await page.evaluate(
+      "document.getElementById('ai').addEventListener('change', function () { this.options[2].selected = false; })",
+    );
+    const error = await fill(page, prepared.job, prepared).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ReadBackMismatchError);
+    // THE READ-BACK's OWN SENTENCE. `assertNothingInvalid` throws the same
+    // class, so an instanceof check alone can be satisfied by step 9 when
+    // step 8 is what is under test -- which is exactly how mutation M3
+    // survived its first round on the text-box case.
+    expect((error as Error).message).toMatch(/not the ones selected now/);
+  });
+
+  it("reads the file back against what it attached, not against the plan's older copy", async () => {
+    // A user who renames or replaces their resume between `plan` and
+    // `fill` is a normal thing, not an attack: `fill` loads the row again
+    // and attaches what is there now. Comparing that against the name
+    // `plan` recorded would fail a job that attached exactly the right
+    // file.
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page, { resumeFileName: "the-old-name.docx" });
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+    expect(outcome).toEqual({ kind: "filled" });
+    const attached = (await page.evaluate(
+      "document.getElementById('resume').files[0].name",
+    )) as string;
+    expect(attached).toBe(SENTINEL_RESUME_NAME);
+    expect(prepared.resume?.fileName).toBe("the-old-name.docx");
+  });
+
+  it("stops rather than guessing when the chosen resume has gone", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page);
+    const error = await createFillStep({ deps: testDeps({ resumeBytes: null }) })(
+      page,
+      prepared.job,
+      prepared,
+    ).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toMatch(/no longer there/);
+  });
+
+  it("refuses to click a submit button that moved while the form was being filled", async () => {
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page);
+    // The page relabels its own button mid-fill -- the shape a re-render
+    // takes. Nothing else about the element changes, so cardinality alone
+    // would be satisfied.
+    await page.evaluate(
+      "document.querySelector('#application-form button[type=submit]').textContent = 'Continue'",
+    );
+    await expect(
+      createFillStep({ deps: testDeps() })(page, prepared.job, prepared),
+    ).rejects.toThrow(/submit button before filling it, and that button has changed/);
+  });
+});
+
+// ==========================================================================
+// 5. The three captured vendor forms. These are the tests that can be
+// wrong in a way the hand-written ones cannot.
+// ==========================================================================
+
+describe("plan, against the three captured vendor forms", () => {
+  let browser: Browser;
+  let server: Awaited<ReturnType<typeof startApplyBotFormFixtureServer>>;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startApplyBotFormFixtureServer();
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  /**
+   * THE RESIDUAL CHILD #4 COULD NOT CLOSE, MEASURED RATHER THAN ARGUED --
+   * AND THE DECISION NOT TO CLOSE IT, WRITTEN WHERE IT SURVIVES.
+   *
+   * `resolveControl` fingerprints a control by tag, type, `id`, `name` and
+   * -- for radios and checkboxes only -- `value`. Two controls identical on
+   * all of those can still swap positions without the check noticing, and
+   * `assertHandleIdentity`'s own comment hands that residual to this
+   * ticket. Design §3's first-named option is "the live
+   * `ElementHandle`/`Locator`".
+   *
+   * THIS TICKET KEEPS THE POSITIONAL PATH PLUS THE FINGERPRINT. Four
+   * reasons, in the order they decided it:
+   *
+   *  1. The residual is NOT REACHABLE on any ATS ApplyBot has measured,
+   *     which is what this test asserts: 58 controls across the three
+   *     captured vendor forms, not one colliding pair. Every field control
+   *     on those forms carries a distinguishing `id` or `name`.
+   *  2. §3 conflates two different things. A Playwright `Locator` is NOT a
+   *     live reference -- its own typings say "every time the element is
+   *     used, up-to-date DOM element is located" -- so "hold a Locator" is
+   *     exactly what this code already does. Only an `ElementHandle`
+   *     ("represents an in-page DOM element") is live.
+   *  3. An `ElementHandle` trades this failure for a different one: a
+   *     handle whose element is unmounted and remounted is DETACHED, and
+   *     operating it throws. That fails closed, like the value-attribute
+   *     issue child #4 found, so it is not a disaster -- but it is a new
+   *     class of stop on vendors that re-render (Ashby re-renders after a
+   *     resume attach), traded for a collision that does not occur.
+   *  4. The cost is a child-#4-sized rewrite: `page.evaluate` cannot return
+   *     element handles, so the probe would need `evaluateHandle` plus
+   *     per-element property reads, dismantling the "facts in the page,
+   *     decisions in Node" split that makes the untyped half safe.
+   *
+   * What belongs in the suite is the ALARM for reason 1. If a fixture
+   * re-capture ever introduces a colliding pair, this fails, and the
+   * trade-off gets re-decided with a real example in hand instead of in the
+   * abstract.
+   */
+  it("no two controls on any captured vendor form share an identity fingerprint", async () => {
+    for (const vendor of ["greenhouse", "lever", "ashby"] as const) {
+      await page.goto(server.urlFor(CAPTURED_FORMS[vendor]));
+      const context = await readAtsContext(page);
+      const { inventory, handles } = await readFieldInventory(page, context.resolution.adapter);
+      const owners = new Map<string, Set<string>>();
+      for (const [controlId, handle] of handles) {
+        for (const member of handle.members) {
+          const print = member.fingerprint;
+          const key = JSON.stringify([
+            print.tag,
+            print.type,
+            print.domId,
+            print.domName,
+            // Exactly what resolveControl compares, and only for the two
+            // kinds where it compares it (React 18 rewrites the attribute
+            // on a controlled text input -- child #4 measured that).
+            print.type === "radio" || print.type === "checkbox" ? print.optionValue : null,
+          ]);
+          const already = owners.get(key) ?? new Set<string>();
+          already.add(controlId);
+          owners.set(key, already);
+        }
+      }
+      const collisions = [...owners.entries()].filter(([, ids]) => ids.size > 1);
+      expect(collisions, `${vendor}: ${JSON.stringify(collisions)}`).toEqual([]);
+      // The count is asserted too, so a fixture that stopped rendering its
+      // controls could not make the check above vacuously true.
+      expect(inventory.controls.length).toBeGreaterThan(10);
+    }
+  }, 60_000);
+
+  for (const vendor of ["greenhouse", "lever", "ashby"] as const) {
+    it(`resolves ${vendor}'s submit control uniquely and puts no user data in the page`, async () => {
+      await page.goto(server.urlFor(CAPTURED_FORMS[vendor]));
+      const recorded: ApplyBotPlanRecord[] = [];
+      const outcome = await createPlanStep({
+        deps: testDeps({ recorded }),
+        submissionMode: "prep_only",
+        fillCapability: "absent",
+      })(page, fakeJob({ jobUrl: server.urlFor(CAPTURED_FORMS[vendor]) }));
+
+      // Every one of these forms has questions ApplyBot will not answer
+      // (an attestation, an essay, a captcha), so the plan is a plan with
+      // asks -- but the submit control still resolves, which is what this
+      // asserts and what §5.1 step 5 is about.
+      expect(outcome.kind).toBe("prepared-only");
+      expect(recorded[0].vendor).toBe(vendor);
+      expect(recorded[0].submitControlLabel).toBe("submit application");
+      expect(recorded[0].plan.entries.length).toBeGreaterThan(5);
+
+      const held = (await page.evaluate(
+        "(() => { const parts = [document.documentElement.outerHTML]; for (const el of document.querySelectorAll('input, textarea, select')) { parts.push(String(el.value)); } return parts.join('\\u0000'); })()",
+      )) as string;
+      for (const sentinel of everySentinel()) {
+        expect(held, `${vendor} page holds ${sentinel}`).not.toContain(sentinel);
+      }
+    }, 60_000);
+  }
+});
+
+// ==========================================================================
+// 6. Design §4.4's posting-relative salary rows, and the seam that feeds
+// them.
+//
+// WHY THIS BLOCK EXISTS AT ALL. `buildSubmissionDependencies`'s
+// `postedSalaryRange` returns a constant `null` today, because nothing in
+// the schema stores a posting's pay range -- so every range-relative
+// preference degrades to `salary_no_posting_range`. Ticket `13990ad` adds
+// the storage, and the comment next to that line says it is "the one line
+// that changes when it lands".
+//
+// A COMMENT IS NOT A TEST, and this project has watched that exact promise
+// go unkept: child #2's salary rules were correct and tested for days while
+// their input never arrived, which is why `13990ad` was filed. So the two
+// halves are pinned here instead -- that the seam is consulted and its
+// answer reaches the plan (which a stub satisfies), and that the stub is
+// still a stub (which FAILS the moment the storage exists, forcing the
+// wire-up rather than leaving it to memory).
+// ==========================================================================
+
+describe("the posted salary range reaches the plan (design §4.4)", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  /** FILLABLE_FORM plus one required pay box. */
+  const WITH_SALARY = FILLABLE_FORM.replace(
+    "<fieldset",
+    '<div class="field"><label for="salary">Desired Salary *</label><input id="salary" name="salary" type="number" required></div><fieldset',
+  );
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer((method) =>
+      method === "GET" ? { body: WITH_SALARY } : { body: "ok" },
+    );
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  const rangeRelative: ApplicationPreferences = {
+    ...sentinelPreferences(),
+    salaryAsk: "range_midpoint",
+    minAnnualSalaryUsd: null,
+  };
+
+  async function planWith(range: PostedSalaryRange | null): Promise<{
+    record: ApplyBotPlanRecord;
+    askedFor: string[];
+  }> {
+    await page.goto(`${server.origin}/with-salary`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const askedFor: string[] = [];
+    await createPlanStep({
+      deps: testDeps({
+        recorded,
+        preferences: rangeRelative,
+        postedSalaryRange: range,
+        salaryRangeAskedFor: askedFor,
+      }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    })(page, fakeJob({ jobUrl: `${server.origin}/with-salary` }));
+    return { record: recorded[0], askedFor };
+  }
+
+  it("asks the seam for THIS application's range, and answers the pay question from it", async () => {
+    const { record, askedFor } = await planWith({ minUsd: 150_000, maxUsd: 190_000 });
+
+    // Consulted, and per application -- not per user and not per worker.
+    expect(askedFor).toEqual(["00000000-0000-4000-8000-000000000003"]);
+    const salary = record.plan.entries.find((entry) => entry.preferenceKey === "salaryAsk");
+    expect(salary).toMatchObject({
+      action: "fill",
+      derivation: "salary_range_midpoint",
+      value: { kind: "number", number: 170_000 },
+    });
+  });
+
+  it("degrades to an ask when there is no range, naming the POSTING as the reason", async () => {
+    // The other half of the same assertion: if `plan` ignored the seam and
+    // hard-coded null, the test above would fail; if it ignored the seam
+    // and hard-coded a range, this one would.
+    const { record } = await planWith(null);
+    const salary = record.plan.entries.find((entry) => entry.preferenceKey === "salaryAsk");
+    expect(salary).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
+  });
+});

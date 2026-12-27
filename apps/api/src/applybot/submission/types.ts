@@ -1,0 +1,313 @@
+import type {
+  ApplicationPreferences,
+  ApplyBotFillPlan,
+  ApplyBotPlanRecord,
+  ApplyBotPlannedResumeChoice,
+  ApplyBotQuestion,
+  VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
+import type { AtsAdapter, AtsVendor } from "../ats/types.js";
+import type { ControlHandle } from "../fields/inventory.js";
+import type { FieldMapper } from "../fields/mapper.js";
+import type { FieldInventory, PostedSalaryRange } from "../fields/types.js";
+import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
+
+/**
+ * THE TWO HALVES OF THE RETRIABLE STEP (ticket af70329, child #5 of epic
+ * 7dfa30b; design docs/applybot-form-filling.md §5.0, §5.1, §5.5).
+ *
+ *   submit-control.ts  which control `submit` will click, resolved ONCE
+ *   plan.ts            §5.1 steps 1-5: no user data reaches the page
+ *   fill.ts            §5.1 steps 6-9: all of it does
+ *   store.ts           the durable plan record (§6.8's last bullet)
+ *   index.ts           the factory that decides WHICH capability a job gets
+ *
+ * The seam between plan and fill is a privacy boundary, not a tidiness
+ * one. §5.0, quoted, because it is the reason this file exists at all:
+ *
+ *   "under `prep_only` the deliverable exists at step 4, and steps 6-10
+ *   would then type the user's name, phone, email, work-authorisation
+ *   answers and city into a third-party page, attach their resume, and
+ *   throw all of it away when the context closes. Nothing is gained and
+ *   everything is exposed."
+ */
+
+/**
+ * What `plan` produced and what `fill` and `submit` consume. OPAQUE TO THE
+ * WORKER: `ApplyBotSubmission` is generic in this type precisely so the
+ * worker can hand it from one step to the next without ever being able to
+ * read it. The worker owns the ORDERING; it holds no user data.
+ */
+export interface PreparedApplication {
+  job: ClaimedApplyJob;
+  /** The URL the form was actually read from, after any apply-link hop. */
+  applyFormUrl: string;
+  vendor: AtsVendor | null;
+  /** The adapter whose DOM rules read this form; `fill` re-uses it. */
+  adapter: AtsAdapter;
+  /** Text only; no HTML, no page prose (design §3 layer 2). */
+  inventory: FieldInventory;
+  /** controlId -> how to reach it. Every write goes through these. */
+  handles: ReadonlyMap<string, ControlHandle>;
+  plan: ApplyBotFillPlan;
+  /** Chosen in `plan`, attached in `fill`. Never the bytes (design §8). */
+  resume: ApplyBotPlannedResumeChoice | null;
+  /**
+   * The ONE control `submit` clicks. Resolved here and never searched for
+   * again -- design §5.2: "`submit` never searches for a button."
+   */
+  submitControl: SubmitControlHandle;
+  /** Exactly what was written to applybot_job_plans. */
+  record: ApplyBotPlanRecord;
+}
+
+/**
+ * The page-side address of the submit control, plus what the element at
+ * that address WAS when `plan` resolved it. Re-verified before the click
+ * (./submit-control.ts's `resolveSubmitControl`), for the same reason
+ * fields/inventory.ts re-verifies a field handle: one element is not the
+ * same claim as the RIGHT element.
+ */
+export interface SubmitControlHandle {
+  selector: string;
+  tag: string;
+  type: string | null;
+  domId: string | null;
+  domName: string | null;
+  /**
+   * The rendered label, normalised. Part of the identity check because on
+   * Ashby it is the ONLY distinguishing attribute the submit button has --
+   * measured on the committed fixture: no `id`, no `name`, no `type`.
+   */
+  label: string;
+}
+
+/**
+ * What `plan` returns, and the ONE place the fill decision is expressed.
+ *
+ * Design §6.3 asked for exactly this shape: "the decision is a property of
+ * the returned plan, not a flag read later (so the worker's one check is
+ * 'does this plan permit filling?', at the single point where `fill` would
+ * be called)". The outcome's own KIND is that property -- there is no
+ * boolean for a later reader to forget.
+ */
+export type ApplyBotPlanOutcome<P> =
+  /** A plan was built AND filling is permitted. The only kind `fill` follows. */
+  | { kind: "fill"; prepared: P }
+  /**
+   * A plan was built and recorded, and nothing may be typed into the page.
+   * Either the user's mode is `prep_only` (§5.5, in which case the worker
+   * does not hold `fill` either) or the destination policy said so (§7.3).
+   */
+  | { kind: "prepared-only"; reason: string }
+  /** Design §6.8: `needs_human`, pre-submit, with questions to answer. */
+  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
+
+/** What `fill` returns. A mismatch or an operation failure THROWS. */
+export type ApplyBotFillOutcome =
+  | { kind: "filled" }
+  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
+
+/**
+ * `prep_only`: the plan, and nothing else. Design §5.5 -- "the capability
+ * is absent, not declined". There is no `fill` and no `submit` on this
+ * object, so a bug in either cannot run for this user.
+ */
+export interface PlanOnlyCapability<P> {
+  plan(page: SubmissionPage, job: ClaimedApplyJob): Promise<ApplyBotPlanOutcome<P>>;
+}
+
+/** `submit_on_behalf`: all three, in the one order the worker enforces. */
+export interface FillAndSubmitCapability<P> extends PlanOnlyCapability<P> {
+  fill(page: SubmissionPage, job: ClaimedApplyJob, prepared: P): Promise<ApplyBotFillOutcome>;
+  submit(page: SubmissionPage, job: ClaimedApplyJob, prepared: P): Promise<void>;
+}
+
+/**
+ * The §5.5 union itself.
+ *
+ *   "The cleanest expression of `submission_mode = 'prep_only'` is not
+ *   'call the later steps but make them no-ops'. It is: the worker is
+ *   never handed the functions at all."
+ *
+ * A reviewer verifies that by looking for the property, not by watching a
+ * call not happen: `"fill" in submission` is false, and
+ * `Object.keys(submission)` is `["plan"]`.
+ */
+export type ApplyBotSubmission<P> = PlanOnlyCapability<P> | FillAndSubmitCapability<P>;
+
+/**
+ * The Playwright `Page` surface these steps use, named so this module's
+ * dependency on a browser is a stated, narrow list rather than "a Page".
+ * Structurally satisfied by a real `Page`; the type is not a seam for
+ * faking one (the tests drive a real Chromium against real fixtures).
+ */
+export type SubmissionPage = import("playwright").Page;
+
+/** The user's stored answers, as `plan` needs them. */
+export interface StoredAnswers {
+  preferences: ApplicationPreferences;
+  /** Null when the user has no voluntary-disclosures row; it is deletable alone. */
+  disclosures: VoluntaryDisclosures | null;
+}
+
+/** §8's seam, with §8's placeholder behaviour until `a98738f` is decided. */
+export type ResumeChoice =
+  | { kind: "chosen"; resume: ApplyBotPlannedResumeChoice }
+  /** No resume at all. The plan asks only if the form needs one (§6.6). */
+  | { kind: "none" }
+  /** More than one, so ApplyBot does not pick (design §8, candidate 5). */
+  | { kind: "ask"; question: ApplyJobQuestionDraft };
+
+/** The resume's bytes, loaded in `fill` and never earlier. */
+export interface ResumeFile {
+  fileName: string;
+  contentType: string;
+  bytes: Buffer;
+}
+
+/**
+ * Everything the two steps reach outside the page. Injected rather than
+ * imported so the database and the Anthropic call are both visible at the
+ * one construction site (./index.ts) -- the pattern
+ * src/resumes/analysis.ts and src/matching/scoring.ts already follow.
+ */
+export interface SubmissionDependencies {
+  /** Layer 4 (design §3). `disabledFieldMapper` is the feature-off default. */
+  fieldMapper: FieldMapper;
+  /**
+   * The app's accepted upper bound for a salary. A parameter for the
+   * reason fields/plan.ts states: `5284798` has not consolidated
+   * `MAX_ANNUAL_SALARY_USD` into packages/shared yet, and a fourth copy is
+   * worse than a parameter.
+   */
+  maxAnnualSalaryUsd: number;
+  loadAnswers(userId: string): Promise<StoredAnswers>;
+  chooseResume(userId: string, applicationId: string): Promise<ResumeChoice>;
+  loadResumeFile(userId: string, resumeId: string): Promise<ResumeFile | null>;
+  /**
+   * The pay range stored for THIS posting (design §4.4), or null when none
+   * was captured -- a tracker import and a hand-added application have no
+   * `application_postings` row at all, and a live-search posting that
+   * published no range has the columns NULL.
+   *
+   * Production passes `findPostedSalaryRangeForApplication` (ticket
+   * `13990ad`). Before that query existed this was a documented constant
+   * `null` and all three of §4.4's range-relative answers were unreachable;
+   * `./index.ts` says what changed.
+   */
+  postedSalaryRange(applicationId: string): Promise<PostedSalaryRange | null>;
+  /** Writes applybot_job_plans. See ./store.ts. */
+  recordPlan(job: ClaimedApplyJob, record: ApplyBotPlanRecord): Promise<void>;
+}
+
+/**
+ * Design §6.7's "Posting gone / closed / no form" row: `failed`, NOT
+ * `needs_human`, "there is nothing the user can answer. Same reasoning as
+ * `SsrfBlockedError` being a hard failure."
+ */
+export class ApplyFormUnreachableError extends Error {
+  constructor(reason: string) {
+    super(`ApplyBot could not reach an application form: ${reason}`);
+    this.name = "ApplyFormUnreachableError";
+  }
+}
+
+/**
+ * The destination policy said `never` (design §7.3). Not a submission
+ * question and not something a user can answer by typing: the whole
+ * destination is out of scope for automation, so the job fails with the
+ * policy's own sentence as its reason.
+ */
+export class DestinationNotAutomatableError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "DestinationNotAutomatableError";
+  }
+}
+
+/**
+ * Read-back found a control holding something other than what the plan
+ * said to put there (design §5.1 step 8, §3.1's second mitigation). A hard
+ * stop, pre-submit.
+ *
+ * NO VALUES IN THE MESSAGE -- not the expected one and not the one found.
+ * The message is written to `applybot_jobs.error`, which is a human
+ * sentence column and not a PII store, and this project has already put a
+ * value back into the object database by quoting it in a write-up (see
+ * CLAUDE.md). The control's own label says which question went wrong,
+ * which is the part a human needs; the plan recorded next to it says what
+ * the intended answer was.
+ */
+export class ReadBackMismatchError extends Error {
+  constructor(
+    readonly controlId: string,
+    readonly label: string,
+    readonly detail: string,
+  ) {
+    super(
+      `ApplyBot checked what it typed and found something different in "${label}" (${controlId}): ${detail}. It stopped before submitting.`,
+    );
+    this.name = "ReadBackMismatchError";
+  }
+}
+
+/** A control the plan named could not be operated at all (§6.6's first bullet). */
+export class ControlNotOperableError extends Error {
+  constructor(controlId: string, label: string, detail: string) {
+    super(
+      `ApplyBot could not fill "${label}" (${controlId}): ${detail}. It stopped before submitting.`,
+    );
+    this.name = "ControlNotOperableError";
+  }
+}
+
+/**
+ * Maps a plan question to the row shape `applybot_job_questions` stores.
+ *
+ * A `Record` and not a `switch`, so a new `ApplyBotQuestionShape` fails to
+ * COMPILE here rather than falling through to "text". The two vocabularies
+ * are deliberately different (see jobs.ts's
+ * APPLY_JOB_QUESTION_CONTROL_KINDS): one describes what the extractor found
+ * in the DOM, the other what the user is being asked to DO.
+ */
+const QUESTION_CONTROL_KIND: Record<
+  ApplyBotQuestion["shape"],
+  ApplyJobQuestionDraft["controlKind"]
+> = {
+  text: "text",
+  // A number is typed into a box like any other text; the pause UI has no
+  // numeric kind and inventing one here would outrun child #6.
+  number: "text",
+  // A yes/no. `choice` with no option list is legal in the schema (the
+  // CHECK only forbids options on a NON-choice kind), and child #6 renders
+  // the two answers -- this layer must not invent option LABELS that are
+  // not on the form.
+  boolean: "choice",
+  choice: "choice",
+  multi_choice: "multi_choice",
+  date: "date",
+  file: "file",
+};
+
+/** True exactly for the kinds `applybot_job_questions` may carry options on. */
+function kindTakesOptions(kind: ApplyJobQuestionDraft["controlKind"]): boolean {
+  return kind === "choice" || kind === "multi_choice";
+}
+
+export function questionDraftFor(question: ApplyBotQuestion): ApplyJobQuestionDraft {
+  const controlKind = QUESTION_CONTROL_KIND[question.shape];
+  const draft: ApplyJobQuestionDraft = {
+    // VERBATIM (§6.8). The visible label the human reads, never a
+    // paraphrase and never the accessible name.
+    questionText: question.text,
+    controlKind,
+  };
+  if (kindTakesOptions(controlKind) && question.options.length > 0) {
+    draft.options = question.options.map((option) => ({
+      value: option.value,
+      label: option.label,
+    }));
+  }
+  return draft;
+}

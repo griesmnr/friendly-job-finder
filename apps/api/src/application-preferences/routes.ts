@@ -100,8 +100,19 @@ const MAX_LIST_ENTRIES = 50;
 const MAX_NAME_LENGTH = 100;
 
 const MAX_YEARS_OF_EXPERIENCE = 80;
-/** Generous upper bound on "never under $X". It only exists to reject garbage. */
-const MAX_ANNUAL_SALARY_USD = 10_000_000;
+/**
+ * Generous upper bound on "never under $X". It only exists to reject
+ * garbage.
+ *
+ * EXPORTED, as of ticket af70329, and deliberately not copied: ApplyBot's
+ * fill plan needs the same bound (design §4.4's second bound check) and
+ * `fields/plan.ts` takes it as a required parameter precisely so a caller
+ * cannot quietly invent a fourth value for it. Ticket `5284798` is still
+ * open and still owns moving this into `packages/shared`; until it lands,
+ * the copy that validates `fixedSalaryAskUsd` and `minAnnualSalaryUsd` --
+ * the two fields the plan reads -- is the right one to share.
+ */
+export const MAX_ANNUAL_SALARY_USD = 10_000_000;
 
 /** Deliberately loose: something@something.tld, no spaces. */
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

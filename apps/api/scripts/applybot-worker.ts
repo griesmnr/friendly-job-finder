@@ -24,8 +24,16 @@
 // the worker. Starting the worker as `applybot` directly avoids even that.)
 // --------------------------------------------------------------------------
 import { launchFilteredChromium } from "../src/applybot/browser-job.js";
+import {
+  buildSubmissionDependencies,
+  createApplyBotSubmissionFor,
+} from "../src/applybot/submission/index.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
+import { findApplicationPreferences } from "../src/db/queries.js";
+import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
+import { createDbUsageRecorder } from "../src/integrations/anthropic/usage.js";
+import { buildApplyBotAiDependencies } from "../src/integrations/anthropic/wiring.js";
 import {
   loadDotenvIntoProcessEnv,
   parseChromiumSandboxMode,
@@ -60,13 +68,49 @@ async function main(): Promise<void> {
   await preflight.close();
   log("info")({ chromiumSandbox }, "applybot chromium preflight passed");
 
+  // ----------------------------------------------------------------
+  // THE FORM-FILLING CAPABILITY (ticket af70329, child #5).
+  //
+  // `submit` IS NOT PASSED. Child #8 owns the irreversible step, so
+  // createApplyBotSubmissionFor cannot build the `{ plan, fill, submit }`
+  // half of design §5.5's union at all -- whatever a user sets their
+  // submission mode to, every job this process runs is handed `{ plan }`
+  // and ApplyBot physically cannot type anything into an employer's page
+  // or send anything to one.
+  //
+  // The layer-4 mapper's feature label is decided in
+  // src/integrations/anthropic/wiring.ts (`applybot_field_mapping`), which
+  // was written by ticket 1a7b0e8 with no caller precisely so this line
+  // would be the only thing needed to turn it on. With no
+  // ANTHROPIC_API_KEY it is the disabled mapper, and a plan built with no
+  // layer-4 reading fills nothing -- the intended feature-off behaviour.
+  // ----------------------------------------------------------------
+  const anthropicProvider = createAnthropicClientFromEnv({
+    recorder: createDbUsageRecorder({ log: () => ({ warn: log("warn") }) }),
+  });
+  const { fieldMapper } = buildApplyBotAiDependencies(anthropicProvider);
+  const submissionFor = createApplyBotSubmissionFor({
+    deps: buildSubmissionDependencies({ fieldMapper }),
+    async loadSubmissionMode(userId) {
+      const preferences = await findApplicationPreferences(userId);
+      // The cautious mode for a user who has never saved preferences --
+      // the same default the preferences route serves
+      // (DEFAULT_APPLICATION_PREFERENCES.submissionMode).
+      return preferences?.submissionMode ?? "prep_only";
+    },
+  });
+
   const worker = createApplyBotWorker({
     concurrency,
     chromiumSandbox,
+    submissionFor,
     logger: { info: log("info"), error: log("error") },
   });
   worker.start();
-  log("info")({ concurrency, chromiumSandbox }, "applybot worker started");
+  log("info")(
+    { concurrency, chromiumSandbox, fieldMapping: anthropicProvider !== null },
+    "applybot worker started",
+  );
 
   let stopping = false;
   async function shutdown(signal: NodeJS.Signals): Promise<void> {
