@@ -15,6 +15,10 @@ describe("GET /health", () => {
     expect(response.json()).toMatchObject({
       status: "ok",
       sampleStatus: "applied",
+      // Ticket 1cf0a21: /health now actually checks Postgres. See
+      // test/health-database.test.ts for the unreachable/degraded cases,
+      // against real failed connections.
+      database: "ok",
     });
   });
 
