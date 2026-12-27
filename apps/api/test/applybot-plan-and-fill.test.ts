@@ -1049,6 +1049,56 @@ describe("plan, against the three captured vendor forms", () => {
     await server?.close();
   });
 
+  /**
+   * THE RESIDUAL CHILD #4 COULD NOT CLOSE, MEASURED RATHER THAN ARGUED.
+   *
+   * `resolveControl` fingerprints a control by tag, type, `id`, `name` and
+   * -- for radios and checkboxes only -- `value`. Two controls identical on
+   * all of those can still swap positions without the check noticing, and
+   * `assertHandleIdentity`'s own comment hands that residual to this
+   * ticket. Design §3's first-named option, holding a live
+   * `ElementHandle`, closes it.
+   *
+   * This ticket does NOT adopt that option, and this test is the first half
+   * of the reason: across the three captured vendor forms -- 58 controls --
+   * NOT ONE PAIR shares a fingerprint, so the residual is not reachable on
+   * any ATS ApplyBot has measured. The argument in full is in the ticket's
+   * report; what belongs in the suite is the alarm. If a fixture re-capture
+   * ever introduces a colliding pair, this fails, and the trade-off has to
+   * be re-decided with a real example in hand instead of in the abstract.
+   */
+  it("no two controls on any captured vendor form share an identity fingerprint", async () => {
+    for (const vendor of ["greenhouse", "lever", "ashby"] as const) {
+      await page.goto(server.urlFor(CAPTURED_FORMS[vendor]));
+      const context = await readAtsContext(page);
+      const { inventory, handles } = await readFieldInventory(page, context.resolution.adapter);
+      const owners = new Map<string, Set<string>>();
+      for (const [controlId, handle] of handles) {
+        for (const member of handle.members) {
+          const print = member.fingerprint;
+          const key = JSON.stringify([
+            print.tag,
+            print.type,
+            print.domId,
+            print.domName,
+            // Exactly what resolveControl compares, and only for the two
+            // kinds where it compares it (React 18 rewrites the attribute
+            // on a controlled text input -- child #4 measured that).
+            print.type === "radio" || print.type === "checkbox" ? print.optionValue : null,
+          ]);
+          const already = owners.get(key) ?? new Set<string>();
+          already.add(controlId);
+          owners.set(key, already);
+        }
+      }
+      const collisions = [...owners.entries()].filter(([, ids]) => ids.size > 1);
+      expect(collisions, `${vendor}: ${JSON.stringify(collisions)}`).toEqual([]);
+      // The count is asserted too, so a fixture that stopped rendering its
+      // controls could not make the check above vacuously true.
+      expect(inventory.controls.length).toBeGreaterThan(10);
+    }
+  }, 60_000);
+
   for (const vendor of ["greenhouse", "lever", "ashby"] as const) {
     it(`resolves ${vendor}'s submit control uniquely and puts no user data in the page`, async () => {
       await page.goto(server.urlFor(CAPTURED_FORMS[vendor]));
