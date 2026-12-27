@@ -87,16 +87,23 @@ const FILLABLE_FORM = `<!doctype html><html lang="en">
 </form></body></html>`;
 
 /**
- * The same form, with one script: the email box silently truncates whatever
- * is typed into it. This is design §3.1's "typeahead comboboxes that
- * silently discarded the typed text", reduced to the smallest page that
- * exhibits it -- the production failure is a widget rewriting a value, and
- * what read-back has to do about it is identical.
+ * The same form, with one script: the FIRST NAME box silently truncates
+ * whatever is typed into it. This is design §3.1's "typeahead comboboxes
+ * that silently discarded the typed text", reduced to the smallest page
+ * that exhibits it -- the production failure is a widget rewriting a value,
+ * and what read-back has to do about it is identical.
+ *
+ * A PLAIN TEXT BOX, AND THAT IS THE WHOLE POINT. The first draft of this
+ * fixture truncated the EMAIL box, and mutation testing then showed the
+ * test passing with the entire read-back pass deleted: a truncated address
+ * is `:invalid` to the browser, so step 9's validation sweep was catching
+ * it and step 8 was never exercised. A truncated first name is perfectly
+ * valid HTML, so nothing but read-back can notice it.
  */
 const HOSTILE_FORM = FILLABLE_FORM.replace(
   "</form>",
   `</form><script>
-  document.getElementById('email').addEventListener('input', function (event) {
+  document.getElementById('first_name').addEventListener('input', function (event) {
     event.target.value = event.target.value.slice(0, 3);
   });
 </script>`,
@@ -840,12 +847,16 @@ describe("fill, against a real page", () => {
 
     expect(error).toBeInstanceOf(ReadBackMismatchError);
     const mismatch = error as ReadBackMismatchError;
-    expect(mismatch.label).toBe("Email *");
+    expect(mismatch.label).toBe("First Name *");
+    // The READ-BACK's own sentence, not the validation sweep's: this
+    // control is valid HTML and only a comparison against the plan can
+    // see that it is wrong.
+    expect(mismatch.message).toMatch(/holds 3 character/);
     // NO VALUES IN THE MESSAGE -- neither the one typed nor the one found.
     // `applybot_jobs.error` is a human sentence column, not a PII store.
-    expect(mismatch.message).not.toContain(SENTINELS.email);
-    expect(mismatch.message).not.toContain("zzsentinel");
-    expect(mismatch.message).toContain("Email *");
+    expect(mismatch.message).not.toContain(SENTINELS.firstName);
+    expect(mismatch.message.toLowerCase()).not.toContain("zzsentinel");
+    expect(mismatch.message).toContain("First Name *");
   });
 
   it("stops pre-submit when the form itself still rejects a filled value (§5.1 step 9)", async () => {
