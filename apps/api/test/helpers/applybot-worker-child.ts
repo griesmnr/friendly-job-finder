@@ -34,7 +34,12 @@
 // --------------------------------------------------------------------------
 import type { Page } from "playwright";
 import type { ClaimedApplyJob } from "../../src/applybot/jobs.js";
-import { type ApplyBotSubmission, createApplyBotWorker } from "../../src/applybot/worker.js";
+import {
+  type ApplyBotFillOutcome,
+  type ApplyBotPlanOutcome,
+  type ApplyBotSubmission,
+  createApplyBotWorker,
+} from "../../src/applybot/worker.js";
 import { closePool } from "../../src/db/client.js";
 import { TEST_CHROMIUM_SANDBOX } from "./chromium-sandbox-mode.js";
 
@@ -73,7 +78,20 @@ function never(): Promise<never> {
   return new Promise<never>(() => {});
 }
 
-function buildSubmission(config: WorkerChildConfig): ApplyBotSubmission | undefined {
+/**
+ * `P` IS `null` HERE. The worker is generic in whatever `plan` produced and
+ * never reads it (src/applybot/worker.ts), so a test that only needs to be
+ * killed at a named step has nothing to prepare -- which is itself worth
+ * stating, because it is the property that lets this helper drive the real
+ * worker without carrying a real inventory, a real plan or a real page.
+ *
+ * `plan` DELIBERATELY DOES NOT PING. The crash tests assert the exact step
+ * sequence (`["filling/1", "filling/2", "submit/2"]`), and the phases they
+ * read are the two the boundary is built around. `plan` runs in phase
+ * `navigating` and crossing into it is not a transition this suite aims a
+ * kill at.
+ */
+function buildSubmission(config: WorkerChildConfig): ApplyBotSubmission<null> | undefined {
   const spec = config.submission;
   if (spec === undefined) {
     return undefined;
@@ -85,12 +103,19 @@ function buildSubmission(config: WorkerChildConfig): ApplyBotSubmission | undefi
     }
   };
   return {
-    prepare: (_page: Page, job: ClaimedApplyJob) => step("filling", job),
+    async plan(): Promise<ApplyBotPlanOutcome<null>> {
+      return { kind: "fill", prepared: null };
+    },
+    async fill(_page: Page, job: ClaimedApplyJob): Promise<ApplyBotFillOutcome> {
+      await step("filling", job);
+      return { kind: "filled" };
+    },
     submit: (_page: Page, job: ClaimedApplyJob) => step("submit", job),
   };
 }
 
 const config = JSON.parse(process.argv[2]) as WorkerChildConfig;
+const childSubmission = buildSubmission(config);
 
 const worker = createApplyBotWorker({
   concurrency: config.concurrency ?? 1,
@@ -105,7 +130,10 @@ const worker = createApplyBotWorker({
   // here changes it.
   chromiumSandbox: TEST_CHROMIUM_SANDBOX,
   egress: { unsafeAllowedAddresses: config.allowedAddresses },
-  submission: buildSubmission(config),
+  // `undefined` when the config names no submission -- a worker that only
+  // navigates and records, which is exactly what production ran before
+  // ticket af70329 and what several of these tests still want.
+  submissionFor: childSubmission === undefined ? undefined : async () => childSubmission,
   logger: {
     info: (obj, msg) => console.log(JSON.stringify({ level: "info", msg, ...obj })),
     error: (obj, msg) => console.error(JSON.stringify({ level: "error", msg, ...obj })),

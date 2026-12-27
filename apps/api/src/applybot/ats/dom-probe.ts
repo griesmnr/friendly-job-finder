@@ -438,3 +438,172 @@ export function buildLabelScript(
   });
 })()`;
 }
+
+// --------------------------------------------------------------------------
+// THE SUBMIT CONTROL, AND THE POST-FILL VALIDITY SWEEP (ticket af70329,
+// child #5, design §5.1 steps 5 and 9, §6.5).
+//
+// Both are reads, which is why they are here rather than in
+// ../submission/: this file is "the only code in ApplyBot that runs INSIDE
+// the page" and that is worth keeping true. Everything these two return is
+// a FACT; every decision made from them -- which candidate is the submit
+// control, whether a form is multi-page, whether a still-invalid control
+// matters -- is in ../submission/submit-control.ts and ../submission/fill.ts,
+// typed and unit-tested.
+// --------------------------------------------------------------------------
+
+/**
+ * One control that could plausibly move the form forward, as the page
+ * reported it. "Plausibly" is the page's job only in the weakest sense:
+ * it returns every button-shaped element in the form, with no opinion
+ * about which one submits.
+ */
+export interface RawSubmitCandidate {
+  /** A `:nth-child` path from <html>, verified unique IN THE PAGE. */
+  selector: string;
+  tag: string;
+  /** Lowercased `type` attribute, or null when it has none. */
+  type: string | null;
+  domId: string | null;
+  domName: string | null;
+  /**
+   * The rendered, innerText-style label -- the same `visibleText` the
+   * inventory's labels use, so "what the human sees" means one thing in
+   * this codebase. Falls back to `value` (an `<input type=submit>` carries
+   * its label there) and then to `aria-label`, which is all an icon-only
+   * button has.
+   */
+  label: string;
+  disabled: boolean;
+  /** `display:none` / `visibility:hidden` / `[hidden]` on it or an ancestor. */
+  styleHidden: boolean;
+  ariaHidden: boolean;
+}
+
+export interface SubmitProbeResult {
+  candidates: RawSubmitCandidate[];
+  /**
+   * A step indicator ANYWHERE IN THE DOCUMENT (design §6.5's third
+   * signal). Document-wide and not form-scoped on purpose: the committed
+   * multi-page fixture renders `role="progressbar"` as a sibling of the
+   * form, not inside it, and so does every real wizard this design
+   * looked at -- a progress bar belongs to the page, not to the form.
+   */
+  stepIndicatorText: string | null;
+  /** Did one of the adapter's `formRootSelectors` match? */
+  rootMatched: boolean;
+}
+
+/**
+ * Script 3: every button-shaped control inside the adapter's form root,
+ * plus the step indicator.
+ *
+ * `[role="button"]` is included because Ashby's yes/no answers are
+ * `<button>`s and a vendor may render its submit as a div -- the caller
+ * then has to tell nine option buttons from one submit, which is exactly
+ * the decision that belongs in Node.
+ */
+export function buildSubmitProbeScript(adapter: AtsAdapter): string {
+  const rules = adapter.domRules;
+  return `(() => {
+  ${PAGE_HELPERS}
+  const CANDIDATE_SELECTOR = 'button, input[type="submit"], input[type="button"], input[type="image"], [role="button"]';
+  // EXACTLY design §6.5's list, and deliberately not one selector more: a
+  // false multi-page verdict stops a single-page application that would
+  // have worked, so this vocabulary is the design's, not an improvisation.
+  const STEP_INDICATOR_SELECTOR = '[role="progressbar"], [aria-label*="step" i]';
+  const STEP_TEXT = /(?:step|page)\\s+\\d+\\s+of\\s+\\d+/i;
+
+  const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
+  const scope = root || document;
+  const excludeSelectors = ${jsonLiteral(rules.excludeSelectors ?? [])};
+
+  const candidates = [];
+  for (const el of scope.querySelectorAll(CANDIDATE_SELECTOR)) {
+    if (excludeSelectors.some(function (s) { return el.matches(s); })) continue;
+    const selector = uniquePath(el);
+    // An unaddressable button is DROPPED rather than reported: unlike a
+    // field, a button nobody can reach is not an unanswered question. It
+    // can only ever reduce the candidate list, and the caller refuses to
+    // act on an empty or ambiguous one.
+    if (selector === null) continue;
+    const tag = el.tagName.toLowerCase();
+    candidates.push({
+      selector: selector,
+      tag: tag,
+      type: el.getAttribute('type') ? el.getAttribute('type').toLowerCase() : null,
+      domId: el.id || null,
+      domName: el.getAttribute('name'),
+      label: visibleText(el) || (el.getAttribute('value') || '').trim() || (el.getAttribute('aria-label') || '').trim(),
+      disabled: el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true',
+      styleHidden: isStyleHidden(el) || el.closest('[hidden]') !== null,
+      ariaHidden: el.closest('[aria-hidden="true"]') !== null,
+    });
+  }
+
+  let stepIndicatorText = null;
+  for (const el of document.querySelectorAll(STEP_INDICATOR_SELECTOR)) {
+    if (isAriaHidden(el)) continue;
+    const text = visibleText(el) || (el.getAttribute('aria-label') || '').trim();
+    if (text) { stepIndicatorText = text; break; }
+  }
+  if (stepIndicatorText === null) {
+    const bodyText = visibleText(document.body);
+    const match = bodyText ? bodyText.match(STEP_TEXT) : null;
+    if (match) stepIndicatorText = match[0];
+  }
+
+  return { candidates: candidates, stepIndicatorText: stepIndicatorText, rootMatched: root !== null };
+})()`;
+}
+
+/**
+ * Script 4: the paths of every field control the BROWSER itself considers
+ * invalid, for design §5.1 step 9's pre-submit sweep.
+ *
+ * `input, select, textarea` only, never a bare `:invalid`: a `<form>` is
+ * `:invalid` whenever any of its fields is, so an unfiltered sweep reports
+ * the form as its own first offender. Measured, not reasoned about.
+ *
+ * The caller intersects these with the inventory's own handles and ignores
+ * anything else -- Greenhouse ships nine `required aria-hidden` validation
+ * decoys that are permanently invalid and deliberately not in the
+ * inventory (see ../fields/inventory.ts's `isFieldRecord`).
+ */
+export function buildValidityProbeScript(adapter: AtsAdapter): string {
+  const rules = adapter.domRules;
+  return `(() => {
+  ${PAGE_HELPERS}
+  const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
+  const scope = root || document;
+  const invalid = [];
+  for (const el of scope.querySelectorAll('input:invalid, select:invalid, textarea:invalid')) {
+    const selector = uniquePath(el);
+    if (selector !== null) invalid.push(selector);
+  }
+  return invalid;
+})()`;
+}
+
+/**
+ * Script 5: the values a `<select multiple>` currently has selected.
+ *
+ * Playwright's `Locator.inputValue()` returns only the FIRST selected
+ * option, and a string passed to `Locator.evaluate()` is evaluated as an
+ * expression with no element bound to it -- measured, it returns
+ * `undefined` -- so neither of the obvious routes can read this. One more
+ * tiny page script is the honest answer, and it belongs here with the other
+ * four.
+ *
+ * The selector is OUR OWN `:nth-child` path, inlined exactly as
+ * buildLabelScript already inlines its queries' paths. It carries no page
+ * CONTENT: only tag names and child indices, built and re-verified by
+ * `uniquePath` above.
+ */
+export function buildSelectedOptionsScript(selector: string): string {
+  return `(() => {
+  const el = document.querySelector(${jsonLiteral(selector)});
+  if (!el || !el.selectedOptions) return null;
+  return Array.prototype.map.call(el.selectedOptions, function (option) { return option.value; });
+})()`;
+}

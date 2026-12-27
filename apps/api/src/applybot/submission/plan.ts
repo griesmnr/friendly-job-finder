@@ -1,0 +1,308 @@
+import type {
+  ApplyBotFillPermission,
+  ApplyBotFillPlan,
+  ApplyBotPlanRecord,
+  SubmissionMode,
+} from "@friendly-job-finder/shared";
+import { readAtsContext } from "../ats/read.js";
+import { assertNavigableUrl } from "../browser-job.js";
+import { readFieldInventory } from "../fields/inventory.js";
+import { buildFillPlan } from "../fields/plan.js";
+import { claimStructuralAll } from "../fields/structural.js";
+import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
+import { locateSubmitControl } from "./submit-control.js";
+import {
+  type ApplyBotPlanOutcome,
+  ApplyFormUnreachableError,
+  DestinationNotAutomatableError,
+  type PreparedApplication,
+  type SubmissionDependencies,
+  type SubmissionPage,
+} from "./types.js";
+
+/**
+ * DESIGN §5.1'S `plan`, STEPS 1-5. The whole contract of this file is one
+ * sentence from that section:
+ *
+ *   "**`plan` -- no user data reaches the page.** Reading a public posting
+ *   and its public apply form is what any visitor does."
+ *
+ * So: this module navigates, reads the DOM, asks the user's own database
+ * for their stored answers, builds a plan from them IN NODE, and writes
+ * that plan to our own database. The only things it ever hands the page are
+ * our own selectors. It calls nothing on a `Locator` but `count()` and
+ * `getAttribute()`, and nothing on the `Page` but `url()`, `goto()` and
+ * `evaluate()` of a script this repo wrote.
+ *
+ * A test proves that rather than trusting this comment: it plans a form with
+ * a preference set whose every string is a unique sentinel, then reads the
+ * whole rendered document back -- `outerHTML` plus every control's live
+ * `value` property -- and asserts not one sentinel appears, and that the
+ * fixture server recorded no request carrying one.
+ */
+
+export interface PlanStepOptions {
+  deps: SubmissionDependencies;
+  /**
+   * The user's own setting. It decides which capability the factory built
+   * (./index.ts), and it is passed here only so the recorded plan can say
+   * WHICH `prepare_only` applied -- design §6.3's last requirement.
+   */
+  submissionMode: SubmissionMode;
+  /**
+   * Whether the capability this `plan` belongs to actually has a `fill` on
+   * it. PASSED IN RATHER THAN INFERRED from the mode: today child #8's
+   * `submit` does not exist, so the factory builds `{ plan }` even for a
+   * `submit_on_behalf` user, and a `plan` that inferred "they are
+   * submit_on_behalf, so filling is permitted" would hand the worker a
+   * `fill` outcome against a capability that cannot fill.
+   */
+  fillCapability: "present" | "absent";
+}
+
+/**
+ * How far a `navigate` resolution may be followed. ONE hop: the apply form
+ * is one link from the posting on every vendor measured (§2.1), and a
+ * second hop is the shape of a redirect loop or a careers-site maze. The
+ * egress filter sees every hop either way; this bounds how many pages
+ * ApplyBot will open looking for a form.
+ */
+const MAX_APPLY_FORM_HOPS = 1;
+
+export function createPlanStep(
+  options: PlanStepOptions,
+): (page: SubmissionPage, job: ClaimedApplyJob) => Promise<ApplyBotPlanOutcome<PreparedApplication>> {
+  const { deps, submissionMode, fillCapability } = options;
+
+  return async function plan(
+    page: SubmissionPage,
+    job: ClaimedApplyJob,
+  ): Promise<ApplyBotPlanOutcome<PreparedApplication>> {
+    // ---- Steps 1 and 2: which vendor, where the form is, what the
+    // destination policy says. readAtsContext does all three from
+    // `page.url()` -- the URL we actually landed on, not the stored one.
+    let context = await readAtsContext(page);
+    for (let hop = 0; ; hop++) {
+      // THE POLICY IS CONSULTED BEFORE THE FORM IS READ IN DETAIL, and
+      // again after every hop: §5.1 step 1 says resolution "may change
+      // host", and a `never` destination reached by an apply link is still
+      // a `never` destination.
+      if (context.policy.policy === "never") {
+        throw new DestinationNotAutomatableError(context.policy.reason);
+      }
+      if (context.applyForm.kind === "already-here") break;
+      if (context.applyForm.kind === "not-found") {
+        throw new ApplyFormUnreachableError(context.applyForm.reason);
+      }
+      if (hop >= MAX_APPLY_FORM_HOPS) {
+        throw new ApplyFormUnreachableError(
+          `after following ${hop} apply link(s) the form is still somewhere else (${context.applyForm.url})`,
+        );
+      }
+      // http(s) only, checked here as well as by the egress proxy: a
+      // `javascript:` apply link should die at resolution.
+      const target = assertNavigableUrl(context.applyForm.url);
+      await page.goto(target.href, { waitUntil: "load" });
+      context = await readAtsContext(page);
+    }
+
+    const applyFormUrl = page.url();
+    const adapter = context.resolution.adapter;
+
+    // ---- Step 3: the field inventory, with its one-to-one handles.
+    // ControlUniquenessError from here is a hard failure by design: an
+    // inventory that is not provably one-to-one must not be planned
+    // against.
+    const { inventory, handles } = await readFieldInventory(page, adapter);
+
+    // ---- Step 5, run BEFORE the plan is built on purpose: locating the
+    // submit control costs one page read and no money, and a form ApplyBot
+    // cannot submit is one it should stop on before paying for a layer-4
+    // reading of it. The plan is still built and recorded below for a
+    // refusal -- what the form asks is worth knowing even when ApplyBot
+    // cannot finish it -- so this only orders the work, never skips it.
+    const submit = await locateSubmitControl(page, adapter);
+
+    // ---- Step 4: the fill plan. Layers 3 and 4 and their agreement rule,
+    // the never-answer table, and the resume CHOICE (never the bytes).
+    const answers = await deps.loadAnswers(job.userId);
+    const structuralClaims = claimStructuralAll(inventory.controls);
+    // A THROW from the mapper fails the job rather than producing a plan
+    // with no layer-4 reading. That is this ticket's call, which
+    // fields/mapper.ts explicitly left to it: a plan built without the
+    // second reading fills NOTHING (the agreement rule has nothing to
+    // agree with), so presenting it as "here is what ApplyBot would answer"
+    // would misdescribe the form rather than report a failure. A pre-submit
+    // `failed` job is re-queueable by the user, which is the retry.
+    //
+    // A `skipped` outcome is different and is NOT a failure: that is the
+    // feature being off (no ANTHROPIC_API_KEY), and
+    // integrations/anthropic/wiring.ts documents the resulting
+    // fills-nothing plan as the intended behaviour.
+    const semantic = await deps.fieldMapper.map({ inventory });
+    const resumeChoice = await deps.chooseResume(job.userId, job.applicationId);
+    const fillPlan = buildFillPlan({
+      inventory,
+      preferences: answers.preferences,
+      disclosures: answers.disclosures,
+      postedSalaryRange: await deps.postedSalaryRange(job.applicationId),
+      resume: resumeChoice.kind === "chosen" ? resumeChoice.resume : null,
+      maxAnnualSalaryUsd: deps.maxAnnualSalaryUsd,
+      structuralClaims,
+      semantic,
+    });
+
+    const fillPermission = permissionFor(
+      { submissionMode, fillCapability },
+      context.policy,
+      submit.kind === "resolved",
+    );
+    const record: ApplyBotPlanRecord = {
+      version: 1,
+      applyFormUrl,
+      vendor: context.resolution.vendor,
+      destination: { policy: context.policy.policy, reason: context.policy.reason },
+      fillPermission,
+      resume: resumeChoice.kind === "chosen" ? resumeChoice.resume : null,
+      submitControlLabel: submit.kind === "resolved" ? submit.control.label : null,
+      plan: fillPlan,
+    };
+    // RECORDED BEFORE ANY DECISION IS RETURNED. Every branch below either
+    // pauses or ends the job, and §6.8's last bullet wants the plan
+    // "recorded alongside" in each of them: the reviewable artifact
+    // `prep_only` needs, and the best debugging record an adapter bug can
+    // have.
+    await deps.recordPlan(job, record);
+
+    // ---- Step 5's refusal, which is a pause and not a failure: the user
+    // can still apply in their own browser, and a multi-page form is a
+    // product fact about that posting rather than a broken job.
+    if (submit.kind === "refused") {
+      return {
+        kind: "pause",
+        summary: pauseSummaryForSubmitRefusal(submit.refusal.kind, submit.refusal.detail),
+        questions: [submitRefusalQuestion(submit.refusal.kind)],
+      };
+    }
+
+    // §8's placeholder, and §8 chose its shape: "more than one -> ask".
+    // Only when the form actually renders a resume control -- design §4.2's
+    // scoping principle is that a preference no form asked about can never
+    // cause a pause, and that applies to the resume as much as to a salary.
+    if (resumeChoice.kind === "ask" && planWantsAResume(fillPlan)) {
+      return {
+        kind: "pause",
+        summary:
+          "This application asks for a resume and you have more than one, so ApplyBot stopped to ask which one to send.",
+        questions: [resumeChoice.question],
+      };
+    }
+
+    if (!fillPermission.permitted) {
+      return { kind: "prepared-only", reason: fillPermission.reason };
+    }
+
+    return {
+      kind: "fill",
+      prepared: {
+        job,
+        applyFormUrl,
+        vendor: context.resolution.vendor,
+        adapter,
+        inventory,
+        handles,
+        plan: fillPlan,
+        resume: record.resume,
+        submitControl: submit.control,
+        record,
+      },
+    };
+  };
+}
+
+/**
+ * Design §6.3's table, as code: WHICH `prepare_only` applied, and how
+ * strong the guarantee behind it is.
+ *
+ * The `submission_mode` branch is the structural one -- a capability with
+ * no `fill` on it (§5.5) -- and it is checked FIRST so the recorded reason
+ * names the user's own setting rather than the site's policy when both
+ * apply. "That's your setting" is the answer the user can act on.
+ */
+export function permissionFor(
+  capability: { submissionMode: SubmissionMode; fillCapability: "present" | "absent" },
+  policy: { policy: string; reason: string },
+  submitControlResolved: boolean,
+): ApplyBotFillPermission {
+  if (capability.submissionMode === "prep_only") {
+    return {
+      permitted: false,
+      source: "submission_mode",
+      reason:
+        "Your ApplyBot setting is to prepare applications and let you submit them yourself, so ApplyBot read this form and wrote down what it would answer without typing anything into it.",
+    };
+  }
+  if (capability.fillCapability === "absent") {
+    // `submission_mode` is §6.3's name for the STRUCTURAL row -- "worker
+    // holds { plan }", "the capability is absent" -- and that is exactly
+    // this case, whatever put the worker there. Today what puts it there is
+    // that child #8 has not built `submit`, and filling a form nothing can
+    // submit is the §5.0 exposure.
+    return {
+      permitted: false,
+      source: "submission_mode",
+      reason:
+        "ApplyBot cannot send applications on your behalf yet, so it prepared this one and left the submit to you.",
+    };
+  }
+  if (policy.policy !== "automate") {
+    return { permitted: false, source: "destination_policy", reason: policy.reason };
+  }
+  if (!submitControlResolved) {
+    // Unreachable in practice -- a refused submit control pauses before
+    // this value is read -- but filling a form ApplyBot cannot submit is
+    // the exposure §5.0 exists to prevent, so the permission says no
+    // rather than relying on the caller's order.
+    return {
+      permitted: false,
+      source: "destination_policy",
+      reason: "ApplyBot could not identify this form's submit button, so it did not fill it in.",
+    };
+  }
+  return { permitted: true };
+}
+
+/** Does this form have a resume control at all? (design §4.2's scoping.) */
+function planWantsAResume(plan: ApplyBotFillPlan): boolean {
+  return plan.entries.some((entry) => entry.preferenceKey === "resumeFile");
+}
+
+function pauseSummaryForSubmitRefusal(kind: string, detail: string): string {
+  if (kind === "multi_page") {
+    return `ApplyBot only fills single-page applications, and ${detail}. It wrote down what it would answer and stopped.`;
+  }
+  return `ApplyBot would not be able to send this application: ${detail}. It wrote down what it would answer and stopped.`;
+}
+
+/**
+ * A pause needs at least one question -- jobs.ts refuses one with none,
+ * because needs_human with nothing to answer is a job the user can never
+ * release.
+ *
+ * THESE ARE NOT FORM QUESTIONS, and §6.8's "exactly as the user would read
+ * it on the form" cannot apply to them: the thing ApplyBot got stuck on is
+ * the form's SHAPE, not one of its fields. What it can still do is ask the
+ * one question a human can actually answer about it -- "do you want to take
+ * this one yourself?" -- in the user's own words rather than an internal
+ * code. Flagged in this ticket's report as the one place the pause record's
+ * contract is stretched.
+ */
+function submitRefusalQuestion(kind: string): ApplyJobQuestionDraft {
+  return {
+    questionText:
+      kind === "multi_page"
+        ? "This application has more than one page, so ApplyBot did not fill it in. Would you like to finish it yourself?"
+        : "ApplyBot could not find the button that sends this application, so it did not fill it in. Would you like to finish it yourself?",
+    controlKind: "choice",
+  };
+}

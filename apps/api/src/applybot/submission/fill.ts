@@ -1,0 +1,504 @@
+import type { ApplyBotFillEntry, ApplyBotFillValue } from "@friendly-job-finder/shared";
+import type { Locator } from "playwright";
+import { buildSelectedOptionsScript, buildValidityProbeScript } from "../ats/dom-probe.js";
+import { type ControlHandleMember, resolveControl } from "../fields/inventory.js";
+import type { InventoryControl } from "../fields/types.js";
+import type { ClaimedApplyJob } from "../jobs.js";
+import { resolveSubmitControl } from "./submit-control.js";
+import {
+  type ApplyBotFillOutcome,
+  ControlNotOperableError,
+  type PreparedApplication,
+  ReadBackMismatchError,
+  type SubmissionDependencies,
+  type SubmissionPage,
+  questionDraftFor,
+} from "./types.js";
+
+/**
+ * DESIGN §5.1'S `fill`, STEPS 6-9: "the user's data goes into the page.
+ * Only ever reached when something will actually be submitted."
+ *
+ * Nothing in this file runs for a `prep_only` user, and not because it
+ * checks: the capability that user's job is handed has no `fill` property
+ * on it at all (design §5.5, ./types.ts, ../worker.ts). That is the whole
+ * point of the union -- "a bug in the fill code cannot leak a prep-only
+ * user's PII into an employer's page".
+ *
+ * NOTHING HERE TOUCHES THE DISK. The resume reaches `setInputFiles` as an
+ * in-memory Buffer with its stored name and content type (§8's mechanics,
+ * consistent with f8c096b). There is no `node:fs` import in this module and
+ * a test asserts there is none, because the absence is the property.
+ */
+
+/**
+ * Per-operation bound. runBrowserJob sets the page's default timeout to
+ * the NAVIGATION timeout (30s), which is the wrong unit for typing into a
+ * box that is already on screen: a form with twenty controls could
+ * otherwise spend ten minutes failing. A control that is not actionable in
+ * five seconds is one this job should stop on and say so.
+ */
+export const CONTROL_ACTION_TIMEOUT_MS = 5_000;
+
+export interface FillStepOptions {
+  deps: SubmissionDependencies;
+}
+
+export function createFillStep(
+  options: FillStepOptions,
+): (
+  page: SubmissionPage,
+  job: ClaimedApplyJob,
+  prepared: PreparedApplication,
+) => Promise<ApplyBotFillOutcome> {
+  const { deps } = options;
+
+  return async function fill(
+    page: SubmissionPage,
+    job: ClaimedApplyJob,
+    prepared: PreparedApplication,
+  ): Promise<ApplyBotFillOutcome> {
+    const controls = new Map(
+      prepared.inventory.controls.map((control) => [control.controlId, control]),
+    );
+
+    // ---- Step 6. ANY ask pauses, and pauses BEFORE anything is typed.
+    // The plan's questions are the whole list, in form order; §4.4 item 2's
+    // "one rule, two renderings" is this branch -- `submit_on_behalf` turns
+    // them into a pause, `prep_only` lists them, and the rendering belongs
+    // to the worker rather than to the plan.
+    if (prepared.plan.questions.length > 0) {
+      return {
+        kind: "pause",
+        summary: pauseSummary(prepared.plan.questions.length),
+        questions: prepared.plan.questions.map(questionDraftFor),
+      };
+    }
+
+    const filled = prepared.plan.entries.filter(
+      (entry): entry is ApplyBotFillEntry => entry.action === "fill",
+    );
+
+    // ---- Step 7. Set every value by `controlId` handle -- never by the
+    // page's own id, which is data and not identity (design §3 layer 2).
+    for (const entry of filled) {
+      const control = controls.get(entry.controlId);
+      if (control === undefined) {
+        // The plan is built from this very inventory, so this cannot
+        // happen without the two having been mixed up between jobs.
+        throw new ControlNotOperableError(
+          entry.controlId,
+          entry.label,
+          "it is not in the inventory this plan was built from",
+        );
+      }
+      await applyValue(page, prepared, control, entry, deps, job);
+    }
+
+    // ---- Step 8. READ BACK every filled value FROM THE HANDLE IT WAS
+    // WRITTEN TO, and compare to the plan. Done as a second pass rather
+    // than after each write: a vendor that re-renders the form when one
+    // field changes (Ashby re-renders after a resume attach) can undo an
+    // earlier write, and a per-write check would have already passed.
+    for (const entry of filled) {
+      const control = controls.get(entry.controlId);
+      if (control === undefined) continue;
+      await readBack(page, prepared, control, entry);
+    }
+
+    // ---- Step 9. The pre-submit validation sweep, asked of the BROWSER
+    // rather than of our own inventory -- an independent second opinion is
+    // the only kind worth having here.
+    await assertNothingInvalid(page, prepared);
+
+    // The submit control was resolved in `plan`, before any of this ran.
+    // Re-resolving it here, pre-submit, is what lets §5.2's `submit` be a
+    // single click with no searching: if the page moved it while the form
+    // was being filled, this job stops on THIS side of the boundary.
+    await resolveSubmitControl(page, prepared.submitControl);
+
+    return { kind: "filled" };
+  };
+}
+
+function pauseSummary(count: number): string {
+  return count === 1
+    ? "ApplyBot needs one answer before it can fill this application in."
+    : `ApplyBot needs ${count} answers before it can fill this application in.`;
+}
+
+// --------------------------------------------------------------------------
+// Writing
+// --------------------------------------------------------------------------
+
+async function handleFor(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  controlId: string,
+  optionValue?: string,
+): Promise<Locator> {
+  return await resolveControl(page, prepared.handles, controlId, optionValue);
+}
+
+/**
+ * One member of a radio/checkbox group, addressed by the option it carries.
+ *
+ * A group whose members do not all carry a distinct `value` cannot be
+ * addressed per option at all -- `resolveControl` would hand back the first
+ * member for every one of them, which is the "two controls made
+ * indistinguishable" failure the whole handle mechanism exists to prevent.
+ * So it stops instead of ticking something at random.
+ */
+async function memberLocator(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  control: InventoryControl,
+  member: ControlHandleMember,
+  memberCount: number,
+): Promise<Locator> {
+  if (member.optionValue === null && memberCount > 1) {
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      "this group's options cannot be told apart, so ApplyBot will not guess which one to tick",
+    );
+  }
+  return await handleFor(page, prepared, control.controlId, member.optionValue ?? undefined);
+}
+
+/**
+ * One value into one control. Every branch addresses the control through
+ * `resolveControl`, which re-verifies at use time that the element is still
+ * the one the inventory measured.
+ */
+async function applyValue(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  control: InventoryControl,
+  entry: ApplyBotFillEntry,
+  deps: SubmissionDependencies,
+  job: ClaimedApplyJob,
+): Promise<void> {
+  const value = entry.value;
+  try {
+    switch (value.kind) {
+      case "text":
+        await (await handleFor(page, prepared, control.controlId)).fill(value.text, {
+          timeout: CONTROL_ACTION_TIMEOUT_MS,
+        });
+        return;
+      case "number":
+        await (await handleFor(page, prepared, control.controlId)).fill(String(value.number), {
+          timeout: CONTROL_ACTION_TIMEOUT_MS,
+        });
+        return;
+      case "boolean":
+        await (await handleFor(page, prepared, control.controlId)).setChecked(value.checked, {
+          // `force` skips Playwright's visibility wait and nothing else.
+          // Vendors render the real input under a styled label; the check
+          // that matters -- "is this still the element the inventory
+          // measured" -- was already made by resolveControl.
+          force: true,
+          timeout: CONTROL_ACTION_TIMEOUT_MS,
+        });
+        return;
+      case "option":
+        await setOneOption(page, prepared, control, value.option);
+        return;
+      case "options":
+        await setManyOptions(page, prepared, control, value.options);
+        return;
+      case "file":
+        await attachResume(page, prepared, control, deps, job);
+        return;
+    }
+  } catch (err) {
+    if (err instanceof ControlNotOperableError) throw err;
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      reasonFrom(err, value),
+    );
+  }
+}
+
+/**
+ * A caught Playwright failure, reduced to something safe to store.
+ *
+ * THE VALUE IS NEVER IN THE MESSAGE. Playwright's own timeout errors quote
+ * the call they were making -- `fill("Nicole")` -- so passing the original
+ * message through would write the user's name into `applybot_jobs.error`,
+ * which is a human-sentence column and not a PII store. Only the operation
+ * and the control are reported; the plan recorded next to the job says what
+ * the intended answer was.
+ */
+function reasonFrom(err: unknown, value: ApplyBotFillValue): string {
+  const name = err instanceof Error ? err.name : "Error";
+  return `the ${value.kind} value could not be set (${name})`;
+}
+
+/** A single choice: a <select>, one radio in a group, or a lone checkbox. */
+async function setOneOption(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  control: InventoryControl,
+  option: string,
+): Promise<void> {
+  if (control.kind === "select") {
+    await (await handleFor(page, prepared, control.controlId)).selectOption(option, {
+      timeout: CONTROL_ACTION_TIMEOUT_MS,
+    });
+    return;
+  }
+  if (control.kind === "radio_group" || control.kind === "checkbox") {
+    // The MEMBER carrying this option, resolved by its own verified path --
+    // which is why a radio group keeps one handle member per option
+    // (fields/inventory.ts). `force` skips Playwright's visibility wait and
+    // nothing else: vendors render the real input under a styled label, and
+    // this element's identity has already been re-verified by
+    // resolveControl, which is the check that actually matters.
+    await (await handleFor(page, prepared, control.controlId, option)).check({
+      force: true,
+      timeout: CONTROL_ACTION_TIMEOUT_MS,
+    });
+    return;
+  }
+  if (control.kind === "combobox" || control.kind === "text") {
+    // A combobox that published its options in the DOM. Typing is all
+    // ApplyBot can do -- opening a flyout is a vendor-specific interaction
+    // -- and design §3.1 names exactly this case as the one read-back
+    // exists for: "typeahead comboboxes that silently discarded the typed
+    // text" are caught in step 8, not here.
+    await (await handleFor(page, prepared, control.controlId)).fill(option, {
+      timeout: CONTROL_ACTION_TIMEOUT_MS,
+    });
+    return;
+  }
+  throw new ControlNotOperableError(
+    control.controlId,
+    control.visibleLabel,
+    `ApplyBot does not know how to pick an option on a ${control.kind} control`,
+  );
+}
+
+/** Several choices: a multiple <select>, or a checkbox group. */
+async function setManyOptions(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  control: InventoryControl,
+  options: readonly string[],
+): Promise<void> {
+  if (control.kind === "multi_select" && control.options !== undefined) {
+    const handle = prepared.handles.get(control.controlId);
+    if (handle !== undefined && handle.members.length > 1) {
+      // A checkbox GROUP. The plan's option list is the COMPLETE answer for
+      // this control, so every member is set -- including the ones that are
+      // not in it. A form that ships a box pre-ticked (design §4.1's opt-in
+      // row) would otherwise send an answer the user never gave.
+      for (const member of handle.members) {
+        const optionValue = member.optionValue ?? "on";
+        const locator = await memberLocator(page, prepared, control, member, handle.members.length);
+        await locator.setChecked(options.includes(optionValue), {
+          force: true,
+          timeout: CONTROL_ACTION_TIMEOUT_MS,
+        });
+      }
+      return;
+    }
+    await (await handleFor(page, prepared, control.controlId)).selectOption([...options], {
+      timeout: CONTROL_ACTION_TIMEOUT_MS,
+    });
+    return;
+  }
+  throw new ControlNotOperableError(
+    control.controlId,
+    control.visibleLabel,
+    `ApplyBot does not know how to pick several options on a ${control.kind} control`,
+  );
+}
+
+/**
+ * §8's mechanics, and §3's resume-exfiltration note: "the file comes from
+ * `resumes.file_bytes` as an in-memory Buffer into `setInputFiles` with
+ * `resumes.file_name` and `content_type` -- never written to disk".
+ *
+ * The bytes are loaded HERE and nowhere earlier: `plan` chose the resume by
+ * id and never held its contents, so a prep-only job never reads them out
+ * of the database at all.
+ */
+async function attachResume(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  control: InventoryControl,
+  deps: SubmissionDependencies,
+  job: ClaimedApplyJob,
+): Promise<void> {
+  const chosen = prepared.resume;
+  if (chosen === null) {
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      "the plan says to attach a resume and none was chosen",
+    );
+  }
+  const file = await deps.loadResumeFile(job.userId, chosen.resumeId);
+  if (file === null) {
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      "the resume the plan chose is no longer there",
+    );
+  }
+  // setInputFiles accepts a hidden input, which every measured vendor needs:
+  // Greenhouse's and Ashby's resume inputs sit behind an "Attach" button and
+  // Ashby's renders at one pixel square (fields/inventory.ts's isFieldRecord).
+  await (await handleFor(page, prepared, control.controlId)).setInputFiles(
+    { name: file.fileName, mimeType: file.contentType, buffer: file.bytes },
+    { timeout: CONTROL_ACTION_TIMEOUT_MS },
+  );
+}
+
+// --------------------------------------------------------------------------
+// Reading back (design §5.1 step 8, §3.1's second mitigation)
+// --------------------------------------------------------------------------
+
+/**
+ * Compares what the control now holds against what the plan said.
+ *
+ * THROUGH `resolveControl`, AND WITH NO VALUE COMPARISON OF ITS OWN ON TOP
+ * OF IT. Child #4 measured why: `resolveControl`'s identity check compares
+ * the `value` ATTRIBUTE only for radios and checkboxes, because React 18
+ * rewrites that attribute on every re-render of a controlled input and
+ * Greenhouse and Ashby are React -- so a stricter identity check here would
+ * fail closed on every controlled text box on two of three vendors. What
+ * this function compares is the control's live VALUE PROPERTY
+ * (`inputValue`) / checked state, which is the thing that gets submitted
+ * and is not what the identity fingerprint reads.
+ *
+ * What read-back cannot catch, stated because it is the reason `controlId`
+ * exists: a handle that resolved to the wrong element. It verifies the
+ * WRITE, not the TARGET. The target is guaranteed by extraction-time
+ * uniqueness plus `resolveControl`'s identity check.
+ */
+async function readBack(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+  control: InventoryControl,
+  entry: ApplyBotFillEntry,
+): Promise<void> {
+  const value = entry.value;
+  const mismatch = async (detail: string): Promise<never> => {
+    throw new ReadBackMismatchError(control.controlId, control.visibleLabel, detail);
+  };
+
+  switch (value.kind) {
+    case "text":
+    case "number": {
+      const expected = value.kind === "text" ? value.text : String(value.number);
+      const actual = await (await handleFor(page, prepared, control.controlId)).inputValue();
+      if (actual !== expected) {
+        // LENGTHS, NOT VALUES: enough for a human to tell "it was cleared"
+        // from "it was reformatted", and the stored plan says what the
+        // intended answer was.
+        await mismatch(
+          `the box holds ${actual.length} character(s) and ApplyBot typed ${expected.length}`,
+        );
+      }
+      return;
+    }
+    case "boolean": {
+      const actual = await (await handleFor(page, prepared, control.controlId)).isChecked();
+      if (actual !== value.checked) {
+        await mismatch(`it is ${actual ? "ticked" : "not ticked"} and the plan says the opposite`);
+      }
+      return;
+    }
+    case "option": {
+      if (control.kind === "radio_group" || control.kind === "checkbox") {
+        const member = await handleFor(page, prepared, control.controlId, value.option);
+        if (!(await member.isChecked())) {
+          await mismatch("the answer ApplyBot picked is not the one selected");
+        }
+        return;
+      }
+      const actual = await (await handleFor(page, prepared, control.controlId)).inputValue();
+      if (actual !== value.option) {
+        await mismatch("the control is not holding the answer ApplyBot chose");
+      }
+      return;
+    }
+    case "options": {
+      const handle = prepared.handles.get(control.controlId);
+      if (handle !== undefined && handle.members.length > 1) {
+        for (const member of handle.members) {
+          const optionValue = member.optionValue ?? "on";
+          const locator = await memberLocator(page, prepared, control, member, handle.members.length);
+          if ((await locator.isChecked()) !== value.options.includes(optionValue)) {
+            await mismatch("the boxes ApplyBot ticked are not the ones that are ticked now");
+          }
+        }
+        return;
+      }
+      // Re-resolved first, so the identity check runs before the read --
+      // the page script below addresses the element by path and has no
+      // identity check of its own.
+      await handleFor(page, prepared, control.controlId);
+      const member = prepared.handles.get(control.controlId)?.members[0];
+      const selected =
+        member === undefined
+          ? null
+          : await page.evaluate(buildSelectedOptionsScript(member.selector));
+      const actual = Array.isArray(selected) ? (selected as string[]) : [];
+      if (actual.length !== value.options.length || !value.options.every((v) => actual.includes(v))) {
+        await mismatch("the options ApplyBot chose are not the ones selected now");
+      }
+      return;
+    }
+    case "file": {
+      const expectedName = prepared.resume?.fileName ?? "";
+      // A file input's own value is `C:\fakepath\<name>` in every browser --
+      // the path is fiction, the NAME is the browser's own report of what is
+      // attached, which is exactly the read-back this step wants. No page
+      // script and no file-system access is involved in reading it.
+      const actual = await (await handleFor(page, prepared, control.controlId)).inputValue();
+      if (expectedName === "" || !actual.endsWith(expectedName)) {
+        await mismatch("the file attached is not the resume the plan chose");
+      }
+      return;
+    }
+  }
+}
+
+/**
+ * Design §5.1 step 9: "no control the form marks required is still empty;
+ * no validation error is rendered."
+ *
+ * Asked of the browser's own constraint validation, which is a reading
+ * independent of our inventory -- and then INTERSECTED with the inventory,
+ * which is not a softening but a measured necessity: Greenhouse ships nine
+ * `required aria-hidden tabindex="-1"` validation decoys, one per required
+ * combobox, which are permanently `:invalid` and deliberately excluded from
+ * the inventory. A sweep that reported them would stop every Greenhouse
+ * application for nine fields that do not exist.
+ */
+async function assertNothingInvalid(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+): Promise<void> {
+  const invalidPaths = (await page.evaluate(
+    buildValidityProbeScript(prepared.adapter),
+  )) as string[];
+  if (invalidPaths.length === 0) return;
+  const paths = new Set(invalidPaths);
+  for (const control of prepared.inventory.controls) {
+    const handle = prepared.handles.get(control.controlId);
+    if (handle === undefined) continue;
+    if (handle.members.some((member) => paths.has(member.selector))) {
+      throw new ReadBackMismatchError(
+        control.controlId,
+        control.visibleLabel,
+        "the form still rejects this answer, so ApplyBot stopped rather than sending an application the employer would refuse",
+      );
+    }
+  }
+}

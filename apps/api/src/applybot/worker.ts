@@ -7,6 +7,7 @@ import {
   runBrowserJob,
 } from "./browser-job.js";
 import {
+  type ApplyJobQuestionDraft,
   type ClaimedApplyJob,
   beginApplyJobSubmit,
   claimNextApplyJob,
@@ -14,6 +15,7 @@ import {
   markApplyJobFilling,
   markApplyJobSubmitted,
   markApplyJobSucceeded,
+  pauseApplyJobForQuestions,
   recordApplyJobError,
   recoverAbandonedApplyJobs,
 } from "./jobs.js";
@@ -45,34 +47,80 @@ export interface WorkerLogger {
 }
 
 /**
- * Real form-filling, split at the one place it matters.
+ * THE §5.5 UNION, AND THE ORDER THE WORKER ENFORCES OVER IT (ticket
+ * af70329, child #5; design docs/applybot-form-filling.md §5.0-§5.5).
  *
- * `prepare` is everything the employer never sees: reading the posting,
- * filling fields, attaching a resume. It may run any number of times for
- * one job, because a crash in it is retried from a blank browser context.
+ * The retriable half used to be one `prepare` step. It is now two, and the
+ * seam between them is a privacy boundary rather than a tidiness one
+ * (design §5.0):
  *
- * `submit` is the irreversible act. It runs ONCE per job for the lifetime
- * of that job, ever: the worker commits phase 'submitting' to the database
- * and waits for that commit before calling it, and no recovery path ever
- * returns a job at or past that phase to the claimable set. If `submit`
- * throws, or the process dies inside it, the job becomes 'needs_human' --
- * never a retry (Nicole's decision, design record b3d1f62: a
- * double-submitted application is unrecoverable and embarrassing with a
- * real employer).
+ *   `plan`    resolve the apply form, read every control, decide what to
+ *             answer, locate the submit control. NO USER DATA REACHES THE
+ *             PAGE. Phase stays `navigating`. Freely retriable.
+ *   `fill`    type the user's data in, attach the resume, read every value
+ *             back. Phase `filling`. Freely retriable.
+ *   `submit`  the irreversible act. Once per job, ever. Phase `submitting`.
  *
- * The split is the enforcement. A single "fill and submit this form" step
- * would leave the boundary to a comment inside somebody's implementation;
- * here the only way to reach the irreversible half is through the worker
- * code below, which cannot be entered without a committed boundary.
+ * AND THE CAPABILITY IS A UNION, which is the whole point:
  *
- * Nothing passes this in production yet -- no form-filling exists (see the
- * epic, 7dfa30b), so ApplyBot physically cannot submit to an employer.
- * Building the boundary first is the cheapest and safest order.
+ *   prep_only         { plan }
+ *   submit_on_behalf  { plan, fill, submit }
+ *
+ * Design §5.5, quoted, because it is the property this shape exists to
+ * hold:
+ *
+ *   "The cleanest expression of `submission_mode = 'prep_only'` is not
+ *   'call the later steps but make them no-ops'. It is: the worker is
+ *   never handed the functions at all. ... A bug in the fill code cannot
+ *   leak a prep-only user's PII into an employer's page, and a bug in the
+ *   submit code cannot submit a prep-only user's application. Neither
+ *   function is present to be called."
+ *
+ * So `markApplyJobFilling` is called only on the second shape, and
+ * `beginApplyJobSubmit` only after `fill` returns. A reviewer checks that
+ * by looking for the PROPERTY -- `"fill" in submission` -- not by watching
+ * a call fail to happen. Same spirit as `stepPhase` being private so
+ * `'submitting'` is reachable only through `beginApplyJobSubmit`, which
+ * ticket a7c7578 then made structural in the database too.
+ *
+ * `P` IS OPAQUE. Whatever `plan` produced travels to `fill` and `submit`
+ * through this file without it being readable here: the worker owns the
+ * ORDERING and holds no user data. src/applybot/submission/ supplies the
+ * real implementations and the only `P` production ever uses.
+ *
+ * Nothing passes a `submit` in production today -- child #8 owns it -- so
+ * ApplyBot still physically cannot submit anything to an employer.
  */
-export interface ApplyBotSubmission {
-  prepare(page: Page, job: ClaimedApplyJob): Promise<void>;
-  submit(page: Page, job: ClaimedApplyJob): Promise<void>;
+export interface ApplyBotPlanOnly<P> {
+  plan(page: Page, job: ClaimedApplyJob): Promise<ApplyBotPlanOutcome<P>>;
 }
+
+export interface ApplyBotPlanFillSubmit<P> extends ApplyBotPlanOnly<P> {
+  fill(page: Page, job: ClaimedApplyJob, prepared: P): Promise<ApplyBotFillOutcome>;
+  submit(page: Page, job: ClaimedApplyJob, prepared: P): Promise<void>;
+}
+
+export type ApplyBotSubmission<P> = ApplyBotPlanOnly<P> | ApplyBotPlanFillSubmit<P>;
+
+/**
+ * What `plan` returns. The OUTCOME'S KIND is the fill decision -- design
+ * §6.3 asked for exactly that: "the decision is a property of the returned
+ * plan, not a flag read later, so the worker's one check is 'does this plan
+ * permit filling?', at the single point where `fill` would be called".
+ */
+export type ApplyBotPlanOutcome<P> =
+  | { kind: "fill"; prepared: P }
+  | { kind: "prepared-only"; reason: string }
+  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
+
+export type ApplyBotFillOutcome =
+  | { kind: "filled" }
+  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
+
+/** Builds the capability for ONE job -- `submission_mode` is per user. */
+export type ApplyBotSubmissionFor<P> = (
+  job: ClaimedApplyJob,
+) => Promise<ApplyBotSubmission<P>>;
 
 /**
  * This worker no longer owns the job -- its lease was cleared, which only
@@ -89,7 +137,7 @@ export class ApplyJobLeaseLostError extends Error {
   }
 }
 
-export interface ApplyBotWorkerOptions {
+export interface ApplyBotWorkerOptions<P = unknown> {
   /** Max browser contexts (jobs) open at once. Default 2 -- see the ticket's learnings note. */
   concurrency?: number;
   /** How long to wait after finding nothing to claim. Default 1000ms. */
@@ -135,10 +183,16 @@ export interface ApplyBotWorkerOptions {
   heartbeatIntervalMs?: number;
   logger: WorkerLogger;
   /**
-   * The form-filling and submission step. Production passes nothing today;
-   * see ApplyBotSubmission.
+   * Builds the form-filling capability for one claimed job.
+   *
+   * A FUNCTION OF THE JOB, not a single object: `submission_mode` is a
+   * per-user preference (design §7.2) and one worker serves every user, so
+   * a worker-wide capability would have to answer "may this fill?" once,
+   * for everybody, at startup. Omit it entirely for a worker that only
+   * navigates and records -- which is what production ran before this
+   * ticket.
    */
-  submission?: ApplyBotSubmission;
+  submissionFor?: ApplyBotSubmissionFor<P>;
   /** Passed through to runBrowserJob; test-only. */
   beforeClose?: BrowserJobOptions["beforeClose"];
   /** Passed through to runBrowserJob; test-only (see ./egress.ts). */
@@ -166,7 +220,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
  */
 const MIN_HEARTBEATS_PER_WINDOW = 3;
 
-export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWorker {
+export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): ApplyBotWorker {
   const concurrency = options.concurrency ?? 2;
   const pollIntervalMs = options.pollIntervalMs ?? 1000;
   const abandonedAfterMs = options.abandonedAfterMs ?? DEFAULT_ABANDONED_AFTER_MS;
@@ -176,7 +230,7 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
     options.sweepGuardStaleAfterMs ??
     Math.max(2 * POSTGRES_QUERY_TIMEOUT_MS, 2 * recoverySweepIntervalMs);
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
-  const { logger, submission } = options;
+  const { logger, submissionFor } = options;
 
   if (abandonedAfterMs < heartbeatIntervalMs * MIN_HEARTBEATS_PER_WINDOW) {
     throw new Error(
@@ -284,37 +338,106 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
   }
 
   /**
-   * The pre-submit / at-submit split, in the one order that survives
-   * SIGKILL.
+   * PLAN -> FILL -> SUBMIT, in the one order that survives SIGKILL, over
+   * whichever half of the §5.5 union this job was handed.
    *
-   * Every step checks the lease, so a worker the sweep already gave up on
-   * stops here instead of submitting an application the new owner is also
-   * about to submit. And beginApplyJobSubmit is AWAITED -- committed --
-   * before submission.submit runs, so there is no instant where the form is
-   * on its way to an employer while the row still reads pre-submit. Reverse
-   * those two and this whole ticket is undone.
+   * Three things are load-bearing and each one is a separate property:
+   *
+   *  1. `markApplyJobFilling` is reached ONLY through the `"fill" in step`
+   *     branch. Under `prep_only` the job never advances past
+   *     `navigating`, because nothing is ever filled -- design §5.0's
+   *     "happy side effect: phase='filling' now means what its name says".
+   *  2. `beginApplyJobSubmit` is AWAITED -- committed -- before
+   *     `step.submit` runs, so there is no instant where the form is on
+   *     its way to an employer while the row still reads pre-submit.
+   *     Reverse those two and ticket c71be74 is undone.
+   *  3. Every step checks the lease, so a worker the recovery sweep has
+   *     already given up on stops here instead of submitting an
+   *     application the new owner is also about to submit.
+   *
+   * Returns how the job ended, because a PAUSE is a terminal state this
+   * function has already written (`needs_human`, pre-submit, resumable --
+   * design §6.8) and `execute` must not then record it as a success.
    */
-  async function fillAndSubmit(
+  async function runSubmission(
     page: Page,
     job: ClaimedApplyJob,
-    step: ApplyBotSubmission,
-  ): Promise<void> {
+    step: ApplyBotSubmission<P>,
+  ): Promise<"ran" | "paused"> {
+    const planned = await step.plan(page, job);
+    if (planned.kind === "pause") {
+      return await pause(job, planned.summary, planned.questions, "planning the application");
+    }
+
+    // ---- THE ONE PLACE THE FILL DECISION IS MADE, and it is two
+    // independent checks that must BOTH pass.
+    //
+    // `"fill" in step` is the STRUCTURAL one (design §5.5): a `prep_only`
+    // user's capability has no such property, so there is nothing to call
+    // however this code is rewritten. `planned.kind` is the DECLINED one
+    // (design §6.3): the destination policy is only knowable after the
+    // browser has opened the posting, by which time a `submit_on_behalf`
+    // user's worker already holds all three functions -- so `plan` refuses
+    // by returning an outcome that carries no prepared application, rather
+    // than by setting a flag someone has to remember to read.
+    if (!("fill" in step) || planned.kind !== "fill") {
+      logger.info(
+        {
+          jobId: job.id,
+          filled: false,
+          reason: planned.kind === "prepared-only" ? planned.reason : "no fill capability",
+        },
+        "applybot prepared an application without filling it",
+      );
+      return "ran";
+    }
+
     if (!(await markApplyJobFilling(job.id, job.leaseId))) {
       throw new ApplyJobLeaseLostError(job.id, "filling the form");
     }
-    await step.prepare(page, job);
+    const filled = await step.fill(page, job, planned.prepared);
+    if (filled.kind === "pause") {
+      return await pause(job, filled.summary, filled.questions, "filling the form");
+    }
 
     if (!(await beginApplyJobSubmit(job.id, job.leaseId))) {
       throw new ApplyJobLeaseLostError(job.id, "about to submit");
     }
     // ---- THE SUBMIT BOUNDARY. The row now says 'submitting' on disk. ----
-    await step.submit(page, job);
+    await step.submit(page, job, planned.prepared);
     if (!(await markApplyJobSubmitted(job.id, job.leaseId))) {
       // The submit DID happen. Nothing to do but let the sweep's
       // 'submitting' branch surface it to the user; this worker has no
       // right to write to the row any more.
       throw new ApplyJobLeaseLostError(job.id, "recording a completed submission");
     }
+    return "ran";
+  }
+
+  /**
+   * Design §6.8's pause: `needs_human`, phase UNCHANGED so it stays
+   * pre-submit, and the questions in their own table.
+   *
+   * `pauseApplyJobForQuestions` refuses a job at or past the submit
+   * boundary (jobs.ts), which is why this is safe to call from anywhere in
+   * the step sequence: a stop past the boundary is not a pause, it is an
+   * unknown submit, and it has to go through recordApplyJobError instead.
+   */
+  async function pause(
+    job: ClaimedApplyJob,
+    summary: string,
+    questions: readonly ApplyJobQuestionDraft[],
+    at: string,
+  ): Promise<"paused"> {
+    const outcome = await pauseApplyJobForQuestions(job.id, job.leaseId, summary, questions);
+    if (outcome !== "paused") {
+      throw new ApplyJobLeaseLostError(job.id, at);
+    }
+    logger.info(
+      { jobId: job.id, userId: job.userId, questions: questions.length },
+      "applybot paused to ask the user",
+    );
+    return "paused";
   }
 
   async function execute(job: ClaimedApplyJob): Promise<void> {
@@ -331,6 +454,18 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
         throw new Error("application has no job URL");
       }
       const browser = await getBrowser();
+      const submission = submissionFor === undefined ? undefined : await submissionFor(job);
+      // A pause is terminal and already written. Tracked here rather than
+      // thrown, because it is not an error: the row is needs_human,
+      // pre-submit and resumable, and markApplyJobSucceeded below must not
+      // run over it.
+      //
+      // A one-field object and not a `let`: TypeScript narrows a local to
+      // its initializer and does not follow an assignment made inside a
+      // callback, so `ended === "paused"` below would be flagged as a
+      // comparison that cannot be true. A property's narrowing is dropped
+      // at the next function call, which is what makes this spelling work.
+      const step = { ended: "ran" as "ran" | "paused" };
       const result = await runBrowserJob(
         browser,
         {
@@ -344,9 +479,20 @@ export function createApplyBotWorker(options: ApplyBotWorkerOptions): ApplyBotWo
           beforeClose: options.beforeClose,
           egress: options.egress,
           onPageReady:
-            submission === undefined ? undefined : (page) => fillAndSubmit(page, job, submission),
+            submission === undefined
+              ? undefined
+              : async (page) => {
+                  step.ended = await runSubmission(page, job, submission);
+                },
         },
       );
+      if (step.ended === "paused") {
+        logger.info(
+          { ...logContext, ...result, durationMs: Date.now() - started },
+          "applybot job stopped to ask the user",
+        );
+        return;
+      }
       const recorded = await markApplyJobSucceeded(job.id, job.leaseId, result);
       logger.info(
         { ...logContext, ...result, durationMs: Date.now() - started, recorded },

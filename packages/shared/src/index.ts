@@ -1702,6 +1702,76 @@ export interface ApplyBotFillPlan {
 }
 
 // --------------------------------------------------------------------------
+// WHAT GETS STORED (ticket af70329, child #5, design §5.1 "plan's output is
+// durable and is the whole deliverable of prep_only", §6.8's last bullet).
+//
+// `applybot_job_plans.plan` holds one of these, not a bare
+// `ApplyBotFillPlan`: the plan a user reviews is only readable next to the
+// form it was read from and the reason ApplyBot did or did not go on to
+// fill it. The envelope carries those; the plan itself is unchanged and
+// nested inside it.
+//
+// These live here rather than in apps/api because child #6 renders them.
+// --------------------------------------------------------------------------
+
+/**
+ * Mirrors apps/api/src/applybot/ats/policy.ts's `DestinationPolicy`. A
+ * deliberate copy rather than an import: `packages/shared` is consumed by
+ * apps/web, and the policy table is ApplyBot-worker knowledge. A test pins
+ * the two lists equal.
+ */
+export type ApplyBotDestinationPolicy = "automate" | "prepare_only" | "never";
+
+/**
+ * Why `fill` did or did not run -- design §6.3's "the record states which
+ * `prepare_only` applied", so "ApplyBot didn't submit this" is never
+ * ambiguous between "that's your setting" and "that site is on the careful
+ * list".
+ *
+ * `submission_mode` is the STRUCTURAL case (§5.5): the worker was handed a
+ * capability with no `fill` on it at all. `destination_policy` is the
+ * DECLINED case: the worker held `fill` and `plan` refused it, because the
+ * policy is only knowable once the browser has opened the posting.
+ */
+export type ApplyBotFillPermission =
+  | { permitted: true }
+  | {
+      permitted: false;
+      source: "submission_mode" | "destination_policy";
+      /** A sentence the dashboard can show verbatim. */
+      reason: string;
+    };
+
+/** What ApplyBot chose to attach. Never the bytes, and never a path. */
+export interface ApplyBotPlannedResumeChoice {
+  resumeId: string;
+  fileName: string;
+  contentType: string;
+}
+
+export interface ApplyBotPlanRecord {
+  /**
+   * The envelope's own version. One stored shape per number, so a reader
+   * never has to guess which fields a row predates.
+   */
+  version: 1;
+  /** The URL the form was actually read from, after any apply-link hop. */
+  applyFormUrl: string;
+  /** The ATS, when one fingerprinted. Data only. */
+  vendor: string | null;
+  destination: { policy: ApplyBotDestinationPolicy; reason: string };
+  fillPermission: ApplyBotFillPermission;
+  resume: ApplyBotPlannedResumeChoice | null;
+  /**
+   * The label of the control `submit` would click, recorded so the plan
+   * says what the single click was aimed at. Null when no submit control
+   * resolved -- which is itself a pause (design §5.1 step 5).
+   */
+  submitControlLabel: string | null;
+  plan: ApplyBotFillPlan;
+}
+
+// --------------------------------------------------------------------------
 // Email import (epic c7015f7; endpoints built on ticket d558d48, which
 // deliberately left the wire contract for ticket 0022243 -- apps/web's
 // first real consumer -- to pick. These mirror
