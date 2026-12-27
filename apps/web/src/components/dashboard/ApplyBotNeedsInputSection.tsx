@@ -1,8 +1,10 @@
 import type {
   ApplicationResponse,
   ApplyBotAnswerInput,
+  ApplyBotFillValue,
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
+  ApplyBotPlanEntry,
 } from "@friendly-job-finder/shared";
 import { useEffect, useState } from "react";
 
@@ -69,6 +71,64 @@ function applicationLabel(
   const application = applications.find((app) => app.id === applicationId);
   if (application === undefined) return "an application";
   return `${application.company} — ${roleLabel(application.role)}`;
+}
+
+/**
+ * A fill value in plain English -- review fix (b1f1a40): the plan's
+ * entries were recorded by the backend from day one but the dashboard
+ * only ever read `applyFormUrl` off it, which meant §7.2's "every answer
+ * it would have given" never actually reached the user. `file` always
+ * means the chosen resume (ApplyBotFillValue has no other `source`), so
+ * it names that rather than repeating "attached" with nothing to attach.
+ */
+function renderFillValue(value: ApplyBotFillValue): string {
+  switch (value.kind) {
+    case "text":
+      return value.text;
+    case "number":
+      return String(value.number);
+    case "boolean":
+      return value.checked ? "Yes" : "No";
+    case "option":
+      return value.option;
+    case "options":
+      return value.options.join(", ");
+    case "file":
+      return "the resume ApplyBot chose";
+  }
+}
+
+/**
+ * What ApplyBot decided for every control that was NOT a pause question
+ * (design §6.8's last bullet: "the user sees what ApplyBot did decide,
+ * not only what it got stuck on"). `ask` entries are deliberately skipped
+ * here -- those are exactly `job.questions`, rendered by `QuestionField`
+ * below; showing them again here would just be the same list twice.
+ */
+function PlanSummary({ jobId, entries }: { jobId: string; entries: ApplyBotPlanEntry[] }) {
+  const decided = entries.filter((entry) => entry.action !== "ask");
+  if (decided.length === 0) return null;
+  return (
+    <ul data-testid={`applybot-plan-entries-${jobId}`} className="flex flex-col gap-1 text-sm">
+      {decided.map((entry) => (
+        <li key={entry.controlId} className="text-foreground">
+          <span className="font-medium">{entry.label}:</span>{" "}
+          {entry.action === "fill" ? (
+            <span data-testid={`applybot-plan-entry-fill-${jobId}-${entry.controlId}`}>
+              {renderFillValue(entry.value)}
+            </span>
+          ) : (
+            <span
+              data-testid={`applybot-plan-entry-skip-${jobId}-${entry.controlId}`}
+              className="text-muted-foreground"
+            >
+              left blank
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 /** A draft answer per question, keyed by questionId, scoped to one job. */
@@ -225,6 +285,40 @@ export function ApplyBotNeedsInputSection({
                     >
                       Open the application
                     </a>
+                  ) : null}
+
+                  {/*
+                    Review fix (b1f1a40): `fillPermission.reason` and
+                    `destination.reason` are both sentences the backend
+                    already wrote for the dashboard to show verbatim
+                    (ApplyBotFillPermission's own doc comment) -- neither
+                    reached a render target before this fix.
+                  */}
+                  {job.plan && !job.plan.fillPermission.permitted ? (
+                    <p
+                      data-testid={`applybot-fill-permission-reason-${job.jobId}`}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {job.plan.fillPermission.reason}
+                    </p>
+                  ) : null}
+                  {job.plan ? (
+                    <p
+                      data-testid={`applybot-destination-reason-${job.jobId}`}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {job.plan.destination.reason}
+                    </p>
+                  ) : null}
+
+                  {/*
+                    Review fix (b1f1a40): §7.2's "every answer it would
+                    have given" -- the plan's fill/skip entries, which the
+                    backend has recorded since the first version of this
+                    component but which nothing ever rendered.
+                  */}
+                  {job.plan ? (
+                    <PlanSummary jobId={job.jobId} entries={job.plan.plan.entries} />
                   ) : null}
 
                   {job.questions.map((question) => (

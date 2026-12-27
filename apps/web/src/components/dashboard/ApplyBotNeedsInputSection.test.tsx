@@ -2,6 +2,7 @@ import type {
   ApplicationResponse,
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
+  ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -78,6 +79,51 @@ function makeJob(overrides: Partial<ApplyBotPausedJobResponse> = {}): ApplyBotPa
   };
 }
 
+/**
+ * A plan with REAL entries (review fix, b1f1a40): the original fixture set
+ * `entries: []`, which is exactly why no test noticed the component never
+ * rendered them.
+ */
+function makePlan(overrides: Partial<ApplyBotPlanRecord> = {}): ApplyBotPlanRecord {
+  return {
+    version: 1,
+    applyFormUrl: "https://example.com/apply/123",
+    vendor: null,
+    destination: { policy: "prepare_only", reason: "no destination policy decided yet" },
+    fillPermission: {
+      permitted: false,
+      source: "submission_mode",
+      reason: "Your ApplyBot setting is to prepare applications and let you submit them yourself.",
+    },
+    resume: null,
+    submitControlLabel: null,
+    plan: {
+      entries: [
+        {
+          action: "fill",
+          controlId: "c-first-name",
+          preferenceKey: "firstName",
+          value: { kind: "text", text: "Nicole" },
+          derivation: "stored",
+          polarity: "direct",
+          label: "First name",
+        },
+        {
+          action: "skip",
+          controlId: "c-cover-letter",
+          preferenceKey: null,
+          reason: "never_answered",
+          question: null,
+          label: "Cover letter",
+        },
+      ],
+      questions: [],
+      rejectedMappings: [],
+    },
+    ...overrides,
+  };
+}
+
 describe("ApplyBotNeedsInputSection", () => {
   it("renders nothing while the initial fetch is in flight", () => {
     mockList.mockReturnValue(new Promise(() => {})); // never resolves
@@ -144,7 +190,7 @@ describe("ApplyBotNeedsInputSection", () => {
     const structuralQuestion = makeQuestion({
       id: "q-structural",
       questionText:
-        "This application has more than one page, so ApplyBot did not fill it in. Would you like to finish it yourself?",
+        "This application has more than one page, so ApplyBot did not fill it in. Open the application and finish it yourself.",
       controlKind: "choice",
       options: [],
       structural: true,
@@ -194,27 +240,220 @@ describe("ApplyBotNeedsInputSection", () => {
   it("shows the plan's apply link when a plan was recorded", async () => {
     mockList.mockResolvedValue({
       ok: true,
+      data: { jobs: [makeJob({ plan: makePlan() })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    const link = await screen.findByTestId("applybot-apply-link-job-1");
+    expect(link).toHaveAttribute("href", "https://example.com/apply/123");
+  });
+
+  /**
+   * Review fix (b1f1a40): §7.2 names three deliverables for the dashboard
+   * -- "the apply link, every answer it would have given, and every
+   * question it could not answer" -- and this ticket shipped only two of
+   * them. The plan's `entries` (ApplyBotFillEntry/ApplyBotSkipEntry) were
+   * recorded by the backend from the start; nothing rendered them.
+   */
+  it("renders every fill entry's label and value, and every skip entry as 'left blank'", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ plan: makePlan() })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const fillEntry = await screen.findByTestId("applybot-plan-entry-fill-job-1-c-first-name");
+    expect(fillEntry).toHaveTextContent("Nicole");
+    const skipEntry = await screen.findByTestId("applybot-plan-entry-skip-job-1-c-cover-letter");
+    expect(skipEntry).toHaveTextContent("left blank");
+    // The LABEL is rendered too, not just the value/placeholder -- it's
+    // in the surrounding list item, not inside either test-id'd span.
+    expect(screen.getByTestId("applybot-plan-entries-job-1")).toHaveTextContent("First name");
+    expect(screen.getByTestId("applybot-plan-entries-job-1")).toHaveTextContent("Cover letter");
+  });
+
+  it("renders every ApplyBotFillValue kind in plain English", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
       data: {
         jobs: [
           makeJob({
-            plan: {
-              version: 1,
-              applyFormUrl: "https://example.com/apply/123",
-              vendor: null,
-              destination: { policy: "prepare_only", reason: "no policy yet" },
-              fillPermission: { permitted: false, source: "submission_mode", reason: "x" },
-              resume: null,
-              submitControlLabel: null,
-              plan: { entries: [], questions: [], rejectedMappings: [] },
-            },
+            plan: makePlan({
+              plan: {
+                entries: [
+                  {
+                    action: "fill",
+                    controlId: "c-number",
+                    preferenceKey: "yearsOfExperience",
+                    value: { kind: "number", number: 5 },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "Years of experience",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-bool",
+                    preferenceKey: "willingToRelocate",
+                    value: { kind: "boolean", checked: true },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "Willing to relocate?",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-option",
+                    preferenceKey: "authorizedToWorkInUs",
+                    value: { kind: "option", option: "Yes" },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "Authorized to work?",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-options",
+                    preferenceKey: "aiToolsUsed",
+                    value: { kind: "options", options: ["Claude", "Cursor"] },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "AI tools used",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-file",
+                    preferenceKey: "resumeFile",
+                    value: { kind: "file", source: "selected_resume" },
+                    derivation: "resume_attachment",
+                    polarity: "direct",
+                    label: "Resume",
+                  },
+                ],
+                questions: [],
+                rejectedMappings: [],
+              },
+            }),
           }),
         ],
       },
     });
     render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
     fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
-    const link = await screen.findByTestId("applybot-apply-link-job-1");
-    expect(link).toHaveAttribute("href", "https://example.com/apply/123");
+
+    expect(await screen.findByTestId("applybot-plan-entry-fill-job-1-c-number")).toHaveTextContent(
+      "5",
+    );
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-bool")).toHaveTextContent("Yes");
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-option")).toHaveTextContent("Yes");
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-options")).toHaveTextContent(
+      "Claude, Cursor",
+    );
+    expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-file")).toHaveTextContent(
+      /resume/i,
+    );
+  });
+
+  it("does not render the plan's own ask entries a second time (job.questions already shows them)", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            plan: makePlan({
+              plan: {
+                entries: [
+                  {
+                    action: "ask",
+                    controlId: "q-1",
+                    preferenceKey: null,
+                    reason: "no_stored_answer",
+                    question: {
+                      controlId: "q-1",
+                      text: "How many years of Kubernetes experience do you have?",
+                      shape: "text",
+                      options: [],
+                      required: true,
+                      reason: "no_stored_answer",
+                      preferenceKey: null,
+                    },
+                    polarity: null,
+                    label: "How many years of Kubernetes experience do you have?",
+                  },
+                ],
+                questions: [],
+                rejectedMappings: [],
+              },
+            }),
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    await screen.findByTestId("applybot-apply-link-job-1");
+    expect(screen.queryByTestId("applybot-plan-entries-job-1")).not.toBeInTheDocument();
+  });
+
+  it("renders nothing for the plan summary when there is nothing decided (no non-ask entries)", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            plan: makePlan({ plan: { entries: [], questions: [], rejectedMappings: [] } }),
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    await screen.findByTestId("applybot-apply-link-job-1");
+    expect(screen.queryByTestId("applybot-plan-entries-job-1")).not.toBeInTheDocument();
+  });
+
+  /**
+   * Review fix (b1f1a40): both reasons are typed in shared as sentences
+   * the dashboard can show verbatim (ApplyBotFillPermission's own doc
+   * comment for `reason`); neither reached a render target before this.
+   */
+  it("shows fillPermission.reason when ApplyBot was not permitted to fill, and destination.reason always", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            plan: makePlan({
+              fillPermission: {
+                permitted: false,
+                source: "submission_mode",
+                reason:
+                  "Your ApplyBot setting is to prepare applications and let you submit them yourself.",
+              },
+              destination: { policy: "prepare_only", reason: "no destination policy decided yet" },
+            }),
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    expect(await screen.findByTestId("applybot-fill-permission-reason-job-1")).toHaveTextContent(
+      "prepare applications and let you submit them yourself",
+    );
+    expect(screen.getByTestId("applybot-destination-reason-job-1")).toHaveTextContent(
+      "no destination policy decided yet",
+    );
+  });
+
+  it("does not show fillPermission.reason when ApplyBot WAS permitted to fill", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ plan: makePlan({ fillPermission: { permitted: true } }) })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    await screen.findByTestId("applybot-apply-link-job-1");
+    expect(screen.queryByTestId("applybot-fill-permission-reason-job-1")).not.toBeInTheDocument();
   });
 
   it("saves a text answer and keeps it filled in afterward", async () => {

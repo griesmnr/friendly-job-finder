@@ -1861,7 +1861,16 @@ export interface ApplyBotPausedJobResponse {
   summary: string;
   /** ISO 8601 -- when the job stopped and surfaced to the user. */
   pausedAt: string;
-  /** This pause's questions, oldest first -- never a subset of the full history. */
+  /**
+   * THE JOB'S ENTIRE QUESTION HISTORY, oldest first -- not scoped to this
+   * pause. `listApplyJobQuestions` has no `asked_at`/pause filter, and a
+   * job that pauses more than once (answer, resume, get stuck again)
+   * accumulates every round's questions here, continuing ordinals rather
+   * than restarting them -- see jobs.ts's pauseApplyJobForQuestions.
+   * Corrected 2026-12-26 (ticket b1f1a40 review): an earlier version of
+   * this comment said "this pause's questions", which was wrong -- there
+   * is no per-pause scoping anywhere in the read path.
+   */
   questions: ApplyBotPausedQuestionResponse[];
   /**
    * What ApplyBot decided for every OTHER control, so the user sees what

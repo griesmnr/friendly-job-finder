@@ -1,4 +1,4 @@
-import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
+import type { ApplyBotPlanRecord, ApplyBotQuestion } from "@friendly-job-finder/shared";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import {
@@ -19,6 +19,7 @@ import {
   resumeApplyJob,
 } from "../src/applybot/jobs.js";
 import { recordApplyJobPlan } from "../src/applybot/submission/store.js";
+import { questionDraftFor } from "../src/applybot/submission/types.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
@@ -258,6 +259,52 @@ describe("isStructuralPauseQuestion -- telling a form's SHAPE apart from one of 
   });
 });
 
+/**
+ * Review fix (b1f1a40): mutation M4 (deleting `&& question.options.length >
+ * 0` from questionDraftFor's `if`) survived every apps/api test, because
+ * nothing pinned the one invariant isStructuralPauseQuestion depends on --
+ * that a plain BOOLEAN question leaves `options` absent/null rather than a
+ * present empty array. With that guard gone, every ordinary yes/no
+ * question would be written with `options: []` (an empty array IS still
+ * truthy/mappable even though its length is 0 -- the bug is the clause
+ * disappearing, not the array becoming non-empty), which is EXACTLY
+ * STRUCTURAL_PAUSE_OPTIONS' sentinel: the dashboard would render it as a
+ * structural notice with no input, making the question unanswerable.
+ */
+describe("questionDraftFor (submission/types.ts) -- the boundary isStructuralPauseQuestion depends on", () => {
+  function booleanPlanQuestion(overrides: Partial<ApplyBotQuestion> = {}): ApplyBotQuestion {
+    return {
+      controlId: "c-relocate",
+      text: "Are you willing to relocate?",
+      shape: "boolean",
+      options: [],
+      required: false,
+      reason: "no_stored_answer",
+      preferenceKey: "willingToRelocate",
+      ...overrides,
+    };
+  }
+
+  it("leaves `options` absent for a boolean question, so it never reads as structural", () => {
+    const draft = questionDraftFor(booleanPlanQuestion());
+    expect(draft.controlKind).toBe("choice");
+    expect(draft.options).toBeUndefined();
+    expect(
+      isStructuralPauseQuestion({ controlKind: draft.controlKind, options: draft.options }),
+    ).toBe(false);
+  });
+
+  it("DOES carry options for a real choice question with real options -- the guard's other half", () => {
+    const draft = questionDraftFor(
+      booleanPlanQuestion({
+        shape: "choice",
+        options: [{ value: "yes", label: "Yes" }],
+      }),
+    );
+    expect(draft.options).toEqual([{ value: "yes", label: "Yes" }]);
+  });
+});
+
 describe("listApplyJobsNeedingInputForUser", () => {
   it("lists a user's PRE-SUBMIT needs_human jobs and nobody else's", async () => {
     const mine = await makeJob();
@@ -422,7 +469,7 @@ describe("GET /applybot/jobs/needs-input", () => {
     await pauseFixture(fixture, leaseId, [
       ...booleanFieldQuestion("Are you willing to relocate?"),
       ...structuralQuestion(
-        "This application has more than one page, so ApplyBot did not fill it in. Would you like to finish it yourself?",
+        "This application has more than one page, so ApplyBot did not fill it in. Open the application and finish it yourself.",
       ),
     ]);
 
