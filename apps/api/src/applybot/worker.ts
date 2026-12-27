@@ -1,5 +1,6 @@
 import type { Browser, Page } from "playwright";
 import { POSTGRES_QUERY_TIMEOUT_MS } from "../db/client.js";
+import { DomainRateLimiter, type RateLimiter, hostnameOf } from "./ats/rate-limit.js";
 import {
   type BrowserJobOptions,
   type ChromiumSandboxMode,
@@ -197,6 +198,15 @@ export interface ApplyBotWorkerOptions<P = unknown> {
   egress?: BrowserJobOptions["egress"];
   /** Chromium's OS sandbox. Default "required" -- see launchFilteredChromium. */
   chromiumSandbox?: ChromiumSandboxMode;
+  /**
+   * Spaces this worker's own navigations to the same host apart (design
+   * §7.3, ./ats/rate-limit.ts). Default a real `DomainRateLimiter` with
+   * its own default interval. Typed as the narrower `RateLimiter`
+   * interface (just `reserveDelayMs`) rather than the class, so a test can
+   * inject a plain stub/spy instead of a real `DomainRateLimiter` with an
+   * injected clock.
+   */
+  rateLimiter?: RateLimiter;
 }
 
 export interface ApplyBotWorker {
@@ -229,6 +239,7 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     Math.max(2 * POSTGRES_QUERY_TIMEOUT_MS, 2 * recoverySweepIntervalMs);
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const { logger, submissionFor } = options;
+  const rateLimiter = options.rateLimiter ?? new DomainRateLimiter();
 
   if (abandonedAfterMs < heartbeatIntervalMs * MIN_HEARTBEATS_PER_WINDOW) {
     throw new Error(
@@ -450,6 +461,35 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     try {
       if (job.jobUrl === null) {
         throw new Error("application has no job URL");
+      }
+      // Per-destination-domain rate limiting (design §7.3, ./ats/rate-limit.ts):
+      // spread this worker's own navigations to the same host apart rather
+      // than letting several queued applications to one employer's board
+      // look like a burst. Keyed on the job's STORED url, before any
+      // navigation -- see rate-limit.ts's header for why that is an honest
+      // bound rather than a complete one.
+      //
+      // THIS SLEEP CANNOT CAUSE A JOB TO BE DECLARED ABANDONED, at any
+      // `concurrency` or any interval -- not because the wait is bounded
+      // (it is bounded by `concurrency * interval` in the worst case where
+      // every in-flight slot shares a host, which at the defaults of both
+      // is 40s, not the single interval a tighter-sounding bound might
+      // suggest, and `parseConcurrency` has no upper bound at all), but
+      // because `heldLeases.set(job.id, job.leaseId)` above already ran
+      // before this sleep starts, and `beat()`'s heartbeat on a timer keeps
+      // every held lease's `heartbeat_at` current regardless of what the
+      // job is doing. `recoverAbandonedApplyJobs` measures staleness from
+      // that heartbeat, not from when the job was claimed or how long any
+      // one step takes -- so a job sleeping here looks exactly as alive to
+      // the sweep as one that is mid-navigation. A length on this sleep
+      // only matters for how long a user waits, never for whether the job
+      // survives to run.
+      const host = hostnameOf(job.jobUrl);
+      if (host !== null) {
+        const rateLimitDelayMs = rateLimiter.reserveDelayMs(host);
+        if (rateLimitDelayMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, rateLimitDelayMs));
+        }
       }
       const browser = await getBrowser();
       const submission = submissionFor === undefined ? undefined : await submissionFor(job);

@@ -8,7 +8,8 @@
  *   vendor.ts       URL + DOM fingerprint -> vendor identity and (separately)
  *                   licence to use that vendor's DOM rules
  *   apply-form.ts   posting -> apply form, pure
- *   policy.ts       7.3's destinationPolicy seam, cautious defaults only
+ *   policy.ts       7.3's destinationPolicy table (4d41276) and per-host
+ *                   rate limiting (rate-limit.ts)
  *   dom-probe.ts    the only code that runs inside the page
  *   read.ts         the three of them against a live Page
  *
@@ -22,6 +23,7 @@ export * from "./adapters/lever.js";
 export * from "./apply-form.js";
 export * from "./dom-probe.js";
 export * from "./policy.js";
+export * from "./rate-limit.js";
 export * from "./read.js";
 export * from "./types.js";
 export * from "./vendor.js";

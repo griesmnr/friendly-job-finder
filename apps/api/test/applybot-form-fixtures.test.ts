@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { type Browser, type Page, chromium } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { KNOWN_CAPTCHA_HOSTS } from "../scripts/applybot-fixture-sanitize.js";
+import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import { assertNavigableUrl } from "../src/applybot/browser-job.js";
 import { type ApplyJob, enqueueApplyJob, findApplyJob } from "../src/applybot/jobs.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
@@ -158,6 +159,11 @@ describe("ApplyBot form fixtures: a real worker loads a captured form through th
       chromiumSandbox: TEST_CHROMIUM_SANDBOX,
       logger: { info: () => {}, error: () => {} },
       egress: { unsafeAllowedAddresses: [new URL(server.origin).host] },
+      // Both jobs share this fixture server's host on purpose -- that is
+      // not what this test is about, so the real default per-host spacing
+      // (design §7.3) is off here. See applybot-rate-limit.test.ts and
+      // applybot-plan-worker.test.ts for its own coverage.
+      rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
     });
     try {
       worker.start();

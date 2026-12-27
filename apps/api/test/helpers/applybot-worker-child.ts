@@ -33,6 +33,7 @@
 // load .env, so it can never wander onto the real database.
 // --------------------------------------------------------------------------
 import type { Page } from "playwright";
+import { DomainRateLimiter } from "../../src/applybot/ats/rate-limit.js";
 import type { ClaimedApplyJob } from "../../src/applybot/jobs.js";
 import {
   type ApplyBotFillOutcome,
@@ -130,6 +131,12 @@ const worker = createApplyBotWorker({
   // here changes it.
   chromiumSandbox: TEST_CHROMIUM_SANDBOX,
   egress: { unsafeAllowedAddresses: config.allowedAddresses },
+  // These crash-retry tests re-enqueue more than one job against the same
+  // test HTTP server's host on purpose (a retry, "the user's OTHER job"),
+  // which is exactly the shape design §7.3's rate limiter exists to space
+  // out in production. It is not what this file is testing, so it is off
+  // here rather than making a crash test wait out the real default too.
+  rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
   // `undefined` when the config names no submission -- a worker that only
   // navigates and records, which is exactly what production ran before
   // ticket af70329 and what several of these tests still want.

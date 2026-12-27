@@ -164,10 +164,13 @@ function failureDetail(...failures: [ApiFailure, Record<string, string>][]): str
 }
 
 /**
- * Application preferences (ticket f92db7c, epic c02e645): the answers a
- * future apply assistant would put on job applications. STORED ONLY --
- * nothing in this app applies to, fills in or submits anything yet, and
- * this page says so.
+ * Application preferences (ticket f92db7c, epic c02e645): the answers
+ * ApplyBot uses when it looks at a job for you. Updated by ticket 4d41276
+ * (design §7.3): ApplyBot does now read real forms and write down what it
+ * would answer, but it never types anything into a page or submits
+ * anything -- the "Submission mode" section's own disclosure says exactly
+ * what happens today, in user-facing language; this comment should not
+ * drift out of sync with it a second time.
  *
  * Structurally mirrors PreferencesPage (search preferences): one page, all
  * fields, GET's 401 is the auth gate (redirects to "/"), and EVERY
@@ -475,15 +478,16 @@ export default function ApplicationPreferencesPage() {
           </Link>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">ApplyBot preferences</h1>
           <p className="mt-2 text-lg text-muted-foreground">
-            Your answers to the questions job applications usually ask. Nothing applies to jobs for
-            you yet -- for now this just saves them. Leave anything you'd rather not answer blank.
+            Your answers to the questions job applications usually ask. ApplyBot uses these when it
+            looks at a job for you -- see "Submission mode" below for exactly what that means today.
+            Leave anything you'd rather not answer blank.
           </p>
         </div>
 
         <div className="flex flex-col gap-6">
           <Section
             title="Submission mode"
-            description="How far you'd want an application taken for you. Nothing submits anything yet -- this is saved for later."
+            description="How far you'd want an application taken for you."
           >
             <ChoiceGroup
               name="submissionMode"
@@ -495,6 +499,21 @@ export default function ApplicationPreferencesPage() {
               }}
               clearable={false}
             />
+            <p data-testid="submission-mode-disclosure" className="text-sm text-muted-foreground">
+              <strong className="text-foreground">
+                Right now, ApplyBot never submits an application for you, whichever option you pick
+                above.
+              </strong>{" "}
+              It opens the real job posting using automation, from an address shared by everyone
+              using ApplyBot, and reads it -- but it does not type anything into the page. It writes
+              down every answer it would have given, plus every question it couldn't answer, and you
+              apply yourself, in your own browser, using what it found. Why: every job site we've
+              checked runs a check for automated traffic, and there's no way to know in advance
+              whether a given visit will get flagged. Submitting isn't worth a real employer
+              treating your application differently from everyone else's, so ApplyBot doesn't do it
+              -- it reads the form and hands you exactly what it found. If that ever changes for a
+              specific site, this page will say so.
+            </p>
           </Section>
 
           <Section title="Basics">

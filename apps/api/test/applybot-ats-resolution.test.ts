@@ -278,12 +278,39 @@ describe("ApplyBot apply-form resolution", () => {
   });
 });
 
-describe("ApplyBot destination policy: the seam, with cautious defaults only (design §7.3)", () => {
+describe("ApplyBot destination policy: the table, populated by Nicole's e8ee08b decision (design §7.3)", () => {
   it("returns prepare_only for every vendor we have an adapter for", () => {
     for (const adapter of ATS_ADAPTERS) {
       const decision = destinationPolicy("https://example.test/jobs/1", adapter.vendor);
       expect(decision.policy, String(adapter.vendor)).toBe("prepare_only");
     }
+  });
+
+  // Acceptance criterion: pinned BY VALUE, by NAME, for each of the three
+  // vendors -- not inferred from "not automate", and not relying solely on
+  // ATS_ADAPTERS happening to list exactly these three. If a future change
+  // ever makes one of these `automate` or `never` without a deliberate
+  // edit to this file, this is the test that fails.
+  it("Greenhouse is prepare_only", () => {
+    expect(
+      destinationPolicy("https://job-boards.greenhouse.io/exampleco/jobs/1", "greenhouse").policy,
+    ).toBe("prepare_only");
+  });
+
+  it("Lever is prepare_only", () => {
+    expect(destinationPolicy("https://jobs.lever.co/exampleco/abc", "lever").policy).toBe(
+      "prepare_only",
+    );
+  });
+
+  it("Ashby is prepare_only", () => {
+    expect(destinationPolicy("https://jobs.ashbyhq.com/exampleco/uuid", "ashby").policy).toBe(
+      "prepare_only",
+    );
+  });
+
+  it("USAJOBS is never", () => {
+    expect(destinationPolicy("https://www.usajobs.gov/job/1", null).policy).toBe("never");
   });
 
   it("returns prepare_only, with its own reason, for a destination with no adapter", () => {
@@ -310,10 +337,11 @@ describe("ApplyBot destination policy: the seam, with cautious defaults only (de
     expect(destinationPolicy("file:///etc/passwd", null).policy).toBe("never");
   });
 
-  it("the automate allowlist is EMPTY until ticket #9, and nothing reaches automate", () => {
-    // Design §7.3: "automate -- nothing, until she says so." The product
-    // fact this implies is that ApplyBot submits nothing to anyone until
-    // e8ee08b is decided, whatever a user's submission mode says.
+  it("the automate allowlist is EMPTY -- that is e8ee08b's decision, not an unfinished seam -- and nothing reaches automate", () => {
+    // Design §7.3 applied to Nicole's e8ee08b decision: ApplyBot submits
+    // nothing to anyone, for any destination this app currently knows
+    // anything about, whatever a user's submission mode says. An empty
+    // AUTOMATE_ALLOWLIST is the correct, final output of that decision.
     expect(AUTOMATE_ALLOWLIST).toHaveLength(0);
     const urls = [
       "https://job-boards.greenhouse.io/exampleco/jobs/1",

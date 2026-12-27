@@ -1,6 +1,7 @@
 import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import { type RateLimiter, hostnameOf } from "../src/applybot/ats/rate-limit.js";
 import { disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import {
   type ApplyJob,
@@ -149,7 +150,7 @@ describe("a prep_only job runs end to end on `plan` alone", () => {
     ]);
   });
 
-  function worker(options: { host: string }) {
+  function worker(options: { host: string; rateLimiter?: RateLimiter }) {
     return createApplyBotWorker({
       concurrency: 1,
       pollIntervalMs: 50,
@@ -159,6 +160,7 @@ describe("a prep_only job runs end to end on `plan` alone", () => {
       navigationTimeoutMs: 20_000,
       chromiumSandbox: TEST_CHROMIUM_SANDBOX,
       egress: { unsafeAllowedAddresses: [options.host] },
+      rateLimiter: options.rateLimiter,
       // PRODUCTION'S OWN WIRING, with production's own `submit`: none.
       // scripts/applybot-worker.ts passes exactly this.
       submissionFor: createApplyBotSubmissionFor({
@@ -255,6 +257,35 @@ describe("a prep_only job runs end to end on `plan` alone", () => {
       const record = await findApplyJobPlan(jobId);
       expect(record?.submitControlLabel).toBeNull();
       expect(record?.plan.entries.length).toBe(4);
+    } finally {
+      await running.stop();
+    }
+  }, 120_000);
+
+  it("consults the per-destination-domain rate limiter before navigating, by the job's own host, and waits what it's told to (design §7.3)", async () => {
+    const jobUrl = `${server.origin}/apply-form`;
+    const { jobId } = await makeUser({ jobUrl });
+    const calls: string[] = [];
+    const DELAY_MS = 400;
+    const rateLimiter: RateLimiter = {
+      reserveDelayMs(host) {
+        calls.push(host);
+        return DELAY_MS;
+      },
+    };
+    const startedAt = Date.now();
+    const running = worker({ host: hostOf(server), rateLimiter });
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+      expect(job.status).toBe("succeeded");
+      // Called exactly once, with THIS job's hostname -- not the fixture
+      // server's host:port string, the bare hostname `hostnameOf` reads,
+      // same as the production wiring in worker.ts.
+      expect(calls).toEqual([hostnameOf(jobUrl)]);
+      // And the delay it returned was actually waited out before the
+      // browser opened the page -- not just requested and ignored.
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(DELAY_MS);
     } finally {
       await running.stop();
     }
