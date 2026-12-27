@@ -1167,13 +1167,7 @@ function sanitizeSalaryRangeForStorage(
 ): readonly [min: number | null, max: number | null, currency: string | null] {
   if (salaryRange === null || salaryRange === undefined) return [null, null, null];
   const { min, max, currency } = salaryRange;
-  if (
-    !Number.isFinite(min) ||
-    !Number.isFinite(max) ||
-    min < 0 ||
-    max < 0 ||
-    min > max
-  ) {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max < 0 || min > max) {
     return [null, null, null];
   }
   return [min, max, nullableSnapshotText(currency)];
