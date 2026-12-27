@@ -240,13 +240,46 @@ describe("ApplyBotNeedsInputSection", () => {
     expect(await screen.findByDisplayValue("five years")).toBeInTheDocument();
   });
 
-  it("does not call the API with a blank answer", async () => {
+  it("does not call the API at all when nothing has been typed", async () => {
     mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
     render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
     fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
     fireEvent.click(await screen.findByTestId("applybot-save-answers-job-1"));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mockAnswer).not.toHaveBeenCalled();
+  });
+
+  it("drops a question that was typed into and then cleared back to blank/whitespace, but still saves a sibling question's real answer", async () => {
+    // Two questions on the same job, so the blank one being filtered is
+    // observable: if it were NOT filtered, the call below would carry two
+    // entries instead of one.
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            questions: [
+              makeQuestion({ id: "q-1" }),
+              makeQuestion({ id: "q-2", questionText: "What's your notice period?" }),
+            ],
+          }),
+        ],
+      },
+    });
+    mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    const q1 = await screen.findByTestId("applybot-question-job-1-q-1");
+    const q2 = await screen.findByTestId("applybot-question-job-1-q-2");
+    fireEvent.change(q1, { target: { value: "five years" } });
+    fireEvent.change(q1, { target: { value: "   " } }); // typed, then cleared to whitespace
+    fireEvent.change(q2, { target: { value: "2 weeks" } });
+
+    fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(1));
+    expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-2", answer: "2 weeks" }]);
   });
 
   it("shows a calm error line and keeps the job visible when saving fails", async () => {
