@@ -11,12 +11,14 @@ import { registerApplicationPreferencesRoutes } from "./application-preferences/
 import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerApplyBotRoutes } from "./applybot/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
+import { getPool } from "./db/client.js";
 import {
   type EmailApplicationClassifier,
   disabledEmailApplicationClassifier,
 } from "./email/classifier.js";
 import { registerEmailImportRoutes } from "./email/import/routes.js";
 import { processGitCommit, processStartedAt } from "./health/build-info.js";
+import { type DatabaseHealth, probeHealthDatabase } from "./health/db-check.js";
 import type { AnthropicMessagesClient } from "./integrations/anthropic/client.js";
 import { readGoogleOAuthConfig } from "./integrations/google/config.js";
 import {
@@ -40,7 +42,14 @@ import { createSearchScheduler } from "./search/scheduler.js";
 import type { JobSource } from "./sources/types.js";
 
 export interface HealthResponse {
-  status: "ok";
+  /**
+   * "degraded" (with an HTTP 503) when the database probe fails (ticket
+   * 1cf0a21) -- "ok" is no longer unconditional. Deliberately NOT affected
+   * by migration drift (src/db/migrationDrift.ts, ticket fc8f5b6): a
+   * database that is reachable but behind on migrations is a different
+   * condition and must not report degraded here.
+   */
+  status: "ok" | "degraded";
   // Proves cross-package resolution: apps/api imports both a type AND a
   // runtime value (isApplicationStatus) from packages/shared, even though no
   // application data exists yet at this stage of the scaffold.
@@ -49,6 +58,8 @@ export interface HealthResponse {
   startedAt: string;
   /** Short git HEAD SHA at boot, or "unknown" if git could not be read. */
   gitCommit: string;
+  /** Result of the bounded `SELECT 1` reachability probe (ticket 1cf0a21). */
+  database: DatabaseHealth;
 }
 
 export interface BuildAppOptions {
@@ -447,18 +458,35 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // must read the avvio-ordering note at the registerAuthRoutes call site
   // below before doing so.
 
-  app.get("/health", async (): Promise<HealthResponse> => {
+  app.get("/health", async (_request, reply): Promise<HealthResponse> => {
     // Runs isApplicationStatus (a real function from packages/shared, not
     // just an erased type) against an overridable candidate, falling back
     // to the default when it's missing or invalid.
     const candidate = process.env.SAMPLE_STATUS ?? DEFAULT_SAMPLE_STATUS;
     const sampleStatus = isApplicationStatus(candidate) ? candidate : DEFAULT_SAMPLE_STATUS;
 
+    // Ticket 1cf0a21: a bounded SELECT 1, not just the liveness fields
+    // below. Previously this route never called getPool() at all, so it
+    // answered 200 even with POSTGRES_* entirely unset -- Railway would
+    // call a database-less deploy healthy while every real request 500s.
+    // probeHealthDatabase() never throws and never hangs past its own
+    // timeout (src/health/db-check.ts), so this can't turn a liveness
+    // check into a second way for the process to look unhealthy when it
+    // is really the probe itself that's stuck.
+    const database: DatabaseHealth = await probeHealthDatabase(getPool);
+    if (database !== "ok") {
+      // 503, not 500: the PROCESS is fine and answering -- it is the
+      // dependency that failed. A host's probe and a human's glance should
+      // both see "not ready", not "broken route".
+      reply.code(503);
+    }
+
     return {
-      status: "ok",
+      status: database === "ok" ? "ok" : "degraded",
       sampleStatus,
       startedAt: processStartedAt,
       gitCommit: processGitCommit,
+      database,
     };
   });
 
