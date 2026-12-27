@@ -465,6 +465,13 @@ export async function runJobSearch(userId: string, deps: JobSearchDeps): Promise
                 locationType: job.locationType,
                 payType: job.payType,
                 commitment: job.commitment,
+                // Ticket 13990ad: the one field that was being dropped on
+                // the floor here, silently making ApplyBot's §4.4
+                // posting-relative salary answers unreachable. Handed
+                // over as the adapter produced it -- createApplicationFromSearch
+                // (via insertPostingSnapshot) stores min/max/currency and
+                // leaves `interval` alone, same as every other field above.
+                salaryRange: job.salaryRange,
               },
             });
           } catch (err) {

@@ -402,8 +402,15 @@ function annualMultiplierForInterval(interval: string | undefined): number | nul
  * EXPLICITLY different currency code should short-circuit the comparison;
  * comparison is case-insensitive since currency codes aren't guaranteed
  * casing by source.
+ *
+ * EXPORTED for ticket 13990ad's `findPostedSalaryRangeForApplication`
+ * (src/db/queries.ts), which needs the identical rule for the identical
+ * reason: `PostedSalaryRange` (src/applybot/fields/types.ts) is USD-only,
+ * so a stored range whose currency is explicitly not USD must not become
+ * a `PostedSalaryRange` -- same no-conversion, no-guessing posture, a
+ * second feature reusing one rule rather than growing a second copy of it.
  */
-function isExplicitlyNonUsd(currency: string | undefined): boolean {
+export function isExplicitlyNonUsd(currency: string | undefined): boolean {
   if (currency === undefined) return false;
   return currency.trim().toUpperCase() !== "USD";
 }
