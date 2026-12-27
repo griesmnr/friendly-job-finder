@@ -88,7 +88,13 @@ describe("DomainRateLimiter: the default interval, and construction", () => {
 });
 
 describe("hostnameOf", () => {
-  it("lower-cases the hostname", () => {
+  // The lower-casing is `URL`'s OWN normalization, not something hostnameOf
+  // does -- mutating away an explicit `.toLowerCase()` call this function
+  // used to have changed nothing a test could observe, which is what
+  // proved the call dead rather than load-bearing. Kept as a regression
+  // test on the WHATWG behavior this function relies on, not as a test of
+  // this function's own logic.
+  it("reads a lower-cased hostname, same as `new URL(...).hostname` itself does", () => {
     expect(hostnameOf("https://Jobs.Lever.co/exampleco/abc")).toBe("jobs.lever.co");
   });
 

@@ -59,15 +59,22 @@ export interface DomainRateLimiterOptions {
 }
 
 /**
- * Reads a hostname off a URL the same way `policy.ts` does (lower-cased,
- * `null` for anything that does not parse) -- kept as its own tiny
- * function rather than imported from there, because this module has no
- * other reason to depend on the policy table, and the parsing is three
- * lines either way.
+ * Reads a hostname off a URL, `null` for anything that does not parse.
+ * `URL.hostname` is already lower-cased by the WHATWG URL standard itself
+ * (verified: `new URL("https://Jobs.Lever.co/x").hostname ===
+ * "jobs.lever.co"`), so there is no `.toLowerCase()` to call here -- an
+ * earlier version of this function called one anyway, and mutation-testing
+ * it proved the call dead: removing it changed nothing a test could see.
+ * `reserveDelayMs` below still lower-cases its OWN `host` argument, because
+ * that one is not guaranteed to have come from a `URL` at all.
+ *
+ * Kept as its own tiny function rather than imported from `policy.ts`,
+ * because this module has no other reason to depend on the policy table,
+ * and the parsing is three lines either way.
  */
 export function hostnameOf(rawUrl: string): string | null {
   try {
-    return new URL(rawUrl).hostname.toLowerCase();
+    return new URL(rawUrl).hostname;
   } catch {
     return null;
   }
