@@ -359,16 +359,83 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   open. The lesson -- check the predecessor is on `main` before dispatch --
   is unaffected; only the example has moved on.
 
-- **STRANDING ON A TEST RUN -- read this line and you have the rule.** The
-  one instruction that works is **`timeout: 600000` on the Bash call that
-  runs a full suite**, plus commit anything you have before you launch it.
-  Everything from here to the end of this bullet is how that was arrived at,
-  written across 2026-12-15 to 2026-12-24 in the order it was learned, and
-  **the earlier paragraphs state instructions that the later ones retire**:
-  "run it in the FOREGROUND" was the rule until 2026-12-24, when the cause
-  turned out to be a default the agent does not control. Added 2026-12-24,
-  because the superseded instruction was in bold twice and the operative one
-  appeared once, forty lines in.
+- **STRANDING ON A TEST RUN -- read this line and you have the rule.**
+  Twenty-seven agents have stranded themselves on a test run, and no wording
+  has ever prevented one. **Reordered 2026-12-26 (ticket `0d5e522`) so the
+  mechanism and the two things that make a stranding cheap come first; the
+  history that built up to them follows, clearly marked, and no longer
+  precedes them.** Read points 1-4; point 5 is background.
+
+  **1. The mechanism.** THE ROOT CAUSE, FOUND 2026-12-24 AFTER TWENTY
+  STRANDINGS: "foreground" is auto-backgrounded at two minutes. The Bash
+  tool's default timeout is **120000 ms**. The `apps/api` suite takes **166
+  to 227 seconds** -- six gate runs measured that day: 166, 182, 194, 201,
+  212, 227. **So a suite launched in good faith as a foreground run exceeds
+  the default timeout and the harness moves it to the background, every
+  single time.** Stranding number twenty said so explicitly: *"I started the
+  full suite, but it exceeded the 2-minute tool timeout and the harness moved
+  it to background."* That agent had followed the instruction exactly.
+
+  This reframes the whole problem. A share of the twenty -- probably most --
+  were not agents ignoring the rule. They were agents obeying it and being
+  overridden by a default they were never told about, then correctly
+  concluding that a backgrounded job would notify them.
+
+  **2. `timeout: 600000` -- the right instruction, but not a preventive.**
+  Put `timeout: 600000` on any Bash call running a full suite. Say that in
+  the dispatch prompt, in those words, because "foreground" is not something
+  the agent fully controls and "don't background it" is advice it cannot
+  follow.
+
+  **This was first written as "the instruction that actually works," which
+  is now too strong -- corrected 2026-12-25/26, in exactly the way this
+  section already learned once about the mechanism sentence in point 5
+  below.** Strandings twenty-five, twenty-six and twenty-seven all carried
+  the mechanism, the consequence and `timeout: 600000` in bold at the top of
+  the dispatch prompt, and all three stranded anyway. **Twenty-seven
+  strandings, zero prevented by wording of any kind.** Keep putting
+  `timeout: 600000` in prompts -- it costs one line, and it is the correct
+  thing to say -- but do not expect it to stop a stranding from happening.
+
+  **3. Commit before the run, and again after every round.** An agent that
+  commits its WIP before launching a long test run and then strands itself
+  costs a ping; one that does not costs a blind WIP commit by the PM and
+  risks hours. **Sharpened 2026-12-26, the first crack in this record:**
+  containment held in every case but one, where the agent made only its
+  first commit before launching the suite and then kept working for an hour
+  without committing again, so part of its work was still uncommitted when it
+  stranded. Nothing was ultimately lost, but the honest claim is no longer
+  "containment has never failed" -- it is that committing once at the start
+  is not enough. Commit before the run, and commit again after each round of
+  changes.
+
+  **4. The PM-side containment.** **A REVIEWER has nothing to commit, so the
+  commit-first containment does not cover it.** Its work is analysis, and
+  that lives in its transcript, which survives -- so a ping recovers it at
+  the cost of one round trip. But the containment only works if the PM
+  NOTICES, and a stranded reviewer's completion notification looks like a
+  finished review until you read it: this one's entire result was a sentence
+  about waiting for notifications. **Read what a review actually returned
+  before treating it as a verdict**, and re-check the worktree is clean and
+  committed, which is what tells you the stranding was free.
+
+  **A reviewer that has returned a verdict may still be LIVE. Do not send a
+  fix into a worktree its reviewer is still reading.** Same ticket, same day:
+  the PM pinged the stranded reviewer back and, in the same breath, sent the
+  one-clause fix to the implementer. The reviewer continued past its own
+  verdict, watched a commit appear underneath it, and asked -- correctly --
+  whether that was a deliberate follow-up or an unrelated concurrent touch. It
+  then re-verified against the final state and named the right merge
+  candidate, so nothing was lost. But the review and the fix were editing and
+  reading one tree at the same time, and a minute's different timing would
+  have had the reviewer diffing a moving target. Let the reviewer go quiet
+  first, or tell it explicitly that a fix is incoming and which commit to
+  treat as the candidate.
+
+  **5. The history**, written across 2026-12-15 to 2026-12-24 in the order
+  it was learned. Read it for context, not for instruction -- later
+  paragraphs in it retire earlier ones, and none of it should be read before
+  points 1-4 above.
 
   **The stranding counts below are running totals from different hours of
   different days, not three measurements of one thing** -- ten, then sixteen,
@@ -376,7 +443,7 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   with each other and were never meant to be; read each as "as of when that
   paragraph was written".
 
-- **Never let an agent background a long test run and then wait for it.** Five
+  **Never let an agent background a long test run and then wait for it.** Five
   agents stranded themselves this way on 2026-12-15/16: each backgrounded a
   suite, then stopped to wait for a completion notification that never came
   because nothing was tracking the job. Every one had to be pinged back. The
@@ -400,7 +467,8 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   concurrent suites, either one comfortably inside the 120-second default
   timeout. The conclusion of this bullet survives either way; what changed
   is which number should be trusted as the baseline.
-- **Tell every agent to COMMIT BEFORE running a long suite.** The
+
+  **Tell every agent to COMMIT BEFORE running a long suite.** The
   foreground-only rule above has now failed **ten times**, across every model
   on the roster, despite being stated at the top of each dispatch prompt in
   bold. Telling them harder does not work. What does work is making the
@@ -421,35 +489,11 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
 
   **Two corrections to that last sentence, both from later the same day.**
   (1) "Run tests in the foreground" is not an instruction an agent can
-  follow -- see THE ROOT CAUSE below; the sentence that replaces it is
-  `timeout: 600000`. (2) "Containment has not failed yet" is true only where
-  there is something to commit: a REVIEWER has nothing to commit, so
-  commit-first does not cover it at all (see further down). Containment has
-  not failed; it has a hole.
-
-  **THE ROOT CAUSE, FOUND 2026-12-24 AFTER TWENTY STRANDINGS: "foreground" is
-  auto-backgrounded at two minutes.** The Bash tool's default timeout is
-  **120000 ms**. The `apps/api` suite takes **166 to 227 seconds** -- six gate
-  runs measured that day: 166, 182, 194, 201, 212, 227. **So a suite launched
-  in good faith as a foreground run exceeds the default timeout and the
-  harness moves it to the background, every single time.** Stranding number
-  twenty said so explicitly: *"I started the full suite, but it exceeded the
-  2-minute tool timeout and the harness moved it to background."* That agent
-  had followed the instruction exactly.
-
-  This reframes the whole problem. A share of the twenty -- probably most --
-  were not agents ignoring the rule. They were agents obeying it and being
-  overridden by a default they were never told about, then correctly
-  concluding that a backgrounded job would notify them.
-
-  **So the instruction that actually works is not "run it in the foreground".
-  It is: PASS AN EXPLICIT TIMEOUT.** Put `timeout: 600000` on any Bash call
-  running a full suite. Say that in the dispatch prompt, in those words,
-  because "foreground" is not something the agent fully controls and
-  "don't background it" is advice it cannot follow.
-
-  Keep the commit-first containment regardless: it has made every one of
-  these cost a single ping.
+  follow -- see point 1 above (the mechanism); the sentence that replaces it
+  is `timeout: 600000` (point 2 above). (2) "Containment has not failed yet"
+  is true only where there is something to commit: a REVIEWER has nothing to
+  commit, so commit-first does not cover it at all (see point 4 above).
+  Containment has not failed; it has a hole.
 
   **COMMIT BEFORE MUTATING, TOO -- for a different reason.** The mutation
   procedure this project uses says to restore with
@@ -485,29 +529,6 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   not expect it to hold. Containment -- commit first, and the PM watching for
   a completion notification that is really a stranding -- is still the only
   thing carrying the load. Eighteen strandings, zero prevented by wording.
-
-  **A REVIEWER has nothing to commit, so the commit-first containment does not
-  cover it.** Its work is analysis, and that lives in its transcript, which
-  survives -- so a ping recovers it at the cost of one round trip. But the
-  containment only works if the PM NOTICES, and a stranded reviewer's
-  completion notification looks like a finished review until you read it: this
-  one's entire result was a sentence about waiting for notifications. **Read
-  what a review actually returned before treating it as a verdict**, and
-  re-check the worktree is clean and committed, which is what tells you the
-  stranding was free.
-
-  **A reviewer that has returned a verdict may still be LIVE. Do not send a
-  fix into a worktree its reviewer is still reading.** Same ticket, same day:
-  the PM pinged the stranded reviewer back and, in the same breath, sent the
-  one-clause fix to the implementer. The reviewer continued past its own
-  verdict, watched a commit appear underneath it, and asked -- correctly --
-  whether that was a deliberate follow-up or an unrelated concurrent touch. It
-  then re-verified against the final state and named the right merge
-  candidate, so nothing was lost. But the review and the fix were editing and
-  reading one tree at the same time, and a minute's different timing would
-  have had the reviewer diffing a moving target. Let the reviewer go quiet
-  first, or tell it explicitly that a fix is incoming and which commit to
-  treat as the candidate.
 
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
