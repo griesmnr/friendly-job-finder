@@ -260,6 +260,80 @@ describe("a live-search application's salary range reaches the fill plan (ticket
     const entry = planSalary(range, "range_midpoint").entries.find((e) => e.controlId === "salary");
     expect(entry).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
   });
+
+  it("a BACKWARDS range (min > max, which no adapter validates) still creates the application -- degrades to absent, not to a lost application (opus review fix)", async () => {
+    const user = await searcherWithPreferences("salary-e2e-backwards@example.com");
+    const ashby = new FakeSource("ashby", [
+      posting("ashby", {
+        title: "Software Engineer",
+        // Measured: before the write-boundary sanitizer, this hit the
+        // table's own order CHECK (SQLSTATE 23514, classified by
+        // isPostingDataError as the posting's fault) and rolled back the
+        // whole createApplicationFromSearch transaction -- no
+        // application at all, not just no salary range.
+        salaryRange: { min: 190_000, max: 150_000, currency: "USD" },
+      }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { ashby } });
+    expect(outcome.newApplicationIds).toHaveLength(1);
+    expect(outcome.sources.ashby.failedCount).toBe(0);
+    const [applicationId] = outcome.newApplicationIds;
+
+    const row = await pool.query<{
+      salary_range_min: string | null;
+      salary_range_max: string | null;
+      salary_range_currency: string | null;
+    }>(
+      "SELECT salary_range_min, salary_range_max, salary_range_currency FROM application_postings WHERE application_id = $1",
+      [applicationId],
+    );
+    expect(row.rows[0]).toEqual({
+      salary_range_min: null,
+      salary_range_max: null,
+      salary_range_currency: null,
+    });
+
+    const range = await findPostedSalaryRangeForApplication(applicationId);
+    expect(range).toBeNull();
+    const entry = planSalary(range, "range_midpoint").entries.find((e) => e.controlId === "salary");
+    expect(entry).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
+  });
+
+  it("a currency carrying a NUL byte (free text off a third-party payload) still creates the application -- sanitized like every sibling column (opus review fix)", async () => {
+    const user = await searcherWithPreferences("salary-e2e-nul-currency@example.com");
+    const ashby = new FakeSource("ashby", [
+      posting("ashby", {
+        title: "Software Engineer",
+        // Measured: before nullableSnapshotText ran over currency, this
+        // reached Postgres as a raw NUL byte and failed with "invalid
+        // byte sequence for encoding \"UTF8\": 0x00" (SQLSTATE 22021),
+        // also classified by isPostingDataError as the posting's fault
+        // -- same lost-application failure mode, via the currency column.
+        salaryRange: { min: 150_000, max: 190_000, currency: "US\u0000D" },
+      }),
+    ]);
+
+    const outcome = await runJobSearch(user.id, { sources: { ashby } });
+    expect(outcome.newApplicationIds).toHaveLength(1);
+    expect(outcome.sources.ashby.failedCount).toBe(0);
+    const [applicationId] = outcome.newApplicationIds;
+
+    // The NUL is stripped (toJsonbSafeText, via nullableSnapshotText),
+    // not rejected -- "USD" survives as a real, usable currency, same
+    // discipline every other free-text column on this table already
+    // gets.
+    const row = await pool.query<{ salary_range_currency: string | null }>(
+      "SELECT salary_range_currency FROM application_postings WHERE application_id = $1",
+      [applicationId],
+    );
+    expect(row.rows[0].salary_range_currency).toBe("USD");
+
+    const range = await findPostedSalaryRangeForApplication(applicationId);
+    expect(range).toEqual({ minUsd: 150_000, maxUsd: 190_000 });
+    const entry = planSalary(range, "range_midpoint").entries.find((e) => e.controlId === "salary");
+    expect(entry).toMatchObject({ action: "fill", value: { kind: "number", number: 170_000 } });
+  });
 });
 
 describe("the negative pin: an application with no posting is unaffected (ticket 13990ad)", () => {

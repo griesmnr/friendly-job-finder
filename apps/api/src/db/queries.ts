@@ -1065,11 +1065,25 @@ export interface SearchPostingSnapshotInput {
    * `null`/absent when the source stated none. Deliberately NOT the whole
    * `NormalizedJob["salaryRange"]` shape -- `interval` is not carried; see
    * migration `1798800000000`'s header for why. `min`/`max` are stored
-   * exactly as the adapter produced them (not necessarily whole dollars),
-   * and sanitization is numeric-shape only (the CHECK constraints), not
-   * `nullableSnapshotText` -- these are never free text from a third
-   * party, so the NUL-byte hazard that function guards against does not
-   * apply.
+   * exactly as the adapter produced them (not necessarily whole dollars).
+   *
+   * CORRECTED (opus review, same ticket): an earlier version of this
+   * comment claimed sanitization here was "numeric-shape only" because
+   * currency is "never free text from a third party" -- both halves were
+   * wrong. `currency` IS free text off a third-party payload (every
+   * adapter does `typeof x === "string" ? x : undefined`, no further
+   * validation), so it goes through `nullableSnapshotText` at the write
+   * site below, same as every sibling column on this table. And the shape
+   * guard is not the table's CHECK constraints -- it is
+   * `insertPostingSnapshot`'s own `sanitizeSalaryRangeForStorage`, which
+   * degrades a non-finite, negative, or backwards (`min > max`) range to
+   * absent BEFORE the INSERT, so the CHECKs become a never-reached
+   * invariant rather than a live failure mode. Letting malformed adapter
+   * output reach the CHECKs directly turned a bad range into a lost
+   * application (23514 inside `createApplicationFromSearch`'s
+   * transaction, rolling back the whole insert) -- precisely the "an
+   * unrecognized value fails the whole INSERT" hazard migration
+   * `1797700000000`'s header already named for this exact table.
    */
   salaryRange?: { min: number; max: number; currency?: string } | null;
 }
@@ -1094,6 +1108,78 @@ function nullableSnapshotText(value: unknown): string | null {
 }
 
 /**
+ * Sanitizes `SearchPostingSnapshotInput.salaryRange` AT THE WRITE BOUNDARY
+ * (opus review of ticket 13990ad, fixing a ship-blocking defect this
+ * function's first version had). Returns the triple to bind into the
+ * INSERT -- `[null, null, null]` for "write nothing", which is the ONLY
+ * way a malformed or absent range reaches the database.
+ *
+ * WHY THIS EXISTS AT ALL: no source adapter validates `min <= max` --
+ * ashby.ts, lever.ts, himalayas.ts, recruitee.ts, usajobs.ts and
+ * rippling.ts all pass the upstream payload's numbers straight through
+ * after nothing stronger than a `typeof` check. Measured: a fake source
+ * returning `{ min: 190_000, max: 150_000, currency: "USD" }` through the
+ * real `runJobSearch` hit the table's own `_order_check` CHECK constraint
+ * (SQLSTATE 23514), which `isPostingDataError` classifies as the
+ * posting's fault, which rolls back `createApplicationFromSearch`'s whole
+ * transaction -- a malformed range from ANY adapter was silently losing
+ * the entire application, not just the salary field. Migration
+ * `1797700000000`'s header already named this exact hazard for this exact
+ * table ("the INSERT below would raise 23514 ... and the APPLICATION
+ * ITSELF would fail to be created"); the CHECK constraints added by
+ * `1798800000000` reproduced it instead of heeding it.
+ *
+ * THE RULE: a range is written only when it is a pair of FINITE,
+ * NON-NEGATIVE numbers with `min <= max`. Anything else -- NaN/Infinity
+ * (unreachable from real JSON today, but `plan.ts`'s bound checks
+ * (`amount < floor`, `< 0`, `> max`) are all false for NaN, so a
+ * non-finite range would otherwise fill `NaN` into a real form field),
+ * negative, or backwards -- degrades to EXACTLY the same "absent" state
+ * as a source that stated no range at all. That is not a loss of
+ * information worth preserving: this ticket's own design is that an
+ * absent range is the honest answer (`salary_no_posting_range`), so a
+ * range too broken to trust is the same honest answer, not a reason to
+ * lose the application.
+ *
+ * `currency` goes through `nullableSnapshotText`, same as every sibling
+ * column on this table -- it is free text off a third-party payload
+ * (every adapter does `typeof x === "string" ? x : undefined`, no
+ * further validation), not a value this app controls the shape of.
+ * Measured: `currency: "US D"` (a plain space, which third-party JSON can
+ * legally encode) reached the database as a raw string containing a NUL
+ * byte and failed with Postgres's own encoding error (SQLSTATE 22021),
+ * which also matches `isPostingDataError` -- the same lost-application
+ * failure mode as the ordering bug, just via the currency column instead
+ * of the numeric ones. `nullableSnapshotText` also maps `""` to `null`,
+ * which matters here specifically: an empty-string currency must not
+ * silently degrade an otherwise-good USD range to an ask, and treating ""
+ * as "no currency stated" (same as every other adapter that sends no
+ * currency field) is what keeps that range usable.
+ *
+ * Only called with a range that already has min/max present (both or
+ * neither, by `SearchPostingSnapshotInput.salaryRange`'s own shape) --
+ * `currency` alone with no range cannot be constructed from that type, so
+ * the table's currency-requires-range CHECK stays a never-reached
+ * invariant on this path too.
+ */
+function sanitizeSalaryRangeForStorage(
+  salaryRange: SearchPostingSnapshotInput["salaryRange"],
+): readonly [min: number | null, max: number | null, currency: string | null] {
+  if (salaryRange === null || salaryRange === undefined) return [null, null, null];
+  const { min, max, currency } = salaryRange;
+  if (
+    !Number.isFinite(min) ||
+    !Number.isFinite(max) ||
+    min < 0 ||
+    max < 0 ||
+    min > max
+  ) {
+    return [null, null, null];
+  }
+  return [min, max, nullableSnapshotText(currency)];
+}
+
+/**
  * Writes ticket 50c8135's posting snapshot for one application, inside the
  * caller's transaction. Extracted when ticket ed55128 gave
  * createApplicationFromSearch a second place that needs exactly the same
@@ -1110,6 +1196,12 @@ async function insertPostingSnapshot(
   posting: SearchPostingSnapshotInput,
   opts: { ifAbsent?: boolean } = {},
 ): Promise<void> {
+  // Sanitized BEFORE the INSERT, not left to the CHECK constraints --
+  // see sanitizeSalaryRangeForStorage's own comment for why a malformed
+  // range reaching the database at all was losing whole applications.
+  const [salaryRangeMin, salaryRangeMax, salaryRangeCurrency] = sanitizeSalaryRangeForStorage(
+    posting.salaryRange,
+  );
   await client.query(
     `INSERT INTO application_postings
        (application_id, description, location, location_type, pay_type, commitment,
@@ -1126,13 +1218,9 @@ async function insertPostingSnapshot(
       nullableSnapshotText(posting.locationType),
       nullableSnapshotText(posting.payType),
       nullableSnapshotText(posting.commitment),
-      // min/max/currency travel together or not at all -- the CHECK
-      // constraints enforce the same pairing -- so there is no
-      // independent null-handling for currency here beyond "absent when
-      // the source didn't state one".
-      posting.salaryRange?.min ?? null,
-      posting.salaryRange?.max ?? null,
-      posting.salaryRange?.currency ?? null,
+      salaryRangeMin,
+      salaryRangeMax,
+      salaryRangeCurrency,
     ],
   );
 }
