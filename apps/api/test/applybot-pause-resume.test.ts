@@ -153,6 +153,7 @@ const ONE_QUESTION = [
   {
     questionText: "How many years of Kubernetes experience do you have?",
     controlKind: "text",
+    kind: "field",
   },
 ] as const;
 
@@ -570,7 +571,7 @@ describe("resume does not consume an attempt", () => {
 
       expect(
         await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, `question ${cycle}`, [
-          { questionText: `Question ${cycle}?`, controlKind: "text" },
+          { questionText: `Question ${cycle}?`, controlKind: "text", kind: "field" },
         ]),
         `cycle ${cycle} pause`,
       ).toBe("paused");
@@ -777,7 +778,11 @@ describe("pauseApplyJobForQuestions", () => {
     const claimed = await claimOne();
     expect(
       await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Two questions", [
-        { questionText: "Are you authorised to work in the US?", controlKind: "text" },
+        {
+          questionText: "Are you authorised to work in the US?",
+          controlKind: "text",
+          kind: "field",
+        },
         {
           questionText: "How did you hear about us?",
           controlKind: "choice",
@@ -785,6 +790,7 @@ describe("pauseApplyJobForQuestions", () => {
             { value: "li", label: "LinkedIn" },
             { value: "fr", label: "A friend" },
           ],
+          kind: "field",
         },
       ]),
     ).toBe("paused");

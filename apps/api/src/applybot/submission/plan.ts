@@ -317,21 +317,23 @@ function pauseSummaryForSubmitRefusal(kind: string, detail: string): string {
  * which the dashboard renders alongside this notice -- rather than asking
  * for an answer the UI cannot take.
  *
- * `options: STRUCTURAL_PAUSE_OPTIONS` -- A PRESENT, EMPTY array, not
- * absent/null -- is b1f1a40's answer to "how does the dashboard tell this
- * apart from an ordinary yes/no FIELD question", which ALSO has
- * `controlKind: "choice"` with no options (see submission/types.ts's
- * questionDraftFor). See STRUCTURAL_PAUSE_OPTIONS's own comment in
- * jobs.ts for the full argument and for why this is a convention rather
- * than a schema guarantee.
+ * `kind: "structural"` is what actually tells the dashboard this apart
+ * from an ordinary yes/no FIELD question, which ALSO has `controlKind:
+ * "choice"` with no options (see submission/types.ts's questionDraftFor)
+ * -- see ApplyJobQuestionKind's own comment in jobs.ts.
+ * `options: STRUCTURAL_PAUSE_OPTIONS` (a PRESENT, EMPTY array) stays for
+ * presentation -- this is a `controlKind: "choice"` with nothing to
+ * choose -- but as of ticket fa0a422 it is `kind`, not `options`, that
+ * `isStructuralPauseQuestion` reads.
  */
-function submitRefusalQuestion(kind: string): ApplyJobQuestionDraft {
+function submitRefusalQuestion(refusalKind: string): ApplyJobQuestionDraft {
   return {
     questionText:
-      kind === "multi_page"
+      refusalKind === "multi_page"
         ? "This application has more than one page, so ApplyBot did not fill it in. Open the application and finish it yourself."
         : "ApplyBot could not find the button that sends this application, so it did not fill it in. Open the application and finish it yourself.",
     controlKind: "choice",
     options: STRUCTURAL_PAUSE_OPTIONS,
+    kind: "structural",
   };
 }

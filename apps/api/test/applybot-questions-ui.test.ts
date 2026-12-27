@@ -93,15 +93,17 @@ const EMPLOYER_QUESTION_TEXT =
   "How many years of  Kubernetes & Terraform experience do you have—total?";
 
 function fieldQuestion(text = EMPLOYER_QUESTION_TEXT): readonly ApplyJobQuestionDraft[] {
-  return [{ questionText: text, controlKind: "text" }];
+  return [{ questionText: text, controlKind: "text", kind: "field" }];
 }
 
 function booleanFieldQuestion(text: string): readonly ApplyJobQuestionDraft[] {
-  return [{ questionText: text, controlKind: "choice" }];
+  return [{ questionText: text, controlKind: "choice", kind: "field" }];
 }
 
 function structuralQuestion(text: string): readonly ApplyJobQuestionDraft[] {
-  return [{ questionText: text, controlKind: "choice", options: STRUCTURAL_PAUSE_OPTIONS }];
+  return [
+    { questionText: text, controlKind: "choice", options: STRUCTURAL_PAUSE_OPTIONS, kind: "structural" },
+  ];
 }
 
 async function pauseFixture(
@@ -233,45 +235,70 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
 });
 
 describe("isStructuralPauseQuestion -- telling a form's SHAPE apart from one of its FIELDS", () => {
-  it("is true only for controlKind choice with a PRESENT, EMPTY options array", () => {
-    expect(
-      isStructuralPauseQuestion({ controlKind: "choice", options: STRUCTURAL_PAUSE_OPTIONS }),
-    ).toBe(true);
+  // Ticket fa0a422: reads `kind` ONLY. `controlKind`/`options` are no
+  // longer inspected at all -- see jobs.ts's own comment on why.
+  it("is true for kind: 'structural'", () => {
+    expect(isStructuralPauseQuestion({ kind: "structural" })).toBe(true);
   });
 
-  it("is false for an ordinary yes/no FIELD question (choice, options absent/null)", () => {
-    expect(isStructuralPauseQuestion({ controlKind: "choice", options: null })).toBe(false);
-    expect(isStructuralPauseQuestion({ controlKind: "choice", options: undefined })).toBe(false);
+  it("is false for kind: 'field'", () => {
+    expect(isStructuralPauseQuestion({ kind: "field" })).toBe(false);
   });
 
-  it("is false for a real choice question with real options", () => {
-    expect(
-      isStructuralPauseQuestion({
-        controlKind: "choice",
-        options: [{ value: "a", label: "A" }],
-      }),
-    ).toBe(false);
+  /**
+   * THE WHOLE POINT OF THE COLUMN (ticket fa0a422's acceptance criteria):
+   * the two signals can now DISAGREE, and `kind` wins either way. Before
+   * this ticket, a structural row's options were conventionally `[]` and
+   * a field row's were conventionally absent/null/non-empty -- but that
+   * was never enforced, and these two tests are exactly the cases the old
+   * convention could not have survived: a structural row that happens to
+   * carry real options, and a field row that happens to carry an empty
+   * array.
+   */
+  it("reads structural even when `options` is a non-empty array -- `kind` wins over the old signal", () => {
+    const disagreeing: ApplyJobQuestionDraft = {
+      questionText: "would be read as a real choice question under the old convention",
+      kind: "structural",
+      controlKind: "choice",
+      options: [{ value: "a", label: "A" }],
+    };
+    expect(isStructuralPauseQuestion(disagreeing)).toBe(true);
   });
 
-  it("is false for any non-choice control kind, options or not", () => {
-    expect(isStructuralPauseQuestion({ controlKind: "text", options: null })).toBe(false);
-    expect(isStructuralPauseQuestion({ controlKind: "multi_choice", options: [] })).toBe(false);
+  it("reads field even when `options` is a present, empty array -- `kind` wins over the old signal", () => {
+    const disagreeing: ApplyJobQuestionDraft = {
+      questionText: "would be read as structural under the old convention",
+      kind: "field",
+      controlKind: "choice",
+      options: [],
+    };
+    expect(isStructuralPauseQuestion(disagreeing)).toBe(false);
   });
 });
 
 /**
- * Review fix (b1f1a40): mutation M4 (deleting `&& question.options.length >
- * 0` from questionDraftFor's `if`) survived every apps/api test, because
- * nothing pinned the one invariant isStructuralPauseQuestion depends on --
- * that a plain BOOLEAN question leaves `options` absent/null rather than a
- * present empty array. With that guard gone, every ordinary yes/no
- * question would be written with `options: []` (an empty array IS still
- * truthy/mappable even though its length is 0 -- the bug is the clause
- * disappearing, not the array becoming non-empty), which is EXACTLY
- * STRUCTURAL_PAUSE_OPTIONS' sentinel: the dashboard would render it as a
- * structural notice with no input, making the question unanswerable.
+ * Review fix (b1f1a40), UPDATED (not deleted) for ticket fa0a422: mutation
+ * M4 (deleting `&& question.options.length > 0` from questionDraftFor's
+ * `if`) survived every apps/api test before b1f1a40's own review added the
+ * first assertion below, because nothing pinned the one invariant a plain
+ * BOOLEAN question depends on -- that it leaves `options` absent/null
+ * rather than a present empty array. With that guard gone, every ordinary
+ * yes/no question would be written with `options: []` (an empty array IS
+ * still truthy/mappable even though its length is 0 -- the bug is the
+ * clause disappearing, not the array becoming non-empty).
+ *
+ * Under the OLD convention that made a boolean question misread as
+ * STRUCTURAL_PAUSE_OPTIONS' sentinel and therefore unanswerable. Under the
+ * NEW `kind` column (fa0a422) `questionDraftFor` always sets `kind:
+ * "field"`, so the mutation can no longer flip `isStructuralPauseQuestion`
+ * -- but it is still a real bug: a boolean question would reach the wire
+ * with `options: []` instead of `options: null`, which is not what a
+ * plain yes/no is supposed to carry. `expect(draft.options).toBeUndefined()`
+ * below is what keeps the mutation DEAD: it fails on `[]` regardless of
+ * `kind`, which is why this is the assertion to keep, not the
+ * isStructuralPauseQuestion call that used to sit next to it.
  */
-describe("questionDraftFor (submission/types.ts) -- the boundary isStructuralPauseQuestion depends on", () => {
+describe("questionDraftFor (submission/types.ts) -- the boundary a boolean question must not drift across", () => {
   function booleanPlanQuestion(overrides: Partial<ApplyBotQuestion> = {}): ApplyBotQuestion {
     return {
       controlId: "c-relocate",
@@ -285,13 +312,12 @@ describe("questionDraftFor (submission/types.ts) -- the boundary isStructuralPau
     };
   }
 
-  it("leaves `options` absent for a boolean question, so it never reads as structural", () => {
+  it("leaves `options` absent for a boolean question (mutation M4's guard), and marks it `field`", () => {
     const draft = questionDraftFor(booleanPlanQuestion());
     expect(draft.controlKind).toBe("choice");
     expect(draft.options).toBeUndefined();
-    expect(
-      isStructuralPauseQuestion({ controlKind: draft.controlKind, options: draft.options }),
-    ).toBe(false);
+    expect(draft.kind).toBe("field");
+    expect(isStructuralPauseQuestion({ kind: draft.kind })).toBe(false);
   });
 
   it("DOES carry options for a real choice question with real options -- the guard's other half", () => {
@@ -302,6 +328,59 @@ describe("questionDraftFor (submission/types.ts) -- the boundary isStructuralPau
       }),
     );
     expect(draft.options).toEqual([{ value: "yes", label: "Yes" }]);
+    expect(draft.kind).toBe("field");
+  });
+});
+
+/**
+ * Ticket fa0a422's schema-level acceptance criterion: `kind` is NOT NULL
+ * with a CHECK allowing exactly `'field' | 'structural'`. Asserted against
+ * Postgres directly rather than through `pauseApplyJobForQuestions` --
+ * that function's own `ApplyJobQuestionDraft["kind"]` type already refuses
+ * a third value at compile time, which proves nothing about the DATABASE
+ * refusing it for a write that bypasses TypeScript (a different worker
+ * version, a hand-written migration, a future caller). "Assert the
+ * rejection, don't assume it" means hitting Postgres with the bad value,
+ * not trusting the type checker.
+ */
+describe("applybot_job_questions.kind -- NOT NULL with a two-value CHECK", () => {
+  async function insertRawQuestion(
+    fixture: Fixture,
+    kind: string | null,
+    ordinal = 1,
+  ): Promise<{ code?: string }> {
+    try {
+      await pool.query(
+        `INSERT INTO applybot_job_questions
+           (job_id, user_id, ordinal, question_text, control_kind, kind)
+         VALUES ($1, $2, $3, 'raw insert', 'text', $4)`,
+        [fixture.jobId, fixture.userId, ordinal, kind],
+      );
+      return {};
+    } catch (err) {
+      return { code: (err as { code?: string }).code };
+    }
+  }
+
+  it("rejects a kind outside 'field' | 'structural' with a CHECK violation (23514)", async () => {
+    const fixture = await makeJob();
+    const result = await insertRawQuestion(fixture, "bogus");
+    expect(result.code).toBe("23514");
+    expect(await listApplyJobQuestions(fixture.userId, fixture.jobId)).toEqual([]);
+  });
+
+  it("rejects a NULL kind with a not-null violation (23502)", async () => {
+    const fixture = await makeJob();
+    const result = await insertRawQuestion(fixture, null);
+    expect(result.code).toBe("23502");
+  });
+
+  it("accepts both legal values, 'field' and 'structural'", async () => {
+    const fixture = await makeJob();
+    expect(await insertRawQuestion(fixture, "field", 1)).toEqual({});
+    expect(await insertRawQuestion(fixture, "structural", 2)).toEqual({});
+    const questions = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(questions.map((q) => q.kind)).toEqual(["field", "structural"]);
   });
 });
 
@@ -489,6 +568,51 @@ describe("GET /applybot/jobs/needs-input", () => {
     expect(structuralQ?.options).toEqual([]);
   });
 
+  /**
+   * Ticket fa0a422's acceptance criterion, proved end to end through the
+   * database and the HTTP route rather than just against
+   * isStructuralPauseQuestion directly: a `structural` row WITH a
+   * non-empty `options` array still reads structural, and a `field` row
+   * with an EMPTY `options` array still reads field. Both are rows the
+   * old `options.length === 0` convention would have classified the wrong
+   * way around.
+   */
+  it("kind wins over options even when the two disagree, through the full read path", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, [
+      {
+        questionText: "A structural notice with a (meaningless) non-empty option list",
+        controlKind: "choice",
+        options: [{ value: "a", label: "A" }],
+        kind: "structural",
+      },
+      {
+        questionText: "A field question with a present, empty option list",
+        controlKind: "choice",
+        options: [],
+        kind: "field",
+      },
+    ]);
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+    const questions = body.jobs[0].questions;
+    const structuralWithOptions = questions.find((q) =>
+      (q.questionText as string).startsWith("A structural notice"),
+    );
+    const fieldWithEmptyOptions = questions.find((q) =>
+      (q.questionText as string).startsWith("A field question"),
+    );
+    expect(structuralWithOptions?.options).toEqual([{ value: "a", label: "A" }]);
+    expect(structuralWithOptions?.structural).toBe(true);
+    expect(fieldWithEmptyOptions?.options).toEqual([]);
+    expect(fieldWithEmptyOptions?.structural).toBe(false);
+  });
+
   it("returns an empty list for a user with nothing paused", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser(`no-pauses-${counter}@example.com`);
@@ -566,6 +690,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
           { value: "a", label: "Claude" },
           { value: "b", label: "Cursor" },
         ],
+        kind: "field",
       },
     ]);
     const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);

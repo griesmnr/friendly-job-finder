@@ -302,6 +302,12 @@ export function questionDraftFor(question: ApplyBotQuestion): ApplyJobQuestionDr
     // paraphrase and never the accessible name.
     questionText: question.text,
     controlKind,
+    // Every question this function builds is a FIELD question -- it maps
+    // one of the form's own controls, from the plan's `questions` list
+    // (design §4.4 item 2's "one rule, two renderings"). A structural
+    // notice is never a plan question; see submission/plan.ts's
+    // submitRefusalQuestion for the only structural writer.
+    kind: "field",
   };
   if (kindTakesOptions(controlKind) && question.options.length > 0) {
     draft.options = question.options.map((option) => ({
