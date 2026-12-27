@@ -520,6 +520,40 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     expect(typeof body.questions[0].answeredAt).toBe("string");
   });
 
+  /**
+   * Review fix (b1f1a40): mutation M5 -- storing `answer.trim()` in the
+   * route instead of the raw value -- survived the entire test file,
+   * because the only whitespace-only payload exercised through HTTP is
+   * the all-blank one that is EXPECTED to 400 ("answer is blank" in the
+   * malformed-input table below), so no padded-but-REAL answer ever
+   * traversed the route. The route is exactly where such an edit would
+   * land -- it already calls `.trim()` twice, two lines away, purely for
+   * validation. This is the faithfulness pin at the HTTP boundary, not
+   * just the jobs.ts function boundary the earlier test covers.
+   */
+  it("stores a padded-but-real answer BYTE-IDENTICAL through the route -- no trim", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, fieldQuestion());
+    const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    const token = await signInAs(fixture.userId);
+    const paddedAnswer = "  five years  ";
+
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+      answers: [{ questionId: question.id, answer: paddedAnswer }],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { questions: Array<Record<string, unknown>> };
+    expect(body.questions[0].answer).toBe(paddedAnswer);
+
+    // And the row itself, not just this response -- re-reading confirms
+    // the route's success body isn't lying about what got written.
+    const [stored] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(stored.answer).toBe(paddedAnswer);
+  });
+
   it("accepts a multi_choice answer as a list of strings", async () => {
     const app = buildApp({ logger: false });
     const fixture = await makeJob();
