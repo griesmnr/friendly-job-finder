@@ -4,6 +4,7 @@ import {
   type ApplicationStatus,
   type LevelFit,
   type MatchScoreComponents,
+  type PostingClickSurface,
   type VoluntaryDisclosures,
   isApplicationStatus,
   isMatchScoreComponents,
@@ -27,6 +28,7 @@ import type {
   ApplicationResumeScore,
   GoogleConnection,
   GoogleTokens,
+  PostingClick,
   Resume,
   SearchPreferences,
   SearchRun,
@@ -2078,6 +2080,79 @@ export async function markApplicationNotInterested(
   } finally {
     client.release(releaseError);
   }
+}
+
+interface PostingClickRow {
+  id: string;
+  application_id: string;
+  posting_url: string | null;
+  surface: string;
+  clicked_at: Date;
+}
+
+function mapPostingClickRow(row: PostingClickRow): PostingClick {
+  return {
+    id: row.id,
+    applicationId: row.application_id,
+    postingUrl: row.posting_url,
+    // The DB's CHECK constraint (see the migration) only rules out blank
+    // strings, not an unrecognized surface -- the closed set lives in
+    // TypeScript, exactly as the migration's header explains for why there
+    // is no DB-level value-list CHECK. This cast tells TS what the API
+    // route's own validation already guarantees about every row this
+    // process has ever written; it is not itself the enforcement.
+    surface: row.surface as PostingClickSurface,
+    clickedAt: row.clicked_at,
+  };
+}
+
+export type RecordPostingClickResult =
+  | { ok: true; click: PostingClick }
+  | { ok: false; reason: "not_found" };
+
+/**
+ * Records one click on `applicationId`'s posting link, as `userId` --
+ * ticket 2533436, Part 1. Append-only: this is the ONLY function in this
+ * module that writes to application_posting_clicks, and there is no
+ * update or delete counterpart.
+ *
+ * Scoped to `userId` the same way markApplicationNotInterested is: a
+ * nonexistent application id and one that belongs to another user both
+ * answer `not_found`, identically -- this must never leak whether some
+ * OTHER user's application id exists. `posting_url` is captured from the
+ * application's OWN `job_url` column in the same statement (a correlated
+ * read, not a value the caller supplies) -- see the migration's header for
+ * why a click's record of what was clicked should not depend on a later
+ * edit to the application's URL, and PostingClickResponse's caller
+ * (src/applications/routes.ts) never has to trust a client-supplied URL at
+ * all.
+ *
+ * ONE INSERT, not a transaction with an explicit row lock: unlike
+ * markApplicationNotInterested, there is no read-modify-write here to
+ * protect against a concurrent second write -- two concurrent clicks on
+ * the same application are two genuine, independent events, and both
+ * should record. The ownership check and the insert happen in the same
+ * statement (the SELECT's WHERE clause), so there is no window between
+ * "checked it's theirs" and "wrote the row" for a concurrent DELETE of the
+ * application to land in.
+ */
+export async function recordPostingClick(
+  userId: string,
+  applicationId: string,
+  surface: PostingClickSurface,
+): Promise<RecordPostingClickResult> {
+  const result = await getPool().query<PostingClickRow>(
+    `INSERT INTO application_posting_clicks (user_id, application_id, posting_url, surface)
+     SELECT a.user_id, a.id, a.job_url, $3
+     FROM applications a
+     WHERE a.id = $2 AND a.user_id = $1
+     RETURNING id, application_id, posting_url, surface, clicked_at`,
+    [userId, applicationId, surface],
+  );
+  if (result.rows.length === 0) {
+    return { ok: false, reason: "not_found" };
+  }
+  return { ok: true, click: mapPostingClickRow(result.rows[0]) };
 }
 
 /**

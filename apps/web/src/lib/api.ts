@@ -20,6 +20,7 @@ import type {
   ListResumesResponse,
   MatchScoreComponents,
   OnboardingResumeNameResponse,
+  PostingClickSurface,
   ResumeSummaryResponse,
   SearchPreferencesResponse,
   SearchStatusResponse,
@@ -302,6 +303,47 @@ export async function markNotInterested(applicationId: string): Promise<MarkNotI
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };
+  }
+}
+
+/**
+ * Records one click on an application's posting link via POST
+ * /applications/:id/posting-clicks (ticket 2533436, Part 1 of "did the
+ * user apply through us?"). DashboardPage's "Open job page" link
+ * (`<a>` on `application.jobUrl`) fires this from its own `onClick`,
+ * ALONGSIDE the real navigation, never instead of it.
+ *
+ * NEVER AWAIT THIS FROM A CLICK HANDLER, and never add a retry, a queue,
+ * or a `.then` that does anything observable -- that is the whole point.
+ * The ticket's own acceptance criteria: losing a click to a failed request
+ * is accepted, and the posting link must keep behaving exactly like a
+ * plain external link (opening in a new tab, copying the link address)
+ * whether or not this settles, or at all. So unlike every other call in
+ * this module, this one swallows EVERY failure silently and returns
+ * `void` -- there is no result for a caller to branch on, on purpose,
+ * because a caller that branches on it is a caller tempted to act on it.
+ *
+ * Takes no posting URL: apps/api reads the application's own stored
+ * job_url when it records the click, so there is nothing here to get
+ * wrong by sending a stale or tampered one.
+ */
+export async function recordPostingClick(
+  applicationId: string,
+  surface: PostingClickSurface,
+): Promise<void> {
+  try {
+    await fetch(`${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/posting-clicks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ surface }),
+    });
+  } catch {
+    // A rejected fetch (offline, DNS, the API being down) is exactly the
+    // "losing a click to a failed request is acceptable" case the ticket
+    // names -- deliberately not surfaced, not retried, not queued. A
+    // non-2xx response is not even inspected here (no `response.ok`
+    // check): the caller already navigated by the time this settles, and
+    // there is nothing it would do differently for a 404 versus a 500.
   }
 }
 

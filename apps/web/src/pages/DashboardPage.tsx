@@ -36,6 +36,7 @@ import {
   getTailoredResume,
   listApplications,
   markNotInterested,
+  recordPostingClick,
   runSearchNow,
   tailoredResumeFileUrl,
 } from "@/lib/api";
@@ -3519,13 +3520,13 @@ export function ApplicationRow({
           ) : null}
           {showApplyManually ? (
             // A real `<a>`, not a JS-driven window.open: this is a plain
-            // external-URL link with no logic to run first, so the anchor
-            // itself is both simpler and more correct (middle-click/open-in-
-            // new-tab/copy-link all keep working for free) than wiring up a
-            // click handler. target="_blank" + rel="noopener noreferrer" is
-            // required, not optional, for a real external link like this --
-            // noopener stops the opened tab from reaching back via
-            // window.opener, noreferrer drops the Referer header.
+            // external-URL link, so the anchor itself is both simpler and
+            // more correct (middle-click/open-in-new-tab/copy-link all keep
+            // working for free) than wiring up a click handler to navigate.
+            // target="_blank" + rel="noopener noreferrer" is required, not
+            // optional, for a real external link like this -- noopener
+            // stops the opened tab from reaching back via window.opener,
+            // noreferrer drops the Referer header.
             //
             // Ticket d2449cf: `h-11 sm:h-9` (also on the two Buttons below)
             // bumps this to the 44px touch-target minimum below the `sm`
@@ -3534,12 +3535,28 @@ export function ApplicationRow({
             // unchanged" requirement. Width was already well over 44px on
             // every one of these (shortest measured: ~111px, "Not
             // interested") so only height needed bumping.
+            //
+            // Ticket 2533436 (Part 1 of "did the user apply through us?")
+            // adds the ONE thing this anchor now does beyond navigating:
+            // `onClick` fires recordPostingClick and returns immediately,
+            // without `preventDefault()`, without awaiting the fetch, and
+            // without reading its result -- so the browser's own default
+            // action (opening the link) proceeds completely unaffected by
+            // whether that POST ever succeeds. This is NOT a redirect: the
+            // href is still the real job URL the whole time, which is the
+            // ticket's and Nicole's own explicit requirement -- a redirect
+            // through apps/api would rewrite this link, break it whenever
+            // the API is down, and make "open in a new tab"/"copy link
+            // address" behave oddly.
             <Button asChild variant="ghost" size="sm" className="h-11 sm:h-9">
               <a
                 href={application.jobUrl ?? undefined}
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="apply-manually-button"
+                onClick={() => {
+                  void recordPostingClick(application.id, "dashboard_row");
+                }}
               >
                 Open job page
               </a>

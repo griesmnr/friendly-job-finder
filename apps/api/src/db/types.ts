@@ -3,6 +3,7 @@ import type {
   ApplicationStatus,
   LevelFit,
   MatchScoreComponents,
+  PostingClickSurface,
   StatusEventSource,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
@@ -421,4 +422,29 @@ export interface TailoredResume {
   createdAt: Date;
   /** Whatever was stored. Shape-free at the database level -- see above. */
   approvedChanges: unknown;
+}
+
+/**
+ * One recorded click on a posting link (ticket 2533436, Part 1) --
+ * append-only; see the application_posting_clicks migration's header for
+ * the full design rationale. There is no update or delete path anywhere in
+ * this module.
+ */
+export interface PostingClick {
+  // application_posting_clicks.id is a bigserial, not a uuid (see the
+  // migration), same reasoning as StatusEvent.id above: pg returns int8
+  // columns as strings by default to avoid precision loss outside
+  // Number.MAX_SAFE_INTEGER.
+  id: string;
+  // The DB column is nullable (the migration's header: a future surface
+  // may record a posting with no application row yet), but
+  // recordPostingClick -- the only write path Part 1 has -- always writes
+  // one, so this is a claim about our write path, not about the database,
+  // same posture as TailoredResume.approvedChanges's own doc comment.
+  applicationId: string;
+  /** Captured from the application's job_url at click time; see the
+   * migration's header for why this is not joined on read. */
+  postingUrl: string | null;
+  surface: PostingClickSurface;
+  clickedAt: Date;
 }
