@@ -50,13 +50,29 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * and nothing is silently reclassified.
  *
  * -----------------------------------------------------------------------
- * ADD WITH A DEFAULT, THEN DROP IT
+ * ADD WITH A DEFAULT, THEN DROP IT -- AND WHY IT IS `SET NOT NULL`, NOT
+ * ADD CONSTRAINT, THAT NEEDS IT
  * -----------------------------------------------------------------------
  *
- * The column is added nullable with `DEFAULT 'field'` so ADD CONSTRAINT's
- * validation pass (which runs against every existing row) has something to
- * check rather than NULLs it would reject outright. The backfill then
- * corrects the structural subset, NOT NULL and the CHECK go on, and the
+ * CORRECTED (review, ticket fa0a422): an earlier version of this comment
+ * said the default exists so "ADD CONSTRAINT's validation pass ... has
+ * something to check rather than NULLs it would reject outright". That is
+ * false, and the reviewer measured it false: a CHECK is three-valued SQL,
+ * so `kind IN ('field', 'structural')` on a NULL `kind` evaluates to NULL,
+ * and a CHECK only fails on an explicit FALSE -- NULL passes. Confirmed
+ * against Postgres directly: a temp table with a NULL row accepted
+ * `ADD CONSTRAINT ... CHECK (k IN ('field','structural'))` with no
+ * complaint at all.
+ *
+ * The step that actually cannot tolerate a NULL is `pgm.alterColumn(...,
+ * { notNull: true })` below, a few lines above the CHECK: `SET NOT NULL`
+ * validates every existing row and fails outright (`column "kind" of
+ * relation "applybot_job_questions" contains null values`) if any of them
+ * are NULL. So the column is added nullable with `DEFAULT 'field'` so that
+ * step has a value on every row BEFORE it runs; the backfill then corrects
+ * the structural subset (also before `SET NOT NULL`, so the row it
+ * reclassifies is never briefly non-NULL-but-wrong at the point the
+ * constraint checks it); and once both NOT NULL and the CHECK are on, the
  * default comes back off: every future writer must say which kind a
  * question is, explicitly -- a default here would silently resurrect a
  * version of the old "nobody said so, so assume field" convention this
