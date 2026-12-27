@@ -312,7 +312,13 @@ describe("ApplicationPreferencesPage", () => {
         // must not overstate what was actually checked.
         expect(disclosure.textContent).toContain("every job site we've checked");
         expect(disclosure.textContent).not.toContain("fills in what it can");
-        expect(disclosure.textContent).not.toContain("press Submit yourself");
+        // "review what it filled in", NOT "press Submit yourself" -- the
+        // latter is TRUE under the corrected framing (the user does press
+        // submit, in their own browser), so banning it would block accurate
+        // copy a future author could legitimately write. The falsehood
+        // section 6.3 retired is the claim that ApplyBot FILLED something.
+        // Narrowed at merge after review.
+        expect(disclosure.textContent).not.toContain("review what it filled in");
       },
     );
 
