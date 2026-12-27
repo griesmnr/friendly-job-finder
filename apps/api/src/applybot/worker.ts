@@ -1,6 +1,6 @@
 import type { Browser, Page } from "playwright";
 import { POSTGRES_QUERY_TIMEOUT_MS } from "../db/client.js";
-import { DomainRateLimiter, hostnameOf, type RateLimiter } from "./ats/rate-limit.js";
+import { DomainRateLimiter, type RateLimiter, hostnameOf } from "./ats/rate-limit.js";
 import {
   type BrowserJobOptions,
   type ChromiumSandboxMode,

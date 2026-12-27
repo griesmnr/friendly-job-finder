@@ -10,6 +10,7 @@ import {
   parseConcurrency,
   warnOnOverriddenKeys,
 } from "../scripts/applybot-env.js";
+import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import { assertNavigableUrl } from "../src/applybot/browser-job.js";
 import {
   type ApplyJob,
@@ -464,6 +465,15 @@ describe("applybot worker: concurrent jobs for different users are isolated", ()
       navigationTimeoutMs: 20_000,
       chromiumSandbox: TEST_CHROMIUM_SANDBOX,
       logger: { info: () => {}, error: () => {} },
+      // Several of this describe block's own tests enqueue more than one
+      // job against the SAME server.origin host on purpose (design §7.3's
+      // rate limiter is keyed on exactly that). A zero interval here is
+      // not disabling the feature under test -- it IS the feature, with
+      // its own dedicated coverage in applybot-rate-limit.test.ts and
+      // applybot-plan-worker.test.ts; this file is about context isolation
+      // and queue ordering, and must not pay the real default's ~20s
+      // per-host spacing for jobs that happen to share a host incidentally.
+      rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
       // The job server is on loopback, which the SSRF filter (ticket
       // bdc2f63) blocks; let exactly its port (and the dead port below)
       // through, as test/applybot-egress.test.ts does.

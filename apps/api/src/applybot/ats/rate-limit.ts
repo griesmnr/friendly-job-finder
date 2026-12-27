@@ -108,12 +108,19 @@ export class DomainRateLimiter implements RateLimiter {
    * case for a host's first (or only recent) request, and for any host
    * whose last reservation is already further in the past than
    * `minIntervalMs`.
+   *
+   * Lower-cases `host` itself (DNS names are case-insensitive) rather
+   * than trusting every caller to have done that already -- `hostnameOf`
+   * above already does, but a caller that hands this a raw `URL.hostname`
+   * or a hand-written host string must not silently get two buckets for
+   * one host.
    */
   reserveDelayMs(host: string): number {
+    const key = host.toLowerCase();
     const now = this.now();
-    const priorSlot = this.nextFreeAt.get(host);
+    const priorSlot = this.nextFreeAt.get(key);
     const slot = priorSlot === undefined ? now : Math.max(now, priorSlot + this.minIntervalMs);
-    this.nextFreeAt.set(host, slot);
+    this.nextFreeAt.set(key, slot);
     return Math.max(0, slot - now);
   }
 }

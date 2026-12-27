@@ -292,13 +292,15 @@ describe("ApplyBot destination policy: the table, populated by Nicole's e8ee08b 
   // ever makes one of these `automate` or `never` without a deliberate
   // edit to this file, this is the test that fails.
   it("Greenhouse is prepare_only", () => {
-    expect(destinationPolicy("https://job-boards.greenhouse.io/exampleco/jobs/1", "greenhouse").policy).toBe(
-      "prepare_only",
-    );
+    expect(
+      destinationPolicy("https://job-boards.greenhouse.io/exampleco/jobs/1", "greenhouse").policy,
+    ).toBe("prepare_only");
   });
 
   it("Lever is prepare_only", () => {
-    expect(destinationPolicy("https://jobs.lever.co/exampleco/abc", "lever").policy).toBe("prepare_only");
+    expect(destinationPolicy("https://jobs.lever.co/exampleco/abc", "lever").policy).toBe(
+      "prepare_only",
+    );
   });
 
   it("Ashby is prepare_only", () => {
