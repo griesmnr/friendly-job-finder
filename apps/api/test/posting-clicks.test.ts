@@ -215,6 +215,78 @@ describe("POST /applications/:id/posting-clicks", () => {
     expect(rows.rows).toHaveLength(2);
   });
 
+  it("answers the SAME 404 -- not a 500 -- when the application is deleted concurrently, between the ownership check and the insert's own FK check", async () => {
+    // THE RACE: recordPostingClick's INSERT ... SELECT is one statement,
+    // but the SELECT's row-visibility check and the INSERT's foreign-key
+    // check are not the same check. Hold an uncommitted DELETE of the
+    // application on a separate connection, fire the real HTTP request,
+    // confirm it is genuinely blocked on that row (not just slow), commit
+    // the DELETE, and only then let the request's INSERT proceed -- at
+    // which point Postgres raises 23503
+    // (application_posting_clicks_application_id_fkey), which the route
+    // must catch and answer 404, not let become an unhandled 500.
+    const app = buildApp({ logger: false });
+    const user = await createUser("deleted-mid-flight@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Toast",
+      role: "Engineer",
+      jobUrl: "https://jobs.example.com/toast/engineer",
+    });
+
+    const deleter = await pool.connect();
+    try {
+      await deleter.query("BEGIN");
+      await deleter.query("DELETE FROM applications WHERE id = $1", [application.id]);
+
+      const waitingOnLock = async () =>
+        (
+          await pool.query(
+            `SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND pid <> pg_backend_pid()`,
+          )
+        ).rows.length > 0;
+      expect(await waitingOnLock(), "nothing should be waiting yet").toBe(false);
+
+      const responsePromise = app.inject({
+        method: "POST",
+        url: `/applications/${application.id}/posting-clicks`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { surface: "dashboard_row" },
+      });
+
+      const deadline = Date.now() + 5_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        if (await waitingOnLock()) {
+          blocked = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      // Proves this test actually exercises the race, not just "the route
+      // 404s for an unrelated reason" -- if the insert never blocked, the
+      // DELETE's commit below would have raced it instead of preceding it.
+      expect(blocked, "the insert should be blocked on the DELETE's row lock").toBe(true);
+
+      await deleter.query("COMMIT");
+
+      const response = await responsePromise;
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({
+        error: "application_not_found",
+        message: "No application with that id exists for this account.",
+      });
+    } finally {
+      deleter.release();
+    }
+
+    const rows = await pool.query("SELECT 1 FROM application_posting_clicks");
+    expect(rows.rows).toHaveLength(0);
+  });
+
   it("refuses another user's application with the SAME 404 as an id that does not exist, and records nothing", async () => {
     const app = buildApp({ logger: false });
     const owner = await createUser("victim@example.com");
@@ -308,7 +380,7 @@ describe("POST /applications/:id/posting-clicks", () => {
     expect(rows.rows).toHaveLength(0);
   });
 
-  it("401s without a resume (requireResume), same gate as the rest of this surface", async () => {
+  it("403s without a resume (requireResume), same gate as the rest of this surface", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("no-resume@example.com");
     const token = generateToken();

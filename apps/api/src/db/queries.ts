@@ -2131,10 +2131,26 @@ export type RecordPostingClickResult =
  * markApplicationNotInterested, there is no read-modify-write here to
  * protect against a concurrent second write -- two concurrent clicks on
  * the same application are two genuine, independent events, and both
- * should record. The ownership check and the insert happen in the same
- * statement (the SELECT's WHERE clause), so there is no window between
- * "checked it's theirs" and "wrote the row" for a concurrent DELETE of the
- * application to land in.
+ * should record.
+ *
+ * THE OWNERSHIP CHECK AND THE INSERT ARE NOT FULLY ATOMIC, though, and an
+ * earlier version of this comment claimed otherwise -- corrected after the
+ * adversarial review of ticket 2533436 probed it directly (held an
+ * uncommitted DELETE of the application, fired this INSERT, committed the
+ * DELETE): the SELECT's WHERE clause does stop a row that is ALREADY gone
+ * from matching, but it cannot stop a DELETE that commits in the window
+ * between this statement reading the row and the same statement's foreign
+ * key check validating it, and that window is real even though the SELECT
+ * and the INSERT are one SQL statement -- it raises 23503 on
+ * application_posting_clicks_application_id_fkey. Nothing is ever
+ * inserted on that path (confirmed by the review: zero rows), so the
+ * SECURITY property this function exists for still holds without
+ * exception; what does not hold is "there is no window", and the caller
+ * (src/applications/routes.ts) is the one that turns that 23503 into the
+ * same 404 `application_not_found` the ordinary not_found case returns,
+ * logging `err.code`/`err.constraint` on the way -- see that route's own
+ * comment for why the race is handled there rather than here (it needs
+ * the request-scoped logger, which nothing in this module has).
  */
 export async function recordPostingClick(
   userId: string,

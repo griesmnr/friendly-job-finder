@@ -7,10 +7,12 @@ import type {
   PostingClickSurface,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { DatabaseError } from "pg";
 import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
   type ApplicationSortOrder,
+  type RecordPostingClickResult,
   findApplicationIdsWithPostings,
   getApplicationStatusHistory,
   listApplicationsForUser,
@@ -440,6 +442,19 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    * deleteApplication above. recordPostingClick itself refuses to record
    * for anyone but the id's real owner; this route adds no separate
    * ownership check of its own.
+   *
+   * THE SAME 404 ALSO COVERS A RACE recordPostingClick's own comment now
+   * documents: the application existing when its INSERT ... SELECT reads
+   * it and being deleted before that statement's foreign-key check runs.
+   * That raises 23503 on application_posting_clicks_application_id_fkey
+   * rather than returning zero rows, so it has to be caught here, not
+   * answered by the ordinary `!result.ok` branch below -- and it is caught
+   * HERE, not inside recordPostingClick, because turning it into the
+   * Known Trap this codebase already names (a pg DatabaseError's `.name`
+   * is literally the string "error", so logging only that makes a
+   * deadlock/FK-violation/CHECK-violation indistinguishable) needs
+   * `request.log`, which nothing in src/db/queries.ts has. Same shape as
+   * src/email/import/routes.ts's `failure()`.
    */
   app.post<{ Params: { id: string }; Body: unknown }>(
     "/applications/:id/posting-clicks",
@@ -461,13 +476,28 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         return badRequest(reply, "invalid_surface", surfaceResult.message);
       }
 
-      const result = await recordPostingClick(user.id, request.params.id, surfaceResult.value);
-
-      if (!result.ok) {
-        return reply.code(404).send({
+      const applicationNotFound = (): FastifyReply =>
+        reply.code(404).send({
           error: "application_not_found",
           message: "No application with that id exists for this account.",
         });
+
+      let result: RecordPostingClickResult;
+      try {
+        result = await recordPostingClick(user.id, request.params.id, surfaceResult.value);
+      } catch (err) {
+        if (err instanceof DatabaseError && err.code === "23503") {
+          request.log.info(
+            { code: err.code, constraint: err.constraint },
+            "posting click: application was deleted concurrently, answering application_not_found",
+          );
+          return applicationNotFound();
+        }
+        throw err;
+      }
+
+      if (!result.ok) {
+        return applicationNotFound();
       }
 
       return reply.code(201).send({

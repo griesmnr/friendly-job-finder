@@ -5599,18 +5599,30 @@ describe("DashboardPage", () => {
     // click-recording request itself fails, which is the scenario the
     // ticket calls out by name ("losing a click to a failed request is
     // acceptable... Navigation must happen even if the POST fails").
+    //
+    // CORRECTED after review (ticket 2533436): the `notPrevented` check
+    // alone does not distinguish "the failure path was exercised and did
+    // not block navigation" from "recordPostingClick was never called at
+    // all" -- the reviewer proved this by mutating it to a no-op and
+    // watching all three tests below still pass (only the earlier "fires
+    // POST" test failed). So each test now ALSO asserts the mocked fetch
+    // was actually invoked with the posting-clicks URL -- synchronously
+    // checkable because `fetch(...)` is evaluated before the `await`
+    // inside recordPostingClick suspends, so the call is already recorded
+    // by the time `fireEvent.click` returns. That is what makes "does not
+    // block navigation when the request REJECTS/answers 500" a claim
+    // about THAT scenario, rather than a tautology true of any onClick
+    // that touches nothing.
     it("does not block navigation when the posting-click request succeeds", async () => {
       const body = makeSingleApplicationBody();
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockImplementation((input: RequestInfo | URL) => {
-          const url = typeof input === "string" ? input : input.toString();
-          if (url.includes("/posting-clicks")) {
-            return Promise.resolve(jsonResponse({}, 201));
-          }
-          return Promise.resolve(jsonResponse(body));
-        }),
-      );
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/posting-clicks")) {
+          return Promise.resolve(jsonResponse({}, 201));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
 
       render(<DashboardPage />);
       const link = await screen.findByTestId("apply-manually-button");
@@ -5618,20 +5630,21 @@ describe("DashboardPage", () => {
       const notPrevented = fireEvent.click(link);
 
       expect(notPrevented).toBe(true);
+      expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/posting-clicks"))).toBe(
+        true,
+      );
     });
 
     it("does not block navigation when the posting-click fetch REJECTS (offline, DNS, the API down)", async () => {
       const body = makeSingleApplicationBody();
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockImplementation((input: RequestInfo | URL) => {
-          const url = typeof input === "string" ? input : input.toString();
-          if (url.includes("/posting-clicks")) {
-            return Promise.reject(new TypeError("Failed to fetch"));
-          }
-          return Promise.resolve(jsonResponse(body));
-        }),
-      );
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/posting-clicks")) {
+          return Promise.reject(new TypeError("Failed to fetch"));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
 
       render(<DashboardPage />);
       const link = await screen.findByTestId("apply-manually-button");
@@ -5639,20 +5652,21 @@ describe("DashboardPage", () => {
       const notPrevented = fireEvent.click(link);
 
       expect(notPrevented).toBe(true);
+      expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/posting-clicks"))).toBe(
+        true,
+      );
     });
 
     it("does not block navigation when the posting-click request answers a 500", async () => {
       const body = makeSingleApplicationBody();
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockImplementation((input: RequestInfo | URL) => {
-          const url = typeof input === "string" ? input : input.toString();
-          if (url.includes("/posting-clicks")) {
-            return Promise.resolve(jsonResponse({ error: "internal_error", message: "nope" }, 500));
-          }
-          return Promise.resolve(jsonResponse(body));
-        }),
-      );
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/posting-clicks")) {
+          return Promise.resolve(jsonResponse({ error: "internal_error", message: "nope" }, 500));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
 
       render(<DashboardPage />);
       const link = await screen.findByTestId("apply-manually-button");
@@ -5660,6 +5674,9 @@ describe("DashboardPage", () => {
       const notPrevented = fireEvent.click(link);
 
       expect(notPrevented).toBe(true);
+      expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/posting-clicks"))).toBe(
+        true,
+      );
     });
 
     it("still carries the real job URL as href -- this is an onClick side effect, not a redirect", async () => {
