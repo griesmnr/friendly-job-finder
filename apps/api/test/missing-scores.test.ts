@@ -412,6 +412,14 @@ describe("schema drift guards (ticket 9758507's pattern, extended to application
         "pay_type",
         "commitment",
         "captured_at",
+        // Added by ticket 13990ad (migration 1798800000000) for ApplyBot's
+        // §4.4 posting-relative salary answers -- the re-score queries
+        // this describe block guards do not read these three, but the
+        // guard is over the table's real columns, not over what one
+        // reader happens to use.
+        "salary_range_min",
+        "salary_range_max",
+        "salary_range_currency",
       ].sort(),
     );
   });

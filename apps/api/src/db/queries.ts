@@ -9,6 +9,7 @@ import {
   isMatchScoreComponents,
 } from "@friendly-job-finder/shared";
 import type { PoolClient } from "pg";
+import type { PostedSalaryRange } from "../applybot/fields/types.js";
 import { openSecret, sealSecret } from "../crypto/secrets.js";
 // Type-only, so this does NOT create a runtime import cycle with
 // src/integrations/anthropic/usage.ts (which imports recordAiUsageEvent
@@ -16,6 +17,7 @@ import { openSecret, sealSecret } from "../crypto/secrets.js";
 import type { AiUsageEvent } from "../integrations/anthropic/usage.js";
 import type { ScoredJobFields } from "../matching/scoring.js";
 import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
+import { isExplicitlyNonUsd } from "../search/filter.js";
 import { sameApplication } from "../validation/applicationMatchKey.js";
 import { jobTitleKey } from "../validation/jobTitleKey.js";
 import { getPool, isConnectionFailure } from "./client.js";
@@ -1058,6 +1060,18 @@ export interface SearchPostingSnapshotInput {
   locationType?: string | null;
   payType?: string | null;
   commitment?: string | null;
+  /**
+   * `NormalizedJob.salaryRange`'s min/max/currency (ticket 13990ad), or
+   * `null`/absent when the source stated none. Deliberately NOT the whole
+   * `NormalizedJob["salaryRange"]` shape -- `interval` is not carried; see
+   * migration `1798800000000`'s header for why. `min`/`max` are stored
+   * exactly as the adapter produced them (not necessarily whole dollars),
+   * and sanitization is numeric-shape only (the CHECK constraints), not
+   * `nullableSnapshotText` -- these are never free text from a third
+   * party, so the NUL-byte hazard that function guards against does not
+   * apply.
+   */
+  salaryRange?: { min: number; max: number; currency?: string } | null;
 }
 
 /**
@@ -1098,8 +1112,9 @@ async function insertPostingSnapshot(
 ): Promise<void> {
   await client.query(
     `INSERT INTO application_postings
-       (application_id, description, location, location_type, pay_type, commitment)
-     VALUES ($1, $2, $3, $4, $5, $6)
+       (application_id, description, location, location_type, pay_type, commitment,
+        salary_range_min, salary_range_max, salary_range_currency)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      ${opts.ifAbsent === true ? "ON CONFLICT (application_id) DO NOTHING" : ""}`,
     [
       applicationId,
@@ -1111,8 +1126,65 @@ async function insertPostingSnapshot(
       nullableSnapshotText(posting.locationType),
       nullableSnapshotText(posting.payType),
       nullableSnapshotText(posting.commitment),
+      // min/max/currency travel together or not at all -- the CHECK
+      // constraints enforce the same pairing -- so there is no
+      // independent null-handling for currency here beyond "absent when
+      // the source didn't state one".
+      posting.salaryRange?.min ?? null,
+      posting.salaryRange?.max ?? null,
+      posting.salaryRange?.currency ?? null,
     ],
   );
+}
+
+/**
+ * The posting's salary range for ApplyBot's §4.4 posting-relative salary
+ * answers (`salaryAskFill` in src/applybot/fields/plan.ts), or `null` when
+ * there is nothing usable -- ticket 13990ad.
+ *
+ * `null` covers THREE distinct cases, all of which are the honest "ask the
+ * user" answer rather than a bug:
+ *
+ *  1. No `application_postings` row at all (an import or hand-added
+ *     application -- `origin` 'email' never upgraded, or 'app').
+ *  2. A row exists but the source stated no salary range (`salary_range_min`
+ *     IS NULL, which the pairing CHECK guarantees means `_max` is too).
+ *  3. A range IS stored, but its currency is EXPLICITLY not USD. This
+ *     function does no currency conversion -- `PostedSalaryRange` is
+ *     USD-only (`minUsd`/`maxUsd`) -- so treating e.g. a Himalayas GBP
+ *     range as dollars would be a wrong number, not a missing one.
+ *     `isExplicitlyNonUsd` (src/search/filter.ts) draws the same line the
+ *     salary-filter feature already draws for the identical reason:
+ *     absent/unspecified currency (USAJOBS) counts as USD, only an
+ *     EXPLICITLY different code blocks it.
+ *
+ * Returns the numbers as stored, un-annualized: `salaryAskFill` does its
+ * own arithmetic (min/mid/max) and bound checks against them directly, and
+ * this ticket does not change that -- see migration `1798800000000`'s
+ * header for why `interval` is not even stored.
+ */
+export async function findPostedSalaryRangeForApplication(
+  applicationId: string,
+): Promise<PostedSalaryRange | null> {
+  const result = await getPool().query<{
+    salary_range_min: string | null;
+    salary_range_max: string | null;
+    salary_range_currency: string | null;
+  }>(
+    `SELECT salary_range_min, salary_range_max, salary_range_currency
+       FROM application_postings
+      WHERE application_id = $1`,
+    [applicationId],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  if (row.salary_range_min === null || row.salary_range_max === null) return null;
+  if (isExplicitlyNonUsd(row.salary_range_currency ?? undefined)) return null;
+
+  // node-postgres returns `numeric` as a string, to avoid silently losing
+  // precision to floating point -- parsed here, at the one place this
+  // value crosses back into application code.
+  return { minUsd: Number(row.salary_range_min), maxUsd: Number(row.salary_range_max) };
 }
 
 export interface CreateApplicationFromSearchInput {
