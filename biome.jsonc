@@ -3,6 +3,12 @@
   "organizeImports": {
     "enabled": true
   },
+  // NOTE: useIgnoreFile means anything added to .gitignore from now on is
+  // silently unlinted here too -- that's the point of this key (it's what
+  // keeps .pnpm-store/ and docx-samples/ out of `biome check .`), but it
+  // also means gitignoring a directory of real source removes it from
+  // lint coverage with no diff to this file and no diagnostic anywhere.
+  // Whoever edits .gitignore next won't be told. See ticket 417a947.
   "vcs": {
     "enabled": true,
     "clientKind": "git",
