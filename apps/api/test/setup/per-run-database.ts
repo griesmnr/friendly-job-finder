@@ -148,6 +148,15 @@ let baseDatabaseName: string | null = null;
  * --filter api test` with no env at all): the guard rejects that, so this
  * returns false, and the ~40 test files that need no Postgres still run
  * exactly as they do today.
+ *
+ * NARROWED, ticket 1cf0a21: "need no Postgres" shrank by two. GET /health
+ * now runs a bounded reachability probe (src/health/db-check.ts), so
+ * test/health.test.ts and test/health-git-failure.test.ts -- both of which
+ * build the app and hit that route -- now need a reachable database for
+ * their own 200-expecting assertions to pass, the same as any other
+ * database-touching file. They are unaffected by shouldIsolate() itself
+ * (still correctly false with POSTGRES_* unset); they simply fail for a
+ * different reason once it is.
  */
 function shouldIsolate(env: NodeJS.ProcessEnv): boolean {
   try {
@@ -246,6 +255,10 @@ export async function setup(): Promise<void> {
     // configured at all", which is a perfectly normal way to run the
     // non-database test files, and "misconfigured", which the guard is
     // about to report far better than this file could.
+    //
+    // "The non-database test files" is narrower since ticket 1cf0a21 than
+    // it was when this was written -- see shouldIsolate()'s own doc comment
+    // above for which two files moved out of that set and why.
     return;
   }
 

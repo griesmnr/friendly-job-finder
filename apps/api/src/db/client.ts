@@ -9,9 +9,20 @@ import { readPostgresConfig } from "./config.js";
 // deliberately throws when POSTGRES_USER/PASSWORD/DB are missing, so
 // building the pool eagerly here would make merely *importing* this module
 // -- and therefore ./queries.ts, and therefore ../app.ts, and therefore any
-// test that builds the app -- require a configured Postgres. That is how
-// test/health.test.ts (a route that touches no database at all) ended up
-// unable to run with POSTGRES_* unset.
+// test that builds the app -- require a configured Postgres regardless of
+// whether the route under test ever queries it.
+//
+// CORRECTED, ticket 1cf0a21: this used to name test/health.test.ts
+// specifically as "a route that touches no database at all" that "ended up
+// unable to run with POSTGRES_* unset". GET /health now runs a bounded
+// reachability probe through this very module (src/health/db-check.ts), so
+// that is no longer true of it -- with POSTGRES_* unset, the route still
+// builds and answers (503, "degraded"), but test/health.test.ts's own
+// 200-expecting assertions now need a reachable database, same as any
+// other route that actually queries one. The lazy-construction rationale
+// above is unaffected and is in fact why that probe can work at all: it is
+// what lets probeHealthDatabase take a getPool GETTER and catch the throw
+// instead of crashing at import time.
 //
 // Same discipline as the email provider (src/email/sender.ts): a missing
 // piece of configuration should fail when something actually needs it, with

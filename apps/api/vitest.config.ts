@@ -12,6 +12,16 @@ export default defineConfig({
     // serializing lock. No-ops (leaving POSTGRES_DB exactly as given) when
     // the run would not have been allowed to truncate anyway, which keeps
     // "POSTGRES_* unset" working as the way to run the non-database files.
+    //
+    // NARROWED, ticket 1cf0a21: "the non-database files" no longer includes
+    // every file that merely builds the app without issuing a query of its
+    // own. test/health.test.ts and test/health-git-failure.test.ts both
+    // build the app and hit GET /health, which now runs a bounded
+    // reachability probe (src/health/db-check.ts) -- so with POSTGRES_*
+    // unset those two now get a real 503/"degraded", not the 200 their own
+    // assertions expect. "POSTGRES_* unset" still runs the files that never
+    // exercise a route touching Postgres at all; it is just a smaller set
+    // than this comment originally described.
     globalSetup: ["test/setup/per-run-database.ts"],
     // Makes a live Anthropic API call from any test impossible (ticket
     // c025609) -- see the file's own header.
