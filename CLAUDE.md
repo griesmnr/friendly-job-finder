@@ -360,14 +360,13 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   is unaffected; only the example has moved on.
 
 - **STRANDING ON A TEST RUN -- read this line and you have the rule.**
-  Twenty-seven agents have stranded themselves on a test run, and no wording
-  has ever prevented one. **Reordered 2026-12-26 (ticket `0d5e522`) so the
-  mechanism and the two things that make a stranding cheap come first; the
-  history that built up to them follows, clearly marked, and no longer
-  precedes them.** Read points 1-4; point 5 is background.
+  The rule: pass `timeout: 600000` on the Bash call that runs a full suite,
+  and commit before the run and again after every round of changes --
+  neither prevents a stranding, but together they are what makes one cost a
+  ping instead of hours. Read points 1-4; point 5 is background.
 
-  **1. The mechanism.** THE ROOT CAUSE, FOUND 2026-12-24 AFTER TWENTY
-  STRANDINGS: "foreground" is auto-backgrounded at two minutes. The Bash
+  **1. The mechanism.** **THE ROOT CAUSE, FOUND 2026-12-24 AFTER TWENTY
+  STRANDINGS: "foreground" is auto-backgrounded at two minutes.** The Bash
   tool's default timeout is **120000 ms**. The `apps/api` suite takes **166
   to 227 seconds** -- six gate runs measured that day: 166, 182, 194, 201,
   212, 227. **So a suite launched in good faith as a foreground run exceeds
@@ -414,36 +413,38 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   that lives in its transcript, which survives -- so a ping recovers it at
   the cost of one round trip. But the containment only works if the PM
   NOTICES, and a stranded reviewer's completion notification looks like a
-  finished review until you read it: this one's entire result was a sentence
-  about waiting for notifications. **Read what a review actually returned
-  before treating it as a verdict**, and re-check the worktree is clean and
-  committed, which is what tells you the stranding was free.
+  finished review until you read it: stranding sixteen's entire result was a
+  sentence about waiting for notifications. **Read what a review actually
+  returned before treating it as a verdict**, and re-check the worktree is
+  clean and committed, which is what tells you the stranding was free.
 
   **A reviewer that has returned a verdict may still be LIVE. Do not send a
-  fix into a worktree its reviewer is still reading.** Same ticket, same day:
-  the PM pinged the stranded reviewer back and, in the same breath, sent the
-  one-clause fix to the implementer. The reviewer continued past its own
-  verdict, watched a commit appear underneath it, and asked -- correctly --
-  whether that was a deliberate follow-up or an unrelated concurrent touch. It
-  then re-verified against the final state and named the right merge
-  candidate, so nothing was lost. But the review and the fix were editing and
-  reading one tree at the same time, and a minute's different timing would
-  have had the reviewer diffing a moving target. Let the reviewer go quiet
-  first, or tell it explicitly that a fix is incoming and which commit to
-  treat as the candidate.
+  fix into a worktree its reviewer is still reading.** Same ticket
+  (`0800f45`), same day: the PM pinged the stranded reviewer back and, in the
+  same breath, sent the one-clause fix to the implementer. The reviewer
+  continued past its own verdict, watched a commit appear underneath it, and
+  asked -- correctly -- whether that was a deliberate follow-up or an
+  unrelated concurrent touch. It then re-verified against the final state and
+  named the right merge candidate, so nothing was lost. But the review and the
+  fix were editing and reading one tree at the same time, and a minute's
+  different timing would have had the reviewer diffing a moving target. Let
+  the reviewer go quiet first, or tell it explicitly that a fix is incoming
+  and which commit to treat as the candidate.
 
-  **5. The history**, written across 2026-12-15 to 2026-12-24 in the order
-  it was learned. Read it for context, not for instruction -- later
+  **5. The history** -- reordered 2026-12-26 (ticket `0d5e522`) so the
+  mechanism and the two things that make a stranding cheap come first and
+  this chronology, written across 2026-12-15 to 2026-12-24 in the order it
+  was learned, comes last. Read it for context, not for instruction -- later
   paragraphs in it retire earlier ones, and none of it should be read before
   points 1-4 above.
 
-  **The stranding counts below are running totals from different hours of
-  different days, not three measurements of one thing** -- ten, then sixteen,
-  then eighteen, then twenty, as the day went on. They are not reconcilable
-  with each other and were never meant to be; read each as "as of when that
-  paragraph was written".
+  **The stranding counts throughout this entry are running totals from
+  different hours of different days, not three measurements of one thing**
+  -- ten, then sixteen, then eighteen, then twenty, as the day went on. They
+  are not reconcilable with each other and were never meant to be; read each
+  as "as of when that paragraph was written".
 
-  **Never let an agent background a long test run and then wait for it.** Five
+  Never let an agent background a long test run and then wait for it. Five
   agents stranded themselves this way on 2026-12-15/16: each backgrounded a
   suite, then stopped to wait for a completion notification that never came
   because nothing was tracking the job. Every one had to be pinged back. The
@@ -452,11 +453,11 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   FOREGROUND and wait for them.
 
   **Corrected 2026-12-24, then corrected again 2026-12-25 -- the first
-  correction was itself the contention-report-as-defect-report mistake rule
-  5 warns about.** The 2026-12-24 note measured apps/web at 51 seconds wall
-  clock (753 tests, 18 files, all green) and called the original "seconds"
-  claim wrong on that basis -- but that run had four other vitest processes
-  already on the machine. Checked `ps` for other vitest processes before
+  correction was itself the contention-report-as-defect-report mistake Merge
+  Authority rule 5 warns about.** The 2026-12-24 note measured apps/web at 51
+  seconds wall clock (753 tests, 18 files, all green) and called the original
+  "seconds" claim wrong on that basis -- but that run had four other vitest
+  processes already on the machine. Checked `ps` for other vitest processes before
   re-measuring on 2026-12-25 (none running), then ran
   `pnpm --filter @friendly-job-finder/web test` quiet: **753/753 tests, 18
   files, 19.79s by vitest's own clock (21s wall)**. (The `fable` reviewer's
