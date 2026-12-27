@@ -127,8 +127,30 @@ const CONTINUE_ONLY_FORM = FILLABLE_FORM.replace(
   '<button type="button" id="next-step">Next</button>',
 );
 
+/**
+ * The two shapes a `{ kind: "options" }` plan value can land on -- a
+ * `<select multiple>` and a checkbox group -- which no captured vendor
+ * fixture has. Both are claimed as `aiToolsUsed` by layer 3's vocabulary.
+ */
+const MULTI_CHOICE_FORM = `<!doctype html><html lang="en">
+<head><meta charset="utf-8"><title>Multi-choice application</title></head>
+<body><form id="application-form" method="POST" action="/apply">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="ai">Which AI tools do you use? *</label>
+    <select id="ai" name="ai" multiple required>
+      <option value="Claude">Claude</option><option value="Copilot">Copilot</option><option value="Cursor">Cursor</option>
+    </select></div>
+  <fieldset class="field"><legend>Which AI assistants have you used? *</legend>
+    <label><input type="checkbox" name="ai_boxes" value="Claude" required> Claude</label>
+    <label><input type="checkbox" name="ai_boxes" value="Copilot"> Copilot</label>
+    <label><input type="checkbox" name="ai_boxes" value="Cursor"> Cursor</label>
+  </fieldset>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
+  "/multi-choice": MULTI_CHOICE_FORM,
   "/hostile": HOSTILE_FORM,
   "/unsatisfiable": UNSATISFIABLE_FORM,
   "/multi-page-with-submit": MULTI_PAGE_WITH_SUBMIT,
@@ -922,6 +944,55 @@ describe("fill, against a real page", () => {
         { value: "No", label: "No" },
       ],
     });
+  });
+
+  it("sets and reads back a multiple-select AND a checkbox group, including the boxes it must NOT tick", async () => {
+    await page.goto(`${server.origin}/multi-choice`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      aiToolsUsed: ["Claude", "Cursor"],
+    };
+    const prepared = await prepare(page, { preferences });
+    expect(prepared.plan.questions).toEqual([]);
+
+    const outcome = await createFillStep({ deps: testDeps({ preferences }) })(
+      page,
+      prepared.job,
+      prepared,
+    );
+
+    expect(outcome).toEqual({ kind: "filled" });
+    // The plan's option list is the COMPLETE answer for the control, so
+    // the middle box is actively left unticked rather than merely not
+    // ticked -- which is what makes a form that ships a box pre-ticked
+    // (design §4.1's opt-in row) safe.
+    expect(await page.locator('input[name="ai_boxes"][value="Claude"]').isChecked()).toBe(true);
+    expect(await page.locator('input[name="ai_boxes"][value="Copilot"]').isChecked()).toBe(false);
+    expect(await page.locator('input[name="ai_boxes"][value="Cursor"]').isChecked()).toBe(true);
+    const selected = await page.evaluate(
+      "Array.prototype.map.call(document.getElementById('ai').selectedOptions, function (o) { return o.value; })",
+    );
+    expect(selected).toEqual(["Claude", "Cursor"]);
+  });
+
+  it("stops pre-submit when a multiple-select did not keep the options it was given", async () => {
+    // Read-back's own job on this shape: the page is told to select two
+    // options and then one is taken away behind ApplyBot's back. Nothing
+    // about this is `:invalid` -- a required multi-select with one option
+    // chosen satisfies the browser -- so only the comparison against the
+    // plan can see it.
+    await page.goto(`${server.origin}/multi-choice`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      aiToolsUsed: ["Claude", "Cursor"],
+    };
+    const prepared = await prepare(page, { preferences });
+    const fill = createFillStep({ deps: testDeps({ preferences }) });
+    // Deselect one as soon as the select is touched.
+    await page.evaluate(
+      "document.getElementById('ai').addEventListener('change', function () { this.options[2].selected = false; })",
+    );
+    await expect(fill(page, prepared.job, prepared)).rejects.toBeInstanceOf(ReadBackMismatchError);
   });
 
   it("stops rather than guessing when the chosen resume has gone", async () => {
