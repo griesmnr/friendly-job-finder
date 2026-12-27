@@ -164,10 +164,13 @@ function failureDetail(...failures: [ApiFailure, Record<string, string>][]): str
 }
 
 /**
- * Application preferences (ticket f92db7c, epic c02e645): the answers a
- * future apply assistant would put on job applications. STORED ONLY --
- * nothing in this app applies to, fills in or submits anything yet, and
- * this page says so.
+ * Application preferences (ticket f92db7c, epic c02e645): the answers
+ * ApplyBot uses when it looks at a job for you. Updated by ticket 4d41276
+ * (design §7.3): ApplyBot does now read real forms and write down what it
+ * would answer, but it never types anything into a page or submits
+ * anything -- the "Submission mode" section's own disclosure says exactly
+ * what happens today, in user-facing language; this comment should not
+ * drift out of sync with it a second time.
  *
  * Structurally mirrors PreferencesPage (search preferences): one page, all
  * fields, GET's 401 is the auth gate (redirects to "/"), and EVERY
@@ -475,8 +478,9 @@ export default function ApplicationPreferencesPage() {
           </Link>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">ApplyBot preferences</h1>
           <p className="mt-2 text-lg text-muted-foreground">
-            Your answers to the questions job applications usually ask. Nothing applies to jobs for
-            you yet -- for now this just saves them. Leave anything you'd rather not answer blank.
+            Your answers to the questions job applications usually ask. ApplyBot uses these when it
+            looks at a job for you -- see "Submission mode" below for exactly what that means today.
+            Leave anything you'd rather not answer blank.
           </p>
         </div>
 
@@ -501,13 +505,14 @@ export default function ApplicationPreferencesPage() {
                 above.
               </strong>{" "}
               It opens the real job posting using automation, from an address shared by everyone
-              using ApplyBot, and fills in what it can -- then it stops. You review what it filled
-              in and press Submit yourself, in your own browser, like any other application. Why:
-              every job site ApplyBot works with checks for automated traffic, and there's no way to
-              know in advance whether a given visit will get flagged. Submitting isn't worth a real
-              employer treating your application differently from everyone else's, so ApplyBot
-              doesn't do it -- it does everything up to that point and hands you a finished form. If
-              that ever changes for a specific site, this page will say so.
+              using ApplyBot, and reads it -- but it does not type anything into the page. It writes
+              down every answer it would have given, plus every question it couldn't answer, and you
+              apply yourself, in your own browser, using what it found. Why: every job site we've
+              checked runs a check for automated traffic, and there's no way to know in advance
+              whether a given visit will get flagged. Submitting isn't worth a real employer
+              treating your application differently from everyone else's, so ApplyBot doesn't do it
+              -- it reads the form and hands you exactly what it found. If that ever changes for a
+              specific site, this page will say so.
             </p>
           </Section>
 

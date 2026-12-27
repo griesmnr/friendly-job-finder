@@ -43,7 +43,12 @@
  * this ticket.
  */
 
-const DEFAULT_MIN_INTERVAL_MS = 20_000;
+/**
+ * Exported (not just module-private) so a test can pin the production
+ * DEFAULT itself rather than hardcoding 20_000 as a magic number it would
+ * have to keep in sync by hand.
+ */
+export const DEFAULT_MIN_INTERVAL_MS = 20_000;
 
 export interface DomainRateLimiterOptions {
   /**

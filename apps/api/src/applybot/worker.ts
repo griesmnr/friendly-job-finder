@@ -467,12 +467,23 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       // than letting several queued applications to one employer's board
       // look like a burst. Keyed on the job's STORED url, before any
       // navigation -- see rate-limit.ts's header for why that is an honest
-      // bound rather than a complete one. Bounded by this worker's own
-      // `concurrency`: at most `concurrency` jobs are ever in flight at
-      // once (the claim loop below does not pull a new job until a slot
-      // frees), so the longest a job can wait here is
-      // (concurrency - 1) * the limiter's interval -- comfortably inside
-      // `abandonedAfterMs` at the defaults of both.
+      // bound rather than a complete one.
+      //
+      // THIS SLEEP CANNOT CAUSE A JOB TO BE DECLARED ABANDONED, at any
+      // `concurrency` or any interval -- not because the wait is bounded
+      // (it is bounded by `concurrency * interval` in the worst case where
+      // every in-flight slot shares a host, which at the defaults of both
+      // is 40s, not the single interval a tighter-sounding bound might
+      // suggest, and `parseConcurrency` has no upper bound at all), but
+      // because `heldLeases.set(job.id, job.leaseId)` above already ran
+      // before this sleep starts, and `beat()`'s heartbeat on a timer keeps
+      // every held lease's `heartbeat_at` current regardless of what the
+      // job is doing. `recoverAbandonedApplyJobs` measures staleness from
+      // that heartbeat, not from when the job was claimed or how long any
+      // one step takes -- so a job sleeping here looks exactly as alive to
+      // the sweep as one that is mid-navigation. A length on this sleep
+      // only matters for how long a user waits, never for whether the job
+      // survives to run.
       const host = hostnameOf(job.jobUrl);
       if (host !== null) {
         const rateLimitDelayMs = rateLimiter.reserveDelayMs(host);

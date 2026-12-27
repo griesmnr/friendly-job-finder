@@ -297,10 +297,22 @@ describe("ApplicationPreferencesPage", () => {
         expect(disclosure.textContent).toContain(
           "Right now, ApplyBot never submits an application for you, whichever option you pick above.",
         );
-        expect(disclosure.textContent).toContain("fills in what it can");
+        // Design §6.3's own correction, pinned so it cannot regress a
+        // second time: `prepare_only` means ApplyBot produces the plan and
+        // the user applies themselves (§7.2) -- NOT "ApplyBot fills and the
+        // user submits", which an earlier draft said and which the §5.0
+        // split (each job's BrowserContext closes with the job; there is no
+        // filled form left to review) made false.
+        expect(disclosure.textContent).toContain("it does not type anything into the page");
         expect(disclosure.textContent).toContain(
-          "You review what it filled in and press Submit yourself",
+          "It writes down every answer it would have given, plus every question it couldn't answer",
         );
+        expect(disclosure.textContent).toContain("you apply yourself, in your own browser");
+        // §2.2 measured three ATSes, not every job site -- the disclosure
+        // must not overstate what was actually checked.
+        expect(disclosure.textContent).toContain("every job site we've checked");
+        expect(disclosure.textContent).not.toContain("fills in what it can");
+        expect(disclosure.textContent).not.toContain("press Submit yourself");
       },
     );
 
