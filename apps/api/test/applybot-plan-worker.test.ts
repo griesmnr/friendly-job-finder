@@ -1,6 +1,7 @@
 import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import { disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import {
   type ApplyJob,
   type ApplyJobQuestion,
@@ -26,7 +27,6 @@ import {
   createUser,
   upsertApplicationPreferences,
 } from "../src/db/queries.js";
-import { disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
 import { type FixtureServer, startFixtureServer } from "./helpers/recording-http-server.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";

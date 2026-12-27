@@ -29,8 +29,8 @@ import {
   createApplyBotSubmissionFor,
 } from "../src/applybot/submission/index.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
-import { findApplicationPreferences } from "../src/db/queries.js";
 import { closePool } from "../src/db/client.js";
+import { findApplicationPreferences } from "../src/db/queries.js";
 import { createAnthropicClientFromEnv } from "../src/integrations/anthropic/client.js";
 import { createDbUsageRecorder } from "../src/integrations/anthropic/usage.js";
 import { buildApplyBotAiDependencies } from "../src/integrations/anthropic/wiring.js";

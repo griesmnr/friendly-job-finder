@@ -71,7 +71,10 @@ const MAX_APPLY_FORM_HOPS = 1;
 
 export function createPlanStep(
   options: PlanStepOptions,
-): (page: SubmissionPage, job: ClaimedApplyJob) => Promise<ApplyBotPlanOutcome<PreparedApplication>> {
+): (
+  page: SubmissionPage,
+  job: ClaimedApplyJob,
+) => Promise<ApplyBotPlanOutcome<PreparedApplication>> {
   const { deps, submissionMode, fillCapability } = options;
 
   return async function plan(

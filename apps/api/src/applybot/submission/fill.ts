@@ -432,7 +432,13 @@ async function readBack(
       if (handle !== undefined && handle.members.length > 1) {
         for (const member of handle.members) {
           const optionValue = member.optionValue ?? "on";
-          const locator = await memberLocator(page, prepared, control, member, handle.members.length);
+          const locator = await memberLocator(
+            page,
+            prepared,
+            control,
+            member,
+            handle.members.length,
+          );
           if ((await locator.isChecked()) !== value.options.includes(optionValue)) {
             await mismatch("the boxes ApplyBot ticked are not the ones that are ticked now");
           }
@@ -449,7 +455,10 @@ async function readBack(
           ? null
           : await page.evaluate(buildSelectedOptionsScript(member.selector));
       const actual = Array.isArray(selected) ? (selected as string[]) : [];
-      if (actual.length !== value.options.length || !value.options.every((v) => actual.includes(v))) {
+      if (
+        actual.length !== value.options.length ||
+        !value.options.every((v) => actual.includes(v))
+      ) {
         await mismatch("the options ApplyBot chose are not the ones selected now");
       }
       return;

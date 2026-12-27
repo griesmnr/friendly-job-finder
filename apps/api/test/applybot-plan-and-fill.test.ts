@@ -6,20 +6,20 @@ import { type Browser, type Page, chromium } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { genericAdapter } from "../src/applybot/ats/adapters/generic.js";
-import { readAtsContext } from "../src/applybot/ats/read.js";
 import type { SubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
+import { readAtsContext } from "../src/applybot/ats/read.js";
 import { readFieldInventory } from "../src/applybot/fields/inventory.js";
 import type { FieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type { ClaimedApplyJob } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
+import { type SubmitStep, createApplyBotSubmissionFor } from "../src/applybot/submission/index.js";
 import { createPlanStep, permissionFor } from "../src/applybot/submission/plan.js";
 import {
-  createApplyBotSubmissionFor,
-  type SubmitStep,
-} from "../src/applybot/submission/index.js";
-import { decideSubmitControl, locateSubmitControl } from "../src/applybot/submission/submit-control.js";
+  decideSubmitControl,
+  locateSubmitControl,
+} from "../src/applybot/submission/submit-control.js";
 import {
   ControlNotOperableError,
   type PreparedApplication,
@@ -27,10 +27,7 @@ import {
   type ResumeChoice,
   type SubmissionDependencies,
 } from "../src/applybot/submission/types.js";
-import {
-  CAPTURED_FORMS,
-  startApplyBotFormFixtureServer,
-} from "./helpers/applybot-form-fixture.js";
+import { CAPTURED_FORMS, startApplyBotFormFixtureServer } from "./helpers/applybot-form-fixture.js";
 import {
   type FixtureRoute,
   type FixtureServer,
@@ -254,7 +251,8 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
       );
     },
     async loadResumeFile() {
-      const bytes = overrides.resumeBytes === undefined ? SENTINEL_RESUME_BYTES : overrides.resumeBytes;
+      const bytes =
+        overrides.resumeBytes === undefined ? SENTINEL_RESUME_BYTES : overrides.resumeBytes;
       if (bytes === null) return null;
       return { fileName: SENTINEL_RESUME_NAME, contentType: DOCX, bytes };
     },
@@ -429,7 +427,11 @@ describe("which prepare_only applied (design §6.3's record)", () => {
 
   it("permits filling only when the mode, the capability, the policy and the submit control all allow it", () => {
     expect(
-      permissionFor({ submissionMode: "submit_on_behalf", fillCapability: "present" }, automate, true),
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present" },
+        automate,
+        true,
+      ),
     ).toEqual({ permitted: true });
     // Each of the other three, withheld on its own.
     expect(
@@ -437,8 +439,11 @@ describe("which prepare_only applied (design §6.3's record)", () => {
         .permitted,
     ).toBe(false);
     expect(
-      permissionFor({ submissionMode: "submit_on_behalf", fillCapability: "absent" }, automate, true)
-        .permitted,
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "absent" },
+        automate,
+        true,
+      ).permitted,
     ).toBe(false);
     expect(
       permissionFor(
@@ -650,7 +655,10 @@ describe("plan, against a real page", () => {
       fillCapability: "absent",
     });
 
-    const outcome = await plan(page, fakeJob({ jobUrl: `${server.origin}/multi-page-with-submit` }));
+    const outcome = await plan(
+      page,
+      fakeJob({ jobUrl: `${server.origin}/multi-page-with-submit` }),
+    );
 
     expect(outcome.kind).toBe("pause");
     expect(outcome.kind === "pause" && outcome.summary).toMatch(/single-page/);
@@ -765,7 +773,7 @@ describe("fill, against a real page", () => {
     await server?.close();
   });
 
-  async function valueOf(id: string): Promise<string> {
+  async function boxHolds(id: string): Promise<string> {
     return await page.locator(`#${id}`).inputValue();
   }
 
@@ -775,11 +783,11 @@ describe("fill, against a real page", () => {
     const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
 
     expect(outcome).toEqual({ kind: "filled" });
-    expect(await valueOf("first_name")).toBe(SENTINELS.firstName);
-    expect(await valueOf("last_name")).toBe(SENTINELS.lastName);
-    expect(await valueOf("email")).toBe(SENTINELS.email);
-    expect(await valueOf("phone")).toBe(SENTINELS.phone);
-    expect(await valueOf("linkedin")).toBe(SENTINELS.linkedinUrl);
+    expect(await boxHolds("first_name")).toBe(SENTINELS.firstName);
+    expect(await boxHolds("last_name")).toBe(SENTINELS.lastName);
+    expect(await boxHolds("email")).toBe(SENTINELS.email);
+    expect(await boxHolds("phone")).toBe(SENTINELS.phone);
+    expect(await boxHolds("linkedin")).toBe(SENTINELS.linkedinUrl);
     // The radio group's chosen MEMBER, reached by the option it carries.
     expect(await page.locator('input[name="work_auth"][value="Yes"]').isChecked()).toBe(true);
     expect(await page.locator('input[name="work_auth"][value="No"]').isChecked()).toBe(false);
@@ -811,7 +819,9 @@ describe("fill, against a real page", () => {
     expect(source).not.toMatch(/\b(writeFileSync|writeFile|createWriteStream|mkdtemp|tmpdir)\b/);
     // And it really does hand setInputFiles a buffer rather than a path:
     // the one-argument-object form is the in-memory one.
-    expect(source).toMatch(/setInputFiles\(\s*\{ name: file\.fileName, mimeType: file\.contentType, buffer: file\.bytes \}/);
+    expect(source).toMatch(
+      /setInputFiles\(\s*\{ name: file\.fileName, mimeType: file\.contentType, buffer: file\.bytes \}/,
+    );
   });
 
   it("stops pre-submit when a control did not keep what was typed into it (§5.1 step 8)", async () => {
@@ -870,11 +880,9 @@ describe("fill, against a real page", () => {
     // form is untouched, including the five controls the plan could have
     // filled and the resume it had chosen.
     for (const id of ["first_name", "last_name", "email", "phone", "linkedin"]) {
-      expect(await valueOf(id), id).toBe("");
+      expect(await boxHolds(id), id).toBe("");
     }
-    expect(
-      await page.evaluate("document.getElementById('resume').files.length"),
-    ).toBe(0);
+    expect(await page.evaluate("document.getElementById('resume').files.length")).toBe(0);
     expect(await page.locator('input[name="work_auth"][value="Yes"]').isChecked()).toBe(false);
   });
 

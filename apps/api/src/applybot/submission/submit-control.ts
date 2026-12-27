@@ -257,10 +257,14 @@ export async function resolveSubmitControl(
     mismatches.push(`tag ${JSON.stringify(actual.tag)} (expected ${JSON.stringify(control.tag)})`);
   }
   if (actual.type !== control.type) {
-    mismatches.push(`type ${JSON.stringify(actual.type)} (expected ${JSON.stringify(control.type)})`);
+    mismatches.push(
+      `type ${JSON.stringify(actual.type)} (expected ${JSON.stringify(control.type)})`,
+    );
   }
   if (actual.domId !== control.domId) {
-    mismatches.push(`id ${JSON.stringify(actual.domId)} (expected ${JSON.stringify(control.domId)})`);
+    mismatches.push(
+      `id ${JSON.stringify(actual.domId)} (expected ${JSON.stringify(control.domId)})`,
+    );
   }
   if (actual.domName !== control.domName) {
     mismatches.push(

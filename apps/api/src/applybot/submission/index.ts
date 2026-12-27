@@ -180,10 +180,7 @@ export function buildSubmissionDependencies(options: {
  * would send is a different question, and a user who later grants consent
  * should not find that the plan was built as though they had no resume.
  */
-export async function chooseResume(
-  userId: string,
-  applicationId: string,
-): Promise<ResumeChoice> {
+export async function chooseResume(userId: string, applicationId: string): Promise<ResumeChoice> {
   const resumes = await listResumesForUser(userId);
   if (resumes.length === 0) return { kind: "none" };
   if (resumes.length === 1) {

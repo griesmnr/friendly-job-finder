@@ -118,9 +118,7 @@ export type ApplyBotFillOutcome =
   | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
 
 /** Builds the capability for ONE job -- `submission_mode` is per user. */
-export type ApplyBotSubmissionFor<P> = (
-  job: ClaimedApplyJob,
-) => Promise<ApplyBotSubmission<P>>;
+export type ApplyBotSubmissionFor<P> = (job: ClaimedApplyJob) => Promise<ApplyBotSubmission<P>>;
 
 /**
  * This worker no longer owns the job -- its lease was cleared, which only
