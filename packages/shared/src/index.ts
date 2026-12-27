@@ -1772,6 +1772,131 @@ export interface ApplyBotPlanRecord {
 }
 
 // --------------------------------------------------------------------------
+// PAUSE-AND-RESUME, SURFACED (ticket b1f1a40, child #6 of epic 7dfa30b,
+// design §4.3 / §6.8 / §7.2). The wire contract for a job that stopped to
+// ask the user something: its questions (stored as faithful tuples --
+// question text, control shape, the user's own answer -- never normalised,
+// bucketed or matched against anything, per §4.3), the fill plan it built
+// before it got stuck (ApplyBotPlanRecord above), and the two actions the
+// dashboard offers: answer, and resume.
+//
+// Mirrors apps/api/src/applybot/jobs.ts and routes.ts; apps/api does not
+// import these back (same posture as the email-import block below), since
+// apps/api's own ApplyJobQuestion/ApplyJob already carry the server-side
+// truth and these exist only so apps/web has something typed to decode a
+// fetch response into.
+// --------------------------------------------------------------------------
+
+/**
+ * Mirrors apps/api/src/applybot/jobs.ts's APPLY_JOB_QUESTION_CONTROL_KINDS
+ * -- what the user is being asked to DO, not the DOM-level vocabulary
+ * fields/types.ts uses. A deliberate copy, like ApplyBotDestinationPolicy
+ * above: apps/web depends only on this package, not on apps/api.
+ */
+export const APPLYBOT_QUESTION_CONTROL_KINDS = [
+  "text",
+  "choice",
+  "multi_choice",
+  "file",
+  "date",
+] as const;
+
+export type ApplyBotQuestionControlKind = (typeof APPLYBOT_QUESTION_CONTROL_KINDS)[number];
+
+/** One outstanding (or already-answered) question on a paused job. */
+export interface ApplyBotPausedQuestionResponse {
+  id: string;
+  /** Display order within the job -- the order the form asked them in. */
+  ordinal: number;
+  /**
+   * EXACTLY as the employer's form reads it (design §6.8) -- UNLESS
+   * `structural` is true, in which case there is no form field this came
+   * from at all; see `structural`'s own comment below.
+   */
+  questionText: string;
+  controlKind: ApplyBotQuestionControlKind;
+  /**
+   * The option list, where there is one, verbatim from the form. `null`
+   * means a plain yes/no -- the dashboard renders Yes/No itself, since
+   * the form gave no option LABELS to show. An empty array specifically
+   * marks a STRUCTURAL pause; see `structural`.
+   */
+  options: readonly ApplyBotQuestionOption[] | null;
+  /**
+   * True when this "question" is not about one of the form's fields at
+   * all -- ApplyBot stopped on the form's SHAPE (a multi-page flow, or no
+   * submit control it could resolve uniquely; design §6.5), not on
+   * something it could not answer. af70329 flagged that §6.8's "question
+   * text exactly as the user would read it on the form" cannot apply to
+   * this case; `structural` is what lets the dashboard render it as a
+   * notice about the application rather than as a malformed form field.
+   *
+   * Computed server-side from `controlKind === "choice" && options !==
+   * null && options.length === 0` -- apps/api's isStructuralPauseQuestion
+   * is the one place that rule lives (see its own comment in jobs.ts for
+   * why that specific combination is the signal); this field exists so
+   * apps/web never has to re-derive it or know the convention.
+   */
+  structural: boolean;
+  /**
+   * What the user answered, exactly as given -- never normalised. `null`
+   * while the question is outstanding. A single string for `text`,
+   * `date` and `choice`; a list of strings for `multi_choice`.
+   */
+  answer: string | string[] | null;
+  /** ISO 8601, or null while the question is outstanding. */
+  answeredAt: string | null;
+}
+
+/** A paused job, with everything the dashboard needs to render it. */
+export interface ApplyBotPausedJobResponse {
+  jobId: string;
+  applicationId: string;
+  /**
+   * The one-line human summary (`applybot_jobs.error`). A STATUS, not an
+   * alarm -- Nicole rejected a prototype "5 more just landed" banner as
+   * "pretty unsettling" (ticket 633c31a); this dashboard renders the
+   * same way, as information the user can act on in their own time.
+   */
+  summary: string;
+  /** ISO 8601 -- when the job stopped and surfaced to the user. */
+  pausedAt: string;
+  /** This pause's questions, oldest first -- never a subset of the full history. */
+  questions: ApplyBotPausedQuestionResponse[];
+  /**
+   * What ApplyBot decided for every OTHER control, so the user sees what
+   * it did decide and not only what it got stuck on (design §6.8's last
+   * bullet). `null` only for a job that paused before a plan was ever
+   * recorded, which should not happen in practice -- the plan is written
+   * before any pause branch returns (design §5.1) -- but the type stays
+   * honest about that rather than asserting it.
+   */
+  plan: ApplyBotPlanRecord | null;
+}
+
+export interface ListApplyBotPausedJobsResponse {
+  jobs: ApplyBotPausedJobResponse[];
+}
+
+/** One answer, exactly as the user gave it -- a string, or a list for multi_choice. */
+export interface ApplyBotAnswerInput {
+  questionId: string;
+  answer: string | string[];
+}
+
+export interface ApplyBotAnswerQuestionsRequest {
+  answers: ApplyBotAnswerInput[];
+}
+
+export interface ApplyBotAnswerQuestionsResponse {
+  questions: ApplyBotPausedQuestionResponse[];
+}
+
+export interface ApplyBotResumeResponse {
+  status: "resumed";
+}
+
+// --------------------------------------------------------------------------
 // Email import (epic c7015f7; endpoints built on ticket d558d48, which
 // deliberately left the wire contract for ticket 0022243 -- apps/web's
 // first real consumer -- to pick. These mirror

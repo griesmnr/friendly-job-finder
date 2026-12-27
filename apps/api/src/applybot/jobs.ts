@@ -932,6 +932,151 @@ export async function listApplyJobQuestions(
   return result.rows.map(mapQuestionRow);
 }
 
+/**
+ * This user's jobs currently waiting on them, newest pause first (ticket
+ * b1f1a40, child #6). "Waiting on them" is exactly the pause predicate
+ * resumeApplyJob already uses -- `needs_human` AND a PRE-SUBMIT phase --
+ * so a job past the submit boundary (an unknown or unrecorded submit,
+ * §5.4) never shows up here: that is a different kind of needs_human, with
+ * no question to answer and no resume, and surfacing it as "needs your
+ * input" would be a lie. See jobs.ts's own header comment on the three
+ * meanings of needs_human.
+ *
+ * `finished_at` is when the pause happened (pauseApplyJobForQuestions sets
+ * it in the same statement that sets status), so ordering by it descending
+ * is "most recently paused first" -- the one a user who just watched
+ * ApplyBot stop is most likely looking for.
+ */
+export async function listApplyJobsNeedingInputForUser(userId: string): Promise<ApplyJob[]> {
+  const result = await getPool().query<ApplyJobRow>(
+    `SELECT ${JOB_COLUMNS} FROM applybot_jobs
+     WHERE user_id = $1 AND status = 'needs_human' AND phase = ANY ($2::text[])
+     ORDER BY finished_at DESC NULLS LAST, created_at DESC`,
+    [userId, [...PRE_SUBMIT_PHASES]],
+  );
+  return result.rows.map(mapJobRow);
+}
+
+/**
+ * THE STRUCTURAL-PAUSE SENTINEL (ticket b1f1a40, design §6.8, following up
+ * on af70329's note that §6.8's "question text exactly as the user would
+ * read it on the form" cannot apply to a structural pause -- a multi-page
+ * form or an unresolvable submit control is about the form's SHAPE, not
+ * one of its fields).
+ *
+ * THE PROBLEM THIS WORKS AROUND: `applybot_job_questions` has no column
+ * saying "this row is not really about a form field". `control_kind =
+ * 'choice'` with no options is ALREADY the encoding submission/types.ts's
+ * questionDraftFor uses for an ordinary yes/no FIELD question (a boolean
+ * control -- "child #6 renders the two answers" is that file's own
+ * comment), so a bare "no options" cannot be the signal: it would
+ * misclassify a real yes/no field question as structural.
+ *
+ * What IS free, because nothing has ever written it: an EMPTY array is
+ * schema-legal for a choice question (the CHECK only forbids options on a
+ * NON-choice kind; it says nothing about an empty one) and no existing
+ * writer produces it -- a boolean field question leaves `options` absent
+ * (-> NULL), and a real choice/multi_choice field question always has at
+ * least one option. So `options: []` (a present, empty array -- NOT null)
+ * is free to mean "structural" without colliding with anything already
+ * written. `isStructuralPauseQuestion` below is the one place that reads
+ * the signal back; `submission/plan.ts`'s `submitRefusalQuestion` is the
+ * only writer.
+ *
+ * THIS IS A CONVENTION, NOT A SCHEMA GUARANTEE, and that is a real gap:
+ * nothing stops a future writer from passing `options: []` for an
+ * ordinary field question by accident, and nothing stops a future reader
+ * from treating null and `[]` as the same "no options" case the way an
+ * `??` almost always should. A real discriminator -- a `kind: 'field' |
+ * 'structural'` column on `applybot_job_questions` -- is the clean fix and
+ * was deliberately NOT added here: CLAUDE.md requires the PM to allocate a
+ * migration timestamp before one is written, and this ticket's dispatch
+ * said no migration was expected. Flagged in this ticket's report as a
+ * recommended fast-follow rather than added unasked.
+ */
+export const STRUCTURAL_PAUSE_OPTIONS: readonly ApplyJobQuestionOption[] = [];
+
+/**
+ * True for a pause "question" that is not about one of the form's fields
+ * at all -- see STRUCTURAL_PAUSE_OPTIONS above for the full argument. A
+ * plain yes/no field question (`choice`, options absent/null) reads
+ * false; a real choice/multi_choice field question (options non-empty)
+ * reads false; only `choice` with a PRESENT, EMPTY option list reads true.
+ */
+export function isStructuralPauseQuestion(
+  question: Pick<ApplyJobQuestionDraft, "controlKind" | "options">,
+): boolean {
+  return (
+    question.controlKind === "choice" &&
+    question.options !== null &&
+    question.options !== undefined &&
+    question.options.length === 0
+  );
+}
+
+export interface ApplyJobQuestionAnswerInput {
+  questionId: string;
+  /** Whatever the user gave, stored faithfully (design §4.3) -- never normalised, bucketed or validated against a vocabulary this layer invents. */
+  answer: unknown;
+}
+
+/**
+ * Records the user's answers to a paused job's questions (ticket b1f1a40,
+ * design §4.3's "(question text, control shape, the user's answer)"
+ * tuple -- this is the write side of it).
+ *
+ * Scoped by `userId` AND `jobId` AND the job's own pause state, all three
+ * in the one UPDATE: a question row already carries its owner (`user_id`,
+ * FK-enforced to agree with its job, same composite-key argument
+ * migration 1798700000000 makes for `applybot_job_plans`), but writing an
+ * answer onto a job that has since moved on -- resumed, succeeded, failed,
+ * or crossed the submit boundary -- would be recording an answer to a
+ * question nothing is waiting on any more. The `j.status`/`j.phase` join
+ * makes that a no-op (rowCount 0 for that id) rather than a write that
+ * silently lands on a stale row.
+ *
+ * Returns how many of the given answers were actually written -- fewer
+ * than `answers.length` means some ids did not resolve to one of this
+ * user's OUTSTANDING questions on this PAUSED job (wrong id, someone
+ * else's question, or the job moved on between the dashboard loading and
+ * this request). The caller decides what that means for its response; this
+ * function does not throw for it; a `questionId` that fails to parse as a
+ * uuid DOES throw (a Postgres 22P02), since that is a malformed request
+ * rather than a stale one.
+ *
+ * NOT RESTRICTED TO UNANSWERED QUESTIONS: a user may update an earlier
+ * answer before resuming (deliberately useful if they just mis-typed
+ * something) -- see applybot_job_questions_answer_is_stamped's
+ * biconditional, which this satisfies the same way `pauseApplyJobForQuestions`
+ * does, by writing `answer` and `answered_at` in the same statement.
+ */
+export async function answerApplyJobQuestions(
+  userId: string,
+  jobId: string,
+  answers: readonly ApplyJobQuestionAnswerInput[],
+): Promise<number> {
+  if (answers.length === 0) return 0;
+  const result = await getPool().query(
+    `UPDATE applybot_job_questions q
+     SET answer = a.answer, answered_at = now()
+     FROM jsonb_to_recordset($3::jsonb) AS a(id uuid, answer jsonb),
+          applybot_jobs j
+     WHERE q.id = a.id
+       AND q.job_id = $2
+       AND q.user_id = $1
+       AND j.id = q.job_id
+       AND j.status = 'needs_human'
+       AND j.phase = ANY ($4::text[])`,
+    [
+      userId,
+      jobId,
+      JSON.stringify(answers.map((a) => ({ id: a.questionId, answer: a.answer }))),
+      [...PRE_SUBMIT_PHASES],
+    ],
+  );
+  return result.rowCount ?? 0;
+}
+
 export type ResumeApplyJobOutcome =
   | { kind: "resumed"; job: ApplyJob }
   /**

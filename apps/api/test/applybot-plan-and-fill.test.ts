@@ -13,7 +13,7 @@ import type { FieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type { PostedSalaryRange } from "../src/applybot/fields/types.js";
-import type { ClaimedApplyJob } from "../src/applybot/jobs.js";
+import { type ClaimedApplyJob, isStructuralPauseQuestion } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
 import { type SubmitStep, createApplyBotSubmissionFor } from "../src/applybot/submission/index.js";
 import { createPlanStep, permissionFor } from "../src/applybot/submission/plan.js";
@@ -752,6 +752,15 @@ describe("plan, against a real page", () => {
     expect(recorded).toHaveLength(1);
     expect(recorded[0].submitControlLabel).toBeNull();
     expect(recorded[0].plan.entries.length).toBeGreaterThan(0);
+    // Ticket b1f1a40: this is a STRUCTURAL pause (the form's shape, not one
+    // of its fields), and the dashboard needs to tell that apart from an
+    // ordinary yes/no field question -- both use controlKind "choice" with
+    // no options. The signal is a PRESENT, EMPTY options array rather than
+    // an absent/null one; see STRUCTURAL_PAUSE_OPTIONS's comment in
+    // jobs.ts.
+    const question = outcome.kind === "pause" ? outcome.questions[0] : null;
+    expect(question?.options).toEqual([]);
+    expect(question && isStructuralPauseQuestion(question)).toBe(true);
   });
 
   it("pauses when the only forward control is a Next", async () => {
@@ -763,6 +772,11 @@ describe("plan, against a real page", () => {
     })(page, fakeJob({ jobUrl: `${server.origin}/continue-only` }));
     expect(outcome.kind).toBe("pause");
     expect(outcome.kind === "pause" && outcome.summary).toMatch(/single-page/);
+    // Same structural signal as the multi-page case above: a Next/Continue
+    // dead end is also about the form's SHAPE, not a field.
+    const question = outcome.kind === "pause" ? outcome.questions[0] : null;
+    expect(question?.options).toEqual([]);
+    expect(question && isStructuralPauseQuestion(question)).toBe(true);
   });
 
   it("asks which resume to send when the user has more than one and the form wants one (§8)", async () => {
@@ -787,6 +801,12 @@ describe("plan, against a real page", () => {
 
     expect(outcome.kind).toBe("pause");
     expect(outcome.kind === "pause" && outcome.questions[0].options).toHaveLength(2);
+    // Ticket b1f1a40: a REAL field question (real option list) must never
+    // be misread as structural, however empty-options-means-structural
+    // sounds in isolation -- this one has options, so it is false however
+    // many there are.
+    const question = outcome.kind === "pause" ? outcome.questions[0] : null;
+    expect(question && isStructuralPauseQuestion(question)).toBe(false);
   });
 
   it("does NOT ask which resume to send when the form has no resume control (§4.2's scoping)", async () => {

@@ -9,6 +9,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerAiSpendRoutes } from "./admin/ai-spend-routes.js";
 import { registerApplicationPreferencesRoutes } from "./application-preferences/routes.js";
 import { registerApplicationRoutes } from "./applications/routes.js";
+import { registerApplyBotRoutes } from "./applybot/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import {
   type EmailApplicationClassifier,
@@ -497,6 +498,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerPreferencesRoutes(app, { resumeAnalysis });
   // Same reasoning, same lack of per-route plugin config today.
   registerApplicationPreferencesRoutes(app);
+  // Same reasoning, same lack of per-route plugin config today. ApplyBot's
+  // pause-and-resume surface (ticket b1f1a40, child #6) -- no dependency
+  // to pass through, unlike most of the routes around it: everything it
+  // needs (jobs.ts, submission/store.ts) is already module-level.
+  registerApplyBotRoutes(app);
   // Same reasoning again. registerApplicationRoutes above already uses
   // requireResume (src/resumes/routes.ts) even though it's registered
   // AFTER this call -- that's fine, since requireResume is a plain
