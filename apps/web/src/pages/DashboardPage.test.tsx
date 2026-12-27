@@ -5648,9 +5648,7 @@ describe("DashboardPage", () => {
         vi.fn().mockImplementation((input: RequestInfo | URL) => {
           const url = typeof input === "string" ? input : input.toString();
           if (url.includes("/posting-clicks")) {
-            return Promise.resolve(
-              jsonResponse({ error: "internal_error", message: "nope" }, 500),
-            );
+            return Promise.resolve(jsonResponse({ error: "internal_error", message: "nope" }, 500));
           }
           return Promise.resolve(jsonResponse(body));
         }),

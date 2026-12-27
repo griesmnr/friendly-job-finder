@@ -798,9 +798,7 @@ describe("resetUser safety checks", () => {
     // (redundant route, also like applybot_jobs). seedUser writes one
     // click per application via the real write path, so this user
     // (seeded with 1) has 1.
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
-      "application_posting_clicks.user_id -> users",
-    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("application_posting_clicks.user_id -> users");
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
       "application_posting_clicks.application_id -> applications",
     );

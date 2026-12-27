@@ -208,9 +208,10 @@ describe("POST /applications/:id/posting-clicks", () => {
     expect(first.statusCode).toBe(201);
     expect(second.statusCode).toBe(201);
     expect(first.json().id).not.toBe(second.json().id);
-    const rows = await pool.query("SELECT 1 FROM application_posting_clicks WHERE application_id = $1", [
-      application.id,
-    ]);
+    const rows = await pool.query(
+      "SELECT 1 FROM application_posting_clicks WHERE application_id = $1",
+      [application.id],
+    );
     expect(rows.rows).toHaveLength(2);
   });
 

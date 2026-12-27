@@ -332,11 +332,14 @@ export async function recordPostingClick(
   surface: PostingClickSurface,
 ): Promise<void> {
   try {
-    await fetch(`${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/posting-clicks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ surface }),
-    });
+    await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/posting-clicks`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ surface }),
+      },
+    );
   } catch {
     // A rejected fetch (offline, DNS, the API being down) is exactly the
     // "losing a click to a failed request is acceptable" case the ticket

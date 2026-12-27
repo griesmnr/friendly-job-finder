@@ -172,7 +172,12 @@ describe("create-application-posting-clicks migration (ticket 2533436, Part 1)",
       // application_id nor posting_url says nothing about what was
       // clicked, and is rejected.
       await expect(
-        insertClick({ user_id: userId, application_id: null, posting_url: null, surface: "dashboard_row" }),
+        insertClick({
+          user_id: userId,
+          application_id: null,
+          posting_url: null,
+          surface: "dashboard_row",
+        }),
       ).rejects.toThrow(/application_posting_clicks_identifies_something_check/);
       // ...but EITHER ALONE is enough: posting_url with no application_id
       // (the shape a future posting-with-no-application-yet surface would
@@ -250,7 +255,11 @@ describe("create-application-posting-clicks migration (ticket 2533436, Part 1)",
       ).rejects.toThrow(/foreign key/i);
       // Same for a user that does not exist.
       await expect(
-        insertClick({ user_id: randomUUID(), application_id: applicationId, surface: "dashboard_row" }),
+        insertClick({
+          user_id: randomUUID(),
+          application_id: applicationId,
+          surface: "dashboard_row",
+        }),
       ).rejects.toThrow(/foreign key/i);
 
       await migrate("down", { count: 1 });
