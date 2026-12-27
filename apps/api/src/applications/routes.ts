@@ -3,17 +3,22 @@ import type {
   ApplicationResumeScoreResponse,
   ApplicationStatusEventResponse,
   ListApplicationsResponse,
+  PostingClickResponse,
+  PostingClickSurface,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { DatabaseError } from "pg";
 import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
   type ApplicationSortOrder,
+  type RecordPostingClickResult,
   findApplicationIdsWithPostings,
   getApplicationStatusHistory,
   listApplicationsForUser,
   listResumeScoresForApplications,
   markApplicationNotInterested,
+  recordPostingClick,
 } from "../db/queries.js";
 import type { ApplicationResumeScore } from "../db/types.js";
 import { requireResume } from "../resumes/routes.js";
@@ -124,6 +129,30 @@ function parseOffset(raw: string | undefined): ParamResult {
 
 function badRequest(reply: FastifyReply, error: string, message: string): FastifyReply {
   return reply.code(400).send({ error, message });
+}
+
+/**
+ * The closed set of `surface` values POST /applications/:id/posting-clicks
+ * accepts (ticket 2533436, Part 1). This is an API-layer validation list,
+ * NOT the migration's CHECK constraint -- there isn't one; see that
+ * migration's header for why a DB-level value list would be the wrong
+ * place for this. Validating here instead still gives a bad value an
+ * explicit 400 (same posture as parseSort above) without ever risking a
+ * stored click row erroring out of existence over a typo.
+ */
+const POSTING_CLICK_SURFACES: readonly PostingClickSurface[] = ["dashboard_row"];
+
+function parseSurface(
+  raw: unknown,
+): { ok: true; value: PostingClickSurface } | { ok: false; message: string } {
+  if (typeof raw !== "string") {
+    return { ok: false, message: `surface must be one of: ${POSTING_CLICK_SURFACES.join(", ")}.` };
+  }
+  const match = POSTING_CLICK_SURFACES.find((surface) => surface === raw);
+  if (match === undefined) {
+    return { ok: false, message: `surface must be one of: ${POSTING_CLICK_SURFACES.join(", ")}.` };
+  }
+  return { ok: true, value: match };
 }
 
 /**
@@ -385,6 +414,99 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         source: result.event.source,
         rawNote: result.event.rawNote,
       } satisfies ApplicationStatusEventResponse;
+    },
+  );
+
+  /**
+   * Records one click on an application's posting link -- ticket 2533436,
+   * Part 1 of "did the user apply through us?". The dashboard's "Open job
+   * page" link (DashboardPage.tsx) fires this from an `onClick` alongside
+   * its real navigation, NOT instead of it -- see that component's own
+   * comment for why this has to be fire-and-forget rather than a redirect.
+   *
+   * Nothing here can block or alter navigation, by construction: this is a
+   * plain POST the client does not await, and losing a click to a failed
+   * request (network failure, this route 404ing, a 500) is accepted
+   * (ticket's own acceptance criteria) rather than retried or queued --
+   * see application_posting_clicks's migration header for why that is the
+   * right tradeoff for a signal this cheap to lose and this cheap to
+   * capture.
+   *
+   * Same preHandler chain as every other route on this file (requireSession
+   * then requireResume): the one surface that calls this today is
+   * dashboard-only, gated exactly the way the rest of it is.
+   *
+   * 404 (application_not_found), not 403, for an id that does not exist OR
+   * belongs to another account -- deliberately indistinguishable, same
+   * posture and same wording as markApplicationNotInterested/
+   * deleteApplication above. recordPostingClick itself refuses to record
+   * for anyone but the id's real owner; this route adds no separate
+   * ownership check of its own.
+   *
+   * THE SAME 404 ALSO COVERS A RACE recordPostingClick's own comment now
+   * documents: the application existing when its INSERT ... SELECT reads
+   * it and being deleted before that statement's foreign-key check runs.
+   * That raises 23503 on application_posting_clicks_application_id_fkey
+   * rather than returning zero rows, so it has to be caught here, not
+   * answered by the ordinary `!result.ok` branch below -- and it is caught
+   * HERE, not inside recordPostingClick, because turning it into the
+   * Known Trap this codebase already names (a pg DatabaseError's `.name`
+   * is literally the string "error", so logging only that makes a
+   * deadlock/FK-violation/CHECK-violation indistinguishable) needs
+   * `request.log`, which nothing in src/db/queries.ts has. Same shape as
+   * src/email/import/routes.ts's `failure()`.
+   */
+  app.post<{ Params: { id: string }; Body: unknown }>(
+    "/applications/:id/posting-clicks",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const body = request.body;
+      const rawSurface =
+        typeof body === "object" && body !== null && "surface" in body
+          ? (body as { surface: unknown }).surface
+          : undefined;
+      const surfaceResult = parseSurface(rawSurface);
+      if (!surfaceResult.ok) {
+        return badRequest(reply, "invalid_surface", surfaceResult.message);
+      }
+
+      const applicationNotFound = (): FastifyReply =>
+        reply.code(404).send({
+          error: "application_not_found",
+          message: "No application with that id exists for this account.",
+        });
+
+      let result: RecordPostingClickResult;
+      try {
+        result = await recordPostingClick(user.id, request.params.id, surfaceResult.value);
+      } catch (err) {
+        if (err instanceof DatabaseError && err.code === "23503") {
+          request.log.info(
+            { code: err.code, constraint: err.constraint },
+            "posting click: application was deleted concurrently, answering application_not_found",
+          );
+          return applicationNotFound();
+        }
+        throw err;
+      }
+
+      if (!result.ok) {
+        return applicationNotFound();
+      }
+
+      return reply.code(201).send({
+        id: result.click.id,
+        applicationId: result.click.applicationId,
+        postingUrl: result.click.postingUrl,
+        surface: result.click.surface,
+        clickedAt: result.click.clickedAt.toISOString(),
+      } satisfies PostingClickResponse);
     },
   );
 

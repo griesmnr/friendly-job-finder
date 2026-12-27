@@ -12,6 +12,7 @@ import {
   createUser,
   linkResumeToUser,
   listResumesForUser,
+  recordPostingClick,
   saveJobScore,
 } from "../src/db/queries.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -76,6 +77,7 @@ beforeEach(async () => {
     "application_postings",
     "tailored_resumes",
     "applybot_jobs",
+    "application_posting_clicks",
     "email_import_scans",
     "email_import_messages",
     "google_oauth_tokens",
@@ -163,6 +165,9 @@ async function applicationWithEveryChildRow(
     `INSERT INTO applybot_jobs (user_id, application_id, status) VALUES ($1, $2, 'queued')`,
     [userId, application.id],
   );
+  // Ticket 2533436, Part 1. Through the real write path, like
+  // addStatusEvent/saveJobScore above.
+  expect((await recordPostingClick(userId, application.id, "dashboard_row")).ok).toBe(true);
 
   return { applicationId: application.id, resumeId };
 }
@@ -195,8 +200,9 @@ async function approvedImportMessage(
 describe("DELETE /applications/:id (ticket 945e806)", () => {
   it("pins every foreign key into `applications` and the ON DELETE action of each", async () => {
     // THE GUARD, not a description of one. The row-count test further down
-    // proves what happens to the six child tables that exist today; this
-    // proves there are only six, so a seventh added later cannot slip into
+    // proves what happens to the seven child tables that exist today
+    // (application_posting_clicks added by ticket 2533436, Part 1); this
+    // proves there are only seven, so an eighth added later cannot slip into
     // the cascade unnoticed -- which is the difference between "we tested the
     // cascade" and "the cascade cannot change without us hearing about it".
     //
@@ -225,6 +231,11 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     );
 
     expect(keys.rows).toEqual([
+      // Ticket 2533436, Part 1: a click record has no recomputation cost
+      // and is only ever meaningful attached to the application it was
+      // about, so this really does cascade -- see that migration's header
+      // for why this one is unlike the two 'n's below.
+      { fk: "application_posting_clicks.application_id", on_delete: "c" },
       { fk: "application_postings.application_id", on_delete: "c" },
       { fk: "application_resume_scores.application_id", on_delete: "c" },
       { fk: "applybot_jobs.application_id", on_delete: "c" },
@@ -355,6 +366,7 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     expect(await count("application_postings", applicationId)).toBe(1);
     expect(await count("tailored_resumes", applicationId)).toBe(1);
     expect(await count("applybot_jobs", applicationId)).toBe(1);
+    expect(await count("application_posting_clicks", applicationId)).toBe(1);
 
     const response = await app.inject({
       method: "DELETE",
@@ -375,6 +387,7 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     expect(await count("application_postings", applicationId)).toBe(0);
     expect(await count("tailored_resumes", applicationId)).toBe(0);
     expect(await count("applybot_jobs", applicationId)).toBe(0);
+    expect(await count("application_posting_clicks", applicationId)).toBe(0);
 
     // NOT GONE: the resume itself and the user. The cascade runs from the
     // application downward, never sideways into things the application

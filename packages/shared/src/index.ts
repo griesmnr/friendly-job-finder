@@ -2215,3 +2215,29 @@ export interface EmailStatusUpdateAlreadyAppliedResponse {
   /** Null when the application it moved has since been deleted. */
   applicationId: string | null;
 }
+
+/**
+ * Where on the product a recorded posting click happened (ticket 2533436,
+ * Part 1 of "did the user apply through us?"). Closed in TypeScript only --
+ * see the application_posting_clicks migration's header for why there is
+ * deliberately no DB-level CHECK against this set. "dashboard_row" is the
+ * one surface wired up today (the dashboard's "Open job page" link); the
+ * ticket names a live-search-result click as a likely future second value,
+ * not yet built.
+ */
+export type PostingClickSurface = "dashboard_row";
+
+/** Body for POST /applications/:id/posting-clicks (ticket 2533436, Part 1). */
+export interface RecordPostingClickRequest {
+  surface: PostingClickSurface;
+}
+
+/** 201 response from POST /applications/:id/posting-clicks. */
+export interface PostingClickResponse {
+  id: string;
+  applicationId: string;
+  postingUrl: string | null;
+  surface: string;
+  /** ISO 8601. */
+  clickedAt: string;
+}

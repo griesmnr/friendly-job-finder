@@ -15,6 +15,7 @@ import {
   googleSignInUrl,
   listApplications,
   listApplyBotJobsNeedingInput,
+  recordPostingClick,
   requestTailoringSuggestions,
   resumeApplyBotJob,
   savePreferences,
@@ -35,6 +36,49 @@ describe("googleSignInUrl", () => {
 
     expect(url).toBe("/api/auth/google");
     expect(url.startsWith("http")).toBe(false);
+  });
+});
+
+describe("recordPostingClick", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("POSTs surface in the body, to the right URL, and returns nothing (there is no result to branch on)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 201 })));
+
+    const result = await recordPostingClick("app-1", "dashboard_row");
+
+    expect(result).toBeUndefined();
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/applications/app-1/posting-clicks");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ surface: "dashboard_row" });
+  });
+
+  it("encodes the application id into the URL", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 201 })));
+
+    await recordPostingClick("app/with slash", "dashboard_row");
+
+    const [url] = vi.mocked(fetch).mock.calls[0] as [string];
+    expect(url).toBe("/api/applications/app%2Fwith%20slash/posting-clicks");
+  });
+
+  // THE PROPERTY THE TICKET MOST CARES ABOUT: a failed request never
+  // throws out of this function, and never leaves anything for the caller
+  // to notice -- see this function's own doc comment for why that is
+  // deliberate rather than an oversight.
+  it("never rejects when fetch itself rejects (offline, DNS, the API down)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(recordPostingClick("app-1", "dashboard_row")).resolves.toBeUndefined();
+  });
+
+  it("never rejects on a non-2xx response either -- a 404 or 500 is not inspected", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
+
+    await expect(recordPostingClick("app-1", "dashboard_row")).resolves.toBeUndefined();
   });
 });
 

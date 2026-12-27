@@ -30,6 +30,7 @@ import {
   finishSearchRun,
   linkResumeToUser,
   listResumesForUser,
+  recordPostingClick,
   saveJobScore,
   saveResumeAnalysis,
   setSelectedResumesForScoring,
@@ -93,6 +94,10 @@ const TABLES = [
   "email_import_messages",
   "sessions",
   "google_oauth_tokens",
+  // Ticket 2533436's click log -- carries its own user_id, like
+  // applybot_jobs, so the cascade into it is direct, not through
+  // applications.
+  "application_posting_clicks",
 ] as const;
 
 const pool = getPool();
@@ -250,6 +255,10 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
     sessions: "SELECT to_jsonb(t)::text AS row FROM sessions t WHERE user_id = $1 ORDER BY 1",
     google_oauth_tokens:
       "SELECT to_jsonb(t)::text AS row FROM google_oauth_tokens t WHERE user_id = $1 ORDER BY 1",
+    // Carries its own user_id (ticket 2533436), same direct form as
+    // applybot_jobs above.
+    application_posting_clicks:
+      "SELECT to_jsonb(t)::text AS row FROM application_posting_clicks t WHERE user_id = $1 ORDER BY 1",
   };
   const snapshot: Record<string, string[]> = {};
   for (const table of TABLES) {
@@ -294,6 +303,11 @@ async function seedUser(email: string, applicationCount: number): Promise<string
        VALUES ($1, $2, $3)`,
       [app.id, `Seeded posting for ${email} ${i}.`, "Portland, OR"],
     );
+    // One recorded click per application (ticket 2533436), through the
+    // REAL write path (recordPostingClick) rather than raw SQL -- unlike
+    // application_postings/tailored_resumes above, this table's write
+    // path already exists, so there is no reason to bypass it.
+    expect((await recordPostingClick(user.id, app.id, "dashboard_row")).ok).toBe(true);
     // One queued ApplyBot job per application (ticket fb67794).
     expect((await enqueueApplyJob(user.id, app.id)).kind).toBe("enqueued");
   }
@@ -547,6 +561,9 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
+      // One click per application (ticket 2533436); TARGET is seeded
+      // with 3 applications.
+      expect(stdout).toMatch(/application_posting_clicks\s+3\n/);
       expect(stdout).toContain("--confirm");
 
       expect(await snapshotAll()).toEqual(before);
@@ -589,6 +606,7 @@ describe("reset-user CLI against a disposable database", () => {
       expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1/);
+      expect(stdout).toMatch(/application_posting_clicks\s+3\n/);
 
       // Target: every row in every table is gone.
       const targetAfter = await snapshotUser(targetId);
@@ -699,7 +717,7 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(26);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(28);
     // Tickets 945e806 and 904e7bc: the two foreign keys into user data that
     // deliberately do NOT cascade, both on email_import_messages and both for
     // the same reason -- deleting an application must not destroy the row
@@ -775,6 +793,16 @@ describe("resetUser safety checks", () => {
       "application_postings.application_id -> applications",
     );
     expect(result.counts.applicationPostings).toBe(1);
+    // And application_posting_clicks (ticket 2533436), which carries its
+    // own user_id (direct, like applybot_jobs) AND an application_id
+    // (redundant route, also like applybot_jobs). seedUser writes one
+    // click per application via the real write path, so this user
+    // (seeded with 1) has 1.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("application_posting_clicks.user_id -> users");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "application_posting_clicks.application_id -> applications",
+    );
+    expect(result.counts.applicationPostingClicks).toBe(1);
     // And seen_job_titles (ticket 43b1ee8), whose rows this user got from
     // seedUser's own preferences save -- every save records the titles it
     // kept.

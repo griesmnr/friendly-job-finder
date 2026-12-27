@@ -66,6 +66,20 @@
 //                                       (same migration)
 //   email_import_messages.application_id     -> applications CASCADE
 //                                       (same migration)
+//   application_posting_clicks.user_id        -> users CASCADE
+//                                       (..._create-application-posting-clicks.ts)
+//   application_posting_clicks.application_id -> applications CASCADE
+//                                       (same migration)
+//
+// application_posting_clicks (ticket 2533436, Part 1) carries its own
+// user_id, like applybot_jobs above, so the user path is direct; its
+// application_id is a SECOND, redundant route to the same deletion, not
+// the only one, same shape as applybot_jobs.application_id. Unlike
+// email_import_messages.application_id two lines up, this one really is
+// CASCADE: a click record has no recomputation cost and is only ever
+// meaningful attached to the application it was about, so there is no
+// "don't destroy the thing that cost money to learn" reason to SET NULL
+// here -- see that migration's header.
 //
 // application_resume_scores (ticket 2b94cb8) is the one table here that
 // reaches the user through TWO parents and has no user_id of its own: a
@@ -281,6 +295,13 @@ export interface UserDataCounts {
   emailImportMessages: number;
   sessions: number;
   googleOAuthTokens: number;
+  /**
+   * Recorded clicks on a posting link (ticket 2533436, Part 1). Carries its
+   * own user_id, like applybotJobs above, so this is a direct count, not
+   * reached through `applications`. Append-only, and normally small --
+   * one row per real click a human made, nothing synthetic writes it.
+   */
+  applicationPostingClicks: number;
 }
 
 export interface ResetUserResult {
@@ -296,6 +317,8 @@ export interface ResetUserResult {
  * header for which migration created each one.
  */
 export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
+  "application_posting_clicks.application_id -> applications",
+  "application_posting_clicks.user_id -> users",
   "application_preferences.user_id -> users",
   "application_postings.application_id -> applications",
   "application_resume_scores.application_id -> applications",
@@ -395,6 +418,9 @@ const USER_DATA_TABLES = [
   "email_import_messages",
   "sessions",
   "google_oauth_tokens",
+  // Ticket 2533436's click log, carrying its own user_id like
+  // applybot_jobs above -- the user path is direct.
+  "application_posting_clicks",
 ];
 
 /**
@@ -644,6 +670,14 @@ async function lockUserData(
     ["sessions", "id"],
     // PRIMARY KEY (user_id) -- one row per user, as above.
     ["google_oauth_tokens", null],
+    // Ticket 2533436's click log. Carries its own user_id, like
+    // applybot_jobs above, so no join-through-a-parent form is needed. Its
+    // only write path (recordPostingClick) FK-checks `applications`,
+    // already locked FOR UPDATE before this loop even starts (this
+    // function's very first statement), so there is no ordering concern
+    // here the way there is for application_resume_scores/tailored_resumes/
+    // application_postings below -- same reasoning as applybot_jobs.
+    ["application_posting_clicks", "id"],
   ];
   for (const [table, orderBy] of userOwnedTables) {
     await client.query(
@@ -741,6 +775,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     email_import_messages: number;
     sessions: number;
     google_oauth_tokens: number;
+    application_posting_clicks: number;
   }>(
     `SELECT
        (SELECT count(*) FROM applications WHERE user_id = $1)::int AS applications,
@@ -768,7 +803,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM email_import_scans WHERE user_id = $1)::int AS email_import_scans,
        (SELECT count(*) FROM email_import_messages WHERE user_id = $1)::int AS email_import_messages,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
-       (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens`,
+       (SELECT count(*) FROM google_oauth_tokens WHERE user_id = $1)::int AS google_oauth_tokens,
+       (SELECT count(*) FROM application_posting_clicks WHERE user_id = $1)::int AS application_posting_clicks`,
     [userId],
   );
   const row = result.rows[0];
@@ -791,6 +827,7 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     emailImportMessages: row.email_import_messages,
     sessions: row.sessions,
     googleOAuthTokens: row.google_oauth_tokens,
+    applicationPostingClicks: row.application_posting_clicks,
   };
 }
 
@@ -1002,6 +1039,7 @@ export function formatResult(result: ResetUserResult): string {
     ["email_import_messages", counts.emailImportMessages],
     ["sessions", counts.sessions],
     ["google_oauth_tokens", counts.googleOAuthTokens],
+    ["application_posting_clicks", counts.applicationPostingClicks],
   ] as const;
   const table = rows.map(([name, n]) => `  ${name.padEnd(24)} ${n}`);
   if (result.mode === "dry-run") {
