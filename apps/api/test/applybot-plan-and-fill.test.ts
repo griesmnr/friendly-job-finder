@@ -670,6 +670,10 @@ describe("plan, against a real page", () => {
      */
     const source = readFileSync(path.join(API_DIR, "src/applybot/submission/plan.ts"), "utf8");
     const loadsAnswers = source.indexOf("await deps.loadAnswers(job.userId)");
+    // The anchor must be unique, or `indexOf` silently measures the wrong
+    // one -- the recurring-string trap this file's own `lastIndexOf` on
+    // `readAtsContext(page)` exists to avoid.
+    expect(source.split("await deps.loadAnswers(job.userId)")).toHaveLength(2);
     expect(loadsAnswers).toBeGreaterThan(0);
     for (const interaction of [
       "await readAtsContext(page)",
@@ -683,7 +687,13 @@ describe("plan, against a real page", () => {
       expect(source.lastIndexOf(interaction), interaction).toBeLessThan(loadsAnswers);
     }
     // And nothing else in the module reaches for the page after that point.
-    expect(source.slice(loadsAnswers)).not.toMatch(/\bpage\.[a-z]/);
+    // `[(,]\s*page\b` as well as `page.` -- fixed after review, which
+    // measured the gap: the member-access sweep alone was GREEN when a
+    // helper `probeAgain(page)` was added after the load and touched the
+    // page inside itself. "Extract a helper" is the most natural refactor
+    // shape there is, so the sweep has to see `page` in call position too,
+    // not just dotted access.
+    expect(source.slice(loadsAnswers)).not.toMatch(/[(,]\s*page\b|\bpage\./);
   });
 
   it("PUTS NO USER DATA INTO THE PAGE -- not in the markup, not in a value, not in a request", async () => {
