@@ -102,7 +102,12 @@ function booleanFieldQuestion(text: string): readonly ApplyJobQuestionDraft[] {
 
 function structuralQuestion(text: string): readonly ApplyJobQuestionDraft[] {
   return [
-    { questionText: text, controlKind: "choice", options: STRUCTURAL_PAUSE_OPTIONS, kind: "structural" },
+    {
+      questionText: text,
+      controlKind: "choice",
+      options: STRUCTURAL_PAUSE_OPTIONS,
+      kind: "structural",
+    },
   ];
 }
 
