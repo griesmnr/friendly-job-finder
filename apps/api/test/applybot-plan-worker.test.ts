@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
@@ -408,4 +410,59 @@ describe("the worker enforces the order, and cannot fill what it was not handed"
       await running.stop();
     }
   }, 120_000);
+});
+
+// ==========================================================================
+// The one promise in this ticket that a comment cannot keep.
+// ==========================================================================
+
+describe("the posted-salary-range seam is wired as soon as anything stores a range", () => {
+  /**
+   * `buildSubmissionDependencies`'s `postedSalaryRange` returns a constant
+   * `null`, because nothing in the schema stores a posting's pay range --
+   * so design §4.4's three range-relative preferences all degrade to
+   * `salary_no_posting_range`, always. Ticket `13990ad` adds the storage,
+   * and the comment beside that line calls itself "the one line that
+   * changes when it lands".
+   *
+   * THIS TEST IS WHAT MAKES THAT CHANGE NON-OPTIONAL. The failure mode it
+   * guards is silent and has happened here before: child #2's salary rules
+   * were correct and tested for days while their input never arrived, which
+   * is why `13990ad` exists at all. If both branches merge and this stub
+   * stays, the exact defect `13990ad` was filed to fix reappears one layer
+   * up, with nothing red anywhere.
+   *
+   * It is deliberately CONDITIONAL, and that is the point rather than a
+   * weakness: green before the storage lands (the stub is the honest answer
+   * then), green after it is wired, and RED in the gap between the two.
+   * test/applybot-plan-and-fill.test.ts's own §4.4 block pins the other
+   * half -- that the seam is consulted at all, per application, and that
+   * its answer reaches `buildFillPlan`.
+   */
+  it("either nothing stores a range yet, or the dependency reads it", () => {
+    const apiDir = new URL("..", import.meta.url).pathname;
+    const queries = readFileSync(path.join(apiDir, "src/db/queries.ts"), "utf8");
+    const wiring = readFileSync(path.join(apiDir, "src/applybot/submission/index.ts"), "utf8");
+    const stillAStub = /async postedSalaryRange\(\) \{\s*\n\s*return null;\s*\n\s*\},/.test(wiring);
+
+    // Any of these in queries.ts means a posting's pay range is now
+    // readable. Several spellings, because the reader's exact name is
+    // `13990ad`'s to choose and this guard must not depend on guessing it.
+    const storageLanded =
+      /PostedSalaryRange|SalaryRangeForApplication|salary_range|salary_min_usd|salary_max_usd/i.test(
+        queries,
+      );
+
+    if (!storageLanded) {
+      expect(
+        stillAStub,
+        "nothing stores a posting's salary range yet, so buildSubmissionDependencies.postedSalaryRange should still be the documented stub",
+      ).toBe(true);
+      return;
+    }
+    expect(
+      stillAStub,
+      "src/db/queries.ts can now read a posting's salary range, so buildSubmissionDependencies.postedSalaryRange must call it instead of returning null -- otherwise every range-relative salary preference silently degrades to salary_no_posting_range (design §4.4). Wire it up and delete this guard.",
+    ).toBe(false);
+  });
 });

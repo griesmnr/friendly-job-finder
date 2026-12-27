@@ -12,6 +12,7 @@ import { readFieldInventory } from "../src/applybot/fields/inventory.js";
 import type { FieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
+import type { PostedSalaryRange } from "../src/applybot/fields/types.js";
 import type { ClaimedApplyJob } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
 import { type SubmitStep, createApplyBotSubmissionFor } from "../src/applybot/submission/index.js";
@@ -225,6 +226,9 @@ interface DepsOverrides {
   resumeBytes?: Buffer | null;
   mapper?: FieldMapper;
   recorded?: ApplyBotPlanRecord[];
+  /** Design §4.4's input. See the posting-range block at the end of this file. */
+  postedSalaryRange?: PostedSalaryRange | null;
+  salaryRangeAskedFor?: string[];
 }
 
 function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
@@ -256,8 +260,9 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
       if (bytes === null) return null;
       return { fileName: SENTINEL_RESUME_NAME, contentType: DOCX, bytes };
     },
-    async postedSalaryRange() {
-      return null;
+    async postedSalaryRange(applicationId) {
+      overrides.salaryRangeAskedFor?.push(applicationId);
+      return overrides.postedSalaryRange ?? null;
     },
     async recordPlan(_job, record) {
       recorded.push(record);
@@ -983,4 +988,97 @@ describe("plan, against the three captured vendor forms", () => {
       }
     }, 60_000);
   }
+});
+
+// ==========================================================================
+// 6. Design §4.4's posting-relative salary rows, and the seam that feeds
+// them.
+//
+// WHY THIS BLOCK EXISTS AT ALL. `buildSubmissionDependencies`'s
+// `postedSalaryRange` returns a constant `null` today, because nothing in
+// the schema stores a posting's pay range -- so every range-relative
+// preference degrades to `salary_no_posting_range`. Ticket `13990ad` adds
+// the storage, and the comment next to that line says it is "the one line
+// that changes when it lands".
+//
+// A COMMENT IS NOT A TEST, and this project has watched that exact promise
+// go unkept: child #2's salary rules were correct and tested for days while
+// their input never arrived, which is why `13990ad` was filed. So the two
+// halves are pinned here instead -- that the seam is consulted and its
+// answer reaches the plan (which a stub satisfies), and that the stub is
+// still a stub (which FAILS the moment the storage exists, forcing the
+// wire-up rather than leaving it to memory).
+// ==========================================================================
+
+describe("the posted salary range reaches the plan (design §4.4)", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  /** FILLABLE_FORM plus one required pay box. */
+  const WITH_SALARY = FILLABLE_FORM.replace(
+    "<fieldset",
+    '<div class="field"><label for="salary">Desired Salary *</label><input id="salary" name="salary" type="number" required></div><fieldset',
+  );
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer((method) =>
+      method === "GET" ? { body: WITH_SALARY } : { body: "ok" },
+    );
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  const rangeRelative: ApplicationPreferences = {
+    ...sentinelPreferences(),
+    salaryAsk: "range_midpoint",
+    minAnnualSalaryUsd: null,
+  };
+
+  async function planWith(range: PostedSalaryRange | null): Promise<{
+    record: ApplyBotPlanRecord;
+    askedFor: string[];
+  }> {
+    await page.goto(`${server.origin}/with-salary`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const askedFor: string[] = [];
+    await createPlanStep({
+      deps: testDeps({
+        recorded,
+        preferences: rangeRelative,
+        postedSalaryRange: range,
+        salaryRangeAskedFor: askedFor,
+      }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+    })(page, fakeJob({ jobUrl: `${server.origin}/with-salary` }));
+    return { record: recorded[0], askedFor };
+  }
+
+  it("asks the seam for THIS application's range, and answers the pay question from it", async () => {
+    const { record, askedFor } = await planWith({ minUsd: 150_000, maxUsd: 190_000 });
+
+    // Consulted, and per application -- not per user and not per worker.
+    expect(askedFor).toEqual(["00000000-0000-4000-8000-000000000003"]);
+    const salary = record.plan.entries.find((entry) => entry.preferenceKey === "salaryAsk");
+    expect(salary).toMatchObject({
+      action: "fill",
+      derivation: "salary_range_midpoint",
+      value: { kind: "number", number: 170_000 },
+    });
+  });
+
+  it("degrades to an ask when there is no range, naming the POSTING as the reason", async () => {
+    // The other half of the same assertion: if `plan` ignored the seam and
+    // hard-coded null, the test above would fail; if it ignored the seam
+    // and hard-coded a range, this one would.
+    const { record } = await planWith(null);
+    const salary = record.plan.entries.find((entry) => entry.preferenceKey === "salaryAsk");
+    expect(salary).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
+  });
 });
