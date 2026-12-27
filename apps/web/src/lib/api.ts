@@ -2021,8 +2021,16 @@ export async function listApplyBotJobsNeedingInput(): Promise<ListApplyBotJobsNe
   }
 
   try {
-    const data = (await response.json()) as ListApplyBotPausedJobsResponse;
-    return { ok: true, data };
+    const data = (await response.json()) as Partial<ListApplyBotPausedJobsResponse> | null;
+    // A 200 with no recognizable `jobs` array is treated as a failure, not
+    // as "nothing paused" -- same posture as getEmailImportPendingCount
+    // above. This component renders nothing on failure either way (see
+    // ApplyBotNeedsInputSection), so the distinction is about not reading
+    // a malformed body as real data, not about what the dashboard shows.
+    if (!Array.isArray(data?.jobs)) {
+      return { ok: false, status: 0 };
+    }
+    return { ok: true, data: { jobs: data.jobs } };
   } catch {
     return { ok: false, status: 0 };
   }

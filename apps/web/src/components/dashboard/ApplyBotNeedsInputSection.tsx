@@ -41,13 +41,22 @@ import { roleLabel } from "@/lib/unknownRole";
  * its caller, same as every other ApplyBot surface.
  */
 
-/** Renders nothing while this hasn't resolved yet, same posture as the
+/**
+ * Renders nothing while this hasn't resolved yet, same posture as the
  * application-preferences nudge's tri-state flags: a fetch that is merely
- * slow must not flash an empty section into existence and then fill it. */
-type LoadState =
-  | { phase: "loading" }
-  | { phase: "loaded"; jobs: ApplyBotPausedJobResponse[] }
-  | { phase: "error" };
+ * slow must not flash an empty section into existence and then fill it.
+ *
+ * NO SEPARATE "error" PHASE, deliberately. A failed fetch (network error,
+ * non-2xx, or a 200 whose body isn't the shape listApplyBotJobsNeedingInput
+ * expects) is folded into `jobs: []` -- the same render as "nothing
+ * paused" -- rather than a visible error card. This is a supplementary
+ * dashboard surface, not a critical path: failing silently costs the user
+ * one dashboard load where a real pause doesn't show up yet (it is still
+ * there next load), while an error card would be the exact "unsettling"
+ * announcement ticket 633c31a warns against, on every page view where the
+ * backend merely hiccups.
+ */
+type LoadState = { phase: "loading" } | { phase: "loaded"; jobs: ApplyBotPausedJobResponse[] };
 
 const INPUT_CLASS =
   "w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -97,7 +106,9 @@ export function ApplyBotNeedsInputSection({
       const result = await listApplyBotJobsNeedingInput();
       if (cancelled) return;
       if (!result.ok) {
-        setState({ phase: "error" });
+        // See LoadState's comment: a failed fetch renders exactly like
+        // "nothing paused", not as a visible error.
+        setState({ phase: "loaded", jobs: [] });
         return;
       }
       setState({ phase: "loaded", jobs: result.data.jobs });
@@ -168,16 +179,6 @@ export function ApplyBotNeedsInputSection({
   }
 
   if (state.phase === "loading") return null;
-
-  if (state.phase === "error") {
-    return (
-      <Card data-testid="applybot-needs-input-error" className="mb-4">
-        <CardContent className="py-4 text-sm text-muted-foreground">
-          Couldn't check whether any applications need your input right now.
-        </CardContent>
-      </Card>
-    );
-  }
 
   if (state.jobs.length === 0) return null;
 
