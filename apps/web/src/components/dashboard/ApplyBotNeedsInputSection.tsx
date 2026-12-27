@@ -1,0 +1,563 @@
+import type {
+  ApplicationResponse,
+  ApplyBotAnswerInput,
+  ApplyBotFillValue,
+  ApplyBotPausedJobResponse,
+  ApplyBotPausedQuestionResponse,
+  ApplyBotPlanEntry,
+  ApplyBotPlanRecord,
+} from "@friendly-job-finder/shared";
+import { useEffect, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  answerApplyBotJobQuestions,
+  listApplyBotJobsNeedingInput,
+  resumeApplyBotJob,
+} from "@/lib/api";
+import { roleLabel } from "@/lib/unknownRole";
+
+/**
+ * "Needs your input" (ticket b1f1a40, ApplyBot epic 7dfa30b, child #6).
+ *
+ * The half of ApplyBot the user actually sees: children #1-#5 can read a
+ * form, decide what it can answer, fill it, and pause when it cannot --
+ * but nothing surfaced that pause until this ticket. This section is that
+ * surface: every job of the signed-in user currently waiting on them, the
+ * plan ApplyBot built before it got stuck, a way to answer, and a way to
+ * resume.
+ *
+ * SELF-CONTAINED, like EmailToolsSection -- fetches its own data on mount
+ * rather than taking it as a prop, since nothing else on the dashboard
+ * needs to react to it. `applications` IS a prop, though: the API
+ * deliberately returns only `applicationId` (see routes.ts's comment),
+ * so this section looks up the company/role label from the SAME
+ * applications list DashboardPage already has in state, rather than the
+ * backend joining it a second way.
+ *
+ * NOT AN ANNOUNCEMENT (ticket 633c31a, Nicole's "pretty unsettling"
+ * verdict on a prototype banner). This renders as a calm, collapsed-by-
+ * default list the user can act on whenever they want -- nothing pops up,
+ * nothing auto-expands, and a job that is still paused tomorrow looks
+ * exactly the same as it does today. Gated behind APPLYBOT_UI_ENABLED by
+ * its caller, same as every other ApplyBot surface.
+ */
+
+/**
+ * Renders nothing while this hasn't resolved yet, same posture as the
+ * application-preferences nudge's tri-state flags: a fetch that is merely
+ * slow must not flash an empty section into existence and then fill it.
+ *
+ * NO SEPARATE "error" PHASE, deliberately. A failed fetch (network error,
+ * non-2xx, or a 200 whose body isn't the shape listApplyBotJobsNeedingInput
+ * expects) is folded into `jobs: []` -- the same render as "nothing
+ * paused" -- rather than a visible error card. This is a supplementary
+ * dashboard surface, not a critical path: failing silently costs the user
+ * one dashboard load where a real pause doesn't show up yet (it is still
+ * there next load), while an error card would be the exact "unsettling"
+ * announcement ticket 633c31a warns against, on every page view where the
+ * backend merely hiccups.
+ */
+type LoadState = { phase: "loading" } | { phase: "loaded"; jobs: ApplyBotPausedJobResponse[] };
+
+const INPUT_CLASS =
+  "w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+/** What this job's company/role label should read, falling back honestly when the application isn't in the list this render has. */
+function applicationLabel(
+  applicationId: string,
+  applications: readonly Pick<ApplicationResponse, "id" | "company" | "role">[],
+): string {
+  const application = applications.find((app) => app.id === applicationId);
+  if (application === undefined) return "an application";
+  return `${application.company} — ${roleLabel(application.role)}`;
+}
+
+/**
+ * Review fix (b1f1a40, second pass): true unless `destination.reason` is
+ * the exact same sentence as `fillPermission.reason` -- see the call
+ * site's comment for why that collision happens (plan.ts's `permissionFor`
+ * copies `destination.reason` verbatim into the `destination_policy`
+ * branch). When `fillPermission` is permitted there is no
+ * `fillPermission.reason` to collide with, so `destination.reason` always
+ * shows.
+ */
+function shouldShowDestinationReason(plan: ApplyBotPlanRecord): boolean {
+  if (plan.fillPermission.permitted) return true;
+  return plan.destination.reason !== plan.fillPermission.reason;
+}
+
+/**
+ * A fill value in plain English -- review fix (b1f1a40): the plan's
+ * entries were recorded by the backend from day one but the dashboard
+ * only ever read `applyFormUrl` off it, which meant §7.2's "every answer
+ * it would have given" never actually reached the user. `file` always
+ * means the chosen resume (ApplyBotFillValue has no other `source`), so
+ * it names that rather than repeating "attached" with nothing to attach.
+ */
+function renderFillValue(value: ApplyBotFillValue): string {
+  switch (value.kind) {
+    case "text":
+      return value.text;
+    case "number":
+      return String(value.number);
+    case "boolean":
+      return value.checked ? "Yes" : "No";
+    case "option":
+      return value.option;
+    case "options":
+      return value.options.join(", ");
+    case "file":
+      return "the resume ApplyBot chose";
+  }
+}
+
+/**
+ * What ApplyBot decided for every control that was NOT a pause question
+ * (design §6.8's last bullet: "the user sees what ApplyBot did decide,
+ * not only what it got stuck on").
+ *
+ * REVIEW FIX (b1f1a40, second pass): an `ask` entry is skipped here ONLY
+ * when its question text is already in `questionTexts` -- i.e. it is
+ * ALSO one of `job.questions`, rendered by `QuestionField` below. That
+ * 1:1 correspondence holds for the fill.ts producer
+ * (`questions: prepared.plan.questions.map(questionDraftFor)`), but NOT
+ * for the other two pause producers: a submit refusal's `questions` is a
+ * literal one-element array (`[submitRefusalQuestion(...)]`) and a
+ * resume-choice ambiguity's is `[resumeChoice.question]` -- both can
+ * coexist with a `fillPlan` that has its OWN real `ask` entries from
+ * fields the form asked about, and those never reached
+ * `applybot_job_questions` at all. An unmatched `ask` is rendered
+ * read-only ("left for you to answer") rather than silently dropped --
+ * the earlier version of this comment claimed the two lists were always
+ * the same list, which was false on exactly the two pause kinds this
+ * ticket was told to make render sensibly.
+ */
+function PlanSummary({
+  jobId,
+  entries,
+  questionTexts,
+}: {
+  jobId: string;
+  entries: ApplyBotPlanEntry[];
+  questionTexts: ReadonlySet<string>;
+}) {
+  const rows = entries.filter(
+    (entry) => entry.action !== "ask" || !questionTexts.has(entry.question.text),
+  );
+  if (rows.length === 0) return null;
+  return (
+    <ul data-testid={`applybot-plan-entries-${jobId}`} className="flex flex-col gap-1 text-sm">
+      {rows.map((entry) => (
+        <li key={entry.controlId} className="text-foreground">
+          <span className="font-medium">{entry.label}:</span>{" "}
+          {entry.action === "fill" ? (
+            <span data-testid={`applybot-plan-entry-fill-${jobId}-${entry.controlId}`}>
+              {renderFillValue(entry.value)}
+            </span>
+          ) : entry.action === "skip" ? (
+            <span
+              data-testid={`applybot-plan-entry-skip-${jobId}-${entry.controlId}`}
+              className="text-muted-foreground"
+            >
+              left blank
+            </span>
+          ) : (
+            <span
+              data-testid={`applybot-plan-entry-ask-${jobId}-${entry.controlId}`}
+              className="text-muted-foreground"
+            >
+              left for you to answer
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A draft answer per question, keyed by questionId, scoped to one job. */
+type AnswerDrafts = Record<string, string | string[]>;
+
+function isBlankDraft(value: string | string[] | undefined): boolean {
+  if (value === undefined) return true;
+  return Array.isArray(value) ? value.length === 0 : value.trim().length === 0;
+}
+
+/** Seeds a job's drafts from whatever it has already answered, so a reopened section shows the user's own prior answer rather than a blank box. */
+function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
+  const drafts: AnswerDrafts = {};
+  for (const question of job.questions) {
+    if (question.answer !== null) drafts[question.id] = question.answer;
+  }
+  return drafts;
+}
+
+export function ApplyBotNeedsInputSection({
+  applications,
+}: {
+  applications: readonly Pick<ApplicationResponse, "id" | "company" | "role">[];
+}) {
+  const [state, setState] = useState<LoadState>({ phase: "loading" });
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [drafts, setDrafts] = useState<Record<string, AnswerDrafts>>({});
+  const [saving, setSaving] = useState<Record<string, boolean>>({});
+  const [resuming, setResuming] = useState<Record<string, boolean>>({});
+  const [actionError, setActionError] = useState<Record<string, string | null>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const result = await listApplyBotJobsNeedingInput();
+      if (cancelled) return;
+      if (!result.ok) {
+        // See LoadState's comment: a failed fetch renders exactly like
+        // "nothing paused", not as a visible error.
+        setState({ phase: "loaded", jobs: [] });
+        return;
+      }
+      setState({ phase: "loaded", jobs: result.data.jobs });
+      setDrafts((prev) => {
+        const next = { ...prev };
+        for (const job of result.data.jobs) {
+          if (next[job.jobId] === undefined) next[job.jobId] = seedDrafts(job);
+        }
+        return next;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function setDraft(jobId: string, questionId: string, value: string | string[]) {
+    setDrafts((prev) => ({ ...prev, [jobId]: { ...(prev[jobId] ?? {}), [questionId]: value } }));
+  }
+
+  async function handleSaveAnswers(jobId: string) {
+    const jobDrafts = drafts[jobId] ?? {};
+    const answers: ApplyBotAnswerInput[] = Object.entries(jobDrafts)
+      .filter(([, value]) => !isBlankDraft(value))
+      .map(([questionId, answer]) => ({ questionId, answer }));
+    if (answers.length === 0) return;
+
+    setSaving((prev) => ({ ...prev, [jobId]: true }));
+    setActionError((prev) => ({ ...prev, [jobId]: null }));
+    const result = await answerApplyBotJobQuestions(jobId, answers);
+    setSaving((prev) => ({ ...prev, [jobId]: false }));
+    if (!result.ok) {
+      setActionError((prev) => ({
+        ...prev,
+        [jobId]: "Couldn't save your answers just now. Try again.",
+      }));
+      return;
+    }
+    setState((prev) =>
+      prev.phase === "loaded"
+        ? {
+            phase: "loaded",
+            jobs: prev.jobs.map((job) =>
+              job.jobId === jobId ? { ...job, questions: result.data.questions } : job,
+            ),
+          }
+        : prev,
+    );
+  }
+
+  async function handleResume(jobId: string) {
+    setResuming((prev) => ({ ...prev, [jobId]: true }));
+    setActionError((prev) => ({ ...prev, [jobId]: null }));
+    const result = await resumeApplyBotJob(jobId);
+    setResuming((prev) => ({ ...prev, [jobId]: false }));
+    if (!result.ok) {
+      setActionError((prev) => ({
+        ...prev,
+        [jobId]: "Couldn't resume this application just now. Try again.",
+      }));
+      return;
+    }
+    setState((prev) =>
+      prev.phase === "loaded"
+        ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+        : prev,
+    );
+  }
+
+  if (state.phase === "loading") return null;
+
+  if (state.jobs.length === 0) return null;
+
+  return (
+    <Card data-testid="applybot-needs-input" className="mb-4">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base font-medium">Needs your input</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col divide-y divide-border p-0">
+        {state.jobs.map((job) => {
+          const isOpen = expanded[job.jobId] === true;
+          return (
+            <div
+              key={job.jobId}
+              data-testid={`applybot-paused-job-${job.jobId}`}
+              className="px-6 py-3"
+            >
+              <button
+                type="button"
+                data-testid={`applybot-paused-job-toggle-${job.jobId}`}
+                onClick={() => setExpanded((prev) => ({ ...prev, [job.jobId]: !isOpen }))}
+                className="flex w-full items-start justify-between gap-3 text-left"
+              >
+                <div>
+                  <p className="text-sm font-medium text-foreground">
+                    {applicationLabel(job.applicationId, applications)}
+                  </p>
+                  <p className="text-sm text-muted-foreground">{job.summary}</p>
+                </div>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {isOpen ? "Hide" : "Review"}
+                </span>
+              </button>
+
+              {isOpen ? (
+                <div className="mt-3 flex flex-col gap-3">
+                  {job.plan?.applyFormUrl ? (
+                    <a
+                      href={job.plan.applyFormUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      data-testid={`applybot-apply-link-${job.jobId}`}
+                      className="text-sm font-medium underline-offset-4 hover:underline"
+                    >
+                      Open the application
+                    </a>
+                  ) : null}
+
+                  {/*
+                    Review fix (b1f1a40): `fillPermission.reason` and
+                    `destination.reason` are both sentences the backend
+                    already wrote for the dashboard to show verbatim
+                    (ApplyBotFillPermission's own doc comment) -- neither
+                    reached a render target before this fix.
+
+                    REVIEW FIX, second pass: `destination.reason` is
+                    skipped when it is the SAME STRING as
+                    `fillPermission.reason` -- `permissionFor`'s
+                    `destination_policy` branch sets
+                    `{ source: "destination_policy", reason: policy.reason }`,
+                    i.e. copies `destination.reason` verbatim, and showing
+                    both unconditionally duplicated that one sentence on
+                    screen. `destination.reason` carries no "safe to show
+                    verbatim" guarantee of its own in shared (unlike
+                    `fillPermission.reason`), so it is shown only when it
+                    adds information the other line does not already give.
+                  */}
+                  {job.plan && !job.plan.fillPermission.permitted ? (
+                    <p
+                      data-testid={`applybot-fill-permission-reason-${job.jobId}`}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {job.plan.fillPermission.reason}
+                    </p>
+                  ) : null}
+                  {job.plan && shouldShowDestinationReason(job.plan) ? (
+                    <p
+                      data-testid={`applybot-destination-reason-${job.jobId}`}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {job.plan.destination.reason}
+                    </p>
+                  ) : null}
+
+                  {/*
+                    Review fix (b1f1a40): §7.2's "every answer it would
+                    have given" -- the plan's fill/skip entries, which the
+                    backend has recorded since the first version of this
+                    component but which nothing ever rendered.
+                  */}
+                  {job.plan ? (
+                    <PlanSummary
+                      jobId={job.jobId}
+                      entries={job.plan.plan.entries}
+                      questionTexts={
+                        new Set(job.questions.map((question) => question.questionText))
+                      }
+                    />
+                  ) : null}
+
+                  {job.questions.map((question) => (
+                    <QuestionField
+                      key={question.id}
+                      jobId={job.jobId}
+                      question={question}
+                      value={drafts[job.jobId]?.[question.id]}
+                      onChange={(value) => setDraft(job.jobId, question.id, value)}
+                    />
+                  ))}
+
+                  {actionError[job.jobId] ? (
+                    <p
+                      data-testid={`applybot-action-error-${job.jobId}`}
+                      className="text-sm text-destructive"
+                    >
+                      {actionError[job.jobId]}
+                    </p>
+                  ) : null}
+
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid={`applybot-save-answers-${job.jobId}`}
+                      disabled={saving[job.jobId] === true}
+                      onClick={() => handleSaveAnswers(job.jobId)}
+                    >
+                      {saving[job.jobId] === true ? "Saving…" : "Save answers"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid={`applybot-resume-${job.jobId}`}
+                      disabled={resuming[job.jobId] === true}
+                      onClick={() => handleResume(job.jobId)}
+                    >
+                      {resuming[job.jobId] === true ? "Resuming…" : "Resume"}
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </CardContent>
+    </Card>
+  );
+}
+
+/**
+ * One question's input, shaped by `controlKind` and by `structural` (§6.8,
+ * af70329's stretched contract made visible). A structural pause is about
+ * the form's SHAPE, not a field -- there is nothing to type, so this
+ * renders it as a plain notice instead of a malformed text box or a
+ * yes/no with no options to show.
+ */
+function QuestionField({
+  jobId,
+  question,
+  value,
+  onChange,
+}: {
+  jobId: string;
+  question: ApplyBotPausedQuestionResponse;
+  value: string | string[] | undefined;
+  onChange: (value: string | string[]) => void;
+}) {
+  const testIdBase = `applybot-question-${jobId}-${question.id}`;
+
+  if (question.structural) {
+    return (
+      <div
+        data-testid={`${testIdBase}-structural`}
+        className="rounded-md border border-dashed border-border bg-muted/50 px-3 py-2 text-sm"
+      >
+        <p className="font-medium text-foreground">{question.questionText}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          This is about how the application itself is built, not something on it ApplyBot couldn't
+          answer.
+        </p>
+      </div>
+    );
+  }
+
+  if (question.controlKind === "file") {
+    return (
+      <div data-testid={`${testIdBase}-file`} className="text-sm">
+        <p className="text-foreground">{question.questionText}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          ApplyBot can't upload a file for you here -- open the application and attach this
+          yourself.
+        </p>
+      </div>
+    );
+  }
+
+  if (question.controlKind === "choice" && question.options === null) {
+    // A plain yes/no -- the form gave no option LABELS, so these two are
+    // the only answers that could ever be right (questionDraftFor's own
+    // comment in submission/types.ts).
+    const current = typeof value === "string" ? value : null;
+    return (
+      <fieldset data-testid={`${testIdBase}-boolean`} className="text-sm">
+        <legend className="text-foreground">{question.questionText}</legend>
+        <div className="mt-1 flex gap-2">
+          {["Yes", "No"].map((option) => (
+            <Button
+              key={option}
+              type="button"
+              size="sm"
+              variant={current === option ? "default" : "outline"}
+              data-testid={`${testIdBase}-boolean-${option.toLowerCase()}`}
+              onClick={() => onChange(option)}
+            >
+              {option}
+            </Button>
+          ))}
+        </div>
+      </fieldset>
+    );
+  }
+
+  if (question.controlKind === "choice" || question.controlKind === "multi_choice") {
+    const options = question.options ?? [];
+    const multi = question.controlKind === "multi_choice";
+    const selected = Array.isArray(value) ? value : value !== undefined ? [value] : [];
+    return (
+      <fieldset data-testid={`${testIdBase}-choice`} className="text-sm">
+        <legend className="text-foreground">{question.questionText}</legend>
+        <div className="mt-1 flex flex-col gap-1">
+          {options.map((option) => (
+            <label key={option.value} className="flex items-center gap-2">
+              <input
+                type={multi ? "checkbox" : "radio"}
+                name={question.id}
+                checked={selected.includes(option.value)}
+                onChange={(event) => {
+                  if (!multi) {
+                    onChange(option.value);
+                    return;
+                  }
+                  onChange(
+                    event.target.checked
+                      ? [...selected, option.value]
+                      : selected.filter((v) => v !== option.value),
+                  );
+                }}
+                className="h-4 w-4"
+              />
+              <span>{option.label}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    );
+  }
+
+  // "text" and "date".
+  const textValue = typeof value === "string" ? value : "";
+  return (
+    <div className="text-sm">
+      <label className="flex flex-col gap-1" htmlFor={testIdBase}>
+        <span className="text-foreground">{question.questionText}</span>
+        <input
+          id={testIdBase}
+          data-testid={testIdBase}
+          type={question.controlKind === "date" ? "date" : "text"}
+          value={textValue}
+          onChange={(event) => onChange(event.target.value)}
+          className={INPUT_CLASS}
+        />
+      </label>
+    </div>
+  );
+}

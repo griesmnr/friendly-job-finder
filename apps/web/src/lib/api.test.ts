@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type ApprovedChangeDto,
+  answerApplyBotJobQuestions,
   deleteVoluntaryDisclosures,
   disconnectGmail,
   dismissApplicationPreferencesNudge,
@@ -13,7 +14,9 @@ import {
   getVoluntaryDisclosures,
   googleSignInUrl,
   listApplications,
+  listApplyBotJobsNeedingInput,
   requestTailoringSuggestions,
+  resumeApplyBotJob,
   savePreferences,
   saveVoluntaryDisclosures,
   submitTailoredResume,
@@ -1126,5 +1129,131 @@ describe("tailoredResumeFileUrl", () => {
   it("builds the same-origin /api download URL, with the application id encoded", () => {
     expect(tailoredResumeFileUrl("app-1")).toBe("/api/applications/app-1/tailored-resume/file");
     expect(tailoredResumeFileUrl("a/b")).toBe("/api/applications/a%2Fb/tailored-resume/file");
+  });
+});
+
+// --------------------------------------------------------------------------
+// ApplyBot pause-and-resume (ticket b1f1a40, child #6).
+// --------------------------------------------------------------------------
+
+describe("listApplyBotJobsNeedingInput", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns a failure result when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await expect(listApplyBotJobsNeedingInput()).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  it("returns a failure result on a non-2xx response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 500 })));
+    await expect(listApplyBotJobsNeedingInput()).resolves.toEqual({ ok: false, status: 500 });
+  });
+
+  /**
+   * THE BUG THIS PINS: DashboardPage.test.tsx mounts this component's
+   * section on (effectively) every test in that file, and most of its
+   * hundreds of fetch mocks have never heard of /applybot/jobs/needs-input
+   * -- they fall through to returning SOME OTHER endpoint's JSON body
+   * (e.g. the applications list, `{ applications: [...], pagination: {} }`),
+   * which is valid JSON with no `jobs` field. Without this check,
+   * `{ ok: true, data: { jobs: undefined } }` reached the component and
+   * `for (const job of undefined)` threw, crashing every such test.
+   */
+  it("returns a failure result for a 200 whose body has no `jobs` array -- not an empty list", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ applications: [], pagination: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    await expect(listApplyBotJobsNeedingInput()).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  it("returns the jobs array on a well-formed 200", async () => {
+    const jobs = [
+      {
+        jobId: "job-1",
+        applicationId: "app-1",
+        summary: "ApplyBot needs one answer before it can fill this application in.",
+        pausedAt: "2026-12-26T12:00:00.000Z",
+        questions: [],
+        plan: null,
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ jobs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    await expect(listApplyBotJobsNeedingInput()).resolves.toEqual({ ok: true, data: { jobs } });
+  });
+});
+
+describe("answerApplyBotJobQuestions", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("POSTs the answers as JSON to the job's own answers endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ questions: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await answerApplyBotJobQuestions("job-1", [{ questionId: "q-1", answer: "five years" }]);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/applybot/jobs/job-1/answers");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({
+      answers: [{ questionId: "q-1", answer: "five years" }],
+    });
+  });
+
+  it("returns a failure result on a non-2xx response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 404 })));
+    await expect(
+      answerApplyBotJobQuestions("job-1", [{ questionId: "q-1", answer: "x" }]),
+    ).resolves.toEqual({ ok: false, status: 404 });
+  });
+});
+
+describe("resumeApplyBotJob", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("POSTs to the job's own resume endpoint, with the id encoded", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: "resumed" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await resumeApplyBotJob("job 1/2");
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/applybot/jobs/job%201%2F2/resume");
+    expect(init.method).toBe("POST");
+    expect(result).toEqual({ ok: true, data: { status: "resumed" } });
+  });
+
+  it("returns a failure result on a non-2xx response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 404 })));
+    await expect(resumeApplyBotJob("job-1")).resolves.toEqual({ ok: false, status: 404 });
   });
 });

@@ -4,6 +4,9 @@ import type {
   ApplicationPreferencesResponse,
   ApplicationStatus,
   ApplicationStatusEventResponse,
+  ApplyBotAnswerInput,
+  ApplyBotAnswerQuestionsResponse,
+  ApplyBotResumeResponse,
   DataSourceId,
   EmailImportApproveCreatedResponse,
   EmailImportApprovedApplicationResponse,
@@ -13,6 +16,7 @@ import type {
   EmailStatusUpdateAlreadyAppliedResponse,
   EmailStatusUpdateAppliedResponse,
   ListApplicationsResponse,
+  ListApplyBotPausedJobsResponse,
   ListResumesResponse,
   MatchScoreComponents,
   OnboardingResumeNameResponse,
@@ -1986,5 +1990,118 @@ export async function getEmailImportPendingCount(): Promise<EmailImportPendingCo
     return { ok: true, pendingCount: data.pendingCount };
   } catch {
     return { ok: false, status: 0, code: "network_error" };
+  }
+}
+
+// --------------------------------------------------------------------------
+// ApplyBot pause-and-resume (ticket b1f1a40, child #6 of epic 7dfa30b) --
+// the client for apps/api/src/applybot/routes.ts. Same never-rejects,
+// discriminated-result contract as every other call in this module.
+// --------------------------------------------------------------------------
+
+export type ListApplyBotJobsNeedingInputResult =
+  | { ok: true; data: ListApplyBotPausedJobsResponse }
+  | { ok: false; status: number };
+
+/**
+ * Every ApplyBot job of the signed-in user's currently waiting on them --
+ * GET /applybot/jobs/needs-input. An empty `jobs` array is the common case
+ * (nothing waiting), not an error.
+ */
+export async function listApplyBotJobsNeedingInput(): Promise<ListApplyBotJobsNeedingInputResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/jobs/needs-input`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as Partial<ListApplyBotPausedJobsResponse> | null;
+    // A 200 with no recognizable `jobs` array is treated as a failure, not
+    // as "nothing paused" -- same posture as getEmailImportPendingCount
+    // above. This component renders nothing on failure either way (see
+    // ApplyBotNeedsInputSection), so the distinction is about not reading
+    // a malformed body as real data, not about what the dashboard shows.
+    if (!Array.isArray(data?.jobs)) {
+      return { ok: false, status: 0 };
+    }
+    return { ok: true, data: { jobs: data.jobs } };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type AnswerApplyBotJobQuestionsResult =
+  | { ok: true; data: ApplyBotAnswerQuestionsResponse }
+  | { ok: false; status: number };
+
+/**
+ * Records the user's answers to one paused job's questions via POST
+ * /applybot/jobs/:jobId/answers -- design §4.3's faithful tuple, stored as
+ * the user gave it. Does NOT resume the job; see resumeApplyBotJob below,
+ * a deliberately separate call so a user can save an answer without
+ * committing to re-running ApplyBot yet.
+ */
+export async function answerApplyBotJobQuestions(
+  jobId: string,
+  answers: ApplyBotAnswerInput[],
+): Promise<AnswerApplyBotJobQuestionsResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/jobs/${encodeURIComponent(jobId)}/answers`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ answers }),
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ApplyBotAnswerQuestionsResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type ResumeApplyBotJobResult =
+  | { ok: true; data: ApplyBotResumeResponse }
+  | { ok: false; status: number };
+
+/**
+ * Puts a paused job back on the queue via POST /applybot/jobs/:jobId/resume.
+ * Works whether or not the user has answered anything first -- see
+ * apps/api/src/applybot/jobs.ts's resumeApplyJob; this call does not
+ * enforce a "must answer first" rule the server itself does not have.
+ */
+export async function resumeApplyBotJob(jobId: string): Promise<ResumeApplyBotJobResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/jobs/${encodeURIComponent(jobId)}/resume`, {
+      method: "POST",
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ApplyBotResumeResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
   }
 }

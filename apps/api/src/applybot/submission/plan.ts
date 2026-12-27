@@ -9,7 +9,11 @@ import { assertNavigableUrl } from "../browser-job.js";
 import { readFieldInventory } from "../fields/inventory.js";
 import { buildFillPlan } from "../fields/plan.js";
 import { claimStructuralAll } from "../fields/structural.js";
-import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
+import {
+  type ApplyJobQuestionDraft,
+  type ClaimedApplyJob,
+  STRUCTURAL_PAUSE_OPTIONS,
+} from "../jobs.js";
 import { locateSubmitControl } from "./submit-control.js";
 import {
   type ApplyBotPlanOutcome,
@@ -294,18 +298,40 @@ function pauseSummaryForSubmitRefusal(kind: string, detail: string): string {
  *
  * THESE ARE NOT FORM QUESTIONS, and §6.8's "exactly as the user would read
  * it on the form" cannot apply to them: the thing ApplyBot got stuck on is
- * the form's SHAPE, not one of its fields. What it can still do is ask the
- * one question a human can actually answer about it -- "do you want to take
- * this one yourself?" -- in the user's own words rather than an internal
- * code. Flagged in this ticket's report as the one place the pause record's
- * contract is stretched.
+ * the form's SHAPE, not one of its fields. Flagged on af70329 as the one
+ * place the pause record's contract is stretched; ticket b1f1a40 (child
+ * #6, the ticket that makes a pause visible to a user at all) is where
+ * that stretch had to become visible on the dashboard rather than just in
+ * this comment.
+ *
+ * CORRECTED IN b1f1a40's REVIEW: this used to phrase the text as a
+ * question -- "Would you like to finish it yourself?" -- and the dashboard
+ * has no way to accept an answer to it (the structural branch renders a
+ * notice, deliberately no input; see STRUCTURAL_PAUSE_OPTIONS below).
+ * Resuming does not help either: `plan` re-reads the same page and hits
+ * the same refusal, so the job pauses again with a near-duplicate question
+ * appended (ordinals continue rather than restart -- see
+ * pauseApplyJobForQuestions), and nothing short of a dedicated abandon
+ * path (filed separately) ever clears it. So the text now STATES the fact
+ * and points at the one real action -- the apply link the plan recorded,
+ * which the dashboard renders alongside this notice -- rather than asking
+ * for an answer the UI cannot take.
+ *
+ * `options: STRUCTURAL_PAUSE_OPTIONS` -- A PRESENT, EMPTY array, not
+ * absent/null -- is b1f1a40's answer to "how does the dashboard tell this
+ * apart from an ordinary yes/no FIELD question", which ALSO has
+ * `controlKind: "choice"` with no options (see submission/types.ts's
+ * questionDraftFor). See STRUCTURAL_PAUSE_OPTIONS's own comment in
+ * jobs.ts for the full argument and for why this is a convention rather
+ * than a schema guarantee.
  */
 function submitRefusalQuestion(kind: string): ApplyJobQuestionDraft {
   return {
     questionText:
       kind === "multi_page"
-        ? "This application has more than one page, so ApplyBot did not fill it in. Would you like to finish it yourself?"
-        : "ApplyBot could not find the button that sends this application, so it did not fill it in. Would you like to finish it yourself?",
+        ? "This application has more than one page, so ApplyBot did not fill it in. Open the application and finish it yourself."
+        : "ApplyBot could not find the button that sends this application, so it did not fill it in. Open the application and finish it yourself.",
     controlKind: "choice",
+    options: STRUCTURAL_PAUSE_OPTIONS,
   };
 }
