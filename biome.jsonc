@@ -1,0 +1,57 @@
+{
+  "$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
+  "organizeImports": {
+    "enabled": true
+  },
+  // NOTE: useIgnoreFile means anything added to .gitignore from now on is
+  // silently unlinted here too -- that's the point of this key (it's what
+  // keeps .pnpm-store/ and docx-samples/ out of `biome check .`), but it
+  // also means gitignoring a directory of real source removes it from
+  // lint coverage with no diff to this file and no diagnostic anywhere.
+  // Whoever edits .gitignore next won't be told. See ticket 417a947.
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignore": [
+      "**/dist/**",
+      "**/node_modules/**",
+      "**/.worktrees/**",
+      "**/coverage/**",
+      "**/.reference/**",
+      // NOTE: this matches any path with a "spikes/" segment, not just a
+      // root-level "spikes/" directory -- e.g. a future "apps/api/src/spikes/"
+      // would be silently unlinted too. No such directory exists today
+      // (checked 2026-12-26). See ticket 417a947.
+      "spikes/**",
+      "docker/seccomp-chromium.json"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "recommended": true
+    }
+  },
+  "overrides": [
+    {
+      "include": ["**/tsconfig*.json"],
+      "json": { "parser": { "allowComments": true } }
+    }
+  ],
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "semicolons": "always",
+      "trailingCommas": "all"
+    }
+  }
+}
