@@ -131,6 +131,12 @@ const CONTINUE_ONLY_FORM = FILLABLE_FORM.replace(
  * The two shapes a `{ kind: "options" }` plan value can land on -- a
  * `<select multiple>` and a checkbox group -- which no captured vendor
  * fixture has. Both are claimed as `aiToolsUsed` by layer 3's vocabulary.
+ *
+ * ONE BOX SHIPS PRE-TICKED, and it is the one the stored answer does NOT
+ * include. Mutation testing is why: with every box starting empty, a `fill`
+ * that only ever TICKS passes exactly as well as one that sets the complete
+ * state, and "ApplyBot never sends an answer the user did not give" was
+ * being asserted by a fixture that could not tell the two apart.
  */
 const MULTI_CHOICE_FORM = `<!doctype html><html lang="en">
 <head><meta charset="utf-8"><title>Multi-choice application</title></head>
@@ -142,7 +148,7 @@ const MULTI_CHOICE_FORM = `<!doctype html><html lang="en">
     </select></div>
   <fieldset class="field"><legend>Which AI assistants have you used? *</legend>
     <label><input type="checkbox" name="ai_boxes" value="Claude" required> Claude</label>
-    <label><input type="checkbox" name="ai_boxes" value="Copilot"> Copilot</label>
+    <label><input type="checkbox" name="ai_boxes" value="Copilot" checked> Copilot</label>
     <label><input type="checkbox" name="ai_boxes" value="Cursor"> Cursor</label>
   </fieldset>
   <button type="submit">Submit application</button>
