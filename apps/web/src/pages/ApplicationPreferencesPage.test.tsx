@@ -285,6 +285,25 @@ describe("ApplicationPreferencesPage", () => {
       expect(screen.getByTestId("back-to-dashboard-link")).toHaveAttribute("href", "/");
     });
 
+    // Ticket 4d41276 / design §7.3: the destination policy's product fact,
+    // disclosed plainly, regardless of which submission mode is selected.
+    it.each(["prep_only", "submit_on_behalf"] as const)(
+      "discloses that ApplyBot never submits for you yet, even with submissionMode=%s",
+      async (submissionMode) => {
+        stubApi({ prefs: { ...DEFAULTS, submissionMode } });
+        await renderReady();
+
+        const disclosure = screen.getByTestId("submission-mode-disclosure");
+        expect(disclosure.textContent).toContain(
+          "Right now, ApplyBot never submits an application for you, whichever option you pick above.",
+        );
+        expect(disclosure.textContent).toContain("fills in what it can");
+        expect(disclosure.textContent).toContain(
+          "You review what it filled in and press Submit yourself",
+        );
+      },
+    );
+
     it("renders every saved field from the API", async () => {
       stubApi({
         prefs: FULL,

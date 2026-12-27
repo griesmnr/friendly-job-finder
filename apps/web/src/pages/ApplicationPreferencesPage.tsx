@@ -483,7 +483,7 @@ export default function ApplicationPreferencesPage() {
         <div className="flex flex-col gap-6">
           <Section
             title="Submission mode"
-            description="How far you'd want an application taken for you. Nothing submits anything yet -- this is saved for later."
+            description="How far you'd want an application taken for you."
           >
             <ChoiceGroup
               name="submissionMode"
@@ -495,6 +495,23 @@ export default function ApplicationPreferencesPage() {
               }}
               clearable={false}
             />
+            <p
+              data-testid="submission-mode-disclosure"
+              className="text-sm text-muted-foreground"
+            >
+              <strong className="text-foreground">
+                Right now, ApplyBot never submits an application for you, whichever option you
+                pick above.
+              </strong>{" "}
+              It opens the real job posting using automation, from an address shared by everyone
+              using ApplyBot, and fills in what it can -- then it stops. You review what it filled
+              in and press Submit yourself, in your own browser, like any other application. Why:
+              every job site ApplyBot works with checks for automated traffic, and there's no way
+              to know in advance whether a given visit will get flagged. Submitting isn't worth a
+              real employer treating your application differently from everyone else's, so
+              ApplyBot doesn't do it -- it does everything up to that point and hands you a
+              finished form. If that ever changes for a specific site, this page will say so.
+            </p>
           </Section>
 
           <Section title="Basics">

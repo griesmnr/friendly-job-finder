@@ -1,31 +1,53 @@
 import type { AtsVendor } from "./types.js";
 
 /**
- * The destination policy SEAM (design §7.3). Ticket 4a812f0 ships the
- * seam and the cautious defaults; ticket #9 populates the table from
- * Nicole's `e8ee08b` decision.
+ * The destination policy TABLE (design §7.3). Ticket 4a812f0 (child #4)
+ * shipped this seam with cautious defaults and deliberately no populated
+ * table. Ticket 4d41276 (child #9) is what populates it -- and the
+ * populating is NICOLE'S DECISION on `e8ee08b` (2026-12-26): for a
+ * destination where automated submission is disallowed or looks likely to
+ * be penalised, ApplyBot prepares the application and the user presses
+ * submit themselves.
  *
  *     destinationPolicy(url, vendor) -> "automate" | "prepare_only" | "never"
  *
  * Consulted in `plan` step 2 -- before the form is read in detail and long
  * before anything is filled.
  *
- * EVERY DEFAULT IS THE CAUTIOUS ONE, so her decision can only ever LOOSEN
- * them:
+ * WHAT THE DECISION ACTUALLY CHANGED: NOTHING IN THIS TABLE. 4a812f0's
+ * cautious defaults were built so the decision could only ever LOOSEN
+ * them, and applied to §2.2's evidence it does not loosen them -- it
+ * CONFIRMS them:
  *
  *   never         USAJOBS (login wall, §6.4), and any destination whose
- *                 terms we know prohibit automated submission.
- *   prepare_only  any destination with an invisible bot check -- on
- *                 current evidence (§2.2) all of them -- and any vendor
- *                 with no adapter.
- *   automate      NOTHING, until she says so.
+ *                 terms we know prohibit automated submission. We know of
+ *                 only USAJOBS; a second entry here waits for a second
+ *                 destination we actually know that about, not for
+ *                 symmetry.
+ *   prepare_only  every vendor this app has an adapter for (Greenhouse,
+ *                 Lever, Ashby) and every vendor it does not, because
+ *                 §2.2 measured an invisible bot check on ALL THREE of
+ *                 the ATSes we checked. A vendor adapter existing is not
+ *                 evidence FOR automating it; it is how we know enough
+ *                 about the destination to say "prepare_only" with a
+ *                 specific reason instead of a generic one.
+ *   automate      EMPTY. Deliberately so, and this is the output of a
+ *                 decision, not an omission or a placeholder waiting on
+ *                 one: §2.2's evidence is "every ATS we measured ships a
+ *                 bot check, and whether it will CHALLENGE is not
+ *                 knowable in advance," and Nicole's decision applied to
+ *                 that evidence is prepare_only for all of them. There is
+ *                 no destination this ticket's evidence supports adding
+ *                 here. If a future ticket believes otherwise, that is a
+ *                 product decision for Nicole to make, not a table edit to
+ *                 make on her behalf.
  *
- * THE PRODUCT FACT THAT FOLLOWS, and it is not a rough edge: every ATS we
- * measured ships an invisible bot check, so prepare_only applies to all
- * of them, so **until e8ee08b is decided ApplyBot never submits anything
- * to anyone, whatever a user sets their submission mode to.** §5.4's
- * positive verdict is unreachable by POLICY, not because the test is too
- * strict -- the test is never run.
+ * THE PRODUCT FACT THAT FOLLOWS, and it is not a rough edge: **ApplyBot
+ * does not submit anything to anyone.** §5.4's positive verdict is
+ * unreachable by POLICY, not because the test is too strict -- the test is
+ * never run. This is true for every vendor measured, whatever a user sets
+ * their submission mode to, and it is true by choice, not by an unfinished
+ * seam: the seam is finished, and this is what it was finished to say.
  */
 export type DestinationPolicy = "automate" | "prepare_only" | "never";
 
@@ -48,11 +70,16 @@ const NEVER_HOST_SUFFIXES: readonly { suffix: string; reason: string }[] = [
 ];
 
 /**
- * DELIBERATELY EMPTY, and a test asserts it stays empty until #9.
+ * DELIBERATELY EMPTY. Not "empty until someone fills it in" -- #9 is the
+ * ticket that was gated on Nicole's decision for exactly this table, and
+ * her decision (`e8ee08b`) is that automated submission is unreachable on
+ * every destination this app currently knows anything about. A test
+ * asserts it stays empty, and the same test is the record that an empty
+ * list here is this ticket's intended output, not a leftover TODO.
  *
- * This is the row Nicole's decision adds to. Leaving it as an empty list
- * rather than as a missing concept is the point of a seam: #9 adds
- * entries, and nothing else in the pipeline has to change shape.
+ * The shape (a list, not a boolean or a missing concept) is still the
+ * point: a future destination Nicole decides to allow is one entry here,
+ * and nothing else in the pipeline has to change shape to carry it.
  */
 export const AUTOMATE_ALLOWLIST: readonly string[] = [];
 
