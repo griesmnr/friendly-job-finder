@@ -27,6 +27,7 @@ import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { UNKNOWN_ROLE_LABEL } from "@/lib/unknownRole";
 import { FIRST_SEARCH_PREFS_SAVE_FLAG } from "@/pages/PreferencesPage";
 import DashboardPage, {
+  APPLYBOT_QUEUE_POLL_INTERVAL_MS,
   ApplicationRow,
   REQUEST_TIMEOUT_MS,
   SCORE_REFETCH_INTERVAL_MS,
@@ -4964,6 +4965,18 @@ describe("DashboardPage", () => {
         if (url.includes("/application-preferences")) {
           return Promise.resolve(jsonResponse({ configured }));
         }
+        // GET /applybot/jobs/queue (ticket b3235ef): DashboardPage's own
+        // mount-time fetch for the calm queue display/isApplyBotBusy.
+        // Answered explicitly, empty, rather than falling through to
+        // `body` below -- a ListApplicationsResponse has neither
+        // `queuedCount` nor `runningCount`, so it would just read as a
+        // malformed body and leave `applyBotQueue` null either way, but
+        // tests in THIS describe block are about the button, not the
+        // queue display, so giving it a real, valid "nothing queued"
+        // answer keeps that effect boring and out of their way.
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
         return Promise.resolve(jsonResponse(body));
       });
       vi.stubGlobal("fetch", fetchMock);
@@ -5053,7 +5066,7 @@ describe("DashboardPage", () => {
       );
     });
 
-    it("clicking while enabled shows a 'coming soon' message, without calling any API, navigating, or changing the application's status", async () => {
+    it("clicking while enabled POSTs the real enqueue route and shows a calm confirmation, with no navigation and no change to the row's own status", async () => {
       const body: ListApplicationsResponse = {
         applications: [
           makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
@@ -5061,6 +5074,19 @@ describe("DashboardPage", () => {
         pagination: { limit: 20, offset: 0, total: 1 },
       };
       const fetchMock = mockFetchWithConfigured(body, true);
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
+        if (url.includes("/applybot-jobs")) {
+          return Promise.resolve(jsonResponse({ status: "enqueued", jobId: "job-1" }, 201));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
 
       render(<DashboardPage />);
 
@@ -5068,26 +5094,198 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
       });
       const pathBeforeClick = window.location.pathname;
-      const callCountBeforeClick = fetchMock.mock.calls.length;
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+
+      await waitFor(() => {
+        const enqueueCalls = fetchMock.mock.calls.filter((call) =>
+          String(call[0]).includes("/applybot-jobs"),
+        );
+        expect(enqueueCalls).toHaveLength(1);
+      });
+      const [url, init] = fetchMock.mock.calls.find((call) =>
+        String(call[0]).includes("/applybot-jobs"),
+      ) as [string, RequestInit];
+      expect(url).toBe("/api/applications/1/applybot-jobs");
+      expect(init.method).toBe("POST");
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+      });
+      // Calm confirmation, not the old scaffolding's "coming soon" --
+      // and not phrased as an alarm either.
+      expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(
+        "Added to ApplyBot's queue.",
+      );
+
+      // No navigation triggered by the click.
+      expect(window.location.pathname).toBe(pathBeforeClick);
+      // The row's own status is untouched -- still "Backlog": this button
+      // enqueues a job, it does not itself change the application.
+      expect(screen.getByText("Backlog")).toBeInTheDocument();
+      expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
+    });
+
+    it("a successful enqueue triggers an immediate re-check of the page's own queue status, not just a wait for the next poll", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchWithConfigured(body, true);
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
+        if (url.includes("/applybot-jobs")) {
+          return Promise.resolve(jsonResponse({ status: "enqueued", jobId: "job-1" }, 201));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+      const queueCallsBeforeClick = fetchMock.mock.calls.filter((call) =>
+        String(call[0]).includes("/applybot/jobs/queue"),
+      ).length;
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+
+      await waitFor(() => {
+        const queueCallsAfterClick = fetchMock.mock.calls.filter((call) =>
+          String(call[0]).includes("/applybot/jobs/queue"),
+        ).length;
+        expect(queueCallsAfterClick).toBeGreaterThan(queueCallsBeforeClick);
+      });
+    });
+
+    it("409 needs_human shows a message pointing at 'Needs your input', not a generic failure", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchWithConfigured(body, true);
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
+        if (url.includes("/applybot-jobs")) {
+          return Promise.resolve(
+            jsonResponse({ error: "needs_human", message: "stuck", jobId: "job-1" }, 409),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
 
       fireEvent.click(screen.getByTestId("apply-for-me-button"));
 
       await waitFor(() => {
         expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(/coming soon/i);
+      expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(/needs your input/i);
+    });
 
-      // No navigation triggered by the click.
-      expect(window.location.pathname).toBe(pathBeforeClick);
-      // The row's own status is untouched -- still "Backlog", same button
-      // still rendered (this is a dormant no-op, not a real action).
-      expect(screen.getByText("Backlog")).toBeInTheDocument();
-      expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
-      // No new fetch call was made as a result of the click itself -- flush
-      // any pending microtasks first so a stray async call would have had
-      // the chance to register.
-      await act(async () => {});
-      expect(fetchMock.mock.calls.length).toBe(callCountBeforeClick);
+    it("a network/server failure shows a plain retry message, not a false success", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchWithConfigured(body, true);
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
+        if (url.includes("/applybot-jobs")) {
+          return Promise.resolve(
+            jsonResponse({ error: "application_not_found", message: "gone" }, 404),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("apply-for-me-toast")).not.toHaveTextContent(/added/i);
+      expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(/try again/i);
+    });
+
+    it("disables the button for the duration of the request, re-enabling once it settles", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchWithConfigured(body, true);
+      let resolveEnqueue: ((response: Response) => void) | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
+        if (url.includes("/applybot-jobs")) {
+          return new Promise<Response>((resolve) => {
+            resolveEnqueue = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+      });
+
+      resolveEnqueue?.(jsonResponse({ status: "enqueued", jobId: "job-1" }, 201));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
     });
 
     it("clicking while disabled does nothing -- the toast never appears (standard disabled-button behavior)", async () => {
@@ -5303,6 +5501,174 @@ describe("DashboardPage", () => {
         (call) => String(call[0]) === "/api/application-preferences",
       );
       expect(preferencesCalls).toHaveLength(1);
+    });
+  });
+
+  describe("ApplyBot queue display and busy wiring (ticket b3235ef, child #7)", () => {
+    function mockFetchWithQueue(
+      body: ListApplicationsResponse,
+      queueResponses: readonly { queuedCount: number; runningCount: number }[],
+    ): ReturnType<typeof vi.fn> {
+      let call = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          const response = queueResponses[Math.min(call, queueResponses.length - 1)];
+          call += 1;
+          return Promise.resolve(jsonResponse(response));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    const oneApplicationBody: ListApplicationsResponse = {
+      applications: [
+        makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+
+    it("renders nothing until the queue status has loaded", async () => {
+      // Never resolves -- the display must not render a wrong guess while
+      // still in flight, same "null is not a real answer" posture as every
+      // other tri-state value on this page.
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(jsonResponse(oneApplicationBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      await act(async () => {});
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
+    });
+
+    it("says the queue is empty in words, once loaded, when there is nothing queued or running", async () => {
+      mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 0, runningCount: 0 }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+        "ApplyBot queue is empty.",
+      );
+      // "empty" must not read as "busy": the row's button stays on the
+      // idle label.
+      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+        /^Apply with ApplyBot$/,
+      );
+    });
+
+    it("shows queued and running counts, and flips EVERY row's button to the busy label -- the global half of the asymmetry", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+          makeApplication({
+            id: "2",
+            company: "Globex",
+            role: "Designer",
+            currentStatus: "needs_action",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      mockFetchWithQueue(body, [{ queuedCount: 2, runningCount: 1 }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 1 running, 2 queued.",
+        );
+      });
+      // Neither row's OWN application has anything to do with this queue
+      // in this test (no per-application state was ever set up) -- both
+      // buttons still read busy, because the rule is global.
+      for (const button of screen.getAllByTestId("apply-for-me-button")) {
+        expect(button).toHaveTextContent(/^Add to ApplyBot queue$/);
+      }
+    });
+
+    it("polls while non-empty and stops the instant a fetch comes back empty", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const fetchMock = mockFetchWithQueue(oneApplicationBody, [
+          { queuedCount: 1, runningCount: 0 },
+          { queuedCount: 0, runningCount: 0 },
+        ]);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 0 running, 1 queued.",
+          );
+        });
+        const queueCalls = () =>
+          fetchMock.mock.calls.filter((call) => String(call[0]).includes("/applybot/jobs/queue"))
+            .length;
+        expect(queueCalls()).toBe(1);
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot queue is empty.",
+          );
+        });
+        expect(queueCalls()).toBe(2);
+
+        // Must NOT schedule a third poll now that it has read empty --
+        // the acceptance criterion's own "stops when empty," checked by
+        // waiting well past another interval and confirming nothing fired.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 3);
+        });
+        expect(queueCalls()).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("clears its pending poll timer on unmount -- does not keep polling after the page is gone", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 1, runningCount: 0 }]);
+
+        const { unmount } = render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 0 running, 1 queued.",
+          );
+        });
+        const timersBeforeUnmount = vi.getTimerCount();
+        expect(timersBeforeUnmount).toBeGreaterThan(0);
+
+        unmount();
+
+        expect(vi.getTimerCount()).toBeLessThan(timersBeforeUnmount);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -9069,7 +9435,7 @@ describe("DashboardPage", () => {
         applications: [makeApplication({ id: "1", currentStatus: "backlog" })],
         pagination: { limit: 20, offset: 0, total: 1 },
       };
-      mockUnconfiguredUser(body);
+      const fetchMock = mockUnconfiguredUser(body);
 
       render(<DashboardPage />);
 
@@ -9086,7 +9452,7 @@ describe("DashboardPage", () => {
 
       // 1. the card button
       expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
-      // 2. the card's "coming soon" line
+      // 2. the card's confirmation line
       expect(screen.queryByTestId("apply-for-me-toast")).not.toBeInTheDocument();
       // 3. the nudge card
       expect(screen.queryByTestId("application-preferences-nudge")).not.toBeInTheDocument();
@@ -9094,15 +9460,26 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("application-preferences-nudge-cta")).not.toBeInTheDocument();
       // 5. the header link
       expect(screen.queryByTestId("application-preferences-link")).not.toBeInTheDocument();
+      // 6. the calm queue display (ticket b3235ef)
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
       // And by accessible name, not just test id.
       expect(screen.queryByRole("button", { name: /apply with applybot/i })).toBeNull();
       expect(screen.queryByRole("link", { name: /applybot preferences/i })).toBeNull();
       // Non-ApplyBot neighbours are untouched.
       expect(screen.getByTestId("settings-link")).toBeInTheDocument();
       expect(screen.getByTestId("preferences-link")).toBeInTheDocument();
+      // With the flag off there is nothing to feed the queue display, so
+      // it must never even fetch -- not just hide once loaded.
+      expect(
+        fetchMock.mock.calls.some((call) => String(call[0]).includes("/applybot/jobs/queue")),
+      ).toBe(false);
     });
 
-    it("hides the 'coming soon' line even if the toast state had been set", () => {
+    it("hides the confirmation line even if the toast state had been set", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(jsonResponse({ status: "enqueued", jobId: "job-1" }, 201)),
+      );
       const application = makeApplication({ id: "1", currentStatus: "backlog" });
       const props = {
         application,
@@ -9113,7 +9490,9 @@ describe("DashboardPage", () => {
       featureFlags.applybotUiEnabled = true;
       const { rerender } = render(<ApplicationRow {...props} />);
       fireEvent.click(screen.getByTestId("apply-for-me-button"));
-      expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+      });
 
       featureFlags.applybotUiEnabled = false;
       rerender(<ApplicationRow {...props} />);
