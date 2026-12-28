@@ -2,12 +2,14 @@ import type {
   ApplicationResponse,
   ApplicationResumeScoreResponse,
   ApplicationStatusEventResponse,
+  EnqueueApplyBotJobResponse,
   ListApplicationsResponse,
   PostingClickResponse,
   PostingClickSurface,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { DatabaseError } from "pg";
+import { enqueueApplyJob } from "../applybot/jobs.js";
 import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
@@ -414,6 +416,91 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         source: result.event.source,
         rawNote: result.event.rawNote,
       } satisfies ApplicationStatusEventResponse;
+    },
+  );
+
+  /**
+   * The button: "Apply with ApplyBot" / "Add to ApplyBot queue" (ticket
+   * b3235ef, child #7 of epic 7dfa30b). Enqueues one ApplyBot job for one
+   * application, for the calling user -- the route enqueueApplyJob
+   * (src/applybot/jobs.ts) had zero non-test callers before this ticket.
+   *
+   * Ownership is COMPOSITE, same as everywhere else on this file, but the
+   * check itself lives inside enqueueApplyJob's own INSERT ... SELECT
+   * (`WHERE id = $2 AND user_id = $1`) rather than being re-done here: an
+   * application that exists but belongs to someone else inserts nothing
+   * and comes back `"not-found"`, indistinguishable from an id that does
+   * not exist at all -- which this route then answers with the SAME 404
+   * shape and wording as markApplicationNotInterested/deleteApplication
+   * above (`application_not_found`), not `job_not_found` the way
+   * src/applybot/routes.ts's job-scoped routes do: the thing being
+   * authorised here is the APPLICATION, not a job id.
+   *
+   * THREE OTHER OUTCOMES, all 200-ish rather than errors, because none of
+   * them is the caller doing anything wrong:
+   *
+   *   "enqueued"       a new job was created. 201 -- a row now exists that
+   *                     didn't before.
+   *   "already-queued" this application already has a queued or running
+   *                     job (status === "queued" or "running"); that
+   *                     existing job's id comes back instead of a second
+   *                     row ever being created. This is the real guarantee
+   *                     behind "pressing the button twice doesn't create
+   *                     two jobs" -- the ON CONFLICT inside enqueueApplyJob,
+   *                     not any disabling of the button client-side. 200,
+   *                     not 409: a repeat press is not an error, it is the
+   *                     same intent the user already expressed once.
+   *   "needs-human"     a previous job for this application is parked
+   *                     waiting on the user's own answer (see
+   *                     ACTIVE_STATUSES's comment in jobs.ts for why that
+   *                     blocks re-enqueueing THIS application rather than
+   *                     being silently superseded). 409: unlike
+   *                     "already-queued", this one IS something the user
+   *                     needs to act on (answer the paused job in "Needs
+   *                     your input", child #6) before this application can
+   *                     be queued again.
+   *
+   * Same preHandler chain as every other route on this file (requireSession
+   * then requireResume): dashboard-only surface, gated exactly the way the
+   * rest of it is.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/applications/:id/applybot-jobs",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const outcome = await enqueueApplyJob(user.id, request.params.id);
+
+      if (outcome.kind === "not-found") {
+        // Deliberately the same response whether the id simply doesn't exist
+        // or belongs to a different user -- never a signal this endpoint
+        // exists under someone else's account. Identical posture, and
+        // identical wording, to the not-interested/delete routes above.
+        return reply.code(404).send({
+          error: "application_not_found",
+          message: "No application with that id exists for this account.",
+        });
+      }
+
+      if (outcome.kind === "needs-human") {
+        return reply.code(409).send({
+          error: "needs_human",
+          message:
+            "A previous ApplyBot job for this application is waiting on your input -- answer it in \"Needs your input\" before queuing again.",
+          jobId: outcome.job.id,
+        });
+      }
+
+      const response: EnqueueApplyBotJobResponse = {
+        status: outcome.kind === "enqueued" ? "enqueued" : "already-queued",
+        jobId: outcome.job.id,
+      };
+      return reply.code(outcome.kind === "enqueued" ? 201 : 200).send(response);
     },
   );
 

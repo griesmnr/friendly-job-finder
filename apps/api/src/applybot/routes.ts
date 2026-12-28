@@ -4,6 +4,7 @@ import type {
   ApplyBotAnswerQuestionsResponse,
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
+  ApplyBotQueueStatusResponse,
   ApplyBotResumeResponse,
   ListApplyBotPausedJobsResponse,
 } from "@friendly-job-finder/shared";
@@ -14,6 +15,7 @@ import {
   type ApplyJobQuestion,
   answerApplyJobQuestions,
   findApplyJob,
+  getApplyBotQueueStatusForUser,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
   listApplyJobsNeedingInputForUser,
@@ -23,9 +25,10 @@ import { findApplyJobPlan } from "./submission/store.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot pause-and-resume, surfaced (ticket b1f1a40, child #6 of epic
-// 7dfa30b, design §4.3 / §6.8 / §7.2).
+// 7dfa30b, design §4.3 / §6.8 / §7.2) -- plus the queue status read the
+// button/display added by child #7 (ticket b3235ef) needs.
 //
-// Four capabilities, three routes -- "the questions" and "the fill plan"
+// Five capabilities, four routes -- "the questions" and "the fill plan"
 // share one GET, since a paused job's own detail is exactly those two
 // things together and nothing here is large enough to earn a second round
 // trip:
@@ -34,16 +37,23 @@ import { findApplyJobPlan } from "./submission/store.js";
 //                                              questions and plan
 //   POST /applybot/jobs/:jobId/answers     -- answer collection
 //   POST /applybot/jobs/:jobId/resume      -- resume
+//   GET  /applybot/jobs/queue              -- this user's own queue depth
 //
 // Every route requires a session, and every job lookup is scoped to the
 // caller's own user_id -- a job id belonging to someone else answers 404,
 // indistinguishable from an id that does not exist, the same posture
 // src/applications/routes.ts uses.
 //
-// Enqueuing a job (child #7) and the submit boundary (child #8) are OUT of
-// scope and have no routes here. This file only ever moves a job that is
-// ALREADY `needs_human` pre-submit -- it never creates a job and never
-// lets one cross the boundary.
+// ENQUEUING a job (child #7) is a POST under /applications/:id instead of
+// under /applybot/jobs here: see src/applications/routes.ts's
+// POST .../applybot-jobs. That route's ownership question is "does this
+// APPLICATION belong to the caller", the composite check
+// enqueueApplyJob's own INSERT already makes -- not "does this JOB belong
+// to the caller", which is what every route in this file checks. The
+// submit boundary (child #8) is still OUT of scope and has no route
+// anywhere yet. This file otherwise only ever moves a job that is ALREADY
+// `needs_human` pre-submit -- it never creates a job and never lets one
+// cross the boundary.
 // --------------------------------------------------------------------------
 
 // applybot_jobs.id and applybot_job_questions.id are `uuid` columns --
@@ -164,6 +174,20 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
     const response: ListApplyBotPausedJobsResponse = {
       jobs: await Promise.all(jobs.map(toPausedJobResponse)),
     };
+    return response;
+  });
+
+  /**
+   * This user's own queue depth (ticket b3235ef, child #7) -- what the
+   * dashboard's calm queue display shows, and what drives the "busy"
+   * global-vs-per-application button label (see
+   * getApplyBotQueueStatusForUser's own doc comment in jobs.ts for the
+   * exact definition and why `needs_human` jobs are not counted here).
+   */
+  app.get("/applybot/jobs/queue", { preHandler: [requireSession] }, async (request) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+    const summary = await getApplyBotQueueStatusForUser(user.id);
+    const response: ApplyBotQueueStatusResponse = summary;
     return response;
   });
 

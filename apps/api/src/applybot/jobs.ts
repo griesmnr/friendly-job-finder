@@ -988,6 +988,43 @@ export async function listApplyJobsNeedingInputForUser(userId: string): Promise<
 }
 
 /**
+ * This user's own queue depth right now (ticket b3235ef, child #7) --
+ * what the dashboard's calm queue display and the per-row button's
+ * "Apply with ApplyBot" / "Add to ApplyBot queue" label both read.
+ *
+ * Deliberately `queued`/`running` ONLY, not `needs_human`: a job parked
+ * there is not something the bot is actively working through, it is
+ * stalled waiting on the user (see ACTIVE_STATUSES's own comment above),
+ * and "Needs your input" (child #6, listApplyJobsNeedingInputForUser)
+ * already surfaces it. Counting it here would report the bot as "busy"
+ * -- and tell every OTHER row's button to say "Add to ApplyBot queue" --
+ * while the bot is in fact doing nothing, which is exactly the global/
+ * per-application asymmetry this ticket has to pick a side of: "busy" is
+ * global across this user's buttons, and it answers "is the bot moving
+ * right now", not "does this user have a stuck application somewhere".
+ */
+export async function getApplyBotQueueStatusForUser(
+  userId: string,
+): Promise<{ queuedCount: number; runningCount: number }> {
+  const result = await getPool().query<{ status: "queued" | "running"; count: string }>(
+    `SELECT status, count(*)::text AS count FROM applybot_jobs
+     WHERE user_id = $1 AND status IN ('queued', 'running')
+     GROUP BY status`,
+    [userId],
+  );
+  let queuedCount = 0;
+  let runningCount = 0;
+  for (const row of result.rows) {
+    if (row.status === "queued") {
+      queuedCount = Number(row.count);
+    } else {
+      runningCount = Number(row.count);
+    }
+  }
+  return { queuedCount, runningCount };
+}
+
+/**
  * THE STRUCTURAL-PAUSE SENTINEL (ticket b1f1a40, design §6.8, following up
  * on af70329's note that §6.8's "question text exactly as the user would
  * read it on the form" cannot apply to a structural pause -- a multi-page
