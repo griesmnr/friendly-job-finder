@@ -8,7 +8,7 @@ import {
   type SearchRunSummaryResponse,
 } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ApplyBotNeedsInputSection } from "@/components/dashboard/ApplyBotNeedsInputSection";
@@ -28,8 +28,10 @@ import { Card, CardContent, CardDescription, CardTitle } from "@/components/ui/c
 import {
   type TailoredResumeResponseDto,
   dismissApplicationPreferencesNudge,
+  enqueueApplyBotJob,
   getApplicationPreferences,
   getApplicationPreferencesNudgeDismissed,
+  getApplyBotQueueStatus,
   getPreferences,
   getSearchStatus,
   getSession,
@@ -290,6 +292,19 @@ function hasAnyRealScore(apps: readonly ApplicationResponse[]): boolean {
  * Exported for tests.
  */
 export const SCORE_REFETCH_INTERVAL_MS = 5000;
+
+/**
+ * How often the calm ApplyBot queue display re-checks GET
+ * /applybot/jobs/queue WHILE the queue is non-empty (ticket b3235ef,
+ * child #7) -- see `refreshApplyBotQueue`'s own comment for the stop
+ * condition (this is never scheduled again once a fetch comes back
+ * empty). A flat interval, same reasoning as SCORE_REFETCH_INTERVAL_MS
+ * just above: this is many independent per-user jobs draining at
+ * whatever rate the worker (a separate process, out of this ticket's
+ * scope) gets to them, not one long operation to back off against.
+ * Exported for tests.
+ */
+export const APPLYBOT_QUEUE_POLL_INTERVAL_MS = 5000;
 
 /**
  * Wall-clock bound on how long a single outstanding-scores EPISODE keeps
@@ -667,6 +682,20 @@ export default function DashboardPage() {
   const [applicationPreferencesConfigured, setApplicationPreferencesConfigured] = useState<
     boolean | null
   >(null);
+
+  /**
+   * This signed-in user's own ApplyBot queue (ticket b3235ef, child #7) --
+   * `null` means "not loaded yet," same tri-state discipline as
+   * `applicationPreferencesConfigured` above, so the calm queue display
+   * below renders nothing rather than flashing "empty" for one frame.
+   * `isApplyBotBusy`, derived from this below, is what every row's button
+   * label reads -- see that constant's own comment for the GLOBAL-vs-
+   * per-application asymmetry this is deliberately on the global side of.
+   */
+  const [applyBotQueue, setApplyBotQueue] = useState<{
+    queuedCount: number;
+    runningCount: number;
+  } | null>(null);
 
   // Whether this user has permanently dismissed ApplicationPreferencesNudge
   // via its "No thanks" button (ticket df4a5db) -- GET
@@ -1397,6 +1426,92 @@ export default function DashboardPage() {
       cancelled = true;
     };
   }, []);
+
+  // Pending-timer handle for the self-rescheduling poll below, and a flag
+  // the unmount cleanup flips so a response that lands after unmount
+  // neither calls setState nor schedules a next tick. A ref, not
+  // effect-local `let`s, because `refreshApplyBotQueue` is shared between
+  // the mount-time effect below and `handleApplyBotEnqueued` (fired by a
+  // button press, not by that effect) -- both have to see and clear the
+  // SAME pending timer, or a press right before a scheduled tick would
+  // leave two overlapping polls running.
+  const applyBotQueuePollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const applyBotQueueUnmountedRef = useRef(false);
+
+  /**
+   * ApplyBot's own queue (ticket b3235ef, child #7): fetches
+   * GET /applybot/jobs/queue, applies the result, and reschedules ITSELF
+   * on a fixed timer ONLY WHILE NON-EMPTY -- the acceptance criterion's
+   * own wording ("drains while non-empty and stops when empty... must not
+   * spin, poll hotly, or pick up work nobody asked for"). Any PRIOR
+   * pending timer is cleared first, so calling this from a button press
+   * (`handleApplyBotEnqueued` below) in between two scheduled ticks can
+   * never leave two timers running at once.
+   *
+   * No generation-tracking machinery like the search-status poll loop
+   * elsewhere on this page: that machinery exists because a user-
+   * initiated click can start a SECOND, independent poll loop while a
+   * mount-time one is still in flight, and the two have to agree on which
+   * one owns the state. Here a press calls this SAME function instead of
+   * starting a second one, so there is only ever one in-flight fetch and
+   * one pending timer to track -- `applyBotQueueUnmountedRef` is all that
+   * is needed to stop a late response from acting after unmount.
+   */
+  const refreshApplyBotQueue = useCallback(async () => {
+    if (applyBotQueuePollTimerRef.current !== undefined) {
+      clearTimeout(applyBotQueuePollTimerRef.current);
+      applyBotQueuePollTimerRef.current = undefined;
+    }
+    const result = await getApplyBotQueueStatus();
+    if (applyBotQueueUnmountedRef.current) return;
+    if (!result.ok) {
+      // Same "don't guess" posture as applicationPreferencesConfigured's
+      // own failure handling above: leave whatever was last known
+      // (possibly still null) rather than asserting "empty". No retry is
+      // scheduled from a failure -- the queue stays silent until the next
+      // deliberate call (an enqueue press), rather than this becoming a
+      // second, independent retry loop with its own backoff to get wrong.
+      return;
+    }
+    setApplyBotQueue(result.data);
+    if (result.data.queuedCount + result.data.runningCount > 0) {
+      applyBotQueuePollTimerRef.current = setTimeout(() => {
+        void refreshApplyBotQueue();
+      }, APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+    }
+  }, []);
+
+  // Gated on APPLYBOT_UI_ENABLED: with the flag off there is no button and
+  // no display to feed, so this never fetches at all (same posture as
+  // ApplyBotNeedsInputSection's caller below, and as `getSession`/
+  // `listApplications` never querying anything this page doesn't render).
+  useEffect(() => {
+    if (!APPLYBOT_UI_ENABLED) return;
+    applyBotQueueUnmountedRef.current = false;
+    void refreshApplyBotQueue();
+    return () => {
+      applyBotQueueUnmountedRef.current = true;
+      if (applyBotQueuePollTimerRef.current !== undefined) {
+        clearTimeout(applyBotQueuePollTimerRef.current);
+        applyBotQueuePollTimerRef.current = undefined;
+      }
+    };
+  }, [refreshApplyBotQueue]);
+
+  /**
+   * Passed to every ApplicationRow as `onApplyBotEnqueued` -- fired after
+   * ANY outcome of a press (enqueued, already-queued, or the needs_human
+   * 409), not just a brand-new job, because all three can change what
+   * this user's queue looks like (an "already-queued" press is still
+   * informative to re-check after, in case it raced a job finishing).
+   * Calls the SAME `refreshApplyBotQueue` the mount effect uses, not a
+   * one-off fetch, specifically so a press that finds the queue non-empty
+   * resumes/continues the polling loop rather than updating the display
+   * once and then going stale until the next mount.
+   */
+  function handleApplyBotEnqueued() {
+    void refreshApplyBotQueue();
+  }
 
   // Ticket 8ebc1ad: independent of, and in parallel with, every other
   // effect here -- same "never blocks page render, never becomes a
@@ -2375,6 +2490,32 @@ export default function DashboardPage() {
     hasOutstandingScores(applications) &&
     !hasAnyRealScore(applications);
 
+  /**
+   * "Busy" (ticket b3235ef, child #7) -- GLOBAL across every row's button
+   * on this page, not per-application. This is the deliberate half of the
+   * asymmetry the ticket calls out: Nicole's label rule is "if the
+   * ApplyBot is busy, they'll ALL say add to ApplyBot queue" -- ANY job
+   * this user has running flips every OTHER row's button to "Add to
+   * ApplyBot queue" too, even a row whose own application has nothing
+   * queued. The uniqueness constraint enforced server-side
+   * (applybot_jobs_one_active_per_application) stays strictly
+   * per-application -- that is a different question ("can THIS
+   * application be queued again") this value has no bearing on.
+   *
+   * `queued` OR `running`, not just `running`: a user who already has
+   * something waiting its turn is "busy" by this definition even before
+   * the worker claims it, which is why a second press anywhere reads
+   * "add to queue" rather than "apply" (implying an immediate start that
+   * isn't accurate once there is already a backlog). `needs_human` jobs
+   * are deliberately NOT part of this -- see
+   * getApplyBotQueueStatusForUser's own doc comment in apps/api's
+   * jobs.ts: a job parked there is not the bot doing anything, it is
+   * stalled waiting on the user, so it must not make every other button
+   * claim the bot is busy.
+   */
+  const isApplyBotBusy =
+    applyBotQueue !== null && applyBotQueue.queuedCount + applyBotQueue.runningCount > 0;
+
   return (
     <main className="min-h-screen bg-background px-4 py-16 text-foreground">
       <div className="mx-auto max-w-4xl">
@@ -2747,6 +2888,30 @@ export default function DashboardPage() {
         </motion.div>
 
         {/*
+          The calm queue display (ticket b3235ef, child #7) -- Nicole's "we
+          can have somewhere on the screen tracking the queue," read
+          literally: plain muted text, no count badge that pulses, no
+          toast, no auto-expanding panel (633c31a's "pretty unsettling"
+          verdict on a prototype banner governs this exactly the way it
+          governs ApplyBotNeedsInputSection just below). A job queued an
+          hour ago reads exactly the same as one queued a minute ago -- no
+          relative time, no "NEW" marker, nothing that ages or decays
+          visually, and an empty queue says so in words rather than
+          disappearing (633c31a's own "distinguish nothing-ran from
+          nothing-happened" lesson, applied here even though this is
+          counts, not a scan report). Renders nothing only while
+          `applyBotQueue` hasn't loaded yet -- same "don't flash a wrong
+          state" posture as every other tri-state value on this page.
+        */}
+        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
+          <p data-testid="applybot-queue-status" className="mb-4 text-sm text-muted-foreground">
+            {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
+              ? "ApplyBot queue is empty."
+              : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
+          </p>
+        )}
+
+        {/*
           "Needs your input" (ticket b1f1a40, ApplyBot child #6): every
           ApplyBot job of this user's currently waiting on them. Unlike the
           nudge just below, this is not conditioned on
@@ -2996,6 +3161,18 @@ export default function DashboardPage() {
                       // "never mistake null for a real answer" posture as
                       // the nudge's own render condition above.
                       applicationPreferencesConfigured={applicationPreferencesConfigured === true}
+                      // Ticket b3235ef: GLOBAL across every row on this
+                      // page, not per-application -- see isApplyBotBusy's
+                      // own comment below for why that is deliberate, not
+                      // an accident of reusing one value for two rows'
+                      // buttons. `applyBotQueue` is null until its own
+                      // fetch resolves, same "null is not a real answer"
+                      // posture as applicationPreferencesConfigured just
+                      // above -- not-yet-loaded reads as not-busy, same as
+                      // every row defaulting to "Apply with ApplyBot"
+                      // before this page knows otherwise.
+                      isApplyBotBusy={isApplyBotBusy}
+                      onApplyBotEnqueued={handleApplyBotEnqueued}
                       onDeleteApplication={setDeletingApplication}
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
@@ -3079,6 +3256,7 @@ export function ApplicationRow({
   application,
   applicationPreferencesConfigured,
   isApplyBotBusy = false,
+  onApplyBotEnqueued = () => {},
   onDeleteApplication = () => {},
   onMarkedNotInterested,
   onStatusConflict,
@@ -3097,13 +3275,26 @@ export function ApplicationRow({
    */
   applicationPreferencesConfigured: boolean;
   /**
-   * Ticket 143a3ec: drives ONLY the apply button's label -- "Apply with
-   * ApplyBot" when false, "Add to ApplyBot queue" when true. Defaults to
-   * false. Nothing real feeds this yet: the per-user ApplyBot queue state
-   * doesn't exist until a later ticket in epic 7dfa30b, which should wire
-   * its value in at the one call site where ApplicationRow is rendered.
+   * Ticket 143a3ec, wired to a real value by b3235ef: drives ONLY the
+   * apply button's label -- "Apply with ApplyBot" when false, "Add to
+   * ApplyBot queue" when true. GLOBAL across every row (see
+   * DashboardPage's own `isApplyBotBusy` comment at its one real call
+   * site), not this row's own application -- this row has no way to know
+   * that on its own. Defaults to false so the many existing tests that
+   * mount this row directly don't all need to pass it.
    */
   isApplyBotBusy?: boolean;
+  /**
+   * Ticket b3235ef: fired after ANY outcome of a press on this row's own
+   * apply button (enqueued, already-queued, or the needs_human 409) --
+   * see handleApplyWithApplyBot below. DashboardPage uses this to
+   * re-check the page-wide queue status immediately rather than waiting
+   * for its own poll tick, so `isApplyBotBusy` (and the queue display)
+   * update right away. Defaults to a no-op, same "optional, harmless
+   * default" posture as `onTailorResume` below, for the many existing
+   * tests that mount this row directly.
+   */
+  onApplyBotEnqueued?: () => void;
   /**
    * Ticket 945e806: opens the delete confirmation for THIS application.
    * Owned by DashboardPage (one dialog for the whole page, not one per row),
@@ -3172,23 +3363,26 @@ export function ApplicationRow({
   // it succeeded.
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // "Apply for me" (ticket ae8519d) is purely visual/state scaffolding --
-  // there is no apply mechanism behind it yet (a separate future epic).
-  // Clicking it while enabled shows this brief, self-dismissing message
-  // instead of doing anything else: no API call, no navigation, no status
-  // change. A small local flag/timer, not a shared toast system -- this
-  // app doesn't have one yet (confirmed by searching the codebase; see
-  // App.tsx's drag-drop-guard comment -- "no hint, no toast" / "a generic,
-  // page-agnostic notification affordance this layout doesn't have yet" --
-  // for the same conclusion reached independently there), and one row's
-  // own dormant-click message doesn't need one built just for this.
-  const [showApplyForMeToast, setShowApplyForMeToast] = useState(false);
-  const applyForMeToastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // "Apply with ApplyBot" (ticket ae8519d, made real by b3235ef): a brief,
+  // self-dismissing confirmation of what the button's own press actually
+  // did -- not a toast library, there isn't one in this app (confirmed by
+  // searching the codebase; see App.tsx's drag-drop-guard comment -- "no
+  // hint, no toast" -- for the same conclusion reached independently
+  // there), and one row's own click feedback doesn't need one built just
+  // for this. This is NOT the "pretty unsettling" announcement 633c31a
+  // warns against (DashboardPage's queue display and ApplyBotNeedsInput-
+  // Section are both built to that standard separately) -- it is direct
+  // feedback on the user's OWN just-performed action, the same category
+  // as `actionError` below reporting a failed "Not interested", not the
+  // app narrating its own activity at the user unprompted.
+  const [applyBotMessage, setApplyBotMessage] = useState<string | null>(null);
+  const applyBotMessageTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [isApplyBotSubmitting, setIsApplyBotSubmitting] = useState(false);
 
   useEffect(() => {
     return () => {
-      if (applyForMeToastTimerRef.current !== undefined) {
-        clearTimeout(applyForMeToastTimerRef.current);
+      if (applyBotMessageTimerRef.current !== undefined) {
+        clearTimeout(applyBotMessageTimerRef.current);
       }
     };
   }, []);
@@ -3287,24 +3481,65 @@ export function ApplicationRow({
     isDismissible || showApplyForMe || showApplyManually || showTailorResume;
 
   /**
-   * Scaffolding-only click handler (ticket ae8519d): no API call, no
-   * navigation, no status change -- just a brief "coming soon" message,
-   * confirmed with Nicole as this ticket's resolved open question (see the
-   * ticket's comment #1). Only reachable while the button is enabled;
-   * while `applicationPreferencesConfigured` is false the native `disabled`
-   * attribute below means this never fires at all (standard disabled-
-   * button behavior), so this function doesn't need its own guard against
-   * being called in the disabled state.
+   * THE REAL THING (ticket b3235ef), replacing ae8519d/143a3ec's
+   * scaffolding: POSTs /applications/:id/applybot-jobs for THIS
+   * application -- "pressing it is how the user tells us this is an
+   * application they want ApplyBot to do," never inferred from anything
+   * else. Only reachable while the button is enabled; while
+   * `applicationPreferencesConfigured` is false or a request is already
+   * in flight, the native `disabled` attribute below means this never
+   * fires at all (standard disabled-button behavior), so this function
+   * doesn't need its own re-entrancy guard.
+   *
+   * All three non-crash outcomes show a brief, self-dismissing line
+   * (never a toast/announcement -- see `applyBotMessage`'s own doc
+   * comment above) and call `onApplyBotEnqueued` so the page-wide queue
+   * display and every OTHER row's busy label update immediately:
+   *
+   *   enqueued/already-queued  "Added to ApplyBot's queue." either way --
+   *                            this is the real double-press guarantee
+   *                            (the server's ON CONFLICT, not this
+   *                            button going disabled) reaching the user
+   *                            as one consistent, honest message rather
+   *                            than distinguishing "queued" from
+   *                            "already was" for no reason the user
+   *                            would care about.
+   *   needs_human (409)        points at "Needs your input" by name,
+   *                            since that is literally where this
+   *                            application's own stuck job lives now.
+   *   anything else            a plain retry message -- same posture as
+   *                            `handleNotInterested`'s own catch-all
+   *                            below.
    */
-  function handleApplyForMe() {
-    setShowApplyForMeToast(true);
-    if (applyForMeToastTimerRef.current !== undefined) {
-      clearTimeout(applyForMeToastTimerRef.current);
+  async function handleApplyWithApplyBot() {
+    setIsApplyBotSubmitting(true);
+    const result = await enqueueApplyBotJob(application.id);
+    setIsApplyBotSubmitting(false);
+
+    let message: string;
+    let shouldRefreshQueue: boolean;
+    if (result.ok) {
+      message = "Added to ApplyBot's queue.";
+      shouldRefreshQueue = true;
+    } else if (result.error === "needs_human") {
+      message =
+        'This application is already paused, waiting on your answer -- see "Needs your input" above.';
+      shouldRefreshQueue = true;
+    } else {
+      message = "Couldn't queue ApplyBot for this one just now. Try again.";
+      shouldRefreshQueue = false;
     }
-    applyForMeToastTimerRef.current = setTimeout(() => {
-      setShowApplyForMeToast(false);
-      applyForMeToastTimerRef.current = undefined;
+
+    setApplyBotMessage(message);
+    if (applyBotMessageTimerRef.current !== undefined) {
+      clearTimeout(applyBotMessageTimerRef.current);
+    }
+    applyBotMessageTimerRef.current = setTimeout(() => {
+      setApplyBotMessage(null);
+      applyBotMessageTimerRef.current = undefined;
     }, 4000);
+
+    if (shouldRefreshQueue) onApplyBotEnqueued();
   }
 
   async function handleNotInterested() {
@@ -3513,9 +3748,9 @@ export function ApplicationRow({
               {actionError}
             </span>
           ) : null}
-          {APPLYBOT_UI_ENABLED && showApplyForMeToast ? (
+          {APPLYBOT_UI_ENABLED && applyBotMessage ? (
             <span className="text-xs text-muted-foreground" data-testid="apply-for-me-toast">
-              ApplyBot isn't built yet -- coming soon
+              {applyBotMessage}
             </span>
           ) : null}
           {showApplyManually ? (
@@ -3569,8 +3804,8 @@ export function ApplicationRow({
               size="sm"
               className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
-              onClick={handleApplyForMe}
-              disabled={!applicationPreferencesConfigured}
+              onClick={handleApplyWithApplyBot}
+              disabled={!applicationPreferencesConfigured || isApplyBotSubmitting}
             >
               {isApplyBotBusy ? "Add to ApplyBot queue" : "Apply with ApplyBot"}
             </Button>

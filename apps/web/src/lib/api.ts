@@ -6,6 +6,7 @@ import type {
   ApplicationStatusEventResponse,
   ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsResponse,
+  ApplyBotQueueStatusResponse,
   ApplyBotResumeResponse,
   DataSourceId,
   EmailImportApproveCreatedResponse,
@@ -15,6 +16,7 @@ import type {
   EmailImportScanResponse,
   EmailStatusUpdateAlreadyAppliedResponse,
   EmailStatusUpdateAppliedResponse,
+  EnqueueApplyBotJobResponse,
   ListApplicationsResponse,
   ListApplyBotPausedJobsResponse,
   ListResumesResponse,
@@ -2146,6 +2148,90 @@ export async function resumeApplyBotJob(jobId: string): Promise<ResumeApplyBotJo
   try {
     const data = (await response.json()) as ApplyBotResumeResponse;
     return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type EnqueueApplyBotJobResult =
+  | { ok: true; data: EnqueueApplyBotJobResponse }
+  | { ok: false; status: number; error: string | null };
+
+/**
+ * The button: "Apply with ApplyBot" / "Add to ApplyBot queue" (ticket
+ * b3235ef, child #7). POSTs /applications/:id/applybot-jobs -- see that
+ * route's own doc comment in apps/api/src/applications/routes.ts for the
+ * three non-error outcomes ("enqueued", "already-queued", or a 409 whose
+ * body's `error` is "needs_human") and the 404 posture (indistinguishable
+ * from an application that doesn't exist, same as every other per-user
+ * lookup this module calls).
+ *
+ * `error` on the failure branch is the response body's own `error` field
+ * when one parses (e.g. "needs_human", "application_not_found") -- `null`
+ * for a network failure or a body that isn't JSON, same "don't guess"
+ * posture as every other call in this module's `status: 0` branch.
+ */
+export async function enqueueApplyBotJob(applicationId: string): Promise<EnqueueApplyBotJobResult> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/applybot-jobs`,
+      { method: "POST" },
+    );
+  } catch {
+    return { ok: false, status: 0, error: null };
+  }
+
+  if (!response.ok) {
+    let error: string | null = null;
+    try {
+      const body = (await response.json()) as { error?: unknown };
+      if (typeof body.error === "string") error = body.error;
+    } catch {
+      // Body wasn't JSON (or wasn't readable) -- `error` stays null.
+    }
+    return { ok: false, status: response.status, error };
+  }
+
+  try {
+    const data = (await response.json()) as EnqueueApplyBotJobResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0, error: null };
+  }
+}
+
+export type GetApplyBotQueueStatusResult =
+  | { ok: true; data: ApplyBotQueueStatusResponse }
+  | { ok: false; status: number };
+
+/**
+ * This user's own ApplyBot queue depth via GET /applybot/jobs/queue
+ * (ticket b3235ef, child #7) -- what drives the calm queue display and
+ * the per-row button's busy/idle label. A failed fetch (network error,
+ * non-2xx, or a malformed body) is reported as `{ ok: false }` rather
+ * than guessed as "empty" -- same "don't read a failure as real data"
+ * posture as listApplyBotJobsNeedingInput above; the caller decides what
+ * to show while this hasn't resolved or has failed.
+ */
+export async function getApplyBotQueueStatus(): Promise<GetApplyBotQueueStatusResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/jobs/queue`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as Partial<ApplyBotQueueStatusResponse> | null;
+    if (typeof data?.queuedCount !== "number" || typeof data?.runningCount !== "number") {
+      return { ok: false, status: 0 };
+    }
+    return { ok: true, data: { queuedCount: data.queuedCount, runningCount: data.runningCount } };
   } catch {
     return { ok: false, status: 0 };
   }
