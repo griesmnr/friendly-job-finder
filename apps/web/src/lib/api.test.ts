@@ -1346,10 +1346,10 @@ describe("enqueueApplyBotJob (ticket b3235ef)", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({ error: "needs_human", message: "stuck", jobId: "job-1" }),
-          { status: 409, headers: { "content-type": "application/json" } },
-        ),
+        new Response(JSON.stringify({ error: "needs_human", message: "stuck", jobId: "job-1" }), {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        }),
       ),
     );
     await expect(enqueueApplyBotJob("app-1")).resolves.toEqual({

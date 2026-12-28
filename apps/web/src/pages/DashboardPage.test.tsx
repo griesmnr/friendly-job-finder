@@ -5571,9 +5571,7 @@ describe("DashboardPage", () => {
       );
       // "empty" must not read as "busy": the row's button stays on the
       // idle label.
-      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
-        /^Apply with ApplyBot$/,
-      );
+      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(/^Apply with ApplyBot$/);
     });
 
     it("shows queued and running counts, and flips EVERY row's button to the busy label -- the global half of the asymmetry", async () => {

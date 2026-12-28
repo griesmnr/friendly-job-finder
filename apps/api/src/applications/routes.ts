@@ -491,7 +491,7 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         return reply.code(409).send({
           error: "needs_human",
           message:
-            "A previous ApplyBot job for this application is waiting on your input -- answer it in \"Needs your input\" before queuing again.",
+            'A previous ApplyBot job for this application is waiting on your input -- answer it in "Needs your input" before queuing again.',
           jobId: outcome.job.id,
         });
       }
