@@ -2295,8 +2295,18 @@ export interface RecordPostingClickRequest {
 /** 201 response from POST /applications/:id/posting-clicks. */
 export interface PostingClickResponse {
   id: string;
-  applicationId: string;
-  postingUrl: string | null;
+  /** Nullable since ticket 579a412: deleting the application a click
+   * pointed at SETs this NULL rather than deleting the click, so a row
+   * read back later (Part 2's correlation logic) may legitimately have no
+   * application. The 201 this interface describes is a freshly-created
+   * row and so always has one, but the type describes the shape, not just
+   * this one response. */
+  applicationId: string | null;
+  /** Mandatory since ticket 579a412 -- a click with no job_url to capture
+   * is refused at record time (409 `no_posting_url`) rather than created
+   * with a null posting_url, so every click that DOES get created has
+   * one. */
+  postingUrl: string;
   surface: string;
   /** ISO 8601. */
   clickedAt: string;

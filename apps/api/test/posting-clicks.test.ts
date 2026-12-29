@@ -156,7 +156,13 @@ describe("POST /applications/:id/posting-clicks", () => {
     ]);
   });
 
-  it("records a click even when the application has no job_url -- posting_url is null, application_id still identifies it", async () => {
+  // Ticket 579a412's own decision on this case: a click with no job_url to
+  // capture has nothing self-describing to record it as (`posting_url`
+  // became mandatory, specifically so every row stays self-describing once
+  // its application is gone), so it is NOT RECORDABLE rather than recorded
+  // with a hole in it -- a 409, not a 201. This test used to assert a 201
+  // with `postingUrl: null` (ticket 2533436); that shape no longer exists.
+  it("refuses to record a click when the application has no job_url -- 409 no_posting_url, nothing written", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("no-url@example.com");
     const token = await signInAs(user.id);
@@ -173,12 +179,17 @@ describe("POST /applications/:id/posting-clicks", () => {
       payload: { surface: "dashboard_row" },
     });
 
-    expect(response.statusCode).toBe(201);
-    expect(response.json()).toMatchObject({
-      applicationId: application.id,
-      postingUrl: null,
-      surface: "dashboard_row",
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({
+      error: "no_posting_url",
+      message:
+        "This application has no stored job URL, so there is nothing to record a click against.",
     });
+
+    const rows = await pool.query("SELECT 1 FROM application_posting_clicks WHERE user_id = $1", [
+      user.id,
+    ]);
+    expect(rows.rows).toHaveLength(0);
   });
 
   it("APPEND-ONLY: two clicks on the same application are two independent rows, not a conflict", async () => {

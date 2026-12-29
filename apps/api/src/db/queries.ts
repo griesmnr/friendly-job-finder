@@ -2085,7 +2085,7 @@ export async function markApplicationNotInterested(
 interface PostingClickRow {
   id: string;
   application_id: string;
-  posting_url: string | null;
+  posting_url: string;
   surface: string;
   clicked_at: Date;
 }
@@ -2108,7 +2108,15 @@ function mapPostingClickRow(row: PostingClickRow): PostingClick {
 
 export type RecordPostingClickResult =
   | { ok: true; click: PostingClick }
-  | { ok: false; reason: "not_found" };
+  | { ok: false; reason: "not_found" }
+  // Ticket 579a412: the application exists and is this user's, but it has
+  // no `job_url` to capture a `posting_url` from -- and since
+  // 1799100000000_posting-click-retention.ts, `posting_url` is mandatory,
+  // so there is nothing self-describing this click could ever be. Distinct
+  // from `not_found` so the route can answer something other than 404 --
+  // the application IS there, there is just nothing to record a click
+  // against.
+  | { ok: false; reason: "no_posting_url" };
 
 /**
  * Records one click on `applicationId`'s posting link, as `userId` --
@@ -2151,6 +2159,20 @@ export type RecordPostingClickResult =
  * logging `err.code`/`err.constraint` on the way -- see that route's own
  * comment for why the race is handled there rather than here (it needs
  * the request-scoped logger, which nothing in this module has).
+ *
+ * NO JOB_URL AT ALL (ticket 579a412): the WHERE clause's
+ * `a.job_url IS NOT NULL` keeps the INSERT itself from ever being attempted
+ * against a row `posting_url` (now NOT NULL, since
+ * 1799100000000_posting-click-retention.ts) could not accept -- there is no
+ * fallback identifier to substitute, so the click is simply not recordable.
+ * This answers the ticket's own question ("what happens when an application
+ * has no job_url at all") with "not recordable", not "record it anyway with
+ * some other identifier": `application_id` alone used to be enough before
+ * this ticket, but it is exactly what stops identifying the click the
+ * moment the application it belongs to is deleted, which is the whole
+ * problem this ticket exists to fix. A second query disambiguates the zero-
+ * rows case from plain not_found, so the route can answer something other
+ * than a 404 for an application that really does exist.
  */
 export async function recordPostingClick(
   userId: string,
@@ -2161,14 +2183,21 @@ export async function recordPostingClick(
     `INSERT INTO application_posting_clicks (user_id, application_id, posting_url, surface)
      SELECT a.user_id, a.id, a.job_url, $3
      FROM applications a
-     WHERE a.id = $2 AND a.user_id = $1
+     WHERE a.id = $2 AND a.user_id = $1 AND a.job_url IS NOT NULL
      RETURNING id, application_id, posting_url, surface, clicked_at`,
     [userId, applicationId, surface],
   );
-  if (result.rows.length === 0) {
+  if (result.rows.length > 0) {
+    return { ok: true, click: mapPostingClickRow(result.rows[0]) };
+  }
+  const exists = await getPool().query<{ one: number }>(
+    "SELECT 1 AS one FROM applications WHERE id = $1 AND user_id = $2",
+    [applicationId, userId],
+  );
+  if (exists.rows.length === 0) {
     return { ok: false, reason: "not_found" };
   }
-  return { ok: true, click: mapPostingClickRow(result.rows[0]) };
+  return { ok: false, reason: "no_posting_url" };
 }
 
 /**
