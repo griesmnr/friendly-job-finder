@@ -3518,6 +3518,56 @@ describe("PreferencesPage", () => {
         expect(screen.queryByText("Project Manager")).not.toBeInTheDocument();
       });
 
+      it("does not duplicate, or falsely attribute, a chip she TYPED but has not saved -- the server cannot know about it, so the client has to", async () => {
+        // Found by mutation, not by design: with the `toAdd` dedupe
+        // against the current field removed, NOTHING in the suite went
+        // red. The dedupe looks redundant because the route already
+        // subtracts her SAVED titles -- and for a configured user it is
+        // the only thing left that can catch an UNSAVED one, because
+        // previousSuggestedTitlesRef (which protects the unconfigured
+        // path) is always `[]` at her first add: her mount-time answer
+        // was never fetched, so the whole next answer counts as new.
+        //
+        // The visible damage without it is two chips reading the same
+        // text, one of them wearing "just added from Resume 1" over a
+        // title she typed herself.
+        const api = stubServerSideSubtraction({
+          savedTitles: ["Backend Engineer"],
+          union: ["Backend Engineer"],
+        });
+        await renderReady();
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+
+        const titleInput = screen.getByTestId("title-chip-input");
+        fireEvent.change(titleInput, { target: { value: "Operations Analyst" } });
+        fireEvent.keyDown(titleInput, { key: "Enter" });
+        expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst"]);
+
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        // The new resume suggests the title she typed (the server has no
+        // way to know she has it -- it is not in her saved row) plus one
+        // genuinely new one.
+        api.finishAnalysis(["Backend Engineer", "Operations Analyst", "Data Analyst"]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        await waitFor(() => {
+          expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst", "Data Analyst"]);
+        });
+        // The server DID offer it -- so this is the client's dedupe
+        // working, not the server's subtraction.
+        expect(api.servedAnswers().at(-1)).toContain("Operations Analyst");
+        // And only the genuinely new one is attributed. Marking the one
+        // she typed would credit a resume for her own work.
+        expect(noteTexts()).toEqual(["· just added from Resume 1"]);
+      });
+
       it("a resume whose titles are ALL already present produces no visible change and no marker -- but it did ask", async () => {
         // Nicole predicted this is the common case ("I bet most of them
         // will be the same"), so silence has to read as deliberate. The
