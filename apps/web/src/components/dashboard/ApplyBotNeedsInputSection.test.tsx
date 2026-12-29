@@ -1031,13 +1031,21 @@ describe("ApplyBotNeedsInputSection", () => {
       // writes a draft only when there isn't one, so without arrival
       // clearing a half-typed answer would be PRESERVED rather than
       // reseeded and would reappear on a job that had moved on.
+      //
+      // THE JOB LEAVES VIA A REFETCH, NOT VIA A BUTTON, and that is the
+      // whole point of this test: `removeJob` already clears `drafts`, so
+      // every path through a button leaves nothing for the arrival reseed
+      // to do. A job that simply stops being in the server's answer --
+      // resumed from another tab, answered on a phone, whatever -- never
+      // touches `removeJob`, so its draft survives, and only the reseed on
+      // arrival stops it coming back attached to a job that has moved on.
       mockList
         .mockResolvedValueOnce({ ok: true, data: { jobs: [makeJob()] } })
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [] } })
         .mockResolvedValueOnce({
           ok: true,
           data: { jobs: [makeJob({ questions: [makeQuestion({ answer: "Two years" })] })] },
         });
-      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
 
       const { rerender } = render(
         <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
@@ -1047,12 +1055,13 @@ describe("ApplyBotNeedsInputSection", () => {
       fireEvent.change(screen.getByTestId("applybot-question-job-1-q-1"), {
         target: { value: "Three years" },
       });
-      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
       await waitFor(() =>
         expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
       );
 
-      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={2} />);
 
       fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
       expect(screen.getByTestId("applybot-question-job-1-q-1")).toHaveValue("Two years");
