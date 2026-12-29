@@ -209,6 +209,19 @@ function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
   return drafts;
 }
 
+/**
+ * Drops `jobId`'s entry from a per-job map, if present -- the shared piece
+ * of `removeJob` below's six clears (ticket 0513370). Returns the same
+ * reference when there's nothing to drop, so a setState updater that calls
+ * this is a no-op (no extra render) for every map the removed job never
+ * touched.
+ */
+function withoutJobId<T>(map: Record<string, T>, jobId: string): Record<string, T> {
+  if (!(jobId in map)) return map;
+  const { [jobId]: _removed, ...rest } = map;
+  return rest;
+}
+
 export function ApplyBotNeedsInputSection({
   applications,
 }: {
@@ -221,6 +234,31 @@ export function ApplyBotNeedsInputSection({
   const [resuming, setResuming] = useState<Record<string, boolean>>({});
   const [abandoning, setAbandoning] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState<Record<string, string | null>>({});
+
+  /**
+   * Drops `jobId` from `jobs` AND every per-job map keyed by it (ticket
+   * 0513370). Before this, each of the five removal paths below was a
+   * byte-identical copy of just the `jobs` filter, leaving `drafts`,
+   * `expanded`, `saving`, `resuming`, `abandoning` and `actionError` entries
+   * behind for the life of this mount -- see the ticket for why that leak
+   * is real but, as this component is built today (one fetch per mount, no
+   * polling, nothing that ever re-adds a job to `jobs`), not reachable as a
+   * visible bug: a removed jobId cannot currently return to this list for
+   * the leftover state to affect.
+   */
+  function removeJob(jobId: string) {
+    setState((prev) =>
+      prev.phase === "loaded"
+        ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+        : prev,
+    );
+    setDrafts((prev) => withoutJobId(prev, jobId));
+    setExpanded((prev) => withoutJobId(prev, jobId));
+    setSaving((prev) => withoutJobId(prev, jobId));
+    setResuming((prev) => withoutJobId(prev, jobId));
+    setAbandoning((prev) => withoutJobId(prev, jobId));
+    setActionError((prev) => withoutJobId(prev, jobId));
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -277,11 +315,7 @@ export function ApplyBotNeedsInputSection({
       // Any OTHER failure (network, 500, ...) keeps the existing calm error
       // line -- those really might succeed on retry.
       if (result.status === 404) {
-        setState((prev) =>
-          prev.phase === "loaded"
-            ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
-            : prev,
-        );
+        removeJob(jobId);
         return;
       }
       setActionError((prev) => ({
@@ -315,11 +349,7 @@ export function ApplyBotNeedsInputSection({
       // resume. Any OTHER failure (network, 500, ...) keeps the existing
       // calm error line -- those really might succeed on retry.
       if (result.status === 404) {
-        setState((prev) =>
-          prev.phase === "loaded"
-            ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
-            : prev,
-        );
+        removeJob(jobId);
         return;
       }
       setActionError((prev) => ({
@@ -328,11 +358,7 @@ export function ApplyBotNeedsInputSection({
       }));
       return;
     }
-    setState((prev) =>
-      prev.phase === "loaded"
-        ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
-        : prev,
-    );
+    removeJob(jobId);
   }
 
   /**
@@ -355,11 +381,7 @@ export function ApplyBotNeedsInputSection({
       // left to abandon and "Try again" can never succeed. Any OTHER
       // failure keeps the existing calm error line.
       if (result.status === 404) {
-        setState((prev) =>
-          prev.phase === "loaded"
-            ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
-            : prev,
-        );
+        removeJob(jobId);
         return;
       }
       setActionError((prev) => ({
@@ -368,11 +390,7 @@ export function ApplyBotNeedsInputSection({
       }));
       return;
     }
-    setState((prev) =>
-      prev.phase === "loaded"
-        ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
-        : prev,
-    );
+    removeJob(jobId);
   }
 
   if (state.phase === "loading") return null;

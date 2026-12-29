@@ -786,6 +786,41 @@ describe("ApplyBotNeedsInputSection", () => {
     );
   });
 
+  /**
+   * Review finding on ticket 0513370: every removal test above puts exactly
+   * one job in the list, so a `removeJob` that wiped the whole list instead
+   * of just the resumed job would pass every one of them. Two jobs here,
+   * only one resumed, so the other must still be rendered afterward.
+   */
+  it("resumes one job and leaves a second job in the list", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({ jobId: "job-1", applicationId: "app-1" }),
+          makeJob({ jobId: "job-2", applicationId: "app-2" }),
+        ],
+      },
+    });
+    mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+    render(
+      <ApplyBotNeedsInputSection
+        applications={[
+          makeApplication({ id: "app-1" }),
+          makeApplication({ id: "app-2", company: "Globex" }),
+        ]}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    fireEvent.click(await screen.findByTestId("applybot-resume-job-1"));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("applybot-paused-job-job-1")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("applybot-paused-job-job-2")).toBeInTheDocument();
+  });
+
   it("shows a calm error line and keeps the job visible when resuming fails", async () => {
     mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
     mockResume.mockResolvedValue({ ok: false, status: 500 });
