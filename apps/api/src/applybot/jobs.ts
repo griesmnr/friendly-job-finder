@@ -81,13 +81,30 @@ import { getPool } from "../db/client.js";
 // statement that cannot write the column cannot clear it.
 // --------------------------------------------------------------------------
 
-export type ApplyJobStatus =
-  | "queued"
-  | "running"
-  | "succeeded"
-  | "failed"
-  | "needs_human"
-  | "cancelled";
+/**
+ * Every value `applybot_jobs.status` can hold, and the single source for
+ * `ApplyJobStatus` below -- see ticket 8a20944. Unlike `ApplyJobPhase`, this
+ * type used to be a bare union with no runtime counterpart anywhere in the
+ * repo: no status array, no `Record<ApplyJobStatus, ...>`, no switch, no
+ * zod schema, no web badge/label map. That meant nothing could notice if
+ * this type and the database's `applybot_jobs_status_check` CHECK
+ * constraint drifted apart -- see test/applybot-crash-retry.test.ts's
+ * "agrees with the database about which statuses exist" for why that
+ * guard has to work this way (deriving the type from this array, rather
+ * than maintaining a second hand-written list in the test) to actually
+ * catch a value added to the type with the CHECK left alone, not only the
+ * reverse.
+ */
+export const APPLY_JOB_STATUSES = [
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "needs_human",
+  "cancelled",
+] as const;
+
+export type ApplyJobStatus = (typeof APPLY_JOB_STATUSES)[number];
 
 /**
  * How far a job got. Written durably as the job advances, and the only
