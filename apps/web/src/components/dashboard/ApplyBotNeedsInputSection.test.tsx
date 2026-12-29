@@ -334,7 +334,12 @@ describe("ApplyBotNeedsInputSection", () => {
                     action: "fill",
                     controlId: "c-option",
                     preferenceKey: "authorizedToWorkInUs",
-                    value: { kind: "option", option: "Yes" },
+                    // `option` is deliberately the Ashby-shaped submission
+                    // value ("on", HTML's own value-less-checkbox default,
+                    // ticket 0c6494c), distinct from `optionLabel`
+                    // ("Yes"), so this test can only pass if the component
+                    // reads the LABEL and not the submission value.
+                    value: { kind: "option", option: "on", optionLabel: "Yes" },
                     derivation: "stored",
                     polarity: "direct",
                     label: "Authorized to work?",
@@ -343,7 +348,14 @@ describe("ApplyBotNeedsInputSection", () => {
                     action: "fill",
                     controlId: "c-options",
                     preferenceKey: "aiToolsUsed",
-                    value: { kind: "options", options: ["Claude", "Cursor"] },
+                    // Same shape, same reason: both checkboxes' real
+                    // submission values are the indistinguishable "on"
+                    // fallback, while the labels are not.
+                    value: {
+                      kind: "options",
+                      options: ["on", "on"],
+                      optionLabels: ["Claude", "Cursor"],
+                    },
                     derivation: "stored",
                     polarity: "direct",
                     label: "AI tools used",

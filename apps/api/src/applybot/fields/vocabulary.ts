@@ -474,13 +474,21 @@ export function isBooleanControl(control: InventoryControl): boolean {
 /**
  * The option a boolean answer picks on a choice control, or null for a
  * checkbox (where the answer is the tick itself).
+ *
+ * Returns the whole option, not just its value (ticket 0c6494c): the
+ * VALUE is what `fill` submits and must stay exactly what the DOM
+ * offered, including HTML's own `"on"` default when the control carries
+ * no `value=` at all (measured on Ashby's captured form: 0 of 28
+ * radio/checkbox inputs have one) -- but the LABEL is what the plan shows
+ * a human, and collapsing to the value alone is exactly how "on" ended up
+ * standing in for "Yes".
  */
-export function yesNoOptionFor(control: InventoryControl, answer: boolean): string | null {
+export function yesNoOptionFor(control: InventoryControl, answer: boolean): InventoryOption | null {
   const wanted = answer ? "yes" : "no";
   for (const option of control.options ?? []) {
     // Same classifier as isBooleanControl, so the option picked is the one
     // whose LABEL says what we mean.
-    if (classifyYesNoOption(option) === wanted) return option.value;
+    if (classifyYesNoOption(option) === wanted) return option;
   }
   return null;
 }

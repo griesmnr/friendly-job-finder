@@ -105,9 +105,13 @@ function renderFillValue(value: ApplyBotFillValue): string {
     case "boolean":
       return value.checked ? "Yes" : "No";
     case "option":
-      return value.option;
+      // `optionLabel` is what the human reads for this choice; `option`
+      // is only what the DOM requires (ticket 0c6494c -- a vendor that
+      // ships no `value=` attribute, measured on Ashby, otherwise shows
+      // HTML's own "on" fallback here instead of the answer, "Yes").
+      return value.optionLabel;
     case "options":
-      return value.options.join(", ");
+      return value.optionLabels.join(", ");
     case "file":
       return "the resume ApplyBot chose";
   }
