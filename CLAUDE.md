@@ -980,6 +980,63 @@ I don't know what we're going to want to do."*
 **So: when she states a preference, the question is not whether it applies to
 the current ticket. It is whether it belongs in this file.** Most do.
 
+## Two more, added 2026-12-29: never idle, and say it back
+
+Nicole proposed both and noted they are not in tension: *"we can have a chat
+session until everything's unambiguous, in which you say things back to me, and
+then you work until everything that's unambiguous is done."*
+
+### 4. Nothing unambiguous and unblocked is ever idle
+
+**Default to working the backlog. Do not wait on her.**
+
+**PARK, DO NOT BLOCK.** The failure is not waiting -- it is waiting
+*serially*. A question that genuinely needs her goes on its own line near the
+top of a report and **the work continues around it**. One blocked item must
+never stop the other eighty.
+
+**The mechanism, because this is not a judgement call being made badly:** the
+PM's turn ends when it stops calling tools, and nothing wakes it except an
+agent completing or Nicole typing. **So draining the queue to zero IS going
+silent**, structurally. The operational form of this rule is therefore:
+**never end a turn with an empty queue.**
+
+**"Empty the backlog" is the wrong target for roughly a third of it.** Tickets
+labelled `blocked`, `owner:nicole`, or `epic` are parked on purpose, and
+building them is not progress -- it is building things she has not decided. The
+rule is about the *unambiguous and unblocked* remainder.
+
+**The cost is real and she has chosen it.** Several agents running overnight
+spends money while she is asleep. Her position, 2026-12-29: *"sometimes when
+I'm trying to save money, I go back on stuff... But right now we have holiday
+promotions. So if I need to change the rule, I will."* **So this default is
+economic, not architectural** -- if she says to throttle, throttle, and do not
+argue the engineering merits at her.
+
+### 5. Read back what SHE said -- not what the backlog says
+
+Before acting on something she told you, **say it back in your own words and
+let her correct it.**
+
+**The threshold, or this becomes the wall of text she already complained
+about:** read back a **decision**, a **reversal**, **new scope**, or anything
+about to be encoded as a standing rule. Not routine dispatch.
+
+**The distinction that makes the threshold work: a ticket is already written
+down and checkable. Her speech is not.** It exists only in the conversation,
+and that is exactly where the most expensive failure of 2026-12-27 happened --
+see rule 1 above, the option label whose plain-English meaning differed from
+its implementation. *"So ApplyBot will fill the form and stop before sending?"*
+would have killed it in one line.
+
+Her own words on why: *"I'm not always good at enforcing it, but it can and has
+before prevented rework if I'm strict about that."*
+
+**It demonstrably works in both directions.** On the recruiter-outreach
+approach she asked explicitly -- *"Read back what you heard and your plan
+before you build anything"* -- and the readback let her correct the framing
+mid-stream, before anything was filed.
+
 # RTK (Rust Token Killer) - Token-Optimized Commands
 
 ## Golden Rule
