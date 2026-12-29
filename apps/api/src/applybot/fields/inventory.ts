@@ -94,10 +94,45 @@ export interface ControlFingerprint {
 export interface ControlHandleMember {
   /** A `:nth-child` path, unique at extraction time. */
   selector: string;
-  /** For a radio/checkbox group member, the option it carries. */
+  /**
+   * The `value` ATTRIBUTE this option carries, RAW -- `null` when the
+   * markup has none. This is the DOM's own answer and not a lookup key;
+   * `optionKeyOf` below is the lookup key. Keeping the two apart is this
+   * ticket (9e2933a); see that function's note.
+   */
   optionValue: string | null;
   /** What that path pointed AT. Verified again at use time. */
   fingerprint: ControlFingerprint;
+}
+
+/**
+ * HTML's own default for a checkbox/radio with no `value` attribute: the
+ * browser submits the string `on`. Every measured Ashby radio ships this
+ * way (28 radio/checkbox inputs in the committed capture, 0 with a
+ * `value=`), so this is the normal case on one of the three ATSes and not
+ * a corner.
+ */
+export const UNVALUED_OPTION_SUBMITS = "on";
+
+/**
+ * THE KEY AN OPTION IS ADDRESSED BY, and the whole of ticket 9e2933a.
+ *
+ * `optionsFor` publishes `options[].value` with the `?? "on"` fallback
+ * applied, and the plan then carries that published string back as the
+ * option it chose. The handle member kept the RAW attribute, so
+ * `resolveControl` was comparing a fallback-applied string against an
+ * un-fallback-applied one: `null !== "on"` for every member of every
+ * Ashby radio group, and the lookup failed UNCONDITIONALLY -- not for an
+ * edge case, for every plan-chosen option on that whole vendor.
+ *
+ * The fix is that both sides now go through this one function, so there
+ * is no second expression left to drift. The fingerprint is deliberately
+ * NOT keyed this way: it is compared against `getAttribute("value")`,
+ * which really is `null` on an unvalued option, and applying the fallback
+ * there would make an unchanged page look like a changed one.
+ */
+export function optionKeyOf(member: ControlHandleMember): string {
+  return member.optionValue ?? UNVALUED_OPTION_SUBMITS;
 }
 
 export interface ControlHandle {
@@ -298,8 +333,10 @@ function optionsFor(group: ControlGroup): InventoryOption[] | undefined {
   }
   if (group.kind === "radio_group" || group.kind === "multi_select") {
     return group.members.map((member) => ({
-      // HTML's own default for a value-less checkbox/radio.
-      value: member.optionValue ?? "on",
+      // HTML's own default for a value-less checkbox/radio. THE SAME
+      // CONSTANT the handle's lookup key uses -- see `optionKeyOf`. The
+      // two having been written out separately is what 9e2933a was.
+      value: member.optionValue ?? UNVALUED_OPTION_SUBMITS,
       label: member.optionLabel,
     }));
   }
@@ -653,15 +690,49 @@ export async function resolveControl(
 ): Promise<Locator> {
   const handle = handles.get(controlId);
   if (!handle) throw new ControlUniquenessError(`no handle for control ${controlId}`);
-  const member =
+  // MATCHED ON THE PUBLISHED KEY, NOT ON THE RAW ATTRIBUTE (ticket
+  // 9e2933a). The caller is handing back a string it read out of
+  // `control.options[].value`, which had the fallback applied; matching it
+  // against the raw attribute meant an unvalued option could never be
+  // found at all.
+  const matches =
     optionValue === undefined
-      ? handle.members[0]
-      : handle.members.find((candidate) => candidate.optionValue === optionValue);
-  if (!member) {
+      ? handle.members.slice(0, 1)
+      : handle.members.filter((candidate) => optionKeyOf(candidate) === optionValue);
+  if (matches.length === 0) {
     throw new ControlUniquenessError(
       `control ${controlId} has no option ${JSON.stringify(optionValue)}`,
     );
   }
+  // AND THE MATCH MUST BE UNIQUE -- the other half of 9e2933a, and the
+  // half that is a REFUSAL rather than a fix.
+  //
+  // Applying the fallback on both sides is not sufficient on its own,
+  // because the fallback is not injective: a group whose options all lack
+  // a `value` publishes the SAME key for every one of them. Ashby's
+  // pronoun question is exactly that -- five options, all published as
+  // "on" -- so a `.find` would have handed back the FIRST member for all
+  // five and ApplyBot would have ticked "He/Him" for a user whose stored
+  // answer is "She/Her", with read-back resolving the same wrong element
+  // and confirming it. A loud stop is the only safe answer to a question
+  // about the user's own identity; see fields/plan.ts's
+  // `voluntaryDisclosureFill`, which refuses a NEAR match for the same
+  // reason this refuses an AMBIGUOUS one.
+  //
+  // This also closes a shape neither path guarded: two options carrying
+  // the same REAL `value`, which is legal markup and silently resolved to
+  // the first one.
+  if (matches.length > 1) {
+    const unvalued = matches.every((candidate) => candidate.optionValue === null)
+      ? ` (none of them has a \`value\` attribute, so the page submits HTML's default for all ${matches.length})`
+      : "";
+    throw new ControlUniquenessError(
+      `control ${controlId} offers ${matches.length} options that all carry the value ${JSON.stringify(
+        optionValue,
+      )}${unvalued}, so ApplyBot cannot tell which one the answer meant and will not guess.`,
+    );
+  }
+  const member = matches[0];
   const locator = page.locator(member.selector);
   const count = await locator.count();
   // The path was unique when it was built. If it is not unique now, the
