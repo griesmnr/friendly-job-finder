@@ -1802,7 +1802,16 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
 
     expect(response.statusCode).toBe(409);
     const body = response.json() as { error: string; jobId: string; message: string };
-    expect(body.error).toBe("needs_human");
+    // SECOND review fix: a DISTINCT code from the pre-submit case's
+    // "needs_human" -- a first pass gave this case a different MESSAGE
+    // but the SAME code, which left apps/web with no on-the-wire way to
+    // tell the two apart (it branched on `error`, which read identically
+    // for both), so it fell back to its own hardcoded "Needs your input"
+    // sentence here too and the honest message below never reached the
+    // screen. See apps/web/src/lib/api.ts's enqueueApplyBotJob and
+    // DashboardPage.test.tsx's "renders the honest post-boundary copy"
+    // test for the client side of this same fix.
+    expect(body.error).toBe("needs_human_unknown_submit");
     expect(body.jobId).toBe(enqueued.job.id);
     // The one thing this fix exists to guarantee: the message must NOT
     // point at a section that cannot possibly contain this job.

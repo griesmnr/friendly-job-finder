@@ -5205,6 +5205,76 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(/needs your input/i);
     });
 
+    it("409 needs_human_unknown_submit (past the submit boundary) renders the HONEST copy on screen -- not the pre-submit sentence, and not silently (review re-check, b3235ef)", async () => {
+      // THE DEFECT THIS PINS: a first review round gave this case a
+      // distinct, honest MESSAGE at the HTTP layer (verified by an
+      // apps/api test asserting `body.message`), but both needs_human
+      // cases still shared the SAME `error` code -- so
+      // enqueueApplyBotJob's result had no field this handler could
+      // branch on to tell them apart, and handleApplyWithApplyBot
+      // substituted its OWN hardcoded "Needs your input" sentence
+      // regardless of which case the server actually reported. The
+      // assertion that would have caught it lived one layer below the
+      // defect (on the parsed `message` string, never on the DOM) --
+      // this test asserts the RENDERED text instead, using the real
+      // response body verbatim (the exact code and message
+      // apps/api/src/applications/routes.ts now sends for this case),
+      // the same way the reviewer that found the original gap did.
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      const fetchMock = mockFetchWithConfigured(body, true);
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(jsonResponse({ queuedCount: 0, runningCount: 0 }));
+        }
+        if (url.includes("/applybot-jobs")) {
+          return Promise.resolve(
+            jsonResponse(
+              {
+                error: "needs_human_unknown_submit",
+                message:
+                  "A previous ApplyBot attempt for this application may or may not have gone through, and ApplyBot can't tell -- this application can't be queued again until that's resolved, which isn't possible from the dashboard yet.",
+                jobId: "job-1",
+              },
+              409,
+            ),
+          );
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+
+      fireEvent.click(screen.getByTestId("apply-for-me-button"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-toast")).toBeInTheDocument();
+      });
+      // The one thing the original bug got wrong, checked on the ACTUAL
+      // rendered DOM text, not on a parsed result object: this must NOT
+      // be the pre-submit sentence, which names a section that provably
+      // does not contain this job.
+      expect(screen.getByTestId("apply-for-me-toast")).not.toHaveTextContent(/needs your input/i);
+      // And it must be the real, honest copy -- not a generic failure
+      // either (that would also fail to say "needs your input", but for
+      // the wrong reason).
+      expect(screen.getByTestId("apply-for-me-toast")).toHaveTextContent(
+        /isn't sure whether a previous attempt/i,
+      );
+    });
+
     it("a network/server failure shows a plain retry message, not a false success", async () => {
       const body: ListApplicationsResponse = {
         applications: [

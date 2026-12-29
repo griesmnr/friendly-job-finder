@@ -3504,9 +3504,30 @@ export function ApplicationRow({
    *                            than distinguishing "queued" from
    *                            "already was" for no reason the user
    *                            would care about.
-   *   needs_human (409)        points at "Needs your input" by name,
-   *                            since that is literally where this
-   *                            application's own stuck job lives now.
+   *   needs_human (409)        TWO distinct messages, branched on the
+   *                            response's `error` CODE, not on `message`
+   *                            text the server sent -- see
+   *                            enqueueApplyBotJob's own doc comment in
+   *                            api.ts for why trusting a server-supplied
+   *                            sentence was exactly the bug a prior
+   *                            review round found here: a first pass
+   *                            gave the two needs_human cases different
+   *                            messages at the HTTP layer but collapsed
+   *                            them to the SAME code, so this handler
+   *                            had no way to tell them apart and always
+   *                            rendered its own hardcoded "Needs your
+   *                            input" sentence -- even for the
+   *                            post-boundary case, where that section
+   *                            provably does not contain the job. Now:
+   *                              "needs_human" (pre-submit pause) names
+   *                              "Needs your input" by name, since that
+   *                              is literally where this application's
+   *                              own stuck job lives.
+   *                              "needs_human_unknown_submit"
+   *                              (post-boundary) says ApplyBot can't
+   *                              tell whether it submitted, and names no
+   *                              section -- there is nowhere to send the
+   *                              user yet.
    *   anything else            a plain retry message -- same posture as
    *                            `handleNotInterested`'s own catch-all
    *                            below.
@@ -3524,6 +3545,10 @@ export function ApplicationRow({
     } else if (result.error === "needs_human") {
       message =
         'This application is already paused, waiting on your answer -- see "Needs your input" above.';
+      shouldRefreshQueue = true;
+    } else if (result.error === "needs_human_unknown_submit") {
+      message =
+        "ApplyBot isn't sure whether a previous attempt for this application went through -- it can't be queued again until that's sorted out, which isn't possible from here yet.";
       shouldRefreshQueue = true;
     } else {
       message = "Couldn't queue ApplyBot for this one just now. Try again.";

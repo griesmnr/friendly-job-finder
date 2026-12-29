@@ -2161,15 +2161,33 @@ export type EnqueueApplyBotJobResult =
  * The button: "Apply with ApplyBot" / "Add to ApplyBot queue" (ticket
  * b3235ef, child #7). POSTs /applications/:id/applybot-jobs -- see that
  * route's own doc comment in apps/api/src/applications/routes.ts for the
- * three non-error outcomes ("enqueued", "already-queued", or a 409 whose
- * body's `error` is "needs_human") and the 404 posture (indistinguishable
- * from an application that doesn't exist, same as every other per-user
- * lookup this module calls).
+ * three non-error outcomes ("enqueued", "already-queued", or a 409) and
+ * the 404 posture (indistinguishable from an application that doesn't
+ * exist, same as every other per-user lookup this module calls).
  *
  * `error` on the failure branch is the response body's own `error` field
- * when one parses (e.g. "needs_human", "application_not_found") -- `null`
- * for a network failure or a body that isn't JSON, same "don't guess"
- * posture as every other call in this module's `status: 0` branch.
+ * when one parses -- `null` for a network failure or a body that isn't
+ * JSON, same "don't guess" posture as every other call in this module's
+ * `status: 0` branch. A 409's `error` is ONE of TWO distinct codes, not
+ * one shared sentence -- review of this ticket found `needs_human` used
+ * to mean two different real situations with no way for this layer to
+ * tell them apart, so the caller fell back to a hardcoded message for
+ * both and the server's own honest copy for the second case never
+ * reached the screen. Now:
+ *
+ *   "needs_human"                a previous job for this application is
+ *                                PAUSED, pre-submit -- answerable in
+ *                                "Needs your input" (child #6).
+ *   "needs_human_unknown_submit" a previous job stopped AT OR PAST the
+ *                                submit boundary; ApplyBot does not know
+ *                                whether it was submitted, and this is
+ *                                NOT answerable in "Needs your input" --
+ *                                that section filters to pre-submit jobs
+ *                                only and will never show this one.
+ *
+ * DashboardPage's click handler branches on the code, not on `message`:
+ * see its own doc comment for why trusting a server-supplied sentence
+ * to carry this distinction was exactly the bug.
  */
 export async function enqueueApplyBotJob(applicationId: string): Promise<EnqueueApplyBotJobResult> {
   let response: Response;

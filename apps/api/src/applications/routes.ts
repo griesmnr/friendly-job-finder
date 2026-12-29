@@ -454,8 +454,8 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    *                     `needs_human` (see ACTIVE_STATUSES's comment in
    *                     jobs.ts for why that blocks re-enqueueing THIS
    *                     application rather than being silently
-   *                     superseded). 409, but the MESSAGE is NOT one
-   *                     fixed sentence -- review of this ticket found
+   *                     superseded). 409, but NOT one fixed `error` code
+   *                     or message -- review of this ticket found
    *                     `needs_human` means two different things
    *                     (EnqueueOutcome's own doc comment in jobs.ts),
    *                     and only ONE of them is answerable in "Needs your
@@ -469,6 +469,23 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    *                     nothing, so this branches on `job.phase` via
    *                     isPastSubmitBoundary before naming "Needs your
    *                     input" -- see the handler below.
+   *
+   *                     SECOND review fix: a first pass gave the two
+   *                     cases different MESSAGES but the SAME `error`
+   *                     code, which meant apps/web had no on-the-wire way
+   *                     to tell them apart and silently fell back to its
+   *                     own hardcoded "Needs your input" sentence for
+   *                     both -- the honest message never actually reached
+   *                     the screen. The two cases now carry DIFFERENT
+   *                     `error` codes -- `"needs_human"` (pre-submit,
+   *                     pause) and `"needs_human_unknown_submit"`
+   *                     (post-boundary) -- so the client can branch on
+   *                     the code itself rather than trusting a `message`
+   *                     string to carry a distinction the wire contract
+   *                     doesn't otherwise make. Same fix shape as the
+   *                     first review round, one layer up: a single value
+   *                     collapsing two situations, at the HTTP contract
+   *                     this time instead of the SQL query.
    *
    * Same preHandler chain as every other route on this file (requireSession
    * then requireResume): dashboard-only surface, gated exactly the way the
@@ -506,9 +523,26 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         // section for a job it provably does not contain would be a dead
         // end with no way out (the abandon route, ticket 5774682, does
         // not exist yet) dressed up as an instruction to go do something.
+        //
+        // SECOND review fix, same ticket: the first pass gave the two
+        // cases different MESSAGES but the same `error` CODE
+        // ("needs_human" for both) -- so apps/web had no way to tell them
+        // apart even though the server did, and the copy never reached
+        // the screen: EnqueueApplyBotJobResult's own type has no
+        // `message` field (only `error`), so DashboardPage's click
+        // handler read `error === "needs_human"` and substituted its OWN
+        // hardcoded "Needs your input" sentence for BOTH cases regardless
+        // of which this response actually was. Same shape of bug as the
+        // SQL-layer finding this ticket started with -- a single value
+        // collapsing two situations -- just one layer up, at the HTTP
+        // contract instead of the database query. Fixed the same way:
+        // give the two cases their own codes, so the distinction survives
+        // the trip across the wire instead of relying on a `message`
+        // string the client would have to display verbatim (and trust)
+        // rather than reason about.
         if (isPastSubmitBoundary(outcome.job.phase)) {
           return reply.code(409).send({
-            error: "needs_human",
+            error: "needs_human_unknown_submit",
             message:
               "A previous ApplyBot attempt for this application may or may not have gone through, and ApplyBot can't tell -- this application can't be queued again until that's resolved, which isn't possible from the dashboard yet.",
             jobId: outcome.job.id,
