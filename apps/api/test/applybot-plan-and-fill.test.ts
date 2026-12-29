@@ -180,8 +180,27 @@ const MULTI_CHOICE_FORM = `<!doctype html><html lang="en">
   <button type="submit">Submit application</button>
 </form></body></html>`;
 
+/**
+ * The same form with the checkbox GROUP's `value=` attributes stripped --
+ * Ashby's measured shape (0 of 28 radio/checkbox inputs carry one) applied
+ * to a checkbox group, which no committed capture happens to ship: Ashby's
+ * own "how did you hear about us" boxes each carry their own `name` and so
+ * group as seven LONE checkboxes, not as one `multi_select`. Added by
+ * ticket 9e2933a, which found the pre-existing `memberLocator` guard for
+ * exactly this shape had nothing pinning it: removing it altogether
+ * survived the whole suite.
+ *
+ * The `<select multiple>` above it keeps its real values, so the two
+ * halves of `setManyOptions` can be told apart by which one stops.
+ */
+const VALUELESS_CHECKBOX_GROUP_FORM = MULTI_CHOICE_FORM.replace(
+  '<label><input type="checkbox" name="ai_boxes" value="Claude" required> Claude</label>\n    <label><input type="checkbox" name="ai_boxes" value="Copilot" checked> Copilot</label>\n    <label><input type="checkbox" name="ai_boxes" value="Cursor"> Cursor</label>',
+  '<label><input type="checkbox" name="ai_boxes" required> Claude</label>\n    <label><input type="checkbox" name="ai_boxes" checked> Copilot</label>\n    <label><input type="checkbox" name="ai_boxes"> Cursor</label>',
+);
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
+  "/valueless-checkbox-group": VALUELESS_CHECKBOX_GROUP_FORM,
   "/multi-choice": MULTI_CHOICE_FORM,
   "/hostile": HOSTILE_FORM,
   "/unsatisfiable": UNSATISFIABLE_FORM,
@@ -1110,6 +1129,50 @@ describe("fill, against a real page", () => {
       "Array.prototype.map.call(document.getElementById('ai').selectedOptions, function (o) { return o.value; })",
     );
     expect(selected).toEqual(["Claude", "Cursor"]);
+  });
+
+  it("REFUSES a checkbox group whose boxes carry no value, rather than ticking the wrong ones (9e2933a)", async () => {
+    // The `multi_select` half of 9e2933a's rule, and a hole this ticket
+    // found rather than made: the guard for this shape had been in
+    // `memberLocator` since child #5 and NOTHING pinned it -- deleting it
+    // outright survived the whole suite, because no captured form ships a
+    // value-less checkbox GROUP.
+    //
+    // It matters for the same reason the radio case does: all three boxes
+    // publish the key "on", so `options.includes(optionValue)` is true for
+    // every one of them and ApplyBot would tick ALL THREE -- claiming the
+    // user uses a tool she said she does not.
+    await page.goto(`${server.origin}/valueless-checkbox-group`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      aiToolsUsed: ["Claude", "Cursor"],
+    };
+    const prepared = await prepare(page, { preferences });
+    // The measurement this rests on: the group really is value-less, and
+    // the plan really does intend to answer it.
+    const group = prepared.inventory.controls.find((control) => control.domName === "ai_boxes");
+    expect(group?.kind).toBe("multi_select");
+    expect(group?.options?.map((option) => option.value)).toEqual(["on", "on", "on"]);
+    expect(
+      prepared.plan.entries.some(
+        (entry) => entry.controlId === group?.controlId && entry.action === "fill",
+      ),
+    ).toBe(true);
+
+    const error = await createFillStep({ deps: testDeps({ preferences }) })(
+      page,
+      prepared.job,
+      prepared,
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toMatch(/cannot be told apart/);
+    // AND NOTHING WAS TICKED OR UNTICKED. The box the form shipped
+    // pre-ticked is still ticked: a refusal leaves the form as it found it.
+    const checked = (await page.evaluate(
+      "Array.prototype.map.call(document.querySelectorAll('input[name=ai_boxes]'), function (b) { return b.checked; })",
+    )) as boolean[];
+    expect(checked).toEqual([false, true, false]);
   });
 
   it("stops pre-submit when a multiple-select did not keep the options it was given", async () => {

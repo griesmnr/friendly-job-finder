@@ -205,7 +205,15 @@ async function memberLocator(
   if (handle !== undefined && memberCount > 1) {
     assertOptionsAreDistinguishable(control, handle, optionKeyOf(member));
   }
-  return await handleFor(page, prepared, control.controlId, member.optionValue ?? undefined);
+  // ADDRESSED BY THE PUBLISHED KEY, not by `optionValue ?? undefined`
+  // (9e2933a). The old form passed `undefined` for a value-less member,
+  // which resolves `members[0]` -- the FIRST member, whichever one it was
+  // asked about. The guard above meant that never happened, but it also
+  // meant this call depended on the guard for its CORRECTNESS and not
+  // only for its message. `resolveControl` now refuses the same ambiguity
+  // on its own, so removing the guard above costs the sentence and not
+  // the safety -- measured, by removing it: the job still stops.
+  return await handleFor(page, prepared, control.controlId, optionKeyOf(member));
 }
 
 /**
