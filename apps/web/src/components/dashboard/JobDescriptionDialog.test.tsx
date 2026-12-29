@@ -474,7 +474,7 @@ describe("JobDescriptionDialog", () => {
 
     // 50,000 'w's plus a trailing newline = 50,001 total chars
     // But trimmed length is 50,000, which is exactly at the limit (not over)
-    fireEvent.change(textarea, { target: { value: "w".repeat(50_000) + "\n" } });
+    fireEvent.change(textarea, { target: { value: `${"w".repeat(50_000)}\n` } });
 
     const counter = screen.getByTestId("job-description-counter");
     // Counter should show 50,000 (the trimmed length), not 50,001
@@ -483,7 +483,7 @@ describe("JobDescriptionDialog", () => {
     expect(counter.className).not.toContain("text-destructive");
   });
 
-  it("displays the counter in red when genuinely over-limit after trimming", async () => {
+  it("displays the counter in red with the over-limit suffix when over-limit", async () => {
     stubFetch({ description: null });
 
     render(
@@ -494,11 +494,11 @@ describe("JobDescriptionDialog", () => {
       expect(textarea).toBeEnabled();
     });
 
-    // 50,001 'w's after trimming = truly over the limit
+    // Over the limit: check that the counter shows red styling and the " — too long to save" suffix
     fireEvent.change(textarea, { target: { value: "w".repeat(50_001) } });
 
     const counter = screen.getByTestId("job-description-counter");
-    // Counter should show 50,001 and be red
+    // Counter displays red styling and the over-limit suffix
     expect(counter).toHaveTextContent("50,001 / 50,000 characters");
     expect(counter).toHaveTextContent("too long");
     expect(counter.className).toContain("text-destructive");
@@ -517,7 +517,7 @@ describe("JobDescriptionDialog", () => {
 
     // Leading and trailing whitespace should be trimmed from the count
     const content = "real content";
-    fireEvent.change(textarea, { target: { value: "   \n\t  " + content + "  \n  " } });
+    fireEvent.change(textarea, { target: { value: `   \n\t  ${content}  \n  ` } });
 
     const counter = screen.getByTestId("job-description-counter");
     // Counter should show the trimmed length (12 chars for "real content"), not the untrimmed length

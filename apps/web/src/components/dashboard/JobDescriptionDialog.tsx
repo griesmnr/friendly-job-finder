@@ -214,6 +214,7 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
             className={`text-[11px] ${overLimit ? "font-medium text-destructive" : "text-muted-foreground"}`}
             data-testid="job-description-counter"
           >
+            {/* Count trimmed length: the server trims both ends before its own length check and before storing, so a user who pastes an indented block stores fewer characters than they pasted. */}
             {trimmed.length.toLocaleString()} / {MAX_JOB_DESCRIPTION_LENGTH.toLocaleString()}{" "}
             characters
             {/*
