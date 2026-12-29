@@ -1594,6 +1594,46 @@ describe("scenario 6: one employer, one scan, a role-less confirmation and a tit
     }
   });
 
+  it("ASKS instead of creating when this loop's own writes make the match ambiguous", async () => {
+    // THE SECOND REASON THE PREDICATE IS NOT JUST "DID IT BECOME `apply`".
+    //
+    // Two role-less confirmations at one employer in two conversations are two
+    // applications (a4a782c), so the loop creates both. The titled rejection
+    // that follows now matches BOTH of them through the widened path and
+    // matches neither exactly -- which is Nicole's auto-versus-ask rule
+    // landing on "ask": exactly one match applies automatically, zero or more
+    // than one does not. Deferring is what lets the response carry the choice;
+    // creating a third row instead would answer a question she is the only one
+    // who can answer, and would do it by inventing an application.
+    //
+    // Measured rather than reasoned: this is the outcome she would get if the
+    // two confirmations had arrived in an EARLIER scan, which is the whole
+    // point -- the create loop must not reach a different answer than the
+    // status pass would.
+    const h = await harness([
+      msg("m-conf-1", "thread-one", "Andesite", null, "application_confirmation", 50),
+      msg("m-conf-2", "thread-two", "Andesite", null, "application_confirmation", 40),
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    // The two confirmations, and nothing from the rejection.
+    expect(body.createdApplications).toHaveLength(2);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "applied" },
+      { company: "Andesite", role: null, status: "applied" },
+    ]);
+    // Nothing was applied, and she is asked which row the rejection is about.
+    expect(body.statusUpdates).toEqual([]);
+    expect(body.statusChoices).toHaveLength(1);
+    expect(body.statusChoices[0]).toMatchObject({
+      messageId: await messageRowId("m-rej"),
+      company: "Andesite",
+      role: ANDESITE_ROLE,
+    });
+  });
+
   it("still creates a SECOND untitled rejection's row at the same employer -- not a merge", async () => {
     // THE OVER-REACH THIS FIX MUST NOT COMMIT, and the reason the predicate is
     // not simply `kind !== "not_a_status_email"`.
