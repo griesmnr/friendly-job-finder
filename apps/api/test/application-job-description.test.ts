@@ -19,9 +19,10 @@ import {
   linkResumeToUser,
   setSelectedResumesForScoring,
 } from "../src/db/queries.js";
+import { buildJobSuffix } from "../src/matching/scoring.js";
 import type { ScorableJob, ScoredJobFields } from "../src/matching/scoring.js";
 import { createScoringClaims } from "../src/matching/scoringClaims.js";
-import { sweepMissingScores } from "../src/search/missingScores.js";
+import { sweepMissingScores, toScorableJob } from "../src/search/missingScores.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
 // ---------------------------------------------------------------------------
@@ -657,6 +658,64 @@ describe("the tier change: an imported application becomes scorable and tailorab
       [applicationId],
     );
     expect(stored.rows[0].match_score).toBe(FULL_SCORE.matchScore);
+  });
+
+  /**
+   * WHAT SCORING TURNS OUT TO REQUIRE BEYOND THE DESCRIPTION, pinned here
+   * because the ticket asks for it to be established rather than assumed.
+   *
+   * THE ANSWER: a posting row and at least one CHECKED resume, and nothing
+   * else that an imported application does not already have. No job_url is
+   * needed anywhere on the scoring path (findUnscoredScorePairsForUser does
+   * not read it, and neither does buildJobSuffix). `company` is NOT NULL on
+   * `applications`, so it is always there. `role` is the one real gap, and it
+   * is a PRE-EXISTING one: migration 1798200000000 made it nullable, and
+   * findUnscoredScorePairsForUser's SELECT (`a.role AS title`) is typed
+   * `title: string` while the column can be NULL.
+   *
+   * THIS TEST DOCUMENTS THAT GAP; IT DOES NOT ENDORSE IT. A role-less
+   * application IS promoted and IS scored -- which is the right outcome, since
+   * a description plus an employer is a real thing to score against -- but the
+   * title reaches the scorer as `null`, and buildJobSuffix interpolates it
+   * directly, so the prompt reads `Title: null` (measured, not inferred).
+   * Every other absent field in that prompt reads "not stated".
+   *
+   * WHY THIS TICKET MAKES IT MATTER WHEN IT DID NOT BEFORE: a role-less
+   * application is almost always one the email importer created (42 of the 53
+   * messages Nicole's real import could not resolve were `no_role` -- see that
+   * migration's header), and before this route existed such a row had no
+   * posting snapshot and therefore could never be scored at all. The gap was
+   * unreachable. It is reachable now, for exactly the rows this feature is
+   * for. Fixing it means widening ScorableJob's `title` and buildJobSuffix,
+   * which is a change to the shared scoring prompt and belongs in its own
+   * ticket; this test is what makes the current behaviour checkable from
+   * outside that ticket.
+   */
+  it("promotes an application with NO KNOWN ROLE too -- and carries its title through as null, which the scoring prompt renders literally (known gap, see this test's comment)", async () => {
+    const app = newApp();
+    const user = await createUser("tier-no-role@example.com");
+    const cookie = await signIn(user.id);
+    const created = await createApplication({
+      userId: user.id,
+      company: "Widgetworks",
+      role: null,
+      origin: "email",
+    });
+    await checkTheResume(user.id);
+
+    expect((await putDescription(app, cookie, created.id, FIXTURE_JD)).statusCode).toBe(200);
+
+    const found = await findUnscoredScorePairsForUser(user.id, {
+      createdBefore: AFTER_EVERYTHING,
+      limit: 100,
+    });
+    expect(found.totalPairs).toBe(1);
+    expect(found.pairs[0].posting.company).toBe("Widgetworks");
+    // The declared type says `string`. The column says otherwise.
+    expect(found.pairs[0].posting.title).toBeNull();
+    // And this is what that becomes in the prompt -- the literal four
+    // characters, not "not stated" the way every other absent field reads.
+    expect(buildJobSuffix(toScorableJob(found.pairs[0].posting))).toContain("Title: null");
   });
 
   /**
