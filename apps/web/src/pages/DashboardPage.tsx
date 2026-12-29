@@ -3926,7 +3926,13 @@ export function ApplicationRow({
           </span>
         </div>
         <div
-          className="flex flex-wrap items-center justify-end gap-2"
+          // Ticket cardlayout: left-justified, not right -- Nicole's own
+          // words, "Let's left justify the buttons now." Was `justify-end`.
+          // `justify-content` only matters when a line has slack (short
+          // title, few buttons); it does not affect the forced-break
+          // mechanics below, which are about which ELEMENTS share a line,
+          // not where they sit once they do.
+          className="flex flex-wrap items-center justify-start gap-2"
           data-testid="application-row-actions"
         >
           {actionError ? (
@@ -4126,6 +4132,77 @@ export function ApplicationRow({
           {showActionsBadgeBreak ? (
             <span aria-hidden="true" className="h-0 basis-full" data-testid="actions-badge-break" />
           ) : null}
+          {/*
+            Ticket cardlayout, per Nicole's 2026-12-29 direction: "that
+            little tailor button is exactly what I was kind of looking
+            for. But I wanted it right to the left of the status pill...
+            I don't want it just sitting by itself in the left-hand
+            bottom corner." This USED to be its own `<div className="mt-1">`
+            after ResumeScoreBars, alone at the bottom of the card -- the
+            exact "sitting by itself" she was reacting to.
+
+            Placed AFTER the break span and BEFORE the badge, deliberately,
+            not among the buttons before the break: e270207's break span
+            exists so the badge never competes with the BUTTONS for the
+            first line's width (see that ticket's comment on the span
+            above). Everything after the break is the badge's own
+            trailing line, so putting the icon there puts it on the
+            badge's line, to its left, without reopening e270207's
+            overflow question for the buttons -- the buttons' own first
+            line is completely unaffected by whether this icon exists.
+
+            Still a FLAT, direct child of this same actions cluster div,
+            per ticket 43d44d0's invariant below -- this is the icon's
+            own pre-existing single-element wrapper (one child: the
+            download link), not a new wrapper grouping it with the badge.
+            `mt-1` (a bottom-of-card margin) is gone -- wrong once this
+            sits inline in a flex row with `items-center`, which already
+            centers it against the buttons/badge.
+
+            Renders nothing while `tailoredResume` is null (the ordinary
+            case for most rows), so a row with no tailored résumé keeps
+            its EXACT current footprint -- unchanged by this move. See
+            `showActionsBadgeBreak`'s own definition above: it is false
+            only on a terminal-status row, where no buttons render either
+            (TAILORING_INELIGIBLE_STATUSES's own gates on every button in
+            this cluster) -- if a row somehow still carries a tailored
+            résumé there, the icon and badge simply share the cluster's
+            only line, which is correct: there are no buttons for the
+            badge to compete with in that case.
+
+            Ticket 900a49f / bfd1536's own reasoning for this control --
+            why it renders nothing while `tailoredResume` is null, why
+            it's ONE compact icon-as-link instead of a pill plus a
+            separate download link, and why there is no `download`
+            attribute (ticket 8b352c9) -- is unchanged by this move and
+            is not repeated here; see that history if touching this
+            control's own markup.
+          */}
+          {tailoredResume ? (
+            <div data-testid="tailored-resume-indicator">
+              <a
+                href={tailoredResumeFileUrl(application.id)}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
+                data-testid="tailored-resume-download-link"
+                title="Download tailored résumé"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-4 w-4"
+                >
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                  <path d="M14 2v6h6" />
+                </svg>
+                <span className="sr-only">Download tailored résumé</span>
+              </a>
+            </div>
+          ) : null}
           <Badge
             variant={meta?.variant ?? "default"}
             data-testid="status-badge"
@@ -4166,86 +4243,6 @@ export function ApplicationRow({
         bestMatchScore={application.bestMatchScore}
         hasPosting={application.hasPosting}
       />
-      {/*
-        Ticket 900a49f: the only piece of this ticket still unbuilt. Today
-        a tailored resume is a thing Nicole catches at the moment
-        TailoredResumeDialog generates it -- close that dialog and it's
-        unreachable, even though it's stored. This makes it a thing she
-        owns: visible on the card, with a download that works after a
-        reload or in a later session, because it's a plain `<a href>` at
-        tailoredResumeFileUrl, not state held by the dialog that made it.
-
-        Renders nothing while `tailoredResume` is null, which covers BOTH
-        "hasn't answered yet" and "genuinely none exists" -- there is
-        nothing more honest to show for either one.
-
-        Ticket bfd1536: this used to be a status pill ("Tailored" or
-        "Tailored, N%") sitting beside a separate plain-text "Download"
-        link -- state and action wearing two different shapes, which is
-        what Nicole was reacting to ("one is a status and one is a
-        download"). Collapsed into ONE control: a document icon that both
-        IS the download link and, by existing at all, says a tailored
-        resume exists -- the tailor button above is what now carries the
-        "done" status (disabled once this renders), so this no longer has
-        to.
-
-        MATCH SCORE: the pill's only differentiator used to be
-        `matchScore`, which `tailored_resumes.match_score` never actually
-        writes today (known gap, e974eb6's review) -- so the pill always
-        rendered bare "Tailored" in practice, and collapsing it costs
-        nothing real. Nothing in this control shows the score now. Where
-        it would land if that gap is ever filled: a second, equally
-        compact element here (e.g. a small percentage badge immediately
-        before or after this icon) -- not a reason to bring back a
-        separate pill.
-
-        ACCESSIBILITY (her own sketch was hover-only, amended here): a
-        bare icon with a tooltip that only appears on hover has no signal
-        for touch or keyboard/screen-reader use (9d54f27 is already open
-        about exactly that gap elsewhere on this page). The `sr-only` span
-        below is this link's ACCESSIBLE NAME regardless of input method;
-        `title` is a mouse-only bonus on top of it, not the only way to
-        learn what this does.
-      */}
-      {tailoredResume ? (
-        <div className="mt-1" data-testid="tailored-resume-indicator">
-          {/*
-            Ticket 8b352c9: no `download` attribute here. One used to carry
-            `tailoredResume.fileName` -- the stale, undifferentiated
-            `<source>-tailored.docx` name from before 3387ba3 -- and nothing
-            here has the composed `<Company>-<Role>.docx` name to replace it
-            with (GET /applications/:id/tailored-resume's `fileName` field is
-            still the stored name, not the download name; only the server's
-            Content-Disposition header on the file route has the real one).
-            Dropping the attribute removes the disagreement instead of
-            papering over it: this href is a same-origin GET to a plain
-            server route (tailoredResumeFileUrl), never a blob/object URL,
-            so the header always applies and always wins once there is
-            nothing competing with it.
-          */}
-          <a
-            href={tailoredResumeFileUrl(application.id)}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
-            data-testid="tailored-resume-download-link"
-            title="Download tailored résumé"
-          >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="h-4 w-4"
-            >
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
-              <path d="M14 2v6h6" />
-            </svg>
-            <span className="sr-only">Download tailored résumé</span>
-          </a>
-        </div>
-      ) : null}
     </motion.div>
   );
 }
