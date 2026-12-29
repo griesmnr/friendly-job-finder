@@ -910,6 +910,76 @@ has to scroll — she can read it there when she wants it. A decision that is
 hers goes on its own line near the top, never buried mid-paragraph.
 
 <!-- rtk-instructions v2 -->
+## Working With Nicole: three rules from the 2026-12-27 retrospective
+
+She commissioned a retrospective on what the PM had gotten wrong and what she
+had been forced to repeat, then approved these on 2026-12-29. Each one is here
+because of a specific failure, and the failure is named so the rule is not
+merely obeyed.
+
+### 1. A choice you put to her is only as good as its label
+
+**Before any option reaches her, state what each one DOES in one clause,
+checked against the code.** Never use a shorthand whose plain-English reading
+differs from its behaviour. And **never assert a prior decision of hers as a
+premise without being able to point at where she said it.**
+
+**The failure:** the PM offered her an option labelled *"Prepare, don't
+submit"*. In English that reads *fills the form, stops before sending*. The
+implementation meant *never types into the page at all*. She chose it
+reasonably, believed she had decided something she had not, and the PM then
+repeated that wrong description of her own product back to her **three more
+times**. It also contaminated a second decision: a quiz question opened with
+*"you decided ApplyBot prepares but never types"* -- stated as fact, actually
+the PM's own inference -- and she answered against that false premise.
+
+**Why it is the costliest class.** Every other mistake that session was caught
+by a test, a reviewer, or an agent declining its instructions. This one could
+not be: her judgement was sound and her answer was still wrong, because the
+compression layer between the implementation and her lied. **The option text
+IS the decision.**
+
+She caught it herself, by noticing that a decision attributed to her did not
+feel like hers, and asking.
+
+### 2. A prototype goes in the REAL surface, on fixtures -- never its own page
+
+Build it where it will live, with hard-coded data, so she reacts to it as a
+user rather than inspecting it as a demo.
+
+**The failure, and it is a defensible instinct that is wrong anyway:** a
+separate page or a demo section touches no shipped code, breaks no tests and is
+trivial to delete. **Those properties are exactly what destroys the signal.** A
+demo page gets evaluated as a demo; the real dashboard gets evaluated as the
+product, next to everything else competing for the same attention. She had to
+push for this once already: *"It did take some time to maybe get you to put it
+on the UI as though it were real instead of on its own page or in its own
+little section."*
+
+**The measured return is the best of any practice on this project.** On the
+inverted import flow: *"Why don't you make me a fake version of this inverted
+flow?... I'm having a huge trouble picturing it and I really like seeing
+stuff."* **Three rounds of argument had not moved her; one sketch did**, with
+the epic opened **81 minutes later**. She authorised taking the real flow
+offline and waived a feature flag to get it.
+
+### 3. Her stated working preferences become standing rules HERE, not notes on
+### the ticket where they arose
+
+When she says how she wants to work, promote it to this file. A preference left
+in the ticket it came up in cannot reach the next piece of work.
+
+**The failure is the inverse of her own best self-diagnosis.** She has said,
+about something she had NOT stated: *"I was just hoping that it would
+disappear, but I should have explicitly said that."* But on prototyping she
+**did** say it explicitly, on 2026-12-18 -- and it stayed in `bc73c22`'s body
+instead of this file. Eleven days later the PM had drifted back into filing
+design tickets, and she had to say it again: *"we can't keep theorizing because
+I don't know what we're going to want to do."*
+
+**So: when she states a preference, the question is not whether it applies to
+the current ticket. It is whether it belongs in this file.** Most do.
+
 # RTK (Rust Token Killer) - Token-Optimized Commands
 
 ## Golden Rule
