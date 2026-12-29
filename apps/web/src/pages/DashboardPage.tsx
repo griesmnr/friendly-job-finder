@@ -679,13 +679,18 @@ export default function DashboardPage() {
    * `null` means "not loaded yet," same tri-state discipline as
    * `applicationPreferencesConfigured` above, so the calm queue display
    * below renders nothing rather than flashing "empty" for one frame.
-   * `isApplyBotBusy`, derived from this below, is what every row's button
-   * label reads -- see that constant's own comment for the GLOBAL-vs-
-   * per-application asymmetry this is deliberately on the global side of.
+   * `isApplyBotBusy`, derived from this below, is what every OTHER row's
+   * button label reads -- see that constant's own comment for the
+   * GLOBAL-vs-per-application asymmetry this is deliberately on the
+   * global side of. `applicationIds` (ticket c7b29e1) is the
+   * per-application half of that same asymmetry: a row checks whether
+   * ITS OWN application id is in this set to decide whether it is the
+   * one already queued.
    */
   const [applyBotQueue, setApplyBotQueue] = useState<{
     queuedCount: number;
     runningCount: number;
+    applicationIds: string[];
   } | null>(null);
 
   // Whether this user has permanently dismissed ApplicationPreferencesNudge
@@ -2849,30 +2854,6 @@ export default function DashboardPage() {
         </motion.div>
 
         {/*
-          The calm queue display (ticket b3235ef, child #7) -- Nicole's "we
-          can have somewhere on the screen tracking the queue," read
-          literally: plain muted text, no count badge that pulses, no
-          toast, no auto-expanding panel (633c31a's "pretty unsettling"
-          verdict on a prototype banner governs this exactly the way it
-          governs ApplyBotNeedsInputSection just below). A job queued an
-          hour ago reads exactly the same as one queued a minute ago -- no
-          relative time, no "NEW" marker, nothing that ages or decays
-          visually, and an empty queue says so in words rather than
-          disappearing (633c31a's own "distinguish nothing-ran from
-          nothing-happened" lesson, applied here even though this is
-          counts, not a scan report). Renders nothing only while
-          `applyBotQueue` hasn't loaded yet -- same "don't flash a wrong
-          state" posture as every other tri-state value on this page.
-        */}
-        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
-          <p data-testid="applybot-queue-status" className="mb-4 text-sm text-muted-foreground">
-            {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
-              ? "ApplyBot queue is empty."
-              : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
-          </p>
-        )}
-
-        {/*
           "Needs your input" (ticket b1f1a40, ApplyBot child #6): every
           ApplyBot job of this user's currently waiting on them. Unlike the
           nudge just below, this is not conditioned on
@@ -3133,6 +3114,14 @@ export default function DashboardPage() {
                       // every row defaulting to "Apply with ApplyBot"
                       // before this page knows otherwise.
                       isApplyBotBusy={isApplyBotBusy}
+                      // Ticket c7b29e1: the PER-APPLICATION half of the
+                      // same queue data -- does THIS row's own
+                      // application have a queued/running job right now.
+                      // `?? false` for the same "not-yet-loaded reads as
+                      // not-queued" reason as `isApplyBotBusy` above.
+                      isApplyBotQueuedForThisApplication={
+                        applyBotQueue?.applicationIds.includes(application.id) ?? false
+                      }
                       onApplyBotEnqueued={handleApplyBotEnqueued}
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
@@ -3144,6 +3133,35 @@ export default function DashboardPage() {
               </motion.div>
             )}
           </>
+        )}
+
+        {/*
+          The calm queue display (ticket b3235ef, child #7; moved here and
+          right-aligned by ticket c7b29e1 per Nicole's own placement --
+          "right aligned, like... the search. You can put it under the
+          search results, the apply bot queue, or whatever"): plain muted
+          text, no count badge that pulses, no toast, no auto-expanding
+          panel (633c31a's "pretty unsettling" verdict on a prototype
+          banner governs this exactly the way it governs
+          ApplyBotNeedsInputSection above). A job queued an hour ago reads
+          exactly the same as one queued a minute ago -- no relative time,
+          no "NEW" marker, nothing that ages or decays visually, and an
+          empty queue says so in words rather than disappearing (633c31a's
+          own "distinguish nothing-ran from nothing-happened" lesson,
+          applied here even though this is counts, not a scan report).
+          Renders nothing only while `applyBotQueue` hasn't loaded yet --
+          same "don't flash a wrong state" posture as every other
+          tri-state value on this page. `text-right` matches the
+          right-aligned controls in the header's own right column
+          (Settings/preferences links, "Run search now" and its status
+          lines) rather than introducing a new alignment convention.
+        */}
+        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
+          <p data-testid="applybot-queue-status" className="mt-4 text-right text-sm text-muted-foreground">
+            {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
+              ? "ApplyBot queue is empty."
+              : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
+          </p>
         )}
       </div>
       {/*
@@ -3202,6 +3220,7 @@ export function ApplicationRow({
   application,
   applicationPreferencesConfigured,
   isApplyBotBusy = false,
+  isApplyBotQueuedForThisApplication = false,
   onApplyBotEnqueued = () => {},
   onMarkedNotInterested,
   onStatusConflict,
@@ -3229,6 +3248,22 @@ export function ApplicationRow({
    * mount this row directly don't all need to pass it.
    */
   isApplyBotBusy?: boolean;
+  /**
+   * Ticket c7b29e1: the PER-APPLICATION complement to `isApplyBotBusy`
+   * above -- true exactly when THIS row's own application has a queued
+   * or running ApplyBot job right now. Drives the button's disabled
+   * state and its "Added to ApplyBot queue." label, which take priority
+   * over `isApplyBotBusy`'s "Add to ApplyBot queue" (that label still
+   * applies to every OTHER row while the bot is busy; this one applies
+   * to the specific row that caused it, or that was already queued
+   * before this page loaded). DashboardPage computes this from the same
+   * GET /applybot/jobs/queue response as `isApplyBotBusy`, which as of
+   * this ticket also carries `applicationIds` for exactly this purpose
+   * -- see that response type's own doc comment in packages/shared.
+   * Defaults to false for the many existing tests that mount this row
+   * directly.
+   */
+  isApplyBotQueuedForThisApplication?: boolean;
   /**
    * Ticket b3235ef: fired after ANY outcome of a press on this row's own
    * apply button (enqueued, already-queued, or the needs_human 409) --
@@ -3675,9 +3710,23 @@ export function ApplicationRow({
               className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
               onClick={handleApplyWithApplyBot}
-              disabled={!applicationPreferencesConfigured || isApplyBotSubmitting}
+              // Ticket c7b29e1: once THIS application is queued/running,
+              // disabled -- the courtesy on top of the real guarantee,
+              // which stays the database's ON CONFLICT (enqueueApplyJob),
+              // not this. A double press is refused there, unchanged;
+              // this only stops the button from pretending the action is
+              // still available once it has already happened.
+              disabled={
+                !applicationPreferencesConfigured ||
+                isApplyBotSubmitting ||
+                isApplyBotQueuedForThisApplication
+              }
             >
-              {isApplyBotBusy ? "Add to ApplyBot queue" : "Apply with ApplyBot"}
+              {isApplyBotQueuedForThisApplication
+                ? "Added to ApplyBot queue."
+                : isApplyBotBusy
+                  ? "Add to ApplyBot queue"
+                  : "Apply with ApplyBot"}
             </Button>
           ) : null}
           {isDismissible ? (

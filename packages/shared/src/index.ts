@@ -1963,10 +1963,19 @@ export interface EnqueueApplyBotJobResponse {
  * your input" (child #6) already surfaces it on its own terms. Counting
  * it as "queue depth" would tell the user the bot is busy when it is
  * actually idle.
+ *
+ * `applicationIds` (ticket c7b29e1): every application with a `queued`
+ * or `running` job right now, so a dashboard row can tell whether IT is
+ * the one already queued -- `queuedCount`/`runningCount` are global
+ * totals with no application attached, so they cannot answer that on
+ * their own. See getApplyBotQueueStatusForUser's own doc comment in
+ * apps/api's jobs.ts for the exact scope (same `queued`/`running`-only
+ * rule as the counts above).
  */
 export interface ApplyBotQueueStatusResponse {
   queuedCount: number;
   runningCount: number;
+  applicationIds: string[];
 }
 
 // --------------------------------------------------------------------------

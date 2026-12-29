@@ -1024,26 +1024,50 @@ export async function listApplyJobsNeedingInputForUser(userId: string): Promise<
  * per-application asymmetry this ticket has to pick a side of: "busy" is
  * global across this user's buttons, and it answers "is the bot moving
  * right now", not "does this user have a stuck application somewhere".
+ *
+ * `applicationIds` (ticket c7b29e1) is the answer to that SECOND, PER-
+ * APPLICATION question -- every application_id with a `queued` or
+ * `running` job of this user's right now. Added because the global
+ * counts above cannot answer "is THIS row the one that's already
+ * queued" at all: Nicole pressed "Apply with ApplyBot" on the same
+ * application repeatedly (the database's own `ON CONFLICT` refused every
+ * duplicate -- no data was harmed, b3235ef's own double-press test pins
+ * that), but the UI had no way to tell her it had already happened,
+ * because `queuedCount`/`runningCount` are just numbers with no
+ * application attached. Same `queued`/`running`-only scope as the counts
+ * above, for the same reason: a `needs_human` application isn't "already
+ * queued", it's stuck, and it keeps offering its OWN "Apply with
+ * ApplyBot" button disabled-free so the user can see the 409 and go
+ * resolve it in "Needs your input" -- this field must not disable that
+ * row's button by mistake.
  */
 export async function getApplyBotQueueStatusForUser(
   userId: string,
-): Promise<{ queuedCount: number; runningCount: number }> {
-  const result = await getPool().query<{ status: "queued" | "running"; count: string }>(
-    `SELECT status, count(*)::text AS count FROM applybot_jobs
+): Promise<{ queuedCount: number; runningCount: number; applicationIds: string[] }> {
+  const result = await getPool().query<{
+    status: "queued" | "running";
+    count: string;
+    applicationId: string;
+  }>(
+    `SELECT status, count(*)::text AS count, application_id AS "applicationId"
+     FROM applybot_jobs
      WHERE user_id = $1 AND status IN ('queued', 'running')
-     GROUP BY status`,
+     GROUP BY status, application_id`,
     [userId],
   );
   let queuedCount = 0;
   let runningCount = 0;
+  const applicationIds: string[] = [];
   for (const row of result.rows) {
+    const count = Number(row.count);
     if (row.status === "queued") {
-      queuedCount = Number(row.count);
+      queuedCount += count;
     } else {
-      runningCount = Number(row.count);
+      runningCount += count;
     }
+    applicationIds.push(row.applicationId);
   }
-  return { queuedCount, runningCount };
+  return { queuedCount, runningCount, applicationIds };
 }
 
 /**

@@ -1922,7 +1922,7 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0, applicationIds: [] });
   });
 
   it("counts queued and running separately, and never counts another user's jobs or a needs_human job", async () => {
@@ -1986,7 +1986,20 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     // One queued (queuedOnly), one running (toRun) -- toStick is
     // needs_human and must NOT be counted as either, and the other user's
     // queued job must not leak in.
-    expect(response.json()).toEqual({ queuedCount: 1, runningCount: 1 });
+    const body = response.json() as {
+      queuedCount: number;
+      runningCount: number;
+      applicationIds: string[];
+    };
+    expect(body.queuedCount).toBe(1);
+    expect(body.runningCount).toBe(1);
+    // Ticket c7b29e1: the per-application id set backing the "already
+    // queued" button state -- queuedOnly and toRun both present (order-
+    // independent), toStick (needs_human) and the other user's own
+    // application both absent.
+    expect(body.applicationIds.sort()).toEqual([queuedOnly.id, toRun.id].sort());
+    expect(body.applicationIds).not.toContain(toStick.id);
+    expect(body.applicationIds).not.toContain(otherApp.id);
   });
 
   it("reports zero/zero for a user whose ONLY job is needs_human -- the fixture that actually pins the exclusion", async () => {
@@ -2022,7 +2035,38 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0, applicationIds: [] });
+  });
+});
+
+describe("GET /applybot/jobs/queue applicationIds (ticket c7b29e1)", () => {
+  it("names the specific application whose button should read 'Added to ApplyBot queue.' -- a second application for the same user is NOT in the set", async () => {
+    // The narrow case `applicationIds` exists for: the counts alone
+    // (`queuedCount`/`runningCount`) cannot tell a dashboard row whether
+    // IT is the one already queued, only how many are queued/running
+    // somewhere. This pins that the set is scoped per-application, not
+    // just per-user.
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-ids-scoped@example.com");
+    const token = await signInAs(user.id);
+    const queued = await createApplication({ userId: user.id, company: "Queued Co", role: "1" });
+    const untouched = await createApplication({
+      userId: user.id,
+      company: "Untouched Co",
+      role: "2",
+    });
+    await enqueueApplyJob(user.id, queued.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { applicationIds: string[] };
+    expect(body.applicationIds).toEqual([queued.id]);
+    expect(body.applicationIds).not.toContain(untouched.id);
   });
 });
 

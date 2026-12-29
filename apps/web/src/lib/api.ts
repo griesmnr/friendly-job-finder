@@ -2246,10 +2246,25 @@ export async function getApplyBotQueueStatus(): Promise<GetApplyBotQueueStatusRe
 
   try {
     const data = (await response.json()) as Partial<ApplyBotQueueStatusResponse> | null;
-    if (typeof data?.queuedCount !== "number" || typeof data?.runningCount !== "number") {
+    if (
+      typeof data?.queuedCount !== "number" ||
+      typeof data?.runningCount !== "number" ||
+      !Array.isArray(data.applicationIds)
+    ) {
       return { ok: false, status: 0 };
     }
-    return { ok: true, data: { queuedCount: data.queuedCount, runningCount: data.runningCount } };
+    return {
+      ok: true,
+      data: {
+        queuedCount: data.queuedCount,
+        runningCount: data.runningCount,
+        // Same "don't guess" posture as the two numeric fields above --
+        // a non-string entry (a malformed/unexpected body) is filtered
+        // out rather than trusted, since this array goes straight into a
+        // per-row `.includes(application.id)` check (ticket c7b29e1).
+        applicationIds: data.applicationIds.filter((id): id is string => typeof id === "string"),
+      },
+    };
   } catch {
     return { ok: false, status: 0 };
   }
