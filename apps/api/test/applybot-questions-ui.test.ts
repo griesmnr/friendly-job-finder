@@ -820,7 +820,11 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     // Still pre-submit (phase 'navigating', fresh off the claim), so this
     // lands 'failed', not 'needs_human' -- see recordApplyJobError's own
     // doc comment on the phase-decides-the-status CASE.
-    const outcome = await recordApplyJobError(fixture.jobId, claimed.leaseId, "the click timed out");
+    const outcome = await recordApplyJobError(
+      fixture.jobId,
+      claimed.leaseId,
+      "the click timed out",
+    );
     expect(outcome).toBe("failed");
 
     const token = await signInAs(fixture.userId);
