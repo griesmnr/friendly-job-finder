@@ -812,7 +812,7 @@ unverifiable -- it is the swap BEHAVIOUR that rests on the body-phase probe
 above, and the name attached to it checks out too, independently, in under
 a second.
 
-### `git-bug comment -F <file>` SILENTLY DELETES EVERY MARKDOWN HEADING
+### `git-bug bug comment new -F <file>` SILENTLY DELETES EVERY MARKDOWN HEADING
 
 Found 2026-12-29 while recording a review verdict, and it had already
 destroyed part of that verdict before it was noticed. **`-F` treats the file
@@ -847,6 +847,39 @@ the heading was lost in those. The text never entered git and is not
 recoverable from it. **Do not read an old review comment's missing verdict as
 a verdict that was never recorded**, and when a comment reads as though it
 starts in the middle, it probably does.
+
+**CORRECTED hours later, by the review of this very commit: "about forty" was
+wrong by more than 3x.** Re-swept read-only across all **415 bugs / 1,230
+comments**: of 1,182 bodies over 200 characters, **723 have zero `#` lines and
+130 of those carry the doubled blank line**, across **69 distinct tickets**.
+Some tickets have six or seven damaged comments each (`036c3c6`, `338136c`,
+`a59f5e9`, `ca7ccca`). **The real figure is 130, not forty.** The difference
+matters for anyone deciding whether an audit is worth the effort: the damage is
+concentrated, not scattered singletons.
+
+The signature itself is reliable in the one direction that counts: **0 of the
+459 comments WITH intact headings contain a doubled blank line**, so there is
+no false-positive population -- authors in this corpus do not naturally produce
+that artefact. Of the 130, **16** begin mid-sentence by the lowercase-or-orphaned-
+`**` proxy, so "several" was fair for that narrower group.
+
+Two further precisions from that same review:
+
+- **`-F -` (stdin) behaves identically to `-F <file>`** -- also 0 headings
+  stored. It is not a loophole and not a gap in the table above.
+- **One repaired comment now contains its heading text in the object
+  database** (`faa49d9`, retyped by hand via `comment edit`). That does not
+  contradict "not recoverable from git" -- a human put it back -- but an agent
+  re-running this exact grep against `faa49d9` will find the heading and could
+  wrongly conclude the text was recoverable all along.
+
+**And one claim in the original wording was asserted from memory, not
+measured:** that this trap "has already eaten a ticket id out of a comment
+heading on this project." The *mechanism* is confirmed -- a script with a
+literal backtick inside a double-quoted `-m "..."` really does execute the
+enclosed text and replace the whole span, newlines included, with its empty
+output. The specific historical incident is **unverified**: no reviewer could
+find it. Treat the mechanism as true and the anecdote as unsourced.
 
 Verify after writing, not before: `git-bug bug show <id> --format json` and
 count the lines that start with `#`. The rendered view will not tell you.
