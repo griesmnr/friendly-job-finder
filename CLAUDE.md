@@ -437,6 +437,25 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   the agent fully controls and "don't background it" is advice it cannot
   follow.
 
+  **WHY wording fails, found 2026-12-29 and the first causal explanation
+  this section has had.** Stranding number twenty-eight (the `340ed9b`
+  review-fix agent) reported: *"The full suite run is executing in the
+  background (task `b90nmw00e`); I'll wait for its completion notification
+  **since the tool confirmed it will notify me**."*
+
+  **The agent did not merely choose to background the run -- the tool told
+  it, affirmatively, that it would be notified.** That confirmation
+  describes a capability the MAIN session has and a subagent does not. So
+  an agent weighing a dispatch prompt's warning against an explicit
+  assurance from the tool in front of it will believe the tool, and it is
+  reasonable to do so. Every prompt-side instruction is arguing against a
+  direct confirmation, which is why none of them hold.
+
+  This does not change the remedy -- `timeout: 600000`, and commit first --
+  but it retires the idea that a better-worded warning is available. The
+  warning is not competing with the agent's judgement; it is competing with
+  the harness.
+
   **This was first written as "the instruction that actually works," which
   is now too strong -- corrected 2026-12-25/26, in exactly the way this
   section already learned once about the mechanism sentence in point 5
