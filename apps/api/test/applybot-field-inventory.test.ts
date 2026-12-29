@@ -539,9 +539,35 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
     // `ControlUniquenessError: control ctl-N has no option "on"`, because
     // the member's raw `null` was compared against the published `"on"`.
     // Nine real Ashby controls on this capture are a LONE value-less
-    // checkbox -- the sponsorship question, the office-days attestation
-    // and the seven "how did you hear about us" boxes -- and every one of
-    // them is a control the plan fills.
+    // checkbox: the office-days attestation, the "sponsor an immigration
+    // case" question and the seven "how did you hear about us" boxes.
+    //
+    // WHAT THIS IS AND IS NOT EVIDENCE OF -- corrected after this ticket's
+    // `fable` review, which measured both halves of the claim that stood
+    // here ("every one of them is a control the plan fills") and found it
+    // false in two separate ways. Neither changes the fix; both change
+    // what may be quoted from this test.
+    //
+    //  1. A LONE CHECKBOX IS NOT FILLED THROUGH THE KEY LOOKUP AT ALL.
+    //     `fields/plan.ts:807` gives one a `{kind: "boolean"}` value, and
+    //     `applyValue`'s boolean case calls `handleFor` with NO option
+    //     argument -- so `resolveControl`'s option lookup is never reached
+    //     for this shape in production. These nine were broken for a
+    //     DIRECT `resolveControl(..., publishedKey)` call, which is the
+    //     seam `exactOptionMatch`, `yearsOfExperienceFill` and
+    //     `skillRatingFill` reach through when a control's published
+    //     option is the answer -- not for the boolean path.
+    //  2. THE PLANNER FILLS NONE OF THE NINE ON THIS CAPTURE. Every one is
+    //     `skip`/`unclaimed_optional`, the sponsorship question included:
+    //     `fields/structural.ts:132`'s phrases ("sponsorship", "sponsor
+    //     you", "require a visa", "visa support") do not match Ashby's
+    //     "sponsor an immigration case". That is a pre-existing vocabulary
+    //     gap, filed separately by the review, and out of 9e2933a's scope.
+    //
+    // So what this test pins is the RESOLUTION CONTRACT -- a control whose
+    // published key is `"on"` can be addressed by `"on"` -- on nine real
+    // instances of the shape. It does not claim those nine were a live
+    // fill failure.
     await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
     const ashby = extracted.get("ashby");
     if (!ashby) throw new Error("ashby not extracted");
@@ -564,6 +590,14 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
       expect(await locator.count(), control.controlId).toBe(1);
       // The same element the no-option-given call reaches: addressing by
       // the published key must not move the target.
+      //
+      // NOT THE LOAD-BEARING ASSERTION, and the review asked for that to
+      // be said so nobody mistakes it for one. These are one-member
+      // handles, so both calls select the same member by construction, and
+      // for `ctl-8`/`ctl-9` -- which carry no `id` -- the comparison is
+      // `null === null`. What actually carries this test is `count() === 1`
+      // above plus `assertHandleIdentity`, which `resolveControl` runs
+      // itself and which throws rather than returning.
       const bare = await resolveControl(page, ashby.handles, control.controlId);
       expect(await locator.getAttribute("id"), control.controlId).toBe(
         await bare.getAttribute("id"),

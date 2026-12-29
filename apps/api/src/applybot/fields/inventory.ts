@@ -722,6 +722,25 @@ export async function resolveControl(
   // This also closes a shape neither path guarded: two options carrying
   // the same REAL `value`, which is legal markup and silently resolved to
   // the first one.
+  //
+  // WHAT THIS COSTS, SAID PLAINLY, because child #8 (98c9697) has to plan
+  // against it and a refusal is easy to read as a fix. Counted on the
+  // committed capture: `ashby.html` has 19 radios in 4 groups (pronouns 5,
+  // EEOC gender 3, race 8, veteran status 3) and NOT ONE carries a
+  // `value=`. So after this ticket **no Ashby radio group is fillable**,
+  // the yes/no eligibility questions included. Net movement on that
+  // capture is ZERO controls from unfillable to fillable: the one group
+  // the extractor reaches moves from a FALSE reason ("has no option") to
+  // the TRUE one. That is the right trade -- the alternative was ticking
+  // the first option and calling it filled -- but it is a stop, not a
+  // capability.
+  //
+  // The cure is a distinguishing key per option, which the inventory could
+  // publish: `options[]` and `handle.members[]` are built from the same
+  // list in the same order, and the labels ARE distinct on this capture.
+  // Deliberately not done here -- a label-keyed lookup would be a THIRD
+  // parallel addressing fact on top of the two arrays `aa377f3` exists to
+  // collapse.
   if (matches.length > 1) {
     const unvalued = matches.every((candidate) => candidate.optionValue === null)
       ? ` (none of them has a \`value\` attribute, so the page submits HTML's default for all ${matches.length})`
