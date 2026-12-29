@@ -16,7 +16,6 @@ import {
   type ApplyJobQuestion,
   abandonApplyJob,
   answerApplyJobQuestions,
-  findApplyJob,
   getApplyBotQueueStatusForUser,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
@@ -210,19 +209,31 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
         return badRequest(reply, "invalid_answers", parsed.message);
       }
 
-      // Ownership check BEFORE the write, so a job id belonging to someone
-      // else or not existing at all answers 404 -- indistinguishable, the
-      // same posture src/applications/routes.ts uses. answerApplyJobQuestions
-      // re-checks ownership itself (it is also called nowhere else, so this
-      // is belt-and-suspenders rather than the only guard), but a 404 here
-      // tells a legitimate caller something an "answered 0 of N" response
-      // would not: the job itself is not theirs, not merely unresolvable.
-      const job = await findApplyJob(jobId);
-      if (job === null || job.userId !== user.id) {
-        return reply.code(404).send({ error: "job_not_found" });
+      // Ticket b26ada9: NO separate pre-write ownership/status lookup any
+      // more -- there used to be one (findApplyJob, null/ownership only),
+      // and it is exactly what let this route answer 200 for a job that
+      // had moved on: findApplyJob has no status predicate, so a
+      // cancelled/succeeded/failed/already-resumed job still passed it,
+      // and the write's own return count was then discarded, so nothing
+      // ever caught the zero.
+      //
+      // answerApplyJobQuestions' UPDATE already carries user_id AND
+      // status='needs_human' AND phase=ANY(PRE_SUBMIT_PHASES) in its own
+      // WHERE clause (see that function's doc comment) -- the same
+      // "predicate is the whole function" shape resumeApplyJob and
+      // abandonApplyJob use, and for the same reason: deciding the
+      // outcome from the one write's actual row count is immune to a
+      // pre-check going stale between the read and the write. So this
+      // route now reads that count instead of discarding it: zero means
+      // either "not yours", "does not exist", or "not currently
+      // answerable" -- deliberately one outcome, same posture as
+      // ResumeApplyJobOutcome/AbandonApplyJobOutcome, so a stranger's job
+      // id is 404-indistinguishable from one that simply isn't paused any
+      // more.
+      const answeredCount = await answerApplyJobQuestions(user.id, jobId, parsed.value);
+      if (answeredCount === 0) {
+        return reply.code(404).send({ error: "job_not_answerable" });
       }
-
-      await answerApplyJobQuestions(user.id, jobId, parsed.value);
 
       const questions = await listApplyJobQuestions(user.id, jobId);
       const response: ApplyBotAnswerQuestionsResponse = {
