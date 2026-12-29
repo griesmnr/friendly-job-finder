@@ -3749,6 +3749,11 @@ describe("DashboardPage", () => {
         // this same cluster -- included here so this guard covers it too,
         // not just the three buttons that predate it.
         "tailor-resume-button",
+        // Ticket b42b56b added a fifth button (job-description-button) to
+        // this same cluster -- included here for the same reason da7ec2e's
+        // was, so this guard covers it rather than silently stopping at the
+        // buttons that predate it.
+        "job-description-button",
         "status-badge",
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
@@ -3763,7 +3768,12 @@ describe("DashboardPage", () => {
       // cluster rather than a wrapper around any of it. (Ticket 99caad6
       // removed the Delete button that used to make this count 7 --
       // there is no longer a sixth action element here.)
-      expect(actionsDiv.children.length).toBe(6);
+      //
+      // 7 as of ticket b42b56b, which adds the job-description button to this
+      // same flat cluster: four buttons, the break span, the badge, and now a
+      // fifth button. The number is incidental; what this assertion is for is
+      // that NOTHING sits between an action element and this div.
+      expect(actionsDiv.children.length).toBe(7);
     });
 
     it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
