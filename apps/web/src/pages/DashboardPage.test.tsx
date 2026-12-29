@@ -1091,84 +1091,6 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("funnel visibility: hides with fewer than two visible statuses (ticket 20ba4c5)", () => {
-    it("renders nothing when exactly one funnel status has a count", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("application-row")).toBeInTheDocument();
-      });
-      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
-      expect(screen.getByTestId("status-filter-backlog")).toBeInTheDocument();
-    });
-
-    it("renders when two funnel statuses have a count with correct max-normalisation", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
-          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
-          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
-      });
-      expect(screen.getByTestId("status-funnel-bar-backlog")).toBeInTheDocument();
-      expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
-
-      // Max count is 2 (applied), so applied bar should be 100%, backlog 50%.
-      // This distinguishes max-normalisation from sum-normalisation (which would give 33% and 67%).
-      const backlogBar = screen.getByTestId("status-funnel-bar-backlog") as HTMLElement;
-      const appliedBar = screen.getByTestId("status-funnel-bar-applied") as HTMLElement;
-      expect(backlogBar.style.width).toBe("50%");
-      expect(appliedBar.style.width).toBe("100%");
-    });
-
-    it("renders when three or more funnel statuses have a count with correct max-normalisation", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "backlog" }),
-          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
-          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "applied" }),
-          makeApplication({ id: "4", company: "D", role: "w", currentStatus: "heard_back" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 4 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
-      });
-      expect(screen.getByTestId("status-funnel-bar-backlog")).toBeInTheDocument();
-      expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
-      expect(screen.getByTestId("status-funnel-bar-heard_back")).toBeInTheDocument();
-
-      // Max count is 2 (applied), so applied should be 100%, backlog and heard_back 50%.
-      // Sum-normalisation would give 25%, 50%, 25% respectively.
-      const backlogBar = screen.getByTestId("status-funnel-bar-backlog") as HTMLElement;
-      const appliedBar = screen.getByTestId("status-funnel-bar-applied") as HTMLElement;
-      const heardBackBar = screen.getByTestId("status-funnel-bar-heard_back") as HTMLElement;
-      expect(backlogBar.style.width).toBe("50%");
-      expect(appliedBar.style.width).toBe("100%");
-      expect(heardBackBar.style.width).toBe("50%");
-    });
-  });
-
   describe("All filter pill shows total count (ticket b3d2a7f)", () => {
     it("shows the total in parentheses matching status pills", async () => {
       const body: ListApplicationsResponse = {
@@ -3539,89 +3461,75 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("mobile header wrapping (tickets d2449cf, 43d44d0)", () => {
+  describe("header layout: title and actions cluster are independent (tickets d2449cf, 43d44d0, ad1d910)", () => {
     /**
      * jsdom does not run layout, so this suite cannot assert the actual
-     * pixel claim ("no horizontal page scroll at any real width", "the
-     * title wraps to a second line while the actions cluster stays on the
-     * first") -- those were measured directly in real Chromium (via a
-     * throwaway harness, since deleted) against the compiled Tailwind
-     * output. What this suite CAN and does assert is the mechanism that
-     * measurement depends on:
+     * pixel claims ("no horizontal page scroll at any real width", "the
+     * actions cluster wraps identically regardless of the title's
+     * length") -- those are real-browser claims (d2449cf/43d44d0 measured
+     * the predecessor design directly in a throwaway Chromium harness,
+     * since deleted; ad1d910 is open about jsdom's own limitation here,
+     * per ticket 611091f). What this suite CAN and does assert is the
+     * STRUCTURE that claim depends on:
      *
-     *  - The INNER `flex-wrap` on the actions div, with its old `shrink-0`
-     *    removed, is what actually stops the overflow (ablation-confirmed
-     *    in Chromium: reverting either one alone reintroduces it).
-     *    Untouched by ticket 43d44d0.
-     *  - `ml-auto` on the actions div, which keeps it right-aligned.
-     *    Before 43d44d0 this specifically mattered in the 560-783px band,
-     *    where the (then-present) OUTER `flex-wrap` dropped the actions
-     *    cluster onto its own full-width line and `justify-end` (which
-     *    only governs the actions div's OWN children) couldn't right-align
-     *    the div itself. 43d44d0 removed the outer wrap -- see below --
-     *    so the actions div never lands alone on its own line any more at
-     *    ANY width, title and actions always share the row, and `ml-auto`
-     *    (together with the outer row's `justify-between`) simply keeps it
-     *    pinned right on every width instead of only in that one band.
-     *    Measured unchanged in Chromium at 1280px and across 560-783px.
-     *  - As of 43d44d0: the OUTER row no longer carries `flex-wrap` at
-     *    all -- Nicole's report ("a long title... pushes the buttons down
-     *    to another line... I'd rather it trickle to a second line over
-     *    in its section and let those buttons stay up on the top") is a
-     *    direct consequence of that outer wrap existing: it was dropping
-     *    the WHOLE actions cluster to a new line rather than letting the
-     *    title wrap in place. Ablation (also pre-43d44d0, still true)
-     *    showed the outer wrap was never load-bearing for overflow itself
-     *    (320/320 at every width with it removed) -- it only existed to
-     *    stop a long company/role pairing being crushed onto one
-     *    unreadable line beside the actions cluster. That legibility
-     *    problem is now solved differently: the TITLE's own div carries
-     *    `flex-wrap`, and its two spans carry `break-words`, so the title
-     *    wraps WITHIN its own column -- shrunk by the row's ordinary flex
-     *    math (it keeps `min-w-0`) -- instead of being crushed on one
-     *    line or displacing the actions cluster to a line of its own.
-     *  - The outer row is `items-start`, not `items-center` -- centering
-     *    would vertically centre the (now `shrink-0`-free, unchanged)
-     *    actions cluster against the title's full height once the title
-     *    wraps to two lines, which is the same "buttons pushed away from
-     *    the top" complaint in a different axis. `items-start` pins the
-     *    actions cluster to the row's top edge regardless of how many
-     *    lines the title wraps to.
-     *  - `break-words` on the company and role spans is also what fixes
-     *    this ticket's other half: a single unbroken long company-name
-     *    token (measured 372/320 at 320px before this fix) has no
-     *    min-content floor below its own unbroken width without it --
-     *    `min-w-0` alone only removes the AUTOMATIC minimum size, it
-     *    doesn't make an unbreakable word breakable.
+     *  - The title (`application-row-title`) and the actions cluster
+     *    (`application-row-actions`) are both DIRECT children of one
+     *    `flex-col` container -- stacked, not two items sharing a flex
+     *    ROW. Before ad1d910 they shared a row (`justify-between`,
+     *    `items-start`), so the actions cluster's available width was
+     *    the row's width MINUS whatever the title's own rendered width
+     *    took on that line -- which is exactly why otherwise-identical
+     *    cards wrapped their buttons differently depending on the job
+     *    title's length (Nicole's screenshot: a short title fit five
+     *    buttons on one line, two long titles pushed two of them onto a
+     *    visible second row). Stacking removes that dependency: the
+     *    actions cluster now always gets the container's FULL width,
+     *    regardless of the title.
+     *  - That holds for a SHORT title and a LONG, multi-line title
+     *    alike -- the structural test below renders both and asserts
+     *    the same container shape for each, which is what guarantees
+     *    (by construction, not by measurement) that the wrap point
+     *    cannot depend on title length any more.
+     *  - The INNER `flex-wrap` on the actions div, with no `shrink-0`,
+     *    is what actually lets its own children wrap once they don't
+     *    fit -- unchanged by ad1d910, and now has MORE room to work
+     *    with than it did sharing a row with the title, which can only
+     *    help the existing narrow-viewport overflow fixes (d2449cf,
+     *    and the unrelated d399571 elsewhere on this page), never hurt
+     *    them.
+     *  - `break-words` + `min-w-0` together on the company and role
+     *    spans is what lets a long, unbroken token wrap WITHIN the
+     *    title's own line instead of overflowing it -- unchanged by
+     *    ad1d910 (`min-w-0` alone only removes the automatic minimum
+     *    size; it doesn't make an unbreakable word breakable).
      *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
-     *    action button, untouched by 43d44d0.
-     *  - Every action element -- all three buttons AND the badge -- stays
-     *    a DIRECT child of the actions cluster div. This guards the test
-     *    gap an opus review found in d2449cf's own suite: grouping the
-     *    three buttons into their OWN nested `<div className="flex
-     *    items-center gap-2">` inside the actions cluster (leaving the
-     *    badge a sibling) is an "ordinary tidying refactor" that passes
-     *    every class-level assertion above (the actionsDiv itself is
-     *    untouched) while reintroducing 413/375 and 413/320 overflow --
-     *    the nested div, lacking its own `flex-wrap`/`min-w-0`, pins a
-     *    width floor equal to the three buttons' combined unwrapped
-     *    width. Demonstrated by actually applying that refactor against
-     *    this suite: every pre-existing test here stayed green and only
-     *    the direct-children assertion below failed.
+     *    action button, untouched by either ticket.
+     *  - Every action element -- every button AND the badge -- stays a
+     *    DIRECT child of the actions cluster div, not nested in a
+     *    wrapper of their own. This guards the test gap an opus review
+     *    found in d2449cf's own suite: an "ordinary tidying refactor"
+     *    that groups the buttons into their own nested
+     *    `<div className="flex items-center gap-2">` passes every
+     *    class-level assertion above while reintroducing overflow,
+     *    because the new nested div has no `flex-wrap`/`min-w-0` of its
+     *    own and so pins a width floor equal to the buttons' combined
+     *    unwrapped width.
      *
-     * None of this is a re-measurement of layout this test runner cannot
-     * perform -- it is a guard against a future edit silently reverting
-     * one of the specific classes/structure the Chromium measurement
-     * already verified.
+     * None of this re-measures layout this test runner cannot perform --
+     * it is a guard against a future edit silently reverting one of the
+     * specific classes/structure the Chromium measurement already
+     * verified, or reintroducing the title/actions row-sharing ad1d910
+     * removed.
      */
     function headerDivs(row: HTMLElement) {
-      const badge = within(row).getByTestId("status-badge");
-      const actionsDiv = badge.parentElement as HTMLElement;
+      const titleDiv = within(row).getByTestId("application-row-title");
+      const actionsDiv = within(row).getByTestId("application-row-actions");
       const headerDiv = actionsDiv.parentElement as HTMLElement;
-      return { headerDiv, actionsDiv };
+      expect(titleDiv.parentElement).toBe(headerDiv);
+      return { headerDiv, titleDiv, actionsDiv };
     }
 
-    it("renders the header row WITHOUT the outer flex-wrap, items-start instead of items-center, so the title wraps in place instead of dropping the actions cluster to its own line", () => {
+    it("stacks the title and the actions cluster in a flex-col -- no shared row, no justify-between/items-start on the pair", () => {
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
         <ApplicationRow
@@ -3633,23 +3541,72 @@ describe("DashboardPage", () => {
       );
       const { headerDiv } = headerDivs(screen.getByTestId("application-row"));
       const classes = headerDiv.className.split(/\s+/);
-      expect(classes).not.toContain("flex-wrap");
-      expect(classes).toContain("items-start");
-      expect(classes).not.toContain("items-center");
+      expect(classes).toContain("flex-col");
+      expect(classes).not.toContain("justify-between");
+      expect(classes).not.toContain("items-start");
+      // Exactly two children: the title row, then the actions row.
+      expect(headerDiv.children.length).toBe(2);
     });
 
-    it("renders the title column with its OWN flex-wrap, and BOTH min-w-0 and break-words on both the company and role spans, so a long token wraps within the column instead of overflowing it", () => {
-      // opus review: `break-words` alone (without `min-w-0` on the spans
-      // themselves) is INERT here -- `overflow-wrap: break-word` does not
-      // change a flex item's automatic minimum size, so a span couldn't
-      // shrink below its unbroken word's width no matter what. The
-      // review measured byte-identical overflow with and without
-      // `break-words` in that configuration; only adding `min-w-0` to the
-      // spans (which overrides the automatic minimum outright) let the
-      // company/role actually wrap inside their column. Both classes
-      // have to be on the SAME span -- `min-w-0` makes the box shrinkable
-      // below its word's width, `break-words` makes the now-shrunk box
-      // wrap the text instead of letting it overflow past the edge.
+    it("gives the actions cluster the SAME container structure for a short, one-line title and a long, multi-line title -- the structural guarantee that the wrap point cannot depend on title length (ticket ad1d910)", () => {
+      const shortTitle = makeApplication({
+        id: "short",
+        company: "Wealthfront",
+        role: "Backend Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      const longTitle = makeApplication({
+        id: "long",
+        company: "Palantir Technologies",
+        role: "Software Engineer, Internship - Production Infrastructure",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+
+      const { rerender } = render(
+        <ApplicationRow
+          application={shortTitle}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const shortShape = headerDivs(screen.getByTestId("application-row"));
+      const shortHeaderClasses = shortShape.headerDiv.className;
+      const shortActionsClasses = shortShape.actionsDiv.className;
+
+      rerender(
+        <ApplicationRow
+          application={longTitle}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const longShape = headerDivs(screen.getByTestId("application-row"));
+
+      // Same container classes regardless of title length -- the actions
+      // cluster's own layout rules do not change based on what the title
+      // looks like, which is what makes its wrapping independent of it.
+      expect(longShape.headerDiv.className).toBe(shortHeaderClasses);
+      expect(longShape.actionsDiv.className).toBe(shortActionsClasses);
+      // And the title itself really did render multiple words that can
+      // wrap onto more than one line -- not a no-op "long" fixture.
+      expect(screen.getByText(/Production Infrastructure/)).toBeInTheDocument();
+    });
+
+    it("renders the title with its OWN flex-wrap, and BOTH min-w-0 and break-words on both the company and role spans, so a long token wraps within the column instead of overflowing it", () => {
+      // opus review (d2449cf): `break-words` alone (without `min-w-0` on
+      // the spans themselves) is INERT here -- `overflow-wrap: break-word`
+      // does not change a flex item's automatic minimum size, so a span
+      // couldn't shrink below its unbroken word's width no matter what.
+      // Only adding `min-w-0` to the spans (which overrides the automatic
+      // minimum outright) lets the company/role actually wrap inside
+      // their column. Both classes have to be on the SAME span --
+      // `min-w-0` makes the box shrinkable below its word's width,
+      // `break-words` makes the now-shrunk box wrap the text instead of
+      // letting it overflow past the edge.
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
         <ApplicationRow
@@ -3675,9 +3632,10 @@ describe("DashboardPage", () => {
     });
 
     it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
-      // backlog + a jobUrl renders all three action elements (apply-
-      // manually, apply-for-me, not-interested) alongside the badge --
-      // the worst-case, widest cluster this header ever has to fit.
+      // backlog + a jobUrl renders all three status-independent action
+      // elements (apply-manually, apply-for-me, not-interested) alongside
+      // the badge -- the worst-case, widest cluster this header ever has
+      // to fit.
       const application = makeApplication({
         id: "1",
         company: "Acme",
@@ -3697,10 +3655,6 @@ describe("DashboardPage", () => {
       const classes = actionsDiv.className.split(/\s+/);
       expect(classes).toContain("flex-wrap");
       expect(classes).not.toContain("shrink-0");
-      // `ml-auto` keeps this cluster right-aligned -- see the describe
-      // block's own comment for how this ticket (43d44d0) changed WHY
-      // that matters without changing the class itself.
-      expect(classes).toContain("ml-auto");
       // All three buttons and the badge are still present -- this is a
       // wrapping fix, not a content-removal one.
       expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
@@ -3709,25 +3663,15 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("status-badge")).toBeInTheDocument();
     });
 
-    it("keeps every action element -- the three buttons AND the badge -- as a DIRECT child of the actions cluster div, not nested in a wrapper of their own (ticket 43d44d0's test-gap fix)", () => {
+    it("keeps every action element -- every button AND the badge -- as a DIRECT child of the actions cluster div, not nested in a wrapper of their own (ticket 43d44d0's test-gap fix)", () => {
       // The gap an opus review found in d2449cf's own suite: an ordinary
-      // tidying refactor -- group the three buttons into their own
+      // tidying refactor -- group the buttons into their own
       // `<div className="flex items-center gap-2">` inside the actions
       // cluster, leaving the badge a sibling -- passes every assertion
-      // above (the actionsDiv itself keeps flex-wrap/no shrink-0/ml-auto;
-      // badge.parentElement and badge.parentElement.parentElement are
-      // unchanged) while reintroducing 413/375 and 413/320 overflow in
-      // real Chromium, because the new nested div has no flex-wrap or
-      // min-w-0 of its own and so pins a width floor equal to the three
-      // buttons' combined unwrapped width.
-      //
-      // Applying that exact refactor against this suite (a nested
-      // `<div className="flex items-center gap-2">` around the three
-      // Button elements) was verified to fail ONLY this assertion --
-      // every other test in this describe block, including the two
-      // above, stayed green. That is the point: this is the one
-      // assertion standing between "all green" and the bug actually
-      // coming back.
+      // above (the actionsDiv itself keeps flex-wrap/no shrink-0)
+      // while reintroducing overflow in real Chromium, because the new
+      // nested div has no flex-wrap or min-w-0 of its own and so pins a
+      // width floor equal to the buttons' combined unwrapped width.
       const application = makeApplication({
         id: "1",
         company: "Acme",
@@ -3752,12 +3696,6 @@ describe("DashboardPage", () => {
         // this same cluster -- included here so this guard covers it too,
         // not just the three buttons that predate it.
         "tailor-resume-button",
-        // Ticket 945e806 added a fifth (delete-application-button) -- the
-        // destructive one, and the only one shown on every row regardless of
-        // status. Included for the same reason: this guard has to cover every
-        // button in the cluster, not the ones that happened to exist when it
-        // was written.
-        "delete-application-button",
         "status-badge",
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
@@ -3765,13 +3703,14 @@ describe("DashboardPage", () => {
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
       // between an action element and the actions cluster div.
-      // 7, not 5: ticket e270207 added one direct child that is not an
-      // action element -- the forced-line-break span right before the badge
-      // (see the next test), which is why it isn't in the testId list looped
-      // above but IS a sibling of everything else in this cluster rather than
-      // a wrapper around any of it -- and ticket 945e806 added the Delete
-      // button, which is.
-      expect(actionsDiv.children.length).toBe(7);
+      // 6, not 5: ticket e270207 added one direct child that is not an
+      // action element -- the forced-line-break span right before the
+      // badge (see the next test), which is why it isn't in the testId
+      // list looped above but IS a sibling of everything else in this
+      // cluster rather than a wrapper around any of it. (Ticket 99caad6
+      // removed the Delete button that used to make this count 7 --
+      // there is no longer a sixth action element here.)
+      expect(actionsDiv.children.length).toBe(6);
     });
 
     it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
@@ -3780,9 +3719,9 @@ describe("DashboardPage", () => {
       // decisions can be flexible." Before this ticket, the badge was
       // just the last flex-wrap item alongside the buttons, so whether it
       // shared their line depended on available width -- which varies by
-      // title length and by how many buttons a given status renders nothing
-      // guaranteed the badge (or, in a narrower case than she
-      // screenshotted, a button itself) wouldn't be the one that moved.
+      // how many buttons a given status renders; nothing guaranteed the
+      // badge (or, in a narrower case, a button itself) wouldn't be the
+      // one that moved.
       //
       // jsdom runs no real layout, so this cannot assert the actual pixel
       // claim (that measurement needs a real browser, same limitation
@@ -4264,9 +4203,7 @@ describe("DashboardPage", () => {
       });
       expect(screen.getByText("Backlog")).toBeInTheDocument();
 
-      // Before the dismiss: pills reflect one backlog application. The
-      // funnel does not render with 1 visible status (ticket 20ba4c5).
-      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
+      // Before the dismiss: pills reflect one backlog application.
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
       expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
         "Not interested (0)",
@@ -4282,13 +4219,8 @@ describe("DashboardPage", () => {
       expect(screen.queryByText("Backlog")).not.toBeInTheDocument();
       expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
 
-      // After the dismiss: the funnel/pill counts actually moved, not
-      // just the row's own badge. StatusFunnel excludes not_interested
-      // entirely (same as "closed"), and with the one application now
-      // not_interested every funnel-eligible status is back to 0, so the
-      // whole funnel renders nothing (it returns null once every status it
-      // covers is at 0) -- not merely an empty backlog bar.
-      expect(screen.queryByTestId("status-funnel")).not.toBeInTheDocument();
+      // After the dismiss: the pill counts actually moved, not just the
+      // row's own badge.
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (0)");
       expect(screen.getByTestId("status-filter-not_interested")).toHaveTextContent(
         "Not interested (1)",
@@ -6187,32 +6119,6 @@ describe("DashboardPage", () => {
       // The href is unchanged by the click, exactly as a plain external
       // link's would be -- nothing rewrote it to point at apps/api.
       expect(link).toHaveAttribute("href", "https://jobs.example.com/acme/engineer");
-    });
-  });
-
-  describe("not_interested exclusion from the funnel (ticket f1c6cc0)", () => {
-    it("excludes not_interested from StatusFunnel even with a nonzero count", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "A", role: "x", currentStatus: "not_interested" }),
-          makeApplication({ id: "2", company: "B", role: "y", currentStatus: "applied" }),
-          makeApplication({ id: "3", company: "C", role: "z", currentStatus: "interviewing" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 3 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(3);
-      });
-      // With two funnel-eligible statuses (applied, interviewing), the funnel renders.
-      // not_interested is excluded from the funnel bars despite being in the fixture.
-      expect(screen.getByTestId("status-funnel")).toBeInTheDocument();
-      expect(screen.getByTestId("status-funnel-bar-applied")).toBeInTheDocument();
-      expect(screen.getByTestId("status-funnel-bar-interviewing")).toBeInTheDocument();
-      expect(screen.queryByTestId("status-funnel-bar-not_interested")).not.toBeInTheDocument();
     });
   });
 
@@ -9400,8 +9306,8 @@ describe("DashboardPage", () => {
        * branch, 1280px byte-identical before/after for this column's
        * container rect and every one of settings-link, preferences-link,
        * application-preferences-link, run-search-now-button,
-       * search-status, search-status-failed-sources and status-funnel --
-       * rests on a real Chromium measurement (a throwaway harness in the
+       * search-status, and search-status-failed-sources -- rests on a
+       * real Chromium measurement (a throwaway harness in the
        * scratchpad, deleted before commit), reported separately, not on
        * anything this test runs.
        *
@@ -11309,10 +11215,10 @@ describe("DashboardPage", () => {
       });
 
       /**
-       * A 404 IS NOT AN ERROR, exactly as it is not in
-       * DeleteApplicationDialog: the end state she asked for is the end state
-       * she has, so complaining about an application that is already gone
-       * would be noise.
+       * A 404 IS NOT AN ERROR here, the same posture the row's own delete
+       * path used before ticket 99caad6 removed it: the end state she asked
+       * for is the end state she has, so complaining about an application
+       * that is already gone would be noise.
        */
       it("treats a 404 removal as already gone rather than as a failure", async () => {
         const scanButton = await renderWithImportMocks({
@@ -13093,291 +12999,6 @@ describe("DashboardPage", () => {
         expect(screen.getAllByTestId("application-row")).toHaveLength(1);
       });
       expect(screen.getByTestId("application-row")).toHaveTextContent("Stripe");
-    });
-  });
-  // -------------------------------------------------------------------
-  // Deleting an application (ticket 945e806)
-  // -------------------------------------------------------------------
-  //
-  // Nothing in this app could remove an application before this ticket, and
-  // Nicole holds roughly six rows she has positively identified as wrong
-  // (ticket 7e57bb7: eight Google rows against three real applications, plus
-  // a duplicated Dropbox pair). "Collapse them into one record" IS delete --
-  // the row to keep already holds everything worth keeping.
-  //
-  // The acceptance criterion these tests exist for is the CONFIRMATION COPY:
-  // it must name the company AND the role, including when the role is
-  // unknown. Her tracker has one company appearing eleven times with eleven
-  // different roles, so "Delete this application?" alone identifies nothing.
-  describe("deleting an application", () => {
-    /** 204 No Content -- what DELETE /applications/:id actually answers. */
-    function noContent(): Response {
-      return new Response(null, { status: 204 });
-    }
-
-    /**
-     * Answers every GET with the applications body (the coarse pattern the
-     * rest of this file uses) and the DELETE with whatever this test wants.
-     * Returns the mock so a test can assert that no DELETE was sent at all,
-     * which is the only way to prove "cancel deletes nothing".
-     */
-    function mockFetchForDelete(
-      body: ListApplicationsResponse,
-      deleteResponse: () => Response = noContent,
-    ): ReturnType<typeof vi.fn> {
-      const fetchMock = vi
-        .fn()
-        .mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
-          if (init?.method === "DELETE") return Promise.resolve(deleteResponse());
-          return Promise.resolve(jsonResponse(body));
-        });
-      vi.stubGlobal("fetch", fetchMock);
-      return fetchMock;
-    }
-
-    function deleteCalls(fetchMock: ReturnType<typeof vi.fn>): unknown[][] {
-      return fetchMock.mock.calls.filter(
-        (call) => (call[1] as RequestInit | undefined)?.method === "DELETE",
-      );
-    }
-
-    /** Mounts the dashboard and opens the confirmation for its first row.
-     * Only for single-row fixtures: `getByTestId("application-list")` is
-     * deliberately the singular form, so a second mounted dashboard fails
-     * loudly here rather than silently asserting against the wrong one. */
-    async function openDialogFor(body: ListApplicationsResponse): Promise<void> {
-      render(<DashboardPage />);
-      await waitFor(() => {
-        expect(screen.getByTestId("application-list")).toBeInTheDocument();
-      });
-      fireEvent.click(screen.getByTestId("delete-application-button"));
-      await waitFor(() => {
-        expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
-      });
-    }
-
-    it.each(APPLICATION_STATUSES)(
-      "offers Delete on a row whose status is %s -- a wrong row is wrong whatever stage it is at",
-      (status) => {
-        render(
-          <ApplicationRow
-            application={makeApplication({ currentStatus: status })}
-            applicationPreferencesConfigured={true}
-            onMarkedNotInterested={() => {}}
-            onStatusConflict={async () => {}}
-          />,
-        );
-
-        // Unlike "Not interested", which apps/api restricts to the two
-        // pre-apply stages, this is offered everywhere: Nicole's own
-        // duplicate pair is one `rejected` row and one `applied` row, and a
-        // status gate would leave exactly those unremovable.
-        expect(screen.getByTestId("delete-application-button")).toBeInTheDocument();
-      },
-    );
-
-    it("does nothing at all until the confirmation is confirmed", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Acme Co" })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      const fetchMock = mockFetchForDelete(body);
-
-      render(<DashboardPage />);
-      await waitFor(() => {
-        expect(screen.getByTestId("application-list")).toBeInTheDocument();
-      });
-
-      // The button alone sends nothing.
-      expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
-      fireEvent.click(screen.getByTestId("delete-application-button"));
-      await waitFor(() => {
-        expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
-      });
-      expect(deleteCalls(fetchMock)).toHaveLength(0);
-      expect(screen.getByTestId("application-row")).toBeInTheDocument();
-    });
-
-    it("names the company AND the role in the confirmation, and says what else goes with it", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "1", company: "Acme Co", role: "Senior Widget Engineer" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      mockFetchForDelete(body);
-      await openDialogFor(body);
-
-      // THE ACCEPTANCE CRITERION. Both, on one line, the way the import list
-      // names a candidate.
-      const subject = screen.getByTestId("delete-application-subject");
-      expect(subject).toHaveTextContent("Acme Co");
-      expect(subject).toHaveTextContent("Senior Widget Engineer");
-
-      // And the cascade, stated BEFORE the click rather than discovered
-      // after it: a user removing a duplicate loses its score history too.
-      const dialog = screen.getByTestId("delete-application-dialog");
-      expect(dialog).toHaveTextContent("status history");
-      expect(dialog).toHaveTextContent("match scores");
-      expect(dialog).toHaveTextContent("tailored resumes");
-      expect(dialog).toHaveTextContent("can't be undone");
-    });
-
-    it("names the role as an explicit unknown rather than trailing off after the company", async () => {
-      // 32 of Nicole's 136 applications have no title, and those are exactly
-      // the ones she needs to remove (ticket 7e57bb7). A confirmation that
-      // read "Google -- " would be worse than useless here.
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Google", role: null })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      mockFetchForDelete(body);
-      await openDialogFor(body);
-
-      const subject = screen.getByTestId("delete-application-subject");
-      expect(subject).toHaveTextContent("Google");
-      expect(subject).toHaveTextContent(UNKNOWN_ROLE_LABEL);
-    });
-
-    it("tells an imported row that the email it came from will not be offered again", async () => {
-      // The one question an imported row actually raises -- "will it come
-      // back on the next scan?" -- answered where she is deciding, not in a
-      // migration header. (It will not: the message row survives the delete
-      // marked as examined and dismissed.)
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Dropbox", origin: "email" })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      mockFetchForDelete(body);
-      await openDialogFor(body);
-
-      expect(screen.getByTestId("delete-application-email-note")).toHaveTextContent(
-        "won't offer it again",
-      );
-    });
-
-    it("says nothing about email for a row she typed herself", async () => {
-      // There is no email behind an `origin: "app"` row, so a sentence about
-      // future scans would be noise on the one screen that has to be read.
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Dropbox", origin: "app" })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      mockFetchForDelete(body);
-      await openDialogFor(body);
-
-      expect(screen.queryByTestId("delete-application-email-note")).not.toBeInTheDocument();
-    });
-
-    it.each([
-      ["Cancel", () => fireEvent.click(screen.getByTestId("cancel-delete-application"))],
-      ["the backdrop", () => fireEvent.click(screen.getByTestId("delete-application-backdrop"))],
-      [
-        "Escape",
-        () => fireEvent.keyDown(screen.getByTestId("delete-application-dialog"), { key: "Escape" }),
-      ],
-    ])("closes without deleting anything when dismissed via %s", async (_name, dismiss) => {
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Acme Co" })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      const fetchMock = mockFetchForDelete(body);
-      await openDialogFor(body);
-
-      dismiss();
-
-      await waitFor(() => {
-        expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
-      });
-      expect(deleteCalls(fetchMock)).toHaveLength(0);
-      // The row is still on screen -- cancel is the safe default in every
-      // direction.
-      expect(screen.getByTestId("application-row")).toBeInTheDocument();
-    });
-
-    it("deletes the row on confirm and takes it off the list without a refetch", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [
-          makeApplication({ id: "doomed", company: "Google", role: null }),
-          makeApplication({ id: "keep", company: "Toast", role: "Engineer" }),
-        ],
-        pagination: { limit: 20, offset: 0, total: 2 },
-      };
-      const fetchMock = mockFetchForDelete(body);
-
-      render(<DashboardPage />);
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
-      });
-      fireEvent.click(screen.getAllByTestId("delete-application-button")[0]);
-      await waitFor(() => {
-        expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
-      });
-
-      fireEvent.click(screen.getByTestId("confirm-delete-application"));
-
-      await waitFor(() => {
-        expect(screen.getAllByTestId("application-row")).toHaveLength(1);
-      });
-      expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
-      expect(screen.getByTestId("application-row")).toHaveTextContent("Toast");
-
-      // One DELETE, aimed at the row she picked -- the mocked GET still
-      // returns BOTH applications, so a row that came back would mean this
-      // page had refetched over its own local update.
-      const calls = deleteCalls(fetchMock);
-      expect(calls).toHaveLength(1);
-      expect(String(calls[0][0])).toContain("/applications/doomed");
-    });
-
-    it("keeps the row and says so when the delete fails", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Acme Co" })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      mockFetchForDelete(body, () =>
-        jsonResponse({ error: "internal_error", message: "nope" }, 500),
-      );
-      await openDialogFor(body);
-
-      fireEvent.click(screen.getByTestId("confirm-delete-application"));
-
-      await waitFor(() => {
-        expect(screen.getByTestId("delete-application-error")).toBeInTheDocument();
-      });
-      // Still open, still offering the same decision, and the row is still
-      // there -- nothing was removed on a failure.
-      expect(screen.getByTestId("delete-application-dialog")).toBeInTheDocument();
-      expect(screen.getByTestId("application-row")).toBeInTheDocument();
-    });
-
-    it("treats a 404 as already deleted rather than as an error", async () => {
-      // Another tab got there first, or a double submit raced itself. The
-      // end state she asked for is the end state she has, so complaining
-      // about an application that no longer exists either way would be
-      // noise.
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication({ id: "1", company: "Acme Co" })],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      mockFetchForDelete(body, () =>
-        jsonResponse(
-          {
-            error: "application_not_found",
-            message: "No application with that id exists for this account.",
-          },
-          404,
-        ),
-      );
-      await openDialogFor(body);
-
-      fireEvent.click(screen.getByTestId("confirm-delete-application"));
-
-      await waitFor(() => {
-        expect(screen.queryByTestId("application-row")).not.toBeInTheDocument();
-      });
-      expect(screen.queryByTestId("delete-application-dialog")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("delete-application-error")).not.toBeInTheDocument();
     });
   });
 });
