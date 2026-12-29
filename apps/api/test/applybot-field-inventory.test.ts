@@ -8,6 +8,7 @@ import type { AtsAdapter } from "../src/applybot/ats/types.js";
 import {
   ControlUniquenessError,
   type ExtractedInventory,
+  UNVALUED_OPTION_SUBMITS,
   formPresent,
   probePage,
   readFieldInventory,
@@ -46,6 +47,16 @@ const FIXTURES_DIR = path.join(API_DIR, "test/fixtures/applybot-forms");
 function approxTokens(text: string): number {
   return Math.round(text.length / 4);
 }
+
+/** The kinds that publish an `options[]` list (fields/inventory.ts's `optionsFor`). */
+const OPTION_KINDS = new Set(["radio_group", "multi_select"]);
+
+/**
+ * The kinds `submission/fill.ts`'s `setOneOption` addresses BY OPTION --
+ * a lone checkbox has no `options[]` of its own but is still reached with
+ * the published key when the plan carries an `option` value for it.
+ */
+const OPERABLE_OPTION_KINDS = new Set(["radio_group", "multi_select", "checkbox"]);
 
 function capturedRoute(name: string): string {
   const route = (CAPTURED_FORMS as Record<string, string | undefined>)[name];
@@ -474,6 +485,226 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
 
       const raw = readFileSync(path.join(FIXTURES_DIR, capturedRoute(name)), "utf8");
       expect(approxTokens(raw) / sent, `${name} reduction`).toBeGreaterThan(10);
+    }
+  });
+
+  // ------------------------------------------------------------------------
+  // Ticket 9e2933a: the option-value fallback is applied on BOTH sides of
+  // the comparison, and an ambiguous key is refused rather than guessed.
+  //
+  // `optionsFor` publishes `options[].value` with `?? "on"` applied, and
+  // the plan carries that published string back as the option it chose.
+  // The handle member kept the RAW attribute, so the lookup compared
+  // `null` against `"on"` and failed UNCONDITIONALLY on every value-less
+  // control of the one vendor that ships them. Both halves below are
+  // measured against the committed `ashby.html` capture, because the
+  // capture is the evidence: a fixture written here would only prove this
+  // ticket agrees with itself.
+  // ------------------------------------------------------------------------
+
+  it("THE MEASUREMENT: ashby's real controls are value-less and lever's are not", () => {
+    // The precondition every assertion below rests on, asserted rather
+    // than assumed -- and asserted with its own positive control, since a
+    // capture that stopped containing value-less controls would make the
+    // rest of these tests pass by being vacuous.
+    const ashby = extracted.get("ashby");
+    const lever = extracted.get("lever");
+    if (!ashby || !lever) throw new Error("not extracted");
+
+    const optionMembers = (result: ExtractedInventory) =>
+      result.inventory.controls
+        .filter((control) => OPERABLE_OPTION_KINDS.has(control.kind))
+        .flatMap((control) => result.handles.get(control.controlId)?.members ?? []);
+
+    // Fourteen on this capture: the five-option pronoun group plus nine
+    // lone value-less checkboxes.
+    const ashbyMembers = optionMembers(ashby);
+    expect(ashbyMembers.length).toBeGreaterThanOrEqual(14);
+    // EVERY option-bearing member on the real Ashby capture carries no
+    // `value` attribute at all.
+    expect(ashbyMembers.every((member) => member.optionValue === null)).toBe(true);
+    // The positive control, in the capture itself rather than in the
+    // inventory: inputs elsewhere in that same file DO carry a value, so
+    // the reader is not simply blind to the attribute.
+    const ashbyHtml = readFileSync(path.join(FIXTURES_DIR, capturedRoute("ashby")), "utf8");
+    expect(ashbyHtml.includes('value="')).toBe(true);
+
+    const leverMembers = optionMembers(lever);
+    expect(leverMembers.length).toBeGreaterThan(5);
+    expect(leverMembers.every((member) => member.optionValue !== null)).toBe(true);
+  });
+
+  it("A VALUE-LESS OPTION RESOLVES BY THE KEY THE INVENTORY PUBLISHED -- the half that was unconditionally broken", async () => {
+    // Before the fix every one of these threw
+    // `ControlUniquenessError: control ctl-N has no option "on"`, because
+    // the member's raw `null` was compared against the published `"on"`.
+    // Nine real Ashby controls on this capture are a LONE value-less
+    // checkbox: the office-days attestation, the "sponsor an immigration
+    // case" question and the seven "how did you hear about us" boxes.
+    //
+    // WHAT THIS IS AND IS NOT EVIDENCE OF -- corrected after this ticket's
+    // `fable` review, which measured both halves of the claim that stood
+    // here ("every one of them is a control the plan fills") and found it
+    // false in two separate ways. Neither changes the fix; both change
+    // what may be quoted from this test.
+    //
+    //  1. A LONE CHECKBOX IS NOT FILLED THROUGH THE KEY LOOKUP AT ALL.
+    //     `fields/plan.ts:807` gives one a `{kind: "boolean"}` value, and
+    //     `applyValue`'s boolean case calls `handleFor` with NO option
+    //     argument -- so `resolveControl`'s option lookup is never reached
+    //     for this shape in production. These nine were broken for a
+    //     DIRECT `resolveControl(..., publishedKey)` call, which is the
+    //     seam `exactOptionMatch`, `yearsOfExperienceFill` and
+    //     `skillRatingFill` reach through when a control's published
+    //     option is the answer -- not for the boolean path.
+    //  2. THE PLANNER FILLS NONE OF THE NINE ON THIS CAPTURE. Every one is
+    //     `skip`/`unclaimed_optional`, the sponsorship question included:
+    //     `fields/structural.ts:132`'s phrases ("sponsorship", "sponsor
+    //     you", "require a visa", "visa support") do not match Ashby's
+    //     "sponsor an immigration case". That is a pre-existing vocabulary
+    //     gap, filed separately by the review, and out of 9e2933a's scope.
+    //
+    // So what this test pins is the RESOLUTION CONTRACT -- a control whose
+    // published key is `"on"` can be addressed by `"on"` -- on nine real
+    // instances of the shape. It does not claim those nine were a live
+    // fill failure.
+    await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
+    const ashby = extracted.get("ashby");
+    if (!ashby) throw new Error("ashby not extracted");
+
+    let resolved = 0;
+    for (const control of ashby.inventory.controls) {
+      const handle = ashby.handles.get(control.controlId);
+      if (!handle || handle.members.length !== 1) continue;
+      if (handle.members[0].optionValue !== null) continue;
+      if (!OPERABLE_OPTION_KINDS.has(control.kind)) continue;
+      // UNVALUED_OPTION_SUBMITS is what `optionsFor` publishes for this
+      // member, so it is exactly what a plan built from this inventory
+      // carries back.
+      const locator = await resolveControl(
+        page,
+        ashby.handles,
+        control.controlId,
+        UNVALUED_OPTION_SUBMITS,
+      );
+      expect(await locator.count(), control.controlId).toBe(1);
+      // The same element the no-option-given call reaches: addressing by
+      // the published key must not move the target.
+      //
+      // NOT THE LOAD-BEARING ASSERTION, and the review asked for that to
+      // be said so nobody mistakes it for one. These are one-member
+      // handles, so both calls select the same member by construction, and
+      // for `ctl-8`/`ctl-9` -- which carry no `id` -- the comparison is
+      // `null === null`. What actually carries this test is `count() === 1`
+      // above plus `assertHandleIdentity`, which `resolveControl` runs
+      // itself and which throws rather than returning.
+      const bare = await resolveControl(page, ashby.handles, control.controlId);
+      expect(await locator.getAttribute("id"), control.controlId).toBe(
+        await bare.getAttribute("id"),
+      );
+      resolved++;
+    }
+    // The count is the test. Nothing here can pass vacuously.
+    expect(resolved, "lone value-less ashby controls").toBeGreaterThanOrEqual(9);
+  });
+
+  it("AN AMBIGUOUS KEY IS REFUSED, NAMING THE REAL REASON -- ashby's real five-option pronoun question", async () => {
+    // The other half, and the reason "apply the fallback on both sides"
+    // is not sufficient on its own: the fallback is NOT INJECTIVE. All
+    // five options on this real control publish the key "on", so a `find`
+    // would hand back the FIRST member for every one of them and ApplyBot
+    // would tick "He/Him" for a user whose stored answer is "She/Her" --
+    // with read-back resolving the same wrong element and confirming it.
+    await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
+    const ashby = extracted.get("ashby");
+    if (!ashby) throw new Error("ashby not extracted");
+    const pronouns = byLabelContaining(ashby, "pronouns");
+    expect(pronouns.kind).toBe("radio_group");
+    expect(pronouns.options?.map((option) => option.value)).toEqual(["on", "on", "on", "on", "on"]);
+    expect(pronouns.options?.map((option) => option.label)).toEqual([
+      "He/Him",
+      "She/Her",
+      "They/Them",
+      "Prefer not to say",
+      "Not represented here",
+    ]);
+
+    // Every published option on this control is the same key, so every
+    // one of them must refuse -- including the first, which is the one a
+    // `find` would have silently returned.
+    for (const option of pronouns.options ?? []) {
+      const attempt = resolveControl(page, ashby.handles, pronouns.controlId, option.value);
+      await expect(attempt).rejects.toBeInstanceOf(ControlUniquenessError);
+      // THE REASON, not merely a failure. "has no option" was the wrong
+      // sentence: the control has five of them.
+      await expect(attempt).rejects.toThrow(/5 options that all carry the value "on"/);
+      await expect(attempt).rejects.toThrow(/none of them has a `value` attribute/);
+      await expect(attempt).rejects.not.toThrow(/has no option/);
+    }
+  });
+
+  it("every published option on lever resolves to exactly one element -- no regression where values are real", async () => {
+    // The counterweight. Lever's thirteen real option members all carry a
+    // genuine `value`, so the fallback never applies and the uniqueness
+    // rule must not fire: a refusal that stops a form that is fine is the
+    // same outage in the other direction.
+    await page.goto(server.urlFor(CAPTURED_FORMS.lever));
+    const lever = extracted.get("lever");
+    if (!lever) throw new Error("lever not extracted");
+    let resolved = 0;
+    for (const control of lever.inventory.controls) {
+      for (const option of control.options ?? []) {
+        if (!OPTION_KINDS.has(control.kind)) continue;
+        const locator = await resolveControl(page, lever.handles, control.controlId, option.value);
+        expect(await locator.count(), `${control.controlId} ${option.value}`).toBe(1);
+        resolved++;
+      }
+    }
+    expect(resolved, "lever option members").toBeGreaterThanOrEqual(12);
+    // And a value lever does NOT have still fails with the sentence that
+    // is true of it -- the "has no option" message is still correct for
+    // the case it was written for.
+    const nightShift = byLabelContaining(lever, "night shift");
+    await expect(resolveControl(page, lever.handles, nightShift.controlId, "on")).rejects.toThrow(
+      /has no option "on"/,
+    );
+  });
+
+  it("greenhouse has no option control at all, so neither half of this reaches it", () => {
+    const greenhouse = extracted.get("greenhouse");
+    if (!greenhouse) throw new Error("greenhouse not extracted");
+    expect(
+      greenhouse.inventory.controls.filter((control) => OPTION_KINDS.has(control.kind)),
+    ).toEqual([]);
+    expect(greenhouse.inventory.controls.length).toBeGreaterThan(10);
+  });
+
+  it("two options sharing a REAL value are refused too -- the shape neither path guarded", async () => {
+    // No committed capture has this shape, and it is legal markup: two
+    // options that post the same value are genuinely indistinguishable
+    // even though neither is value-less. The old `find` returned the
+    // first of them silently. Written with `setContent` rather than a new
+    // fixture file, exactly as the shift tests in the describe below are.
+    const other = await browser.newPage();
+    try {
+      await other.setContent(
+        '<form id="f"><fieldset><legend>Pick one</legend>' +
+          '<label><input type="radio" name="dup" value="same"> First</label>' +
+          '<label><input type="radio" name="dup" value="same"> Second</label>' +
+          '<label><input type="radio" name="dup" value="other"> Third</label></fieldset></form>',
+      );
+      const fresh = await readFieldInventory(other, genericAdapter);
+      const group = byDomName(fresh, "dup");
+      expect(group.options?.map((option) => option.value)).toEqual(["same", "same", "other"]);
+      await expect(resolveControl(other, fresh.handles, group.controlId, "same")).rejects.toThrow(
+        /2 options that all carry the value "same"/,
+      );
+      // ...and the unambiguous one on the SAME control still resolves.
+      expect(
+        await (await resolveControl(other, fresh.handles, group.controlId, "other")).count(),
+      ).toBe(1);
+    } finally {
+      await other.close();
     }
   });
 });

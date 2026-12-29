@@ -1,7 +1,12 @@
 import type { ApplyBotFillEntry, ApplyBotFillValue } from "@friendly-job-finder/shared";
 import type { Locator } from "playwright";
 import { buildSelectedOptionsScript, buildValidityProbeScript } from "../ats/dom-probe.js";
-import { type ControlHandleMember, resolveControl } from "../fields/inventory.js";
+import {
+  type ControlHandle,
+  type ControlHandleMember,
+  optionKeyOf,
+  resolveControl,
+} from "../fields/inventory.js";
 import type { InventoryControl } from "../fields/types.js";
 import type { ClaimedApplyJob } from "../jobs.js";
 import { resolveSubmitControl } from "./submit-control.js";
@@ -152,14 +157,43 @@ async function handleFor(
 }
 
 /**
- * One member of a radio/checkbox group, addressed by the option it carries.
+ * ONE RULE FOR BOTH OPTION PATHS (ticket 9e2933a).
  *
- * A group whose members do not all carry a distinct `value` cannot be
- * addressed per option at all -- `resolveControl` would hand back the first
+ * A group whose members do not all carry a DISTINCT option key cannot be
+ * addressed per option at all -- the lookup would hand back the first
  * member for every one of them, which is the "two controls made
  * indistinguishable" failure the whole handle mechanism exists to prevent.
  * So it stops instead of ticking something at random.
+ *
+ * `resolveControl` refuses this too, and refusing there is what makes the
+ * property true everywhere rather than only where someone remembered to
+ * ask. This exists on top of it for ONE reason: the sentence. A refusal
+ * from `resolveControl` reaches the user through `applyValue`'s catch as
+ * "the option value could not be set (ControlUniquenessError)", which
+ * tells someone watching ApplyBot stall nothing at all. This names the
+ * control the human can see and says what is actually wrong with it.
+ *
+ * This guard used to live on the checkbox-GROUP path only, keyed on
+ * `member.optionValue === null`. The singular radio/checkbox path had
+ * nothing, which is the asymmetry 9e2933a was filed about -- and keying on
+ * the raw attribute also missed a group whose options share a real
+ * `value`. Both are now the same question, asked once.
  */
+function assertOptionsAreDistinguishable(
+  control: InventoryControl,
+  handle: ControlHandle,
+  optionKey: string,
+): void {
+  if (handle.members.filter((member) => optionKeyOf(member) === optionKey).length > 1) {
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      "this group's options cannot be told apart, so ApplyBot will not guess which one to tick",
+    );
+  }
+}
+
+/** One member of a radio/checkbox group, addressed by the option it carries. */
 async function memberLocator(
   page: SubmissionPage,
   prepared: PreparedApplication,
@@ -167,14 +201,19 @@ async function memberLocator(
   member: ControlHandleMember,
   memberCount: number,
 ): Promise<Locator> {
-  if (member.optionValue === null && memberCount > 1) {
-    throw new ControlNotOperableError(
-      control.controlId,
-      control.visibleLabel,
-      "this group's options cannot be told apart, so ApplyBot will not guess which one to tick",
-    );
+  const handle = prepared.handles.get(control.controlId);
+  if (handle !== undefined && memberCount > 1) {
+    assertOptionsAreDistinguishable(control, handle, optionKeyOf(member));
   }
-  return await handleFor(page, prepared, control.controlId, member.optionValue ?? undefined);
+  // ADDRESSED BY THE PUBLISHED KEY, not by `optionValue ?? undefined`
+  // (9e2933a). The old form passed `undefined` for a value-less member,
+  // which resolves `members[0]` -- the FIRST member, whichever one it was
+  // asked about. The guard above meant that never happened, but it also
+  // meant this call depended on the guard for its CORRECTNESS and not
+  // only for its message. `resolveControl` now refuses the same ambiguity
+  // on its own, so removing the guard above costs the sentence and not
+  // the safety -- measured, by removing it: the job still stops.
+  return await handleFor(page, prepared, control.controlId, optionKeyOf(member));
 }
 
 /**
@@ -269,6 +308,12 @@ async function setOneOption(
     // nothing else: vendors render the real input under a styled label, and
     // this element's identity has already been re-verified by
     // resolveControl, which is the check that actually matters.
+    //
+    // Checked FIRST (9e2933a): on an Ashby radio group every option
+    // publishes the same key, and the user deserves to be told that rather
+    // than to read "the option value could not be set".
+    const handle = prepared.handles.get(control.controlId);
+    if (handle !== undefined) assertOptionsAreDistinguishable(control, handle, option);
     await (await handleFor(page, prepared, control.controlId, option)).check({
       force: true,
       timeout: CONTROL_ACTION_TIMEOUT_MS,
@@ -308,7 +353,7 @@ async function setManyOptions(
       // not in it. A form that ships a box pre-ticked (design §4.1's opt-in
       // row) would otherwise send an answer the user never gave.
       for (const member of handle.members) {
-        const optionValue = member.optionValue ?? "on";
+        const optionValue = optionKeyOf(member);
         const locator = await memberLocator(page, prepared, control, member, handle.members.length);
         await locator.setChecked(options.includes(optionValue), {
           force: true,
@@ -446,7 +491,7 @@ async function readBack(
       const handle = prepared.handles.get(control.controlId);
       if (handle !== undefined && handle.members.length > 1) {
         for (const member of handle.members) {
-          const optionValue = member.optionValue ?? "on";
+          const optionValue = optionKeyOf(member);
           const locator = await memberLocator(
             page,
             prepared,

@@ -180,8 +180,27 @@ const MULTI_CHOICE_FORM = `<!doctype html><html lang="en">
   <button type="submit">Submit application</button>
 </form></body></html>`;
 
+/**
+ * The same form with the checkbox GROUP's `value=` attributes stripped --
+ * Ashby's measured shape (0 of 28 radio/checkbox inputs carry one) applied
+ * to a checkbox group, which no committed capture happens to ship: Ashby's
+ * own "how did you hear about us" boxes each carry their own `name` and so
+ * group as seven LONE checkboxes, not as one `multi_select`. Added by
+ * ticket 9e2933a, which found the pre-existing `memberLocator` guard for
+ * exactly this shape had nothing pinning it: removing it altogether
+ * survived the whole suite.
+ *
+ * The `<select multiple>` above it keeps its real values, so the two
+ * halves of `setManyOptions` can be told apart by which one stops.
+ */
+const VALUELESS_CHECKBOX_GROUP_FORM = MULTI_CHOICE_FORM.replace(
+  '<label><input type="checkbox" name="ai_boxes" value="Claude" required> Claude</label>\n    <label><input type="checkbox" name="ai_boxes" value="Copilot" checked> Copilot</label>\n    <label><input type="checkbox" name="ai_boxes" value="Cursor"> Cursor</label>',
+  '<label><input type="checkbox" name="ai_boxes" required> Claude</label>\n    <label><input type="checkbox" name="ai_boxes" checked> Copilot</label>\n    <label><input type="checkbox" name="ai_boxes"> Cursor</label>',
+);
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
+  "/valueless-checkbox-group": VALUELESS_CHECKBOX_GROUP_FORM,
   "/multi-choice": MULTI_CHOICE_FORM,
   "/hostile": HOSTILE_FORM,
   "/unsatisfiable": UNSATISFIABLE_FORM,
@@ -351,7 +370,12 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
  */
 async function prepare(
   page: Page,
-  options: { preferences?: ApplicationPreferences; resumeFileName?: string } = {},
+  options: {
+    preferences?: ApplicationPreferences;
+    resumeFileName?: string;
+    /** Added by 9e2933a: the voluntary-disclosure answers a plan is built from. */
+    disclosures?: VoluntaryDisclosures;
+  } = {},
 ): Promise<PreparedApplication> {
   const context = await readAtsContext(page);
   const adapter = context.resolution.adapter;
@@ -360,7 +384,7 @@ async function prepare(
   const plan = buildFillPlan({
     inventory,
     preferences: options.preferences ?? sentinelPreferences(),
-    disclosures: null,
+    disclosures: options.disclosures ?? null,
     postedSalaryRange: null,
     resume: { fileName: options.resumeFileName ?? SENTINEL_RESUME_NAME, contentType: DOCX },
     maxAnnualSalaryUsd: 10_000_000,
@@ -1107,6 +1131,50 @@ describe("fill, against a real page", () => {
     expect(selected).toEqual(["Claude", "Cursor"]);
   });
 
+  it("REFUSES a checkbox group whose boxes carry no value, rather than ticking the wrong ones (9e2933a)", async () => {
+    // The `multi_select` half of 9e2933a's rule, and a hole this ticket
+    // found rather than made: the guard for this shape had been in
+    // `memberLocator` since child #5 and NOTHING pinned it -- deleting it
+    // outright survived the whole suite, because no captured form ships a
+    // value-less checkbox GROUP.
+    //
+    // It matters for the same reason the radio case does: all three boxes
+    // publish the key "on", so `options.includes(optionValue)` is true for
+    // every one of them and ApplyBot would tick ALL THREE -- claiming the
+    // user uses a tool she said she does not.
+    await page.goto(`${server.origin}/valueless-checkbox-group`);
+    const preferences: ApplicationPreferences = {
+      ...sentinelPreferences(),
+      aiToolsUsed: ["Claude", "Cursor"],
+    };
+    const prepared = await prepare(page, { preferences });
+    // The measurement this rests on: the group really is value-less, and
+    // the plan really does intend to answer it.
+    const group = prepared.inventory.controls.find((control) => control.domName === "ai_boxes");
+    expect(group?.kind).toBe("multi_select");
+    expect(group?.options?.map((option) => option.value)).toEqual(["on", "on", "on"]);
+    expect(
+      prepared.plan.entries.some(
+        (entry) => entry.controlId === group?.controlId && entry.action === "fill",
+      ),
+    ).toBe(true);
+
+    const error = await createFillStep({ deps: testDeps({ preferences }) })(
+      page,
+      prepared.job,
+      prepared,
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toMatch(/cannot be told apart/);
+    // AND NOTHING WAS TICKED OR UNTICKED. The box the form shipped
+    // pre-ticked is still ticked: a refusal leaves the form as it found it.
+    const checked = (await page.evaluate(
+      "Array.prototype.map.call(document.querySelectorAll('input[name=ai_boxes]'), function (b) { return b.checked; })",
+    )) as boolean[];
+    expect(checked).toEqual([false, true, false]);
+  });
+
   it("stops pre-submit when a multiple-select did not keep the options it was given", async () => {
     // Read-back's own job on this shape: the page is told to select two
     // options and then one is taken away behind ApplyBot's back. Nothing
@@ -1606,4 +1674,158 @@ describe("the posted salary range reaches the plan (design §4.4)", () => {
     const salary = record.plan.entries.find((entry) => entry.preferenceKey === "salaryAsk");
     expect(salary).toMatchObject({ action: "ask", reason: "salary_no_posting_range" });
   });
+});
+
+// ==========================================================================
+// Ticket 9e2933a: `fill` refuses a real Ashby radio group whose options
+// cannot be told apart, and says why.
+//
+// `resolveControl` already refuses this (the property is pinned against
+// the capture in test/applybot-field-inventory.test.ts). What is pinned
+// HERE is the sentence that reaches the user: a bare `resolveControl`
+// refusal arrives through `applyValue`'s catch as "the option value could
+// not be set (ControlUniquenessError)", which tells someone watching
+// ApplyBot stall nothing at all.
+// ==========================================================================
+describe("ticket 9e2933a: fill stops on an unaddressable option, naming the real reason", () => {
+  let browser: Browser;
+  let server: Awaited<ReturnType<typeof startApplyBotFormFixtureServer>>;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startApplyBotFormFixtureServer();
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  const PRONOUNS_HE_HIM: VoluntaryDisclosures = {
+    race: null,
+    gender: null,
+    veteranStatus: null,
+    disabilityStatus: null,
+    pronouns: "he_him",
+  };
+
+  it("ticks NOTHING on ashby's real five-option pronoun question and says the options cannot be told apart", async () => {
+    await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
+    // Every piece of evidence here is real: the captured page, the
+    // inventory read from its rendered DOM, the handles, and the fill
+    // entry the production planner built for it.
+    const prepared = await prepare(page, { disclosures: PRONOUNS_HE_HIM });
+    const pronounEntry = prepared.plan.entries.find(
+      (entry) => entry.action === "fill" && entry.preferenceKey === "pronouns",
+    );
+    expect(
+      pronounEntry,
+      "the real planner should fill ashby's real pronoun question",
+    ).toBeDefined();
+    if (pronounEntry === undefined || pronounEntry.action !== "fill") return;
+    // The value the plan carries, measured rather than assumed -- this is
+    // what `fill` has to address the control WITH.
+    expect(pronounEntry.value).toMatchObject({
+      kind: "option",
+      option: "on",
+      optionLabel: "He/Him",
+    });
+
+    // THE REAL ASHBY FORM ALWAYS PAUSES at step 6 -- it has an essay, an
+    // attestation and a captcha -- so step 7 is reached by narrowing the
+    // REAL plan to this one REAL entry. Nothing about the page, the
+    // handles or the entry is invented.
+    const narrowed: PreparedApplication = {
+      ...prepared,
+      plan: { ...prepared.plan, questions: [], entries: [pronounEntry] },
+    };
+    const error = await createFillStep({ deps: testDeps() })(page, prepared.job, narrowed).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    const stop = error as ControlNotOperableError;
+    expect(stop.message).toMatch(/cannot be told apart/);
+    expect(stop.message).toMatch(/will not guess/);
+    // The label the human reads, so the stop points at a question she can
+    // find on the form.
+    expect(stop.message).toContain("pronouns");
+
+    // AND THE POINT OF THE REFUSAL: no radio was ticked. A `find` on the
+    // published key would have ticked the FIRST one -- "He/Him" happens to
+    // be right for this fixture's stored answer, which is exactly why this
+    // asserts the COUNT and not the identity: with "she_her" stored it
+    // would have been wrong, and nothing downstream could have seen it.
+    const checked = (await page.evaluate(
+      "document.querySelectorAll('input[type=radio]:checked').length",
+    )) as number;
+    expect(checked).toBe(0);
+  }, 60_000);
+
+  it("does not stop lever's real yes/no question, whose options carry a real value", async () => {
+    // The counterweight: the same guard, on the vendor where the fallback
+    // never applies, must let the fill through. A refusal that stops a
+    // form that is fine is the same outage in the other direction.
+    //
+    // Lever's night-shift question is an ASK under the default preference
+    // set (nothing stored answers it), so the entry below is assembled
+    // from the ask's OWN option list -- which `readFieldInventory` read
+    // out of the real captured DOM, values and all. The controlId, the
+    // handle, the page and the option string are all the capture's.
+    await page.goto(server.urlFor(CAPTURED_FORMS.lever));
+    const prepared = await prepare(page);
+    const nightShift = prepared.inventory.controls.find((control) =>
+      control.visibleLabel.includes("night shift"),
+    );
+    expect(nightShift, "lever.html's real night-shift question").toBeDefined();
+    if (!nightShift) return;
+    expect(nightShift.kind).toBe("radio_group");
+    // Real values on a real capture -- the precondition this test rests on.
+    expect(nightShift.options?.map((option) => option.value)).toEqual(["Yes", "No"]);
+    const chosen = nightShift.options?.[1];
+    if (chosen === undefined) return;
+
+    const narrowed: PreparedApplication = {
+      ...prepared,
+      plan: {
+        ...prepared.plan,
+        questions: [],
+        entries: [
+          {
+            action: "fill",
+            controlId: nightShift.controlId,
+            label: nightShift.visibleLabel,
+            // Not a preference-backed answer -- this is the real control
+            // and the real option, answered for the sake of reaching step
+            // 7 on a vendor whose values are genuine.
+            preferenceKey: "canStartImmediately",
+            derivation: "stored",
+            polarity: "direct",
+            value: { kind: "option", option: chosen.value, optionLabel: chosen.label },
+          },
+        ],
+      },
+    };
+    // The narrowed plan leaves the form's OTHER required fields empty, so
+    // step 9's validation sweep stops the job afterwards. That is expected
+    // and is asserted below -- what matters here is what happened at step
+    // 7, BEFORE it.
+    const result = await createFillStep({ deps: testDeps() })(page, prepared.job, narrowed).catch(
+      (err: unknown) => err,
+    );
+
+    // Really ticked, and really the option the plan named -- not the first
+    // one, and not nothing, which is what a guard firing here would have
+    // produced.
+    const checkedValue = (await page.evaluate(
+      "(document.querySelector('input[type=radio]:checked') || {}).value",
+    )) as string;
+    expect(checkedValue).toBe("No");
+    // And the stop is the validation sweep's, not this ticket's refusal.
+    expect(result).toBeInstanceOf(ReadBackMismatchError);
+    expect(result).not.toBeInstanceOf(ControlNotOperableError);
+    expect(String((result as Error).message)).not.toMatch(/cannot be told apart/);
+  }, 60_000);
 });
