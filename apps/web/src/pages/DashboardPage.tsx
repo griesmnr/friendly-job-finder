@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ApplyBotNeedsInputSection } from "@/components/dashboard/ApplyBotNeedsInputSection";
 import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
+import { RecruiterOutreachPane } from "@/components/dashboard/RecruiterOutreachPane";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
   StatusFilterPills,
@@ -743,6 +744,13 @@ export default function DashboardPage() {
   // animation finishes, so it cannot replay even if something else on
   // this page re-renders while it's up.
   const [highlightRunSearchNow, setHighlightRunSearchNow] = useState(false);
+
+  // Ticket faa49d9 (epic 7cb2f02): whether the recruiter-outreach pane is
+  // open. Plain boolean, not a tri-state -- unlike the GET-backed flags
+  // above, there is no server round trip this needs to wait on: the pane
+  // renders entirely from hard-coded fixtures (see
+  // RecruiterOutreachPane.tsx), so "open" has no loading phase.
+  const [recruiterOutreachOpen, setRecruiterOutreachOpen] = useState(false);
 
   // "Run search now" (ticket 8d8d3d1, epic c8d2314's final piece).
   // `lastSearchRun` is always the most recent COMPLETED run's summary
@@ -2671,6 +2679,31 @@ export default function DashboardPage() {
                     ApplyBot preferences
                   </Link>
                 ) : null}
+                {/*
+                  Ticket faa49d9 (epic 7cb2f02): entry point for the
+                  recruiter-outreach pane -- fixtures only, no Gmail call,
+                  no new scope. A plain control in the same links group as
+                  Settings/Search preferences/ApplyBot preferences, same
+                  size and weight as those, not a badge or banner -- this
+                  ticket's own hard constraint, "the entry point is a
+                  control, not an announcement," built on the no-pulsing-
+                  badge/no-toast/no-auto-expand precedent ticket 633c31a
+                  established elsewhere on this page. No feature flag (2dd48a2): always
+                  rendered, same as the two links above it that aren't
+                  gated by APPLYBOT_UI_ENABLED.
+
+                  A <button>, not a <Link>, because it opens an in-page
+                  pane rather than navigating -- styled identically to
+                  the Link controls above it so it reads as one group.
+                */}
+                <button
+                  type="button"
+                  data-testid="recruiter-outreach-entry"
+                  onClick={() => setRecruiterOutreachOpen(true)}
+                  className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
+                >
+                  Find and email old recruiters
+                </button>
               </div>
               {/*
                 "Run search now" (ticket 8d8d3d1, epic c8d2314's final
@@ -3188,6 +3221,14 @@ export default function DashboardPage() {
             setTailoredResumeRefreshSignal((signal) => signal + 1);
           }}
         />
+      ) : null}
+      {/* Ticket faa49d9: same "sibling of the page's content div, not
+          nested inside the animated motion.div" reasoning as
+          TailoredResumeDialog's own comment just above -- a `fixed`
+          descendant of a transformed ancestor positions against that
+          ancestor, not the viewport. */}
+      {recruiterOutreachOpen ? (
+        <RecruiterOutreachPane onClose={() => setRecruiterOutreachOpen(false)} />
       ) : null}
     </main>
   );
