@@ -1329,10 +1329,7 @@ describe("ticket 0c6494c: a plan's option carries a label, not just the DOM valu
 
     await page.goto(server.urlFor(CAPTURED_FORMS.greenhouse));
     const ghContext = await readAtsContext(page);
-    const { inventory: ghInventory } = await readFieldInventory(
-      page,
-      ghContext.resolution.adapter,
-    );
+    const { inventory: ghInventory } = await readFieldInventory(page, ghContext.resolution.adapter);
     expect(ghInventory.controls.filter((control) => CHOICE_KINDS.has(control.kind))).toEqual([]);
     expect(ghInventory.controls.length).toBeGreaterThan(10);
   }, 60_000);
