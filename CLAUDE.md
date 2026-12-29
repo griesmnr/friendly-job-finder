@@ -1283,6 +1283,37 @@ Two lessons, and the second is the one that generalises:
   running the suite -- which costs minutes -- not by reading the tests you
   happen to be looking at. Mutate it; do not reason about it.
 
+**Namespace mutation-harness scratch files by ticket -- the scratchpad is
+shared across every agent running right now, not private to you.** Added
+2026-12-29 (ticket `346cf9f`) after an agent doing exactly the mutate-and-run
+loop above wrote its battery to `mutate.py` in the scratchpad, and partway
+through the measurement **a different, concurrently-running agent overwrote
+it with its own `mutate.py`** -- the call then died with a `KeyError` from
+code the first agent never wrote.
+
+**The mechanism:** the scratchpad directory is per-SESSION, not per-agent,
+and this project runs up to five agents concurrently, several of them doing
+mutation work at once. A fixed filename is therefore a race between
+whichever agents are writing to the scratchpad right now -- the directory
+holds hundreds of files dated across several days, all sharing one
+namespace, and nothing partitions it by who wrote what.
+
+**What the failure looks like, because that is what makes it recognisable
+if you hit a milder version of it:** either a confusing error from a script
+you did not write (the `KeyError` above is exactly that), **or, worse and
+silent, the call succeeds -- having run someone else's mutation battery
+start to finish -- and you report those results as your own.** A clobbered
+harness fails in precisely the direction this project's evidence standard
+cannot afford: "a test that cannot fail is not evidence" assumes the
+battery that ran was the one you wrote, and a silently substituted one is
+indistinguishable from a correct one until someone checks.
+
+**The convention: namespace every mutation scratch file by ticket id** --
+`scratchpad/<ticket>-mut/mutate.py`, not `scratchpad/mutate.py`. The agent
+that hit the collision adopted exactly this (`scratchpad/7a803c7-mut/`) on
+its own, after losing work to find it out; adopt it before writing the
+first file, not after a collision teaches you to.
+
 **The control must be present in the thing you are actually scanning.** Added
 2026-12-23 after the adversarial reviewer of `f11969e` found the audit written
 to satisfy this very rule had used a repo-wide string (`friendly-job-finder`)
