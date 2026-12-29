@@ -1,12 +1,24 @@
 /**
  * Fixtures for ticket `faa49d9` (epic `7cb2f02`, "recruiter outreach") --
  * the pane-on-fixtures prototype. Every name, company and email body below
- * is INVENTED for this ticket. None of it was read from Nicole's mailbox,
+ * was made up for this ticket, not read from Nicole's mailbox,
  * `docx-samples/`, or `tracker-export-*.json` -- the hard constraint in the
  * ticket is that a fixture file for a feature whose whole subject is third
  * parties' names and addresses must not be the thing that commits a real
  * recruiter's details. If any of these five ever reads as a real person to
  * anyone, that is a coincidence, not a source.
+ *
+ * One correction on "made up": `marcusOyelaran`'s name was not freshly
+ * invented -- it already exists, verbatim, in this repo's OWN synthetic
+ * docx fixtures (`spikes/0641e62-docx-insertion/build-fixtures.mjs` and
+ * `spikes/7506927-docx/build-fixtures.mjs`, both tracked source, both
+ * pre-existing synthetic test data with no connection to any real person).
+ * It was reused rather than invented, so "every name ... is INVENTED" was
+ * overstated (adversarial review, this ticket). The privacy property the
+ * ticket actually cares about still holds -- no real recruiter's identity
+ * is committed anywhere in this file -- it just isn't because this one
+ * name was freshly made up; it's because the source it came from was
+ * already synthetic.
  *
  * This file has no network calls, no Gmail client, and nothing that reads
  * from the database -- the entire point of this child ticket is that the
@@ -148,7 +160,7 @@ Nicole`,
     },
     draft: `Hi Trevor,
 
-Following up on this -- I won't be using the resume review service, but wanted to check whether there are any actual Software Engineer II roles you're working that would be a fit.
+Sorry for the delay getting back to you -- following up now. I won't be using the resume review service, but wanted to check whether there are any actual Software Engineer II roles you're working that would be a fit.
 
 Let me know if you find anything.
 

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -158,6 +160,32 @@ describe("RecruiterOutreachPane", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("cannot be wired to a real send: the source has no network path at all (adversarial review fix)", () => {
+    // The test above only proves no network call happened DURING this
+    // one render-plus-two-clicks -- it says nothing about a future edit.
+    // The most likely one (wiring the real send in epic 7cb2f02's child
+    // 4, and updating `handleSend` to actually call something) would
+    // sail straight through that test with no failure at all, and so
+    // would a send hidden behind a confirm step this test never reaches.
+    //
+    // Same pattern as apps/api/test/email-classifier.test.ts's "cannot be
+    // reading real data" test: read the SOURCE and assert it contains no
+    // network primitive and no reference to this app's own mail client or
+    // Gmail integration. This fails the moment the file GAINS a network
+    // path, rather than only when a specific call happens to fire -- which
+    // matters here specifically because this epic deliberately sequences
+    // the real send last, making this exactly the file an accidental wire-
+    // up would land in.
+    const source = readFileSync(join(import.meta.dirname, "RecruiterOutreachPane.tsx"), "utf8");
+    for (const forbidden of ["fetch(", "@/lib/api", "gmail", "Gmail", "node:fs", "node:http"]) {
+      expect(source, `RecruiterOutreachPane.tsx references ${forbidden}`).not.toContain(forbidden);
+    }
+    // Positive control: this assertion would itself fail to mean anything
+    // if the import below weren't still present (e.g. the file got
+    // emptied or renamed out from under this test).
+    expect(source).toContain('from "@/lib/recruiterOutreachFixtures"');
+  });
+
   it("every draft has its own send button -- there is no batch/approve-all control", () => {
     render(<RecruiterOutreachPane onClose={vi.fn()} />);
 
@@ -241,11 +269,18 @@ describe("RecruiterOutreachPane", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("closes on Escape", () => {
-    const onClose = vi.fn();
-    render(<RecruiterOutreachPane onClose={onClose} />);
-
-    fireEvent.keyDown(screen.getByTestId("recruiter-outreach-backdrop"), { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
+  // No Escape-to-close test here on purpose (adversarial review, this
+  // ticket): an earlier version had an onKeyDown on the backdrop element
+  // and a test that fired `keyDown` directly on that element, which
+  // passed -- but in the real DOM a backdrop click handler cannot receive
+  // a keydown that originates from the keyboard, because nothing inside
+  // this pane is focused by default and there is no document-level
+  // listener. Measured: opening the pane leaves `document.activeElement`
+  // as `<body>`, dispatching Escape on `document`/`body` called `onClose`
+  // zero times, and in the real DashboardPage pressing Escape after
+  // opening the pane left it open. The ticket never asked for Escape to
+  // close this, so the fix is removing the non-working handler and the
+  // test that was only ever exercising a synthetic event the real app
+  // can't produce, rather than adding a document-level listener for a
+  // feature nobody asked for.
 });

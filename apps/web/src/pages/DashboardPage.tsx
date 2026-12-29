@@ -2684,10 +2684,11 @@ export default function DashboardPage() {
                   recruiter-outreach pane -- fixtures only, no Gmail call,
                   no new scope. A plain control in the same links group as
                   Settings/Search preferences/ApplyBot preferences, same
-                  size and weight as those, not a badge or banner --
-                  ticket 633c31a's "the entry point is a control, not an
-                  announcement" governs this exactly as it does everywhere
-                  else on this page. No feature flag (2dd48a2): always
+                  size and weight as those, not a badge or banner -- this
+                  ticket's own hard constraint, "the entry point is a
+                  control, not an announcement," built on the no-pulsing-
+                  badge/no-toast/no-auto-expand precedent ticket 633c31a
+                  established elsewhere on this page. No feature flag (2dd48a2): always
                   rendered, same as the two links above it that aren't
                   gated by APPLYBOT_UI_ENABLED.
 

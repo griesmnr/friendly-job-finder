@@ -222,13 +222,11 @@ export function RecruiterOutreachPane({ onClose }: { onClose: () => void }) {
   }
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: this backdrop's onClick is a mouse-only convenience (click outside the dialog to dismiss); there is no keyboard equivalent to wire up here deliberately -- an earlier version tried an onKeyDown for Escape, but it could never fire in the real DOM (nothing in this pane is focused by default, and there's no document-level listener), so it was removed rather than left as a non-working handler. Keyboard users close via the Close button inside the dialog, which is a real, focusable, tabbable control.
     <div
       data-testid="recruiter-outreach-backdrop"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onClick={onClose}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") onClose();
-      }}
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.98 }}
