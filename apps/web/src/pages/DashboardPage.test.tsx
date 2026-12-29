@@ -319,10 +319,19 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured,
-              titleInclude: [],
+              // Ticket c5a5100: non-empty when genuinely configured, so
+              // this helper models a REAL configured user (one run.ts's
+              // gate would actually search for), not the empty-list
+              // misconfiguration that ticket is about -- that gets its
+              // own dedicated describe/helper further down. `configured:
+              // false` leaves these empty too, same as a user who never
+              // saved anything; it doesn't matter either way since every
+              // render site here hides "Run search now" whenever
+              // `configured !== true`.
+              titleInclude: configured === true ? ["Engineer"] : [],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: configured === true ? ["greenhouse"] : [],
             }),
           );
         }
@@ -418,10 +427,13 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              // Ticket c5a5100: non-empty -- a genuinely configured user,
+              // not the empty-list misconfiguration this file's dedicated
+              // describe further down covers.
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6581,10 +6593,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6652,10 +6664,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -6698,10 +6710,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -6751,10 +6763,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -6807,10 +6819,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6869,10 +6881,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6920,10 +6932,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6969,10 +6981,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7032,10 +7044,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7071,10 +7083,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7146,10 +7158,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7204,10 +7216,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7264,10 +7276,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7390,10 +7402,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7499,10 +7511,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7589,10 +7601,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7656,10 +7668,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7732,10 +7744,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7816,10 +7828,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7874,10 +7886,10 @@ describe("DashboardPage", () => {
       function preferencesResponse() {
         return jsonResponse({
           configured: true,
-          titleInclude: [],
+          titleInclude: ["Engineer"],
           nearLocations: [],
           remoteOk: false,
-          dataSources: [],
+          dataSources: ["greenhouse"],
         });
       }
 
@@ -8908,10 +8920,10 @@ describe("DashboardPage", () => {
       function preferencesResponse() {
         return jsonResponse({
           configured: true,
-          titleInclude: [],
+          titleInclude: ["Engineer"],
           nearLocations: [],
           remoteOk: false,
-          dataSources: [],
+          dataSources: ["greenhouse"],
         });
       }
 
@@ -9769,10 +9781,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -9836,10 +9848,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
