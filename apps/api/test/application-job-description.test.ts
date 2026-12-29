@@ -847,6 +847,162 @@ describe("a later live search does not clobber the description the user typed", 
 });
 
 // ---------------------------------------------------------------------------
+// TICKET 8232a6d: the SAME upgrade merges in the posting's structured
+// fields, instead of discarding them the way `ON CONFLICT ... DO NOTHING`
+// did. Two directions, each pinned by its own test:
+//
+//  1. A field the hand-described row never had (always the case in
+//     practice -- saveApplicationJobDescriptionForUser never writes
+//     location/location_type/pay_type/commitment/salary_range_*, see its
+//     own doc comment and the "does not invent the posting fields" test
+//     above) gets FILLED from the incoming posting.
+//  2. A field the row already has (a shape not reachable through this
+//     app's own routes today, since the only two writers of this table are
+//     this merge and that hand-description path -- seeded directly via SQL
+//     here, the same way the "does not invent" test above reads the row
+//     directly rather than only through the HTTP layer) is left alone,
+//     exactly like `description`.
+//
+// Both tests use a TITLED row (importedApplication always sets a role) --
+// the ticket's own note that a role-less row never reaches ed55128's match
+// at all, so a fixture built on one would prove nothing about this code
+// path.
+// ---------------------------------------------------------------------------
+
+describe("a later live search fills in the posting's structured fields (ticket 8232a6d)", () => {
+  it("fills location/type/commitment/salary from the posting, without losing the user's description", async () => {
+    const app = newApp();
+    const user = await createUser("merge-fill@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+
+    expect((await putDescription(app, cookie, applicationId, FIXTURE_JD)).statusCode).toBe(200);
+
+    const upgraded = await createApplicationFromSearch({
+      userId: user.id,
+      company: "Widgetworks",
+      role: "Widget Reliability Engineer",
+      jobUrl: "https://jobs.example.com/widget-reliability-full",
+      rawNote: "found by live search after the user had already typed a description",
+      posting: {
+        description: "The board's own copy, scraped later.",
+        location: "Remote (US)",
+        locationType: "remote",
+        payType: "salary",
+        commitment: "full_time",
+        salaryRange: { min: 120_000, max: 150_000, currency: "USD" },
+      },
+    });
+    expect(upgraded, "ed55128 upgrades in place and returns null").toBeNull();
+
+    const row = await pool.query<{
+      job_url: string | null;
+      location: string | null;
+      location_type: string | null;
+      pay_type: string | null;
+      commitment: string | null;
+      salary_range_min: string | null;
+      salary_range_max: string | null;
+      salary_range_currency: string | null;
+    }>(
+      `SELECT a.job_url, p.location, p.location_type, p.pay_type, p.commitment,
+              p.salary_range_min, p.salary_range_max, p.salary_range_currency
+         FROM applications a
+         JOIN application_postings p ON p.application_id = a.id
+        WHERE a.id = $1`,
+      [applicationId],
+    );
+    expect(row.rows).toHaveLength(1);
+    const posting = row.rows[0];
+
+    // The URL landed, so the upgrade really did run over this row.
+    expect(posting.job_url).toBe("https://jobs.example.com/widget-reliability-full");
+
+    // The fields the user never typed are now filled from the posting --
+    // this is the defect: they used to stay null forever.
+    expect(posting.location).toBe("Remote (US)");
+    expect(posting.location_type).toBe("remote");
+    expect(posting.pay_type).toBe("salary");
+    expect(posting.commitment).toBe("full_time");
+    expect(posting.salary_range_min).toBe("120000");
+    expect(posting.salary_range_max).toBe("150000");
+    expect(posting.salary_range_currency).toBe("USD");
+
+    // And the description the user typed is untouched -- the property the
+    // ifAbsent flag existed to protect, which this fix must not undo.
+    const stored = await findTailoringJobDescriptionForUser(user.id, applicationId);
+    expect(stored?.jobDescription).toBe(FIXTURE_JD);
+  });
+
+  it("never overwrites a structured field the row already has, going the other direction", async () => {
+    const app = newApp();
+    const user = await createUser("merge-protect@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+
+    expect((await putDescription(app, cookie, applicationId, FIXTURE_JD)).statusCode).toBe(200);
+
+    // Seed a value directly -- not reachable through any route today (the
+    // only two writers of this table are this exact merge and the
+    // hand-description path, which never sets these columns), but the
+    // COALESCE direction must hold regardless of how a non-null value got
+    // there. Proves the merge fills ABSENT fields without being a
+    // last-writer-wins overwrite of whatever is already present.
+    await pool.query(
+      `UPDATE application_postings
+          SET location = 'Existing Office (Pre-Search)',
+              salary_range_min = 200000, salary_range_max = 250000,
+              salary_range_currency = 'GBP'
+        WHERE application_id = $1`,
+      [applicationId],
+    );
+
+    const upgraded = await createApplicationFromSearch({
+      userId: user.id,
+      company: "Widgetworks",
+      role: "Widget Reliability Engineer",
+      jobUrl: "https://jobs.example.com/widget-reliability-protect",
+      rawNote: "found by live search after the row already had structured fields",
+      posting: {
+        description: "The board's own copy, scraped later.",
+        location: "Remote (US)",
+        locationType: "remote",
+        salaryRange: { min: 120_000, max: 150_000, currency: "USD" },
+      },
+    });
+    expect(upgraded, "ed55128 upgrades in place and returns null").toBeNull();
+
+    const row = await pool.query<{
+      location: string | null;
+      location_type: string | null;
+      salary_range_min: string | null;
+      salary_range_max: string | null;
+      salary_range_currency: string | null;
+    }>(
+      `SELECT location, location_type, salary_range_min, salary_range_max, salary_range_currency
+         FROM application_postings WHERE application_id = $1`,
+      [applicationId],
+    );
+    expect(row.rows).toHaveLength(1);
+
+    // The pre-existing value wins -- not overwritten by the incoming posting.
+    expect(row.rows[0].location).toBe("Existing Office (Pre-Search)");
+    expect(row.rows[0].salary_range_min).toBe("200000");
+    expect(row.rows[0].salary_range_max).toBe("250000");
+    expect(row.rows[0].salary_range_currency).toBe("GBP");
+
+    // location_type was null on the seeded row (only location and salary
+    // were seeded above), so it IS filled from the incoming posting -- this
+    // is the other half of the same test, confirming the seed didn't
+    // accidentally freeze every column.
+    expect(row.rows[0].location_type).toBe("remote");
+
+    const stored = await findTailoringJobDescriptionForUser(user.id, applicationId);
+    expect(stored?.jobDescription).toBe(FIXTURE_JD);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Local fixtures used by the tier-change block.
 // ---------------------------------------------------------------------------
 

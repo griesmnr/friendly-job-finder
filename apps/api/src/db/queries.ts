@@ -1182,15 +1182,48 @@ function sanitizeSalaryRangeForStorage(
  * six sanitized values -- the upgrade path -- so the two cannot drift into
  * snapshotting different things.
  *
- * `ifAbsent` is the ONE difference between the two call sites and each
- * passes it (or doesn't) for a documented reason; see
+ * `onConflictMerge` is the ONE difference between the two call sites and
+ * each passes it (or doesn't) for a documented reason; see
  * createApplicationFromSearch.
+ *
+ * CORRECTED, ticket 8232a6d: this used to be `ifAbsent`, compiling to
+ * `ON CONFLICT (application_id) DO NOTHING` -- which, at the one call site
+ * that passed it, protected the user's hand-typed `description` (the thing
+ * `b42b56b`'s mutant B pins) but did so by discarding the REST of the
+ * posting too: `location`, `location_type`, `pay_type`, `commitment` and
+ * `salary_range_*` stayed null on the existing row even when the posting
+ * that triggered the conflict carried every one of them. That was lossy
+ * for no reason -- nothing about those columns needed protecting, because a
+ * hand-described row (`saveApplicationJobDescriptionForUser`) never writes
+ * them, they are left null. See that function's own doc comment.
+ *
+ * Now a real `DO UPDATE`: every column EXCEPT `description` and
+ * `captured_at` is set to `COALESCE(existing, incoming)`, which fills a
+ * null without ever replacing a value that was already there. `description`
+ * is not in the SET list at all -- not "coalesced the other way", simply
+ * never touched -- which is what keeps the user's text immune regardless of
+ * what the incoming posting says. `captured_at` is likewise left out: its
+ * own doc comment (migration `1797700000000`) calls it "never updated" for
+ * exactly this path, and it already continues to mean "when this
+ * application's description was captured" for a row the user edited by
+ * hand (`saveApplicationJobDescriptionForUser` DOES bump it, deliberately,
+ * on an edit -- a different write path with a different meaning for the
+ * `salary_range_min/max/currency` are coalesced independently, column by
+ * column, same as everything else in the SET list -- and that is still
+ * safe, not merely convenient, because `sanitizeSalaryRangeForStorage`
+ * guarantees the triple on EITHER side of the COALESCE is whole: a row
+ * this function has ever written has min/max/currency either all null or
+ * all set (the salary-ordering CHECK constraint enforces the same pairing
+ * in the database itself), and `saveApplicationJobDescriptionForUser` --
+ * the only other writer of this table -- never touches these three
+ * columns at all. So there is no existing row with, say, a stored min and
+ * no stored currency for an incoming currency to wrongly pair with.
  */
 async function insertPostingSnapshot(
   client: PoolClient,
   applicationId: string,
   posting: SearchPostingSnapshotInput,
-  opts: { ifAbsent?: boolean } = {},
+  opts: { onConflictMerge?: boolean } = {},
 ): Promise<void> {
   // Sanitized BEFORE the INSERT, not left to the CHECK constraints --
   // see sanitizeSalaryRangeForStorage's own comment for why a malformed
@@ -1203,7 +1236,18 @@ async function insertPostingSnapshot(
        (application_id, description, location, location_type, pay_type, commitment,
         salary_range_min, salary_range_max, salary_range_currency)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-     ${opts.ifAbsent === true ? "ON CONFLICT (application_id) DO NOTHING" : ""}`,
+     ${
+       opts.onConflictMerge === true
+         ? `ON CONFLICT (application_id) DO UPDATE SET
+              location = COALESCE(application_postings.location, EXCLUDED.location),
+              location_type = COALESCE(application_postings.location_type, EXCLUDED.location_type),
+              pay_type = COALESCE(application_postings.pay_type, EXCLUDED.pay_type),
+              commitment = COALESCE(application_postings.commitment, EXCLUDED.commitment),
+              salary_range_min = COALESCE(application_postings.salary_range_min, EXCLUDED.salary_range_min),
+              salary_range_max = COALESCE(application_postings.salary_range_max, EXCLUDED.salary_range_max),
+              salary_range_currency = COALESCE(application_postings.salary_range_currency, EXCLUDED.salary_range_currency)`
+         : ""
+     }`,
     [
       applicationId,
       // NOT NULL in the schema: "no description" is stored as the empty
@@ -1508,17 +1552,17 @@ export async function createApplicationFromSearch(
             // of failing the whole posting over a snapshot we would only
             // be re-stating.
             //
-            // KNOWN GAP, ticket 8232a6d, not fixed here: `ifAbsent` is
-            // ON CONFLICT DO NOTHING, so when a hand-described row is
-            // upgraded this way the snapshot's OTHER fields (location,
-            // location_type, pay_type, commitment, salary_range_*) stay
-            // null even though the posting carried them. The user's
-            // description must be preserved -- that is b42b56b's whole
-            // point -- but the fields they never typed should be filled
-            // in. The fix shape is a DO UPDATE with
-            // COALESCE(application_postings.<col>, EXCLUDED.<col>) per
-            // field, leaving `description` alone.
-            ifAbsent: true,
+            // FIXED, ticket 8232a6d (this comment used to record this as
+            // a known gap: `ON CONFLICT DO NOTHING` left the structured
+            // fields null forever even when the incoming posting carried
+            // them). `onConflictMerge` now fills location, location_type,
+            // pay_type, commitment and salary_range_* from the incoming
+            // posting wherever the existing row has them null, via
+            // COALESCE(existing, incoming) per column, and never touches
+            // `description` or `captured_at` -- see insertPostingSnapshot's
+            // own doc comment for why both are excluded from the SET list
+            // rather than coalesced.
+            onConflictMerge: true,
           });
           await client.query("COMMIT");
           // Not a NEW application: the user already had this one, and the
@@ -1556,7 +1600,7 @@ export async function createApplicationFromSearch(
     // conflict here would mean a snapshot for an application that did not
     // exist a statement ago, which is a bug worth the raised error rather
     // than something to absorb. (The ed55128 upgrade path above passes
-    // ifAbsent for the opposite reason -- see there.)
+    // onConflictMerge for the opposite reason -- see there.)
     await insertPostingSnapshot(client, application.id, input.posting);
     await client.query("COMMIT");
     return application;
