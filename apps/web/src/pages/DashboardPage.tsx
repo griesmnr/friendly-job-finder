@@ -4179,7 +4179,17 @@ export function ApplicationRow({
             control's own markup.
           */}
           {tailoredResume ? (
-            <div data-testid="tailored-resume-indicator">
+            <div
+              className="flex"
+              data-testid="tailored-resume-indicator"
+            >
+              {/* `flex` collapses the block line box, so the icon's
+                  centre aligns with the badge's centre. Without it, a block
+                  container's line box includes the strut's descent below
+                  the inline-flex anchor's synthesised baseline, putting the
+                  icon 0.5px above the badge and making the badge's trailing
+                  line 1px taller than needed. The offset scales with
+                  line-height; with `flex` it stays sub-pixel. */}
               <a
                 href={tailoredResumeFileUrl(application.id)}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"

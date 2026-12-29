@@ -3970,13 +3970,14 @@ describe("DashboardPage", () => {
       // fifth button. The number is incidental; what this assertion is for is
       // that NOTHING sits between an action element and this div.
       expect(actionsDiv.children.length).toBe(7);
-      // Ticket cardlayout: this test never mocks fetch, so the tailored-
-      // resume GET (apps/web/src/lib/api.ts's getTailoredResume) rejects and
-      // `tailoredResume` stays null -- the ordinary case for most rows.
-      // Pinned explicitly: moving the download icon into this cluster must
-      // not change a no-tailored-resume row's footprint at all. The 7 above
-      // already proves the count is unaffected; this proves the element
-      // itself still doesn't exist.
+      // This test is synchronous and does not mock fetch, so it asserts
+      // "not rendered *before data arrives*" -- true regardless of the
+      // move, and would stay true if reverted. The real pin for the
+      // "indicator absent" case is the pre-existing test around line
+      // 13682 that mocks a 404 and awaits act(), which genuinely pins
+      // the no-résumé outcome. The children.length === 7 assertion above
+      // is what this test actually pins: the cluster structure is
+      // unaffected when there is no tailored résumé.
       expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
     });
 
@@ -13868,6 +13869,34 @@ describe("DashboardPage", () => {
       await screen.findByTestId("tailored-resume-indicator");
       expect(screen.getByRole("link", { name: "Download tailored résumé" })).toBeInTheDocument();
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("renders the indicator and badge as the only two children in a terminal-status row's cluster, sharing that single line", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
+      render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            currentStatus: "not_interested",
+            jobUrl: null,
+            hasPosting: false,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const indicator = await screen.findByTestId("tailored-resume-indicator");
+      const badge = screen.getByTestId("status-badge");
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+
+      // Terminal status renders no buttons and no break span, so the
+      // cluster has only two children: the indicator and the badge,
+      // sharing the cluster's single line.
+      expect(actionsDiv.children.length).toBe(2);
+      // Indicator immediately precedes the badge with no element between.
+      expect(indicator.nextElementSibling).toBe(badge);
     });
   });
   // ------------------------------------------------------------------
