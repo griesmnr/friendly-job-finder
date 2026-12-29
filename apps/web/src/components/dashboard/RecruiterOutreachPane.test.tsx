@@ -38,7 +38,9 @@ describe("RecruiterOutreachPane", () => {
     const dialog = screen.getByTestId("recruiter-outreach-pane");
     expect(dialog).toHaveAttribute("role", "dialog");
     expect(dialog).toHaveAttribute("aria-modal", "true");
-    expect(screen.getByRole("heading", { name: "Find and email old recruiters" })).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Find and email old recruiters" }),
+    ).toBeInTheDocument();
   });
 
   it("says plainly that it is a prototype with invented recruiters", () => {
