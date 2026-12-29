@@ -2068,6 +2068,46 @@ describe("GET /applybot/jobs/queue applicationIds (ticket c7b29e1)", () => {
     expect(body.applicationIds).toEqual([queued.id]);
     expect(body.applicationIds).not.toContain(untouched.id);
   });
+
+  it("sums queuedCount across MULTIPLE queued applications, not just one -- the fixture gap that let `queuedCount += count` regress to `queuedCount = count` unnoticed", async () => {
+    // Review finding on this ticket: switching the route's SQL from
+    // `GROUP BY status` to `GROUP BY status, application_id` (needed so
+    // each row can carry its own application_id) means the per-status
+    // total is no longer a single row -- it is now one row PER
+    // (status, application_id) pair, and has to be SUMMED across them.
+    // Every other test in this file queues at most one application at a
+    // time, so `queuedCount = count` (last-group-wins, i.e. always 1 once
+    // any job exists) passed every one of them -- mutating `+=` back to
+    // `=` left the whole suite green. This fixture is deliberately THREE
+    // queued applications for the SAME user, none claimed, so a
+    // last-write-wins bug reports 1 instead of 3 and this is the only
+    // place that would catch it.
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-count-sums@example.com");
+    const token = await signInAs(user.id);
+    const first = await createApplication({ userId: user.id, company: "A", role: "1" });
+    const second = await createApplication({ userId: user.id, company: "B", role: "2" });
+    const third = await createApplication({ userId: user.id, company: "C", role: "3" });
+    await enqueueApplyJob(user.id, first.id);
+    await enqueueApplyJob(user.id, second.id);
+    await enqueueApplyJob(user.id, third.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      queuedCount: number;
+      runningCount: number;
+      applicationIds: string[];
+    };
+    expect(body.queuedCount).toBe(3);
+    expect(body.runningCount).toBe(0);
+    expect(body.applicationIds.sort()).toEqual([first.id, second.id, third.id].sort());
+  });
 });
 
 describe("schema drift guards (ticket 9758507, following f33049c's job_url finding)", () => {
