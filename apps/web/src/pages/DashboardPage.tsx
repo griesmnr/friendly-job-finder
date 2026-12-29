@@ -1452,6 +1452,30 @@ export default function DashboardPage() {
   const applyBotQueueUnmountedRef = useRef(false);
 
   /**
+   * Bumped on every queue read after the first of this mount, and handed
+   * to ApplyBotNeedsInputSection as `refreshToken` (ticket c348eaa) -- the
+   * whole of this page's half of making a pause reach an already-open
+   * dashboard. See that prop's own comment for why this page is what knows
+   * when to look.
+   *
+   * THE FIRST READ IS SKIPPED ON PURPOSE. The section issues its own fetch
+   * on mount, concurrently with this one, so a second read of the same
+   * endpoint milliseconds later cannot tell anyone anything new -- it
+   * would just double a request on every single dashboard load. What it
+   * costs is a window no wider than the difference between those two
+   * responses' latencies: a job that pauses inside it, on a page whose
+   * queue was ALREADY empty, is still missed, exactly as before this
+   * ticket. That is a strictly narrower hole than the one being fixed, and
+   * it closes on the next press or the next load.
+   *
+   * A FAILED read bumps nothing (see the `!result.ok` branch below, which
+   * returns before this): it tells us nothing changed, so asking the
+   * section to look again would be a refetch on no evidence.
+   */
+  const [applyBotPausedRefreshToken, setApplyBotPausedRefreshToken] = useState(0);
+  const applyBotQueueFirstReadRef = useRef(true);
+
+  /**
    * ApplyBot's own queue (ticket b3235ef, child #7): fetches
    * GET /applybot/jobs/queue, applies the result, and reschedules ITSELF
    * on a fixed timer ONLY WHILE NON-EMPTY -- the acceptance criterion's
@@ -1487,6 +1511,16 @@ export default function DashboardPage() {
       return;
     }
     setApplyBotQueue(result.data);
+    // Ticket c348eaa -- see `applyBotPausedRefreshToken` above. Deliberately
+    // on EVERY read rather than only on the drain to zero: a press whose job
+    // pauses before the next tick, or a job that pauses and is answered
+    // between two ticks, both leave the counts looking unchanged, and
+    // "unchanged counts" is not evidence that nothing paused.
+    if (applyBotQueueFirstReadRef.current) {
+      applyBotQueueFirstReadRef.current = false;
+    } else {
+      setApplyBotPausedRefreshToken((token) => token + 1);
+    }
     if (result.data.queuedCount + result.data.runningCount > 0) {
       applyBotQueuePollTimerRef.current = setTimeout(() => {
         void refreshApplyBotQueue();
@@ -1501,6 +1535,10 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!APPLYBOT_UI_ENABLED) return;
     applyBotQueueUnmountedRef.current = false;
+    // Ticket c348eaa: reset alongside the unmount flag, so a remount's
+    // first read is treated as a first read again rather than bumping the
+    // token at the same moment the section is doing its own mount fetch.
+    applyBotQueueFirstReadRef.current = true;
     void refreshApplyBotQueue();
     return () => {
       applyBotQueueUnmountedRef.current = true;
@@ -2906,7 +2944,12 @@ export default function DashboardPage() {
           nothing paused. Gated on APPLYBOT_UI_ENABLED like every other
           ApplyBot surface.
         */}
-        {APPLYBOT_UI_ENABLED && <ApplyBotNeedsInputSection applications={applications} />}
+        {APPLYBOT_UI_ENABLED && (
+          <ApplyBotNeedsInputSection
+            applications={applications}
+            refreshToken={applyBotPausedRefreshToken}
+          />
+        )}
 
         {/*
           Dashboard nudge (ticket 476f4a3): a DIFFERENT, separate nudge from
