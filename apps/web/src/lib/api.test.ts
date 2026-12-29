@@ -5,8 +5,10 @@ import {
   deleteVoluntaryDisclosures,
   disconnectGmail,
   dismissApplicationPreferencesNudge,
+  enqueueApplyBotJob,
   getApplicationPreferences,
   getApplicationPreferencesNudgeDismissed,
+  getApplyBotQueueStatus,
   getPreferences,
   getSearchStatus,
   getSession,
@@ -1299,5 +1301,132 @@ describe("resumeApplyBotJob", () => {
   it("returns a failure result on a non-2xx response", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 404 })));
     await expect(resumeApplyBotJob("job-1")).resolves.toEqual({ ok: false, status: 404 });
+  });
+});
+
+describe("enqueueApplyBotJob (ticket b3235ef)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("POSTs to the application's own applybot-jobs endpoint, with the id encoded", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: "enqueued", jobId: "job-1" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await enqueueApplyBotJob("app 1/2");
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/applications/app%201%2F2/applybot-jobs");
+    expect(init.method).toBe("POST");
+    expect(result).toEqual({ ok: true, data: { status: "enqueued", jobId: "job-1" } });
+  });
+
+  it("returns ok:true with status 'already-queued' on a 200 (the double-press case)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ status: "already-queued", jobId: "job-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    await expect(enqueueApplyBotJob("app-1")).resolves.toEqual({
+      ok: true,
+      data: { status: "already-queued", jobId: "job-1" },
+    });
+  });
+
+  it("returns a failure result with the body's own error code on a 409 (needs_human)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: "needs_human", message: "stuck", jobId: "job-1" }), {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    await expect(enqueueApplyBotJob("app-1")).resolves.toEqual({
+      ok: false,
+      status: 409,
+      error: "needs_human",
+    });
+  });
+
+  it("returns a failure result with error null on a 404 whose body isn't readable as JSON", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not json", { status: 404 })));
+    await expect(enqueueApplyBotJob("app-1")).resolves.toEqual({
+      ok: false,
+      status: 404,
+      error: null,
+    });
+  });
+
+  it("returns a failure result when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await expect(enqueueApplyBotJob("app-1")).resolves.toEqual({
+      ok: false,
+      status: 0,
+      error: null,
+    });
+  });
+});
+
+describe("getApplyBotQueueStatus (ticket b3235ef)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns a failure result when fetch itself rejects", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await expect(getApplyBotQueueStatus()).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  it("returns a failure result on a non-2xx response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 500 })));
+    await expect(getApplyBotQueueStatus()).resolves.toEqual({ ok: false, status: 500 });
+  });
+
+  /**
+   * Same "a malformed 200 is a failure, not real data" posture as
+   * listApplyBotJobsNeedingInput's own pinned test above -- the many
+   * fetch mocks elsewhere in this app's test suite that have never heard
+   * of GET /applybot/jobs/queue fall through to returning some OTHER
+   * endpoint's JSON body (e.g. the applications list), which has neither
+   * `queuedCount` nor `runningCount`.
+   */
+  it("returns a failure result for a 200 body missing queuedCount/runningCount", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ applications: [], pagination: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    await expect(getApplyBotQueueStatus()).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  it("returns the counts on a well-formed 200", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ queuedCount: 2, runningCount: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+    await expect(getApplyBotQueueStatus()).resolves.toEqual({
+      ok: true,
+      data: { queuedCount: 2, runningCount: 1 },
+    });
   });
 });

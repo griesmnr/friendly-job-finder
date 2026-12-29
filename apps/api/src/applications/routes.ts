@@ -2,12 +2,14 @@ import type {
   ApplicationResponse,
   ApplicationResumeScoreResponse,
   ApplicationStatusEventResponse,
+  EnqueueApplyBotJobResponse,
   ListApplicationsResponse,
   PostingClickResponse,
   PostingClickSurface,
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { DatabaseError } from "pg";
+import { enqueueApplyJob, isPastSubmitBoundary } from "../applybot/jobs.js";
 import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
@@ -414,6 +416,151 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         source: result.event.source,
         rawNote: result.event.rawNote,
       } satisfies ApplicationStatusEventResponse;
+    },
+  );
+
+  /**
+   * The button: "Apply with ApplyBot" / "Add to ApplyBot queue" (ticket
+   * b3235ef, child #7 of epic 7dfa30b). Enqueues one ApplyBot job for one
+   * application, for the calling user -- the route enqueueApplyJob
+   * (src/applybot/jobs.ts) had zero non-test callers before this ticket.
+   *
+   * Ownership is COMPOSITE, same as everywhere else on this file, but the
+   * check itself lives inside enqueueApplyJob's own INSERT ... SELECT
+   * (`WHERE id = $2 AND user_id = $1`) rather than being re-done here: an
+   * application that exists but belongs to someone else inserts nothing
+   * and comes back `"not-found"`, indistinguishable from an id that does
+   * not exist at all -- which this route then answers with the SAME 404
+   * shape and wording as markApplicationNotInterested/deleteApplication
+   * above (`application_not_found`), not `job_not_found` the way
+   * src/applybot/routes.ts's job-scoped routes do: the thing being
+   * authorised here is the APPLICATION, not a job id.
+   *
+   * THREE OTHER OUTCOMES, all 200-ish rather than errors, because none of
+   * them is the caller doing anything wrong:
+   *
+   *   "enqueued"       a new job was created. 201 -- a row now exists that
+   *                     didn't before.
+   *   "already-queued" this application already has a queued or running
+   *                     job (status === "queued" or "running"); that
+   *                     existing job's id comes back instead of a second
+   *                     row ever being created. This is the real guarantee
+   *                     behind "pressing the button twice doesn't create
+   *                     two jobs" -- the ON CONFLICT inside enqueueApplyJob,
+   *                     not any disabling of the button client-side. 200,
+   *                     not 409: a repeat press is not an error, it is the
+   *                     same intent the user already expressed once.
+   *   "needs-human"     a previous job for this application is parked in
+   *                     `needs_human` (see ACTIVE_STATUSES's comment in
+   *                     jobs.ts for why that blocks re-enqueueing THIS
+   *                     application rather than being silently
+   *                     superseded). 409, but NOT one fixed `error` code
+   *                     or message -- review of this ticket found
+   *                     `needs_human` means two different things
+   *                     (EnqueueOutcome's own doc comment in jobs.ts),
+   *                     and only ONE of them is answerable in "Needs your
+   *                     input" (child #6): `listApplyJobsNeedingInputFor-
+   *                     User` filters to PRE_SUBMIT_PHASES only, so a job
+   *                     parked post-submit-boundary (phase 'submitting'/
+   *                     'submitted' -- ApplyBot doesn't know whether it
+   *                     went through) never appears there at all.
+   *                     Pointing a user at a section that provably does
+   *                     not contain their job is worse than saying
+   *                     nothing, so this branches on `job.phase` via
+   *                     isPastSubmitBoundary before naming "Needs your
+   *                     input" -- see the handler below.
+   *
+   *                     SECOND review fix: a first pass gave the two
+   *                     cases different MESSAGES but the SAME `error`
+   *                     code, which meant apps/web had no on-the-wire way
+   *                     to tell them apart and silently fell back to its
+   *                     own hardcoded "Needs your input" sentence for
+   *                     both -- the honest message never actually reached
+   *                     the screen. The two cases now carry DIFFERENT
+   *                     `error` codes -- `"needs_human"` (pre-submit,
+   *                     pause) and `"needs_human_unknown_submit"`
+   *                     (post-boundary) -- so the client can branch on
+   *                     the code itself rather than trusting a `message`
+   *                     string to carry a distinction the wire contract
+   *                     doesn't otherwise make. Same fix shape as the
+   *                     first review round, one layer up: a single value
+   *                     collapsing two situations, at the HTTP contract
+   *                     this time instead of the SQL query.
+   *
+   * Same preHandler chain as every other route on this file (requireSession
+   * then requireResume): dashboard-only surface, gated exactly the way the
+   * rest of it is.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/applications/:id/applybot-jobs",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const outcome = await enqueueApplyJob(user.id, request.params.id);
+
+      if (outcome.kind === "not-found") {
+        // Deliberately the same response whether the id simply doesn't exist
+        // or belongs to a different user -- never a signal this endpoint
+        // exists under someone else's account. Identical posture, and
+        // identical wording, to the not-interested/delete routes above.
+        return reply.code(404).send({
+          error: "application_not_found",
+          message: "No application with that id exists for this account.",
+        });
+      }
+
+      if (outcome.kind === "needs-human") {
+        // Review fix (b3235ef): `needs_human` covers two different real
+        // situations (see EnqueueOutcome's doc comment in jobs.ts), and
+        // only the pre-submit one is answerable in "Needs your input" --
+        // listApplyJobsNeedingInputForUser filters to PRE_SUBMIT_PHASES,
+        // so a post-submit-boundary job NEVER shows up there. Naming that
+        // section for a job it provably does not contain would be a dead
+        // end with no way out (the abandon route, ticket 5774682, does
+        // not exist yet) dressed up as an instruction to go do something.
+        //
+        // SECOND review fix, same ticket: the first pass gave the two
+        // cases different MESSAGES but the same `error` CODE
+        // ("needs_human" for both) -- so apps/web had no way to tell them
+        // apart even though the server did, and the copy never reached
+        // the screen: EnqueueApplyBotJobResult's own type has no
+        // `message` field (only `error`), so DashboardPage's click
+        // handler read `error === "needs_human"` and substituted its OWN
+        // hardcoded "Needs your input" sentence for BOTH cases regardless
+        // of which this response actually was. Same shape of bug as the
+        // SQL-layer finding this ticket started with -- a single value
+        // collapsing two situations -- just one layer up, at the HTTP
+        // contract instead of the database query. Fixed the same way:
+        // give the two cases their own codes, so the distinction survives
+        // the trip across the wire instead of relying on a `message`
+        // string the client would have to display verbatim (and trust)
+        // rather than reason about.
+        if (isPastSubmitBoundary(outcome.job.phase)) {
+          return reply.code(409).send({
+            error: "needs_human_unknown_submit",
+            message:
+              "A previous ApplyBot attempt for this application may or may not have gone through, and ApplyBot can't tell -- this application can't be queued again until that's resolved, which isn't possible from the dashboard yet.",
+            jobId: outcome.job.id,
+          });
+        }
+        return reply.code(409).send({
+          error: "needs_human",
+          message:
+            'A previous ApplyBot job for this application is waiting on your input -- answer it in "Needs your input" before queuing again.',
+          jobId: outcome.job.id,
+        });
+      }
+
+      const response: EnqueueApplyBotJobResponse = {
+        status: outcome.kind === "enqueued" ? "enqueued" : "already-queued",
+        jobId: outcome.job.id,
+      };
+      return reply.code(outcome.kind === "enqueued" ? 201 : 200).send(response);
     },
   );
 

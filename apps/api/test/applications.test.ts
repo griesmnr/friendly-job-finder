@@ -1,5 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
+import {
+  beginApplyJobSubmit,
+  claimNextApplyJob,
+  enqueueApplyJob,
+  findApplyJob,
+  listApplyJobsNeedingInputForUser,
+  markApplyJobFilling,
+  pauseApplyJobForQuestions,
+  recordApplyJobError,
+} from "../src/applybot/jobs.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
@@ -56,6 +66,11 @@ beforeEach(async () => {
     // which writes a posting snapshot alongside the application it
     // creates/upgrades.
     "application_postings",
+    // Ticket b3235ef's POST /applications/:id/applybot-jobs and
+    // GET /applybot/jobs/queue tests write real applybot_jobs rows (and,
+    // via pauseApplyJobForQuestions, applybot_job_questions rows -- caught
+    // by CASCADE, not listed separately).
+    "applybot_jobs",
   ]);
 });
 
@@ -1573,6 +1588,441 @@ describe("POST /applications/:id/not-interested", () => {
     });
 
     expect(response.statusCode).toBe(403);
+  });
+});
+
+describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #7)", () => {
+  it("requires authentication: an unauthenticated request gets 401", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/applications/00000000-0000-0000-0000-000000000000/applybot-jobs",
+    });
+
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("enqueues a new job for an eligible application, 201", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("enqueue-happy-path@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Acme Corp",
+      role: "Staff Engineer",
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(201);
+    const body = response.json() as { status: string; jobId: string };
+    expect(body.status).toBe("enqueued");
+
+    // The real row, not just the response body -- a fresh job with status
+    // 'queued' now exists for this exact application.
+    const job = await findApplyJob(body.jobId);
+    expect(job).not.toBeNull();
+    expect(job?.applicationId).toBe(application.id);
+    expect(job?.userId).toBe(user.id);
+    expect(job?.status).toBe("queued");
+  });
+
+  it("pressing the button twice does not create a second job -- the SAME jobId comes back, and exactly one row exists", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("double-press@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Beta Inc",
+      role: "PM",
+    });
+
+    const first = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(first.statusCode).toBe(201);
+    const firstBody = first.json() as { status: string; jobId: string };
+    expect(firstBody.status).toBe("enqueued");
+
+    const second = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(second.statusCode).toBe(200);
+    const secondBody = second.json() as { status: string; jobId: string };
+    expect(secondBody.status).toBe("already-queued");
+    // Same job, not a new one -- this is the real guarantee, not UI
+    // disabling: the ON CONFLICT inside enqueueApplyJob, asserted here by
+    // querying the table directly rather than trusting either response.
+    expect(secondBody.jobId).toBe(firstBody.jobId);
+
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+    expect(rows.rows[0].id).toBe(firstBody.jobId);
+  });
+
+  it("a job already RUNNING for this application also comes back as already-queued, not a second row", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("running-already@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Gamma LLC",
+      role: "Analyst",
+    });
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { status: string; jobId: string };
+    expect(body.status).toBe("already-queued");
+    expect(body.jobId).toBe(enqueued.job.id);
+
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+  });
+
+  it("409s with needs_human when a previous job for this application is paused waiting on the user, and creates no second row", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("stuck-needs-human@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Delta Co",
+      role: "Designer",
+    });
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    const paused = await pauseApplyJobForQuestions(enqueued.job.id, claimed.leaseId, "stuck", [
+      { questionText: "What is your desired salary?", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(409);
+    const body = response.json() as { error: string; jobId: string; message: string };
+    expect(body.error).toBe("needs_human");
+    expect(body.jobId).toBe(enqueued.job.id);
+    // This is the PRE-submit-boundary case -- a real pause, genuinely
+    // answerable in "Needs your input" (asserted below, not just assumed).
+    // Review fix (b3235ef): the OTHER needs_human case (past the submit
+    // boundary) must NOT get this same sentence -- see the test right
+    // after this one.
+    expect(body.message).toMatch(/needs your input/i);
+    expect((await listApplyJobsNeedingInputForUser(user.id)).map((job) => job.id)).toContain(
+      enqueued.job.id,
+    );
+
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+  });
+
+  it('409s with needs_human for a job stuck PAST the submit boundary too -- but points nowhere near "Needs your input", because that job provably never shows up there', async () => {
+    // Review fix (b3235ef, blocking): EnqueueOutcome's "needs-human" kind
+    // collapses TWO real situations that are told apart only by
+    // `job.phase` -- a pre-submit PAUSE (the test above) and a job that
+    // stopped AT OR PAST the submit boundary, where ApplyBot genuinely
+    // does not know whether the application was submitted
+    // (recordApplyJobError, reached in production by the worker at
+    // worker.ts's submit-error handling). listApplyJobsNeedingInputForUser
+    // filters to PRE_SUBMIT_PHASES only (see its own comment in jobs.ts),
+    // so THIS job can never appear in "Needs your input" -- the route must
+    // not tell the user to go look for it there.
+    const app = buildApp({ logger: false });
+    const user = await createUser("stuck-past-boundary@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Epsilon Co",
+      role: "Recruiter",
+    });
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    // The real production path: navigating -> filling -> submitting (the
+    // boundary) -> an error recorded while AT that boundary.
+    const filling = await markApplyJobFilling(enqueued.job.id, claimed.leaseId);
+    if (!filling) throw new Error("expected to advance to filling");
+    const submitting = await beginApplyJobSubmit(enqueued.job.id, claimed.leaseId);
+    if (!submitting) throw new Error("expected to cross the submit boundary");
+    const outcome = await recordApplyJobError(
+      enqueued.job.id,
+      claimed.leaseId,
+      "the click timed out",
+    );
+    if (outcome !== "needs_human") throw new Error(`expected needs_human, got ${outcome}`);
+
+    // Pin the premise this test exists to check: this job is NOT in
+    // "Needs your input", full stop.
+    expect((await listApplyJobsNeedingInputForUser(user.id)).map((job) => job.id)).not.toContain(
+      enqueued.job.id,
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(409);
+    const body = response.json() as { error: string; jobId: string; message: string };
+    // SECOND review fix: a DISTINCT code from the pre-submit case's
+    // "needs_human" -- a first pass gave this case a different MESSAGE
+    // but the SAME code, which left apps/web with no on-the-wire way to
+    // tell the two apart (it branched on `error`, which read identically
+    // for both), so it fell back to its own hardcoded "Needs your input"
+    // sentence here too and the honest message below never reached the
+    // screen. See apps/web/src/lib/api.ts's enqueueApplyBotJob and
+    // DashboardPage.test.tsx's "renders the honest post-boundary copy"
+    // test for the client side of this same fix.
+    expect(body.error).toBe("needs_human_unknown_submit");
+    expect(body.jobId).toBe(enqueued.job.id);
+    // The one thing this fix exists to guarantee: the message must NOT
+    // point at a section that cannot possibly contain this job.
+    expect(body.message).not.toMatch(/needs your input/i);
+    expect(body.message).toMatch(/can't tell|cannot tell|do not know|doesn't know/i);
+
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+  });
+
+  it("404s -- not 403, not a leak -- for an application that belongs to a different user, and creates no job at all", async () => {
+    const app = buildApp({ logger: false });
+    const owner = await createUser("applybot-owner@example.com");
+    const other = await createUser("applybot-other@example.com");
+    const otherToken = await signInAs(other.id);
+    const application = await createApplication({
+      userId: owner.id,
+      company: "Owner's Co",
+      role: "Role",
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: otherToken },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect((response.json() as { error: string }).error).toBe("application_not_found");
+
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(0);
+  });
+
+  it("404s for an application id that doesn't exist at all", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("applybot-no-such-app@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/applications/00000000-0000-0000-0000-000000000000/applybot-jobs",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect((response.json() as { error: string }).error).toBe("application_not_found");
+  });
+
+  it("400s on a malformed (non-uuid) id instead of ever reaching Postgres with it", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("applybot-bad-id@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/applications/not-a-real-id/applybot-jobs",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: string }).error).toBe("invalid_id");
+  });
+
+  it("requires a linked resume, same as the other dashboard action routes on this file", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("applybot-no-resume@example.com");
+    const token = generateToken();
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const application = await createApplication({ userId: user.id, company: "Echo", role: "X" });
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(403);
+  });
+});
+
+describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
+  it("requires authentication: an unauthenticated request gets 401", async () => {
+    const app = buildApp({ logger: false });
+
+    const response = await app.inject({ method: "GET", url: "/applybot/jobs/queue" });
+
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("reports zero/zero for a user with no jobs", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-empty@example.com");
+    const token = await signInAs(user.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
+  });
+
+  it("counts queued and running separately, and never counts another user's jobs or a needs_human job", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-mixed@example.com");
+    const token = await signInAs(user.id);
+
+    // Only one job can be 'running' per user at a time (the one-running-
+    // per-user unique index), so to end up with queued + running +
+    // needs_human simultaneously for the SAME user, each must be claimed
+    // while it is the only queued candidate -- claimNextApplyJob always
+    // takes the OLDEST queued job for a user with none running, so
+    // creating all three applications up front and claiming out of order
+    // (as a first draft of this test did) claims whichever is oldest, not
+    // whichever this test names.
+    //
+    // 1. toStick: enqueue, claim, pause -- frees the per-user running slot
+    //    again once it leaves 'running' for 'needs_human'.
+    const toStick = await createApplication({ userId: user.id, company: "C", role: "3" });
+    const stuckEnqueued = await enqueueApplyJob(user.id, toStick.id);
+    if (stuckEnqueued.kind !== "enqueued") throw new Error("expected enqueued");
+    const claimedStuck = await claimNextApplyJob();
+    if (claimedStuck === null || claimedStuck.id !== stuckEnqueued.job.id) {
+      throw new Error("expected to claim toStick's job");
+    }
+    const paused = await pauseApplyJobForQuestions(
+      stuckEnqueued.job.id,
+      claimedStuck.leaseId,
+      "stuck",
+      [{ questionText: "Q", controlKind: "text", kind: "field" }],
+    );
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+
+    // 2. toRun: enqueue, claim -- it's the only queued job for this user
+    //    right now, so this is the one that ends up 'running'.
+    const toRun = await createApplication({ userId: user.id, company: "B", role: "2" });
+    const runEnqueued = await enqueueApplyJob(user.id, toRun.id);
+    if (runEnqueued.kind !== "enqueued") throw new Error("expected enqueued");
+    const claimedToRun = await claimNextApplyJob();
+    if (claimedToRun === null || claimedToRun.id !== runEnqueued.job.id) {
+      throw new Error("expected to claim toRun's job");
+    }
+
+    // 3. queuedOnly: enqueue only, never claimed -- created last so no
+    //    claim call above could ever have picked it up instead.
+    const queuedOnly = await createApplication({ userId: user.id, company: "A", role: "1" });
+    await enqueueApplyJob(user.id, queuedOnly.id);
+
+    // Another user's own queued job must never be counted here.
+    const other = await createUser("queue-other-user@example.com");
+    const otherApp = await createApplication({ userId: other.id, company: "D", role: "4" });
+    await enqueueApplyJob(other.id, otherApp.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    // One queued (queuedOnly), one running (toRun) -- toStick is
+    // needs_human and must NOT be counted as either, and the other user's
+    // queued job must not leak in.
+    expect(response.json()).toEqual({ queuedCount: 1, runningCount: 1 });
+  });
+
+  it("reports zero/zero for a user whose ONLY job is needs_human -- the fixture that actually pins the exclusion", async () => {
+    // Review fix (b3235ef, FIX 2): the test above has a REAL 'running'
+    // row present alongside its needs_human one, so mutating the route's
+    // SQL to `status IN ('queued', 'running', 'needs_human')` survives it
+    // -- the needs_human row's count (1) just overwrites `runningCount`
+    // with the SAME value (1) the real running row already set. This
+    // fixture has NOTHING running, so that same mutant would report
+    // `runningCount: 1` here instead of `0` -- the one case that actually
+    // distinguishes "needs_human is excluded" from "needs_human is
+    // miscounted as running by coincidence".
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-needs-human-only@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({ userId: user.id, company: "Z", role: "9" });
+
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error("expected enqueued");
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    const paused = await pauseApplyJobForQuestions(enqueued.job.id, claimed.leaseId, "stuck", [
+      { questionText: "Q", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
   });
 });
 

@@ -1910,6 +1910,54 @@ export interface ApplyBotResumeResponse {
 }
 
 // --------------------------------------------------------------------------
+// ENQUEUEING A JOB, AND THE QUEUE DISPLAY (ticket b3235ef, child #7 of
+// epic 7dfa30b). This is the route and the button that reach
+// apps/api/src/applybot/jobs.ts's enqueueApplyJob -- the queue mechanism
+// already existed with zero non-test callers before this ticket. Mirrors
+// POST /applications/:id/applybot-jobs and GET /applybot/jobs/queue in
+// apps/api/src/applications/routes.ts and apps/api/src/applybot/routes.ts
+// respectively.
+// --------------------------------------------------------------------------
+
+/**
+ * What enqueueApplyJob's EnqueueOutcome collapses to on the wire, minus
+ * "not-found" -- that one is a 404 with no body shape of its own (same
+ * posture as every other per-user lookup in this codebase), not a 200.
+ *
+ *   "enqueued"       a new job was created for this application.
+ *   "already-queued" this application already has a queued or running
+ *                     job; pressing the button again is a no-op, not a
+ *                     second job -- the ON CONFLICT the route relies on
+ *                     rather than disabling the button client-side.
+ *   "needs-human"     a previous job for this application is paused,
+ *                     waiting on the user's answer (see jobs.ts's
+ *                     ACTIVE_STATUSES comment for why that blocks
+ *                     re-enqueueing that application rather than being
+ *                     silently superseded). "Needs your input" (child #6)
+ *                     is where the user resolves this, not here.
+ */
+export type EnqueueApplyBotJobStatus = "enqueued" | "already-queued" | "needs-human";
+
+export interface EnqueueApplyBotJobResponse {
+  status: EnqueueApplyBotJobStatus;
+  jobId: string;
+}
+
+/**
+ * The signed-in user's OWN queue -- per-user, not a single global one
+ * (epic 7dfa30b's multi-user decision). `needs_human` jobs are
+ * deliberately not counted here: a job parked there is not something the
+ * bot is working through, it is stalled waiting on the user, and "Needs
+ * your input" (child #6) already surfaces it on its own terms. Counting
+ * it as "queue depth" would tell the user the bot is busy when it is
+ * actually idle.
+ */
+export interface ApplyBotQueueStatusResponse {
+  queuedCount: number;
+  runningCount: number;
+}
+
+// --------------------------------------------------------------------------
 // Email import (epic c7015f7; endpoints built on ticket d558d48, which
 // deliberately left the wire contract for ticket 0022243 -- apps/web's
 // first real consumer -- to pick. These mirror
