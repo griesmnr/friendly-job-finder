@@ -881,6 +881,36 @@ enclosed text and replace the whole span, newlines included, with its empty
 output. The specific historical incident is **unverified**: no reviewer could
 find it. Treat the mechanism as true and the anecdote as unsourced.
 
+**SECOND FAILURE MODE, and it is worse: `-F` ALSO OVERRIDES `-t`.** Added
+2026-12-29 on finding ticket `6f38a37`, which had recorded this on 2026-12-26
+-- three days before the trap damaged a live verdict, with the CLAUDE.md entry
+already specified and never dispatched. Re-probed today rather than taken on
+faith, and the measurement is **more severe than that ticket recorded**:
+
+    printf '## A heading\n\nBody line present.\n' > t.md
+    git-bug bug new -t "PROBE TITLE SHOULD WIN" -F t.md --non-interactive
+
+Result: the stored title is **`Body line present.`** -- `-t` discarded
+entirely -- and the stored body is **empty string**. So `bug new -F` can
+produce a ticket whose title is a prose fragment and whose body is **gone**,
+not merely de-headed. `6f38a37` records the real damage from that: three
+ticket titles (`a09801a`, `307a5e2`, `1c0723c`) were replaced by their body's
+first line and read as "Found by the implementer of..." until repaired with
+`git-bug bug title edit`.
+
+**And `6f38a37`'s own scope call -- "OUT: auditing every historical comment
+... the loss is cosmetic except where a heading carried the headline" -- is
+refuted by the 130-comment sweep above.** Headings are exactly where review
+verdicts live, so the loss is not cosmetic; it is the gate's durable record.
+That ticket was right about the mechanism and wrong about the blast radius.
+
+**The history of this trap is itself the lesson.** `-F` was adopted on
+2026-12-25 deliberately, to escape the backtick-execution corruption -- and it
+introduced a quieter corruption in its place. Two silent failure modes, each
+one the obvious fix for the other. The form that escapes both is
+`-m "$(cat file.md)"`, because the substitution happens before the argument is
+built.
+
 Verify after writing, not before: `git-bug bug show <id> --format json` and
 count the lines that start with `#`. The rendered view will not tell you.
 
