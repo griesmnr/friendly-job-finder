@@ -159,10 +159,32 @@ export const UNSCORED: ScoredJobFields = {
  * fails to compile, which is the signal that the snapshot table needs
  * that field too.
  */
-export type ScorableJob = Pick<
-  NormalizedJob,
-  "title" | "company" | "description" | "location" | "locationType" | "payType" | "commitment"
->;
+export type ScorableJob = Omit<
+  Pick<
+    NormalizedJob,
+    "title" | "company" | "description" | "location" | "locationType" | "payType" | "commitment"
+  >,
+  "title"
+> & {
+  /**
+   * NULLABLE, where NormalizedJob's is not -- ticket b42b56b. An adapter
+   * always knows the posting's title, so src/search/run.ts's caller never
+   * passes null; the OTHER caller, src/search/missingScores.ts, reads
+   * `applications.role`, which migration 1798200000000 made nullable
+   * precisely so the email importer could record an application whose role
+   * it could not resolve (42 of the 53 messages Nicole's real import could
+   * not resolve were `no_role`).
+   *
+   * Before b42b56b a role-less row had no posting snapshot and so could
+   * never reach the sweep at all, which is why this was unreachable rather
+   * than merely unhandled. PUT /applications/:id/job-description is what
+   * gives one a snapshot -- and an untitled imported row is the MODAL shape
+   * of what that feature is for, so this is now the common case, not the
+   * corner. buildJobSuffix below renders it "not stated", the same as every
+   * other absent field.
+   */
+  title: string | null;
+};
 
 /**
  * The seam src/search/run.ts's trigger calls. Takes the posting's scoring
@@ -393,11 +415,24 @@ export const SCORING_PREAMBLE = [
  * unambiguous value to offer), where the reference's always had a value,
  * so each falls back to "not stated" instead of interpolating `undefined`
  * into the prompt.
+ *
+ * `title` FALLS BACK THE SAME WAY, as of ticket b42b56b, and it is the one
+ * field here where that was missing: it interpolated directly, so a
+ * role-less application (ScorableJob.title's own comment explains when that
+ * happens and why b42b56b made it reachable) put the literal four
+ * characters `Title: null` into a prompt otherwise written to say "not
+ * stated" for anything absent. Measured in
+ * test/application-job-description.test.ts, which pins the fallback.
+ *
+ * Changing this suffix is SAFE for prompt caching, which is the reason the
+ * fix could land in b42b56b rather than waiting: the suffix sits AFTER the
+ * cached prefix's cache_control breakpoint, so no cache entry is
+ * invalidated by editing it.
  */
 export function buildJobSuffix(job: ScorableJob): string {
   return `\n\n${[
     "=== JOB POSTING ===",
-    `Title: ${job.title}`,
+    `Title: ${job.title ?? "not stated"}`,
     `Employer: ${job.company}`,
     `Location: ${job.location ?? "not stated"}${job.locationType ? ` (${job.locationType})` : ""}`,
     `Type: ${job.payType ?? "not stated"}, ${job.commitment ?? "not stated"}`,

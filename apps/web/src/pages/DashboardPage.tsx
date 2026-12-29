@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ApplyBotNeedsInputSection } from "@/components/dashboard/ApplyBotNeedsInputSection";
 import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
+import { JobDescriptionDialog } from "@/components/dashboard/JobDescriptionDialog";
 import { RecruiterOutreachPane } from "@/components/dashboard/RecruiterOutreachPane";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
@@ -647,6 +648,14 @@ export default function DashboardPage() {
   const [tailoringApplication, setTailoringApplication] = useState<ApplicationResponse | null>(
     null,
   );
+
+  // Ticket b42b56b: which application (if any) the job-description editor is
+  // open for. Same shape and same reasoning as `tailoringApplication` above --
+  // one dialog for the whole page, null means closed, and holding the object
+  // rather than the id means the dialog renders the company and role without
+  // looking the row back up.
+  const [jobDescriptionApplication, setJobDescriptionApplication] =
+    useState<ApplicationResponse | null>(null);
 
   // Ticket 900a49f: bumped every time the tailoring dialog closes, and
   // handed to every ApplicationRow as a dependency of its own
@@ -3158,6 +3167,7 @@ export default function DashboardPage() {
                       onApplyBotEnqueued={handleApplyBotEnqueued}
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
+                      onEditJobDescription={setJobDescriptionApplication}
                       onTailorResume={setTailoringApplication}
                       tailoredResumeRefreshSignal={tailoredResumeRefreshSignal}
                     />
@@ -3222,6 +3232,25 @@ export default function DashboardPage() {
           }}
         />
       ) : null}
+      {/* Ticket b42b56b: same "sibling of the page's content div, not nested
+          inside the animated motion.div" reasoning as TailoredResumeDialog's
+          own comment just above.
+
+          `onSaved` REFETCHES, and that is not cosmetic: saving a description
+          flips this row's `hasPosting` from false to true, and that field is
+          what gates "Tailor resume" and the per-resume score bars. Without
+          the refetch the row would keep rendering its pre-save capabilities
+          until something else happened to reload the page. */}
+      {jobDescriptionApplication ? (
+        <JobDescriptionDialog
+          key={jobDescriptionApplication.id}
+          application={jobDescriptionApplication}
+          onClose={() => setJobDescriptionApplication(null)}
+          onSaved={() => {
+            void refetchApplications();
+          }}
+        />
+      ) : null}
       {/* Ticket faa49d9: same "sibling of the page's content div, not
           nested inside the animated motion.div" reasoning as
           TailoredResumeDialog's own comment just above -- a `fixed`
@@ -3266,6 +3295,7 @@ export function ApplicationRow({
   isApplyBotBusy = false,
   isApplyBotQueuedForThisApplication = false,
   onApplyBotEnqueued = () => {},
+  onEditJobDescription = () => {},
   onMarkedNotInterested,
   onStatusConflict,
   onTailorResume = () => {},
@@ -3319,6 +3349,15 @@ export function ApplicationRow({
    * tests that mount this row directly.
    */
   onApplyBotEnqueued?: () => void;
+  /**
+   * Ticket b42b56b: opens JobDescriptionDialog for THIS application. Owned by
+   * DashboardPage (one dialog for the whole page) for exactly the reason
+   * `onTailorResume` below is -- only one can be open at a time, and the save
+   * has to outlive this row's own render. Defaults to a no-op, same posture as
+   * the two handlers around it, so the many existing tests that mount this row
+   * directly don't all need updating for a button they aren't exercising.
+   */
+  onEditJobDescription?: (application: ApplicationResponse) => void;
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
   /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
   onStatusConflict: () => Promise<void>;
@@ -3471,6 +3510,29 @@ export function ApplicationRow({
   // "resolves soon" state.
   const showTailorResume =
     application.hasPosting && (status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status));
+  /**
+   * Ticket b42b56b: the entry point into the job-description editor.
+   *
+   * GATED ON STATUS, NOT ON `hasPosting`, and both halves of that are
+   * deliberate.
+   *
+   * Not on `hasPosting`, because this button is what CHANGES `hasPosting` --
+   * hiding it on a row with no posting would hide it from exactly the ~9 in 10
+   * of Nicole's applications the ticket exists for, and hiding it once a
+   * description exists would make the one acceptance criterion about editing
+   * ("a user who pastes the wrong thing can fix it") unreachable from the
+   * dashboard. Both states are offered; the dialog's own copy says which one
+   * it is in.
+   *
+   * On status, with the same set and the same reasoning as `showTailorResume`
+   * just above (TAILORING_INELIGIBLE_STATUSES): a description's only payoff is
+   * scoring and tailoring, and on a rejected, closed or not-interested row
+   * there is nothing left to score FOR. That also leaves every terminal row's
+   * geometry byte-for-byte as ticket e270207 left it -- the badge-break
+   * condition below is unchanged for them, so no dismissed row grows a button
+   * row it did not have.
+   */
+  const showJobDescription = status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status);
 
   /**
    * Whether the forced line break below should exist at all (ticket
@@ -3493,7 +3555,16 @@ export function ApplicationRow({
    * moving, on every job she has ever dismissed.
    */
   const showActionsBadgeBreak =
-    isDismissible || showApplyForMe || showApplyManually || showTailorResume;
+    isDismissible ||
+    showApplyForMe ||
+    showApplyManually ||
+    showTailorResume ||
+    // Ticket b42b56b: this button is a button like any other in the cluster,
+    // so the badge must be pushed clear of it for the same reason. Omitting it
+    // here would reintroduce e270207's exact bug on a row whose ONLY button is
+    // this one -- an 'applied' row with no posting and no stored URL, which is
+    // the single most common shape in Nicole's own tracker.
+    showJobDescription;
 
   /**
    * THE REAL THING (ticket b3235ef), replacing ae8519d/143a3ec's
@@ -3821,6 +3892,36 @@ export function ApplicationRow({
               disabled={tailoredResume !== null}
             >
               Tailor resume
+            </Button>
+          ) : null}
+          {/*
+            Ticket b42b56b: the one new control on this card, and the ONLY new
+            thing this ticket renders. Nicole's own 2026-12-29 decision was
+            that the description itself does not appear here -- "the regular
+            apps dont show JDs, so these ones dont need to either" -- so the
+            text lives entirely inside the dialog this opens.
+
+            ONE LABEL FOR BOTH STATES ("Job description", not "Add job
+            description" on a row with none). A label that changes width with
+            `hasPosting` would make the button cluster's wrap point depend on a
+            per-row data field, which is precisely the class of thing tickets
+            e270207 and ad1d910 spent real Chromium measurement removing from
+            this row. The dialog says which state it is in; the button does
+            not have to.
+
+            `h-11 sm:h-9` like every other button here -- ticket d2449cf's
+            44px touch target below `sm`, the pre-ticket height at 1280.
+          */}
+          {showJobDescription ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-11 sm:h-9"
+              data-testid="job-description-button"
+              onClick={() => onEditJobDescription(application)}
+            >
+              Job description
             </Button>
           ) : null}
           {/*

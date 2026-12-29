@@ -2449,7 +2449,10 @@ describe("match-scoring fan-out over the checked resumes (epic 2876bb5 child D)"
     // One scorer per resume, each answering with a score that NAMES its own
     // resume -- so a crossed wire (resume 1's scorer's answer stored under
     // resume 2) fails here rather than looking like a success.
-    const scoredJobsByResume = new Map<string, string[]>();
+    // Title is `string | null` on ScorableJob as of b42b56b -- see
+    // test/missing-scores.test.ts's note on the same widening. This is the
+    // search path, so every value collected here is in fact a real title.
+    const scoredJobsByResume = new Map<string, Array<string | null>>();
     const dispatched: Array<Promise<void>> = [];
     const outcome = await runJobSearch(user.id, {
       sources: { greenhouse },

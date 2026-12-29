@@ -3749,6 +3749,11 @@ describe("DashboardPage", () => {
         // this same cluster -- included here so this guard covers it too,
         // not just the three buttons that predate it.
         "tailor-resume-button",
+        // Ticket b42b56b added a fifth button (job-description-button) to
+        // this same cluster -- included here for the same reason da7ec2e's
+        // was, so this guard covers it rather than silently stopping at the
+        // buttons that predate it.
+        "job-description-button",
         "status-badge",
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
@@ -3763,7 +3768,12 @@ describe("DashboardPage", () => {
       // cluster rather than a wrapper around any of it. (Ticket 99caad6
       // removed the Delete button that used to make this count 7 --
       // there is no longer a sixth action element here.)
-      expect(actionsDiv.children.length).toBe(6);
+      //
+      // 7 as of ticket b42b56b, which adds the job-description button to this
+      // same flat cluster: four buttons, the break span, the badge, and now a
+      // fifth button. The number is incidental; what this assertion is for is
+      // that NOTHING sits between an action element and this div.
+      expect(actionsDiv.children.length).toBe(7);
     });
 
     it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
@@ -12848,6 +12858,256 @@ describe("DashboardPage", () => {
 
       fireEvent.click(screen.getByTestId("close-tailored-resume-dialog"));
       expect(screen.queryByTestId("tailored-resume-dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  /**
+   * TICKET b42b56b: the job-description entry point.
+   *
+   * Two halves, and they are deliberately separate. The BUTTON's own rules
+   * (who gets one, what it says, what it does NOT put on the card) are row
+   * claims and are made against ApplicationRow directly. The WIRING -- one
+   * page-owned dialog, opened by the clicked row's own application, and a
+   * refetch after a save -- is made against the whole page, the same split
+   * ticket da7ec2e's block just above uses. The dialog's own behaviour lives
+   * in JobDescriptionDialog.test.tsx and is not duplicated here.
+   */
+  describe("job-description entry point (ticket b42b56b)", () => {
+    it("offers the button on a row WITH NO POSTING -- the ~9-in-10 case this ticket exists for -- and names it the same either way", () => {
+      const withoutPosting = makeApplication({
+        id: "1",
+        company: "Widgetworks",
+        currentStatus: "applied",
+        origin: "email",
+        hasPosting: false,
+      });
+      const { rerender } = render(
+        <ApplicationRow
+          application={withoutPosting}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const labelWithout = screen.getByTestId("job-description-button").textContent;
+      expect(labelWithout).toBe("Job description");
+
+      rerender(
+        <ApplicationRow
+          application={{ ...withoutPosting, hasPosting: true }}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      // SAME LABEL for both states, on purpose: a label whose width depended
+      // on `hasPosting` would make the button cluster's wrap point depend on a
+      // per-row data field, which is exactly what tickets e270207 and ad1d910
+      // measured and removed from this row.
+      expect(screen.getByTestId("job-description-button").textContent).toBe(labelWithout);
+    });
+
+    it("hides it on a TERMINAL row, where there is nothing left to score for", () => {
+      for (const status of ["not_interested", "rejected", "closed"] as const) {
+        const { unmount } = render(
+          <ApplicationRow
+            application={makeApplication({ id: status, currentStatus: status, hasPosting: false })}
+            applicationPreferencesConfigured={true}
+            onMarkedNotInterested={() => {}}
+            onStatusConflict={async () => {}}
+          />,
+        );
+        expect(screen.queryByTestId("job-description-button"), status).not.toBeInTheDocument();
+        unmount();
+      }
+    });
+
+    it("renders NO description text on the card -- the card is what this ticket deliberately does not change", () => {
+      const { container } = render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            company: "Widgetworks",
+            currentStatus: "applied",
+            hasPosting: true,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      // Nothing that could hold or display posting text.
+      expect(container.querySelector("textarea")).toBeNull();
+      expect(screen.queryByTestId("job-description-textarea")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
+      // And the button sits in the SAME flat actions cluster as every other
+      // one, not in a new container of its own (ticket 43d44d0's invariant).
+      const actions = screen.getByTestId("application-row-actions");
+      expect(screen.getByTestId("job-description-button").parentElement).toBe(actions);
+    });
+
+    it("keeps the badge on its own line when this is the ONLY button on the row -- e270207's fix, on the commonest shape in her tracker", () => {
+      // An 'applied' row with no posting and no URL: Not-interested,
+      // Apply-for-me, Apply-manually and Tailor-resume are all off, so before
+      // this ticket the actions cluster was empty and the break span was
+      // correctly absent. Now there IS a button, so the break must be back.
+      render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            currentStatus: "applied",
+            jobUrl: null,
+            hasPosting: false,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.getByTestId("job-description-button")).toBeInTheDocument();
+      expect(screen.getByTestId("actions-badge-break")).toBeInTheDocument();
+    });
+
+    it("leaves a terminal row's geometry exactly as it was -- no button, and therefore no break span", () => {
+      render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            currentStatus: "not_interested",
+            jobUrl: null,
+            hasPosting: false,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("actions-badge-break")).not.toBeInTheDocument();
+    });
+
+    it("hands the clicked row's OWN application to the page, not just an id", () => {
+      const application = makeApplication({
+        id: "row-7",
+        company: "Widgetworks",
+        currentStatus: "applied",
+        hasPosting: false,
+      });
+      const onEditJobDescription = vi.fn();
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onEditJobDescription={onEditJobDescription}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId("job-description-button"));
+
+      expect(onEditJobDescription).toHaveBeenCalledTimes(1);
+      expect(onEditJobDescription).toHaveBeenCalledWith(application);
+    });
+
+    // ---- the page-level wiring ----
+
+    function mockFetchForJobDescription(options: { onPut?: () => void } = {}) {
+      const listBody = () => ({
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Widgetworks",
+            currentStatus: "applied",
+            origin: "email",
+            hasPosting: false,
+          }),
+        ],
+        pagination: { total: 1, limit: 1000, offset: 0 },
+      });
+      const calls: string[] = [];
+      return {
+        calls,
+        fetchMock: vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          calls.push(`${init?.method ?? "GET"} ${url}`);
+          if (url.includes("/job-description")) {
+            if (init?.method === "PUT") {
+              options.onPut?.();
+              return Promise.resolve(
+                jsonResponse({ applicationId: "1", hasPosting: true, description: "Pasted." }),
+              );
+            }
+            return Promise.resolve(
+              jsonResponse({ applicationId: "1", hasPosting: false, description: null }),
+            );
+          }
+          if (url.includes("/resumes") && !url.includes("selected-for-scoring")) {
+            return Promise.resolve(jsonResponse({ resumes: [] }));
+          }
+          if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+            return Promise.resolve(
+              jsonResponse({
+                configured: true,
+                titleInclude: [],
+                nearLocations: [],
+                remoteOk: false,
+                dataSources: [],
+              }),
+            );
+          }
+          return Promise.resolve(jsonResponse(listBody()));
+        }),
+      };
+    }
+
+    it("opens ONE page-owned dialog for the clicked row's own application, and closes it", async () => {
+      const { fetchMock } = mockFetchForJobDescription();
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("job-description-button")).toBeInTheDocument());
+      expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("job-description-button"));
+
+      expect(screen.getByTestId("job-description-dialog")).toBeInTheDocument();
+      expect(screen.getByText("Job description for Widgetworks")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("close-job-description-dialog"));
+      expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
+    });
+
+    it("REFETCHES the applications after a save -- hasPosting has changed, and that field gates Tailor resume and the score bars", async () => {
+      let putSeen = false;
+      const { calls, fetchMock } = mockFetchForJobDescription({
+        onPut: () => {
+          putSeen = true;
+        },
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("job-description-button")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("job-description-button"));
+      await waitFor(() => expect(screen.getByTestId("job-description-textarea")).toBeEnabled());
+
+      const listCallsBefore = calls.filter((call) =>
+        call.includes("GET /api/applications?"),
+      ).length;
+      fireEvent.change(screen.getByTestId("job-description-textarea"), {
+        target: { value: "Pasted." },
+      });
+      fireEvent.click(screen.getByTestId("save-job-description"));
+
+      await waitFor(() => {
+        expect(
+          calls.filter((call) => call.includes("GET /api/applications?")).length,
+        ).toBeGreaterThan(listCallsBefore);
+      });
+      expect(putSeen).toBe(true);
+      // The dialog closed itself on the way out.
+      expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
     });
   });
 

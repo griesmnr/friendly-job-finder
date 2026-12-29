@@ -1333,7 +1333,9 @@ describe("sweepMissingScores concurrency: a pair is never scored twice", () => {
       openGate = resolve;
     });
     const claims = createScoringClaims();
-    const runCalls: string[] = [];
+    // See the `calls` note below: ScorableJob.title is nullable as of b42b56b,
+    // though this search-path scorer never actually receives a null one.
+    const runCalls: Array<string | null> = [];
     const greenhouse: JobSource = {
       dataSource: "greenhouse",
       async search(): Promise<SourceSearchResult> {
@@ -1408,7 +1410,11 @@ describe("sweepMissingScores concurrency: a pair is never scored twice", () => {
     });
     const [resume] = await checkedResumes(user.id, 1);
     const claims = createScoringClaims();
-    const calls: string[] = [];
+    // `string | null`, not `string`: ScorableJob.title is nullable as of
+    // b42b56b (the sweep reads `applications.role`, which can be NULL). This
+    // is the SEARCH path, where a source adapter always knows the title, so
+    // nothing here ever sees null -- the type just no longer promises it.
+    const calls: Array<string | null> = [];
 
     // A source that returns one posting, so the run creates one
     // application -- whose id is not known until it exists. The claim is
