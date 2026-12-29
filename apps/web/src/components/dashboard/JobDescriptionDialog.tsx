@@ -69,7 +69,25 @@ export interface JobDescriptionDialogProps {
  * The server is the authority and refuses anything longer with a 400 that
  * names the limit (which this dialog shows verbatim); this copy exists only so
  * the counter can say how much room is left before the user finds out the
- * hard way. */
+ * hard way.
+ *
+ * IT IS NOT A `maxLength` ON THE TEXTAREA, and that is a deliberate reversal
+ * (b42b56b's fable review, fix 3 of 3). It was one, which meant the browser
+ * SILENTLY TRUNCATED a longer paste: a 60,000-character description became a
+ * 50,000-character one with no error, no indication, and nothing for the user
+ * to act on -- and the server's carefully-worded 400 became unreachable from
+ * the UI, defeating the "refuse, never truncate" principle the route spends
+ * twenty lines establishing. Silently storing less text than the user pasted
+ * is the exact "the data reached us and we threw it away" shape this ticket
+ * exists to fix, so doing it in the browser instead of the database is no
+ * better.
+ *
+ * So the limit is ADVISORY here and enforced only on the server: the counter
+ * goes red past it, the Save button stays ENABLED (disabling it would make the
+ * 400 unreachable a second way, by a different mechanism), and the server's
+ * own message -- "description must be at most 50000 characters (got 60000)" --
+ * is what the user is shown. See saveJobDescription in @/lib/api, which
+ * carries a 400's message through for precisely this. */
 export const MAX_JOB_DESCRIPTION_LENGTH = 50_000;
 
 type Phase = "loading" | "ready" | "saving";
@@ -107,6 +125,10 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
 
   const trimmed = draft.trim();
   const canSave = phase === "ready" && trimmed !== "";
+  // Advisory only -- it colours the counter and NOTHING else. It must not feed
+  // `canSave`: see MAX_JOB_DESCRIPTION_LENGTH's comment on why the server's
+  // 400 has to stay reachable.
+  const overLimit = trimmed.length > MAX_JOB_DESCRIPTION_LENGTH;
 
   async function handleSave() {
     if (!canSave) return;
@@ -182,13 +204,25 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
             className="min-h-[14rem] w-full resize-y rounded-md border bg-background p-3 font-mono text-xs leading-relaxed"
             value={draft}
             disabled={phase !== "ready"}
-            maxLength={MAX_JOB_DESCRIPTION_LENGTH}
+            // NO maxLength, on purpose -- see MAX_JOB_DESCRIPTION_LENGTH above.
+            // The browser would truncate a long paste silently; the server
+            // refuses it loudly, and loudly is the behaviour this ticket wants.
             onChange={(event) => setDraft(event.target.value)}
             placeholder={phase === "loading" ? "Loading..." : "Paste the job description..."}
           />
-          <p className="text-[11px] text-muted-foreground" data-testid="job-description-counter">
+          <p
+            className={`text-[11px] ${overLimit ? "font-medium text-destructive" : "text-muted-foreground"}`}
+            data-testid="job-description-counter"
+          >
             {draft.length.toLocaleString()} / {MAX_JOB_DESCRIPTION_LENGTH.toLocaleString()}{" "}
             characters
+            {/*
+              The only indication the user gets before pressing Save, now that
+              the textarea no longer truncates for them. Save stays enabled:
+              the server is the authority and its 400 names the exact overage,
+              which is more use than a dead button.
+            */}
+            {overLimit ? " — too long to save" : ""}
           </p>
           {error ? (
             <p data-testid="job-description-error" className="text-xs text-destructive">

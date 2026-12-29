@@ -265,6 +265,104 @@ describe("JobDescriptionDialog", () => {
     expect(screen.getByTestId("save-job-description")).toBeEnabled();
   });
 
+  /**
+   * FIX 3 OF b42b56b's FABLE REVIEW. The textarea carried
+   * `maxLength={50_000}`, so the browser silently truncated a longer paste:
+   * the user got a shortened description with no indication, and the server's
+   * carefully-worded 400 became UNREACHABLE FROM THE UI -- defeating the
+   * "refuse, never truncate" principle the route spends twenty lines
+   * establishing, before the request was even made.
+   *
+   * Two things have to hold and they fail differently, which is why this is
+   * two assertions and not one: an unreachable error message and a swallowed
+   * one look identical from the outside.
+   *
+   *  - The attribute must be GONE. jsdom does not enforce `maxLength` against
+   *    a programmatic value change, so a behavioural test alone would pass
+   *    with the attribute still on the element and still truncating in a real
+   *    browser. Asserting its absence is the only honest pin here.
+   *  - The full over-limit text must actually REACH the server, and its
+   *    refusal must actually be SHOWN -- checked end to end below, through the
+   *    real lib/api client, against a 400 naming the real overage.
+   */
+  it("does NOT truncate an over-limit paste in the browser: the whole thing reaches the server and the server's refusal is what the user sees", async () => {
+    const overage = 50_001;
+    const { calls } = stubFetch({
+      description: null,
+      put: jsonResponse(
+        {
+          error: "invalid_description",
+          message: `description must be at most 50000 characters (got ${overage}).`,
+        },
+        400,
+      ),
+    });
+    const onSaved = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <JobDescriptionDialog application={makeApplication()} onClose={onClose} onSaved={onSaved} />,
+    );
+    const textarea = await screen.findByTestId("job-description-textarea");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+    });
+
+    // The regression pin: no browser-side cap at all. jsdom would not enforce
+    // one below anyway, so the attribute itself is the thing to assert.
+    expect(textarea).not.toHaveAttribute("maxLength");
+    expect(textarea).not.toHaveAttribute("maxlength");
+
+    const tooLong = "w".repeat(overage);
+    fireEvent.change(textarea, { target: { value: tooLong } });
+
+    // Shown before the user presses anything -- the indication they used to
+    // get none of -- while Save stays ENABLED, because disabling it would make
+    // the server's 400 unreachable a second way.
+    expect(screen.getByTestId("job-description-counter")).toHaveTextContent("too long to save");
+    expect(screen.getByTestId("save-job-description")).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId("save-job-description"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("job-description-error")).toHaveTextContent(
+        `description must be at most 50000 characters (got ${overage}).`,
+      );
+    });
+    // All 50,001 characters went over the wire -- nothing trimmed them to
+    // 50,000 on the way, which is what made the 400 reachable at all.
+    const put = calls.find((call) => call.init?.method === "PUT");
+    expect(put).toBeDefined();
+    expect(
+      (JSON.parse(String(put?.init?.body)) as { description: string }).description,
+    ).toHaveLength(overage);
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    // And it is all still in the box, so the user can cut it down rather than
+    // re-paste from scratch.
+    expect(textarea).toHaveValue(tooLong);
+  });
+
+  it("leaves the counter in its ordinary styling, and says nothing about length, for a paste within the limit", async () => {
+    stubFetch({ description: null });
+
+    render(
+      <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    const textarea = await screen.findByTestId("job-description-textarea");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+    });
+
+    fireEvent.change(textarea, { target: { value: "w".repeat(50_000) } });
+
+    const counter = screen.getByTestId("job-description-counter");
+    expect(counter).toHaveTextContent("50,000 / 50,000 characters");
+    expect(counter).not.toHaveTextContent("too long");
+    expect(counter.className).toContain("text-muted-foreground");
+    expect(counter.className).not.toContain("text-destructive");
+  });
+
   it("falls back to its own copy when the server refuses with no message to show", async () => {
     stubFetch({ description: null, put: jsonResponse({ error: "boom" }, 500) });
 

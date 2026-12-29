@@ -380,9 +380,9 @@ describe("PUT /applications/:id/job-description -- the door", () => {
     expect((response.json() as ApplicationJobDescriptionResponse).description).toBe(
       "Widgetworks role",
     );
-    expect(
-      (response.json() as ApplicationJobDescriptionResponse).description,
-    ).not.toContain(String.fromCharCode(0));
+    expect((response.json() as ApplicationJobDescriptionResponse).description).not.toContain(
+      String.fromCharCode(0),
+    );
   });
 });
 
