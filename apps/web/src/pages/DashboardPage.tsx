@@ -4025,10 +4025,7 @@ export function ApplicationRow({
           That holds structurally, not by luck -- see the two children's
           own classes just below for why.
         */}
-        <div
-          className="flex items-start justify-between gap-2"
-          data-testid="application-row-title"
-        >
+        <div className="flex items-start justify-between gap-2" data-testid="application-row-title">
           <div
             className="flex min-w-0 flex-wrap items-baseline gap-2"
             data-testid="application-row-title-text"
