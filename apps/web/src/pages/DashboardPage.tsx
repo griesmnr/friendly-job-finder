@@ -4179,10 +4179,7 @@ export function ApplicationRow({
             control's own markup.
           */}
           {tailoredResume ? (
-            <div
-              className="flex"
-              data-testid="tailored-resume-indicator"
-            >
+            <div className="flex" data-testid="tailored-resume-indicator">
               {/* `flex` collapses the block line box, so the icon's
                   centre aligns with the badge's centre. Without it, a block
                   container's line box includes the strut's descent below
