@@ -447,9 +447,7 @@ describe("DashboardPage", () => {
           );
         }
         if (url.includes("/search/status")) {
-          return Promise.resolve(
-            jsonResponse({ running: false, lastRun: extra.lastRun ?? null }),
-          );
+          return Promise.resolve(jsonResponse({ running: false, lastRun: extra.lastRun ?? null }));
         }
         return Promise.resolve(jsonResponse(applicationsBody));
       });
@@ -548,7 +546,7 @@ describe("DashboardPage", () => {
 
     it("still reads as an ordinary successful search -- 'Found 0 new', no misconfiguration reason -- when both lists are populated and the last completed run genuinely found nothing (acceptance criterion: a real zero-result search must not look like the bug)", async () => {
       const lastRun: SearchRunSummaryResponse = {
-        runId: "11111111-1111-1111-1111-111111111111",
+        id: "11111111-1111-1111-1111-111111111111",
         triggeredBy: "manual",
         startedAt: new Date("2026-12-01T10:00:00Z").toISOString(),
         completedAt: new Date("2026-12-01T10:00:05Z").toISOString(),
@@ -563,7 +561,7 @@ describe("DashboardPage", () => {
           },
         },
         newApplicationCount: 0,
-        newApplicationIds: [],
+        error: null,
       };
       vi.stubGlobal(
         "fetch",
