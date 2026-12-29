@@ -1,0 +1,249 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { RECRUITER_OUTREACH_FIXTURES } from "@/lib/recruiterOutreachFixtures";
+
+import { RecruiterOutreachPane } from "./RecruiterOutreachPane";
+
+/**
+ * Ticket faa49d9. The hard constraint this whole file exists to pin: the
+ * send button must not be able to send anything, under any click
+ * sequence, and the pane must never claim a message went out. Everything
+ * else here is the fixture-state coverage the ticket's acceptance
+ * criteria ask for.
+ */
+
+describe("RecruiterOutreachPane", () => {
+  let fetchSpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    // The component imports no network client at all, but this is the
+    // runtime half of that guarantee: if anything in this tree ever
+    // reaches for `fetch`, this test fails loudly instead of the send
+    // button silently going live. Same `vi.stubGlobal("fetch", ...)`
+    // convention the rest of apps/web's tests use (see lib/api.test.ts).
+    fetchSpy = vi.fn().mockImplementation(() => {
+      throw new Error("RecruiterOutreachPane must never call fetch");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("renders as a dialog in the real page, not a route change", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const dialog = screen.getByTestId("recruiter-outreach-pane");
+    expect(dialog).toHaveAttribute("role", "dialog");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(screen.getByRole("heading", { name: "Find and email old recruiters" })).toBeVisible();
+  });
+
+  it("says plainly that it is a prototype with invented recruiters", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    expect(screen.getByTestId("recruiter-outreach-fixture-notice")).toHaveTextContent(/prototype/i);
+  });
+
+  it("renders every fixture recruiter without any code edit being required", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    for (const recruiter of RECRUITER_OUTREACH_FIXTURES) {
+      const card = screen.getByTestId(`recruiter-card-${recruiter.id}`);
+      expect(within(card).getByTestId("recruiter-name")).toHaveTextContent(recruiter.name);
+      expect(within(card).getByTestId("recruiter-company")).toHaveTextContent(recruiter.company);
+      expect(within(card).getByTestId("recruiter-role")).toHaveTextContent(recruiter.roleDiscussed);
+      expect(within(card).getByTestId("recruiter-how-it-ended")).toHaveTextContent(
+        recruiter.howItEnded,
+      );
+      expect(within(card).getByTestId("recruiter-draft")).toHaveTextContent(
+        recruiter.draft.split("\n")[0] ?? "",
+      );
+    }
+  });
+
+  it("shows both an in-house and an agency recruiter, visibly labelled", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const inHouseCard = screen.getByTestId("recruiter-card-dana-wertheim");
+    expect(within(inHouseCard).getByTestId("recruiter-source-badge")).toHaveTextContent("In-house");
+
+    const agencyCard = screen.getByTestId("recruiter-card-marcus-oyelaran");
+    expect(within(agencyCard).getByTestId("recruiter-source-badge")).toHaveTextContent("Agency");
+  });
+
+  it("shows one where they wrote last and one where she wrote last, with different draft copy", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const theyWroteLast = screen.getByTestId("recruiter-card-priya-chandrasekaran");
+    expect(within(theyWroteLast).getByTestId("recruiter-wrote-last-badge")).toHaveTextContent(
+      "They wrote last",
+    );
+    const theyWroteLastDraft = within(theyWroteLast).getByTestId("recruiter-draft").textContent;
+
+    const sheWroteLast = screen.getByTestId("recruiter-card-marcus-oyelaran");
+    expect(within(sheWroteLast).getByTestId("recruiter-wrote-last-badge")).toHaveTextContent(
+      "You wrote last",
+    );
+    const sheWroteLastDraft = within(sheWroteLast).getByTestId("recruiter-draft").textContent;
+
+    // The point Nicole asked to SEE: a lightly-acknowledge-the-gap note
+    // reads differently from a fresh check-in that never mentions being
+    // ignored.
+    expect(theyWroteLastDraft).not.toEqual(sheWroteLastDraft);
+    expect(theyWroteLastDraft?.toLowerCase()).toMatch(/sorry|quiet|follow(ed)? up|let it drop/);
+    expect(sheWroteLastDraft?.toLowerCase()).not.toMatch(/sorry|ignored|went quiet on you/);
+  });
+
+  it("still lists and drafts a recruiter flagged as a possible scam, rather than hiding them", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const flagged = screen.getByTestId("recruiter-card-trevor-banks");
+    expect(within(flagged).getByTestId("recruiter-scam-flag")).toHaveTextContent(/possible scam/i);
+    // Still has a name, a role, and a real draft -- the flag is advisory,
+    // not a filter that removes any of this.
+    expect(within(flagged).getByTestId("recruiter-name")).toHaveTextContent("Trevor Banks");
+    expect(within(flagged).getByTestId("recruiter-draft").textContent?.length ?? 0).toBeGreaterThan(
+      0,
+    );
+    expect(within(flagged).getByTestId("recruiter-send-button")).toBeInTheDocument();
+  });
+
+  it("shows name, company, role discussed, how it ended, last contact date, and who wrote last for every recruiter", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const card = screen.getByTestId("recruiter-card-isabel-ferreira");
+    expect(within(card).getByTestId("recruiter-name")).toHaveTextContent("Isabel Ferreira");
+    expect(within(card).getByTestId("recruiter-company")).toHaveTextContent(
+      "Vantage Workforce Group",
+    );
+    expect(within(card).getByTestId("recruiter-role")).toHaveTextContent("DevOps Engineer");
+    expect(within(card).getByTestId("recruiter-how-it-ended")).toHaveTextContent(
+      "filled internally",
+    );
+    expect(within(card).getByTestId("recruiter-last-contact")).toHaveTextContent("Nov 1, 2026");
+    expect(within(card).getByTestId("recruiter-wrote-last-badge")).toHaveTextContent(
+      "You wrote last",
+    );
+  });
+
+  it("the send button cannot send anything -- clicking it never reaches the network and never claims success", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const card = screen.getByTestId("recruiter-card-priya-chandrasekaran");
+    const sendButton = within(card).getByTestId("recruiter-send-button");
+
+    expect(sendButton).not.toBeDisabled();
+    expect(sendButton).toHaveTextContent("Send");
+
+    fireEvent.click(sendButton);
+
+    // No network call of any kind, from this click or the render leading
+    // up to it.
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // It is now CLEARLY inert, not silently broken: the label changes and
+    // an explicit note appears saying nothing was sent.
+    expect(sendButton).toHaveTextContent("Not sent (prototype)");
+    expect(within(card).getByTestId("recruiter-send-acknowledgement")).toHaveTextContent(
+      /prototype.*nothing was sent/i,
+    );
+
+    // Clicking again is still a no-op, not a second "send".
+    fireEvent.click(sendButton);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("every draft has its own send button -- there is no batch/approve-all control", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    expect(screen.getAllByTestId("recruiter-send-button")).toHaveLength(
+      RECRUITER_OUTREACH_FIXTURES.length,
+    );
+    expect(screen.queryByRole("button", { name: /send all/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve all/i })).not.toBeInTheDocument();
+  });
+
+  it("sending one recruiter's draft does not affect any other recruiter's send button", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const sent = screen.getByTestId("recruiter-card-priya-chandrasekaran");
+    fireEvent.click(within(sent).getByTestId("recruiter-send-button"));
+    expect(within(sent).getByTestId("recruiter-send-button")).toHaveTextContent(
+      "Not sent (prototype)",
+    );
+
+    const untouched = screen.getByTestId("recruiter-card-marcus-oyelaran");
+    expect(within(untouched).getByTestId("recruiter-send-button")).toHaveTextContent("Send");
+    expect(
+      within(untouched).queryByTestId("recruiter-send-acknowledgement"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("Prev/Next move through the fixtures and report position, without erroring in a jsdom environment", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    expect(screen.getByTestId("recruiter-outreach-position")).toHaveTextContent(
+      `1 of ${RECRUITER_OUTREACH_FIXTURES.length}`,
+    );
+    expect(screen.getByTestId("recruiter-outreach-prev")).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("recruiter-outreach-next"));
+    expect(screen.getByTestId("recruiter-outreach-position")).toHaveTextContent(
+      `2 of ${RECRUITER_OUTREACH_FIXTURES.length}`,
+    );
+    expect(screen.getByTestId("recruiter-outreach-prev")).not.toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("recruiter-outreach-prev"));
+    expect(screen.getByTestId("recruiter-outreach-position")).toHaveTextContent(
+      `1 of ${RECRUITER_OUTREACH_FIXTURES.length}`,
+    );
+  });
+
+  it("Next is disabled on the last recruiter and does not run past the end", () => {
+    render(<RecruiterOutreachPane onClose={vi.fn()} />);
+
+    const next = screen.getByTestId("recruiter-outreach-next");
+    for (let i = 1; i < RECRUITER_OUTREACH_FIXTURES.length; i += 1) {
+      fireEvent.click(next);
+    }
+    expect(screen.getByTestId("recruiter-outreach-position")).toHaveTextContent(
+      `${RECRUITER_OUTREACH_FIXTURES.length} of ${RECRUITER_OUTREACH_FIXTURES.length}`,
+    );
+    expect(next).toBeDisabled();
+
+    fireEvent.click(next);
+    expect(screen.getByTestId("recruiter-outreach-position")).toHaveTextContent(
+      `${RECRUITER_OUTREACH_FIXTURES.length} of ${RECRUITER_OUTREACH_FIXTURES.length}`,
+    );
+  });
+
+  it("closes via the Close button", () => {
+    const onClose = vi.fn();
+    render(<RecruiterOutreachPane onClose={onClose} />);
+
+    fireEvent.click(screen.getByTestId("close-recruiter-outreach-pane"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes via clicking the backdrop, but not via clicking inside the pane", () => {
+    const onClose = vi.fn();
+    render(<RecruiterOutreachPane onClose={onClose} />);
+
+    fireEvent.click(screen.getByTestId("recruiter-outreach-pane"));
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("recruiter-outreach-backdrop"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes on Escape", () => {
+    const onClose = vi.fn();
+    render(<RecruiterOutreachPane onClose={onClose} />);
+
+    fireEvent.keyDown(screen.getByTestId("recruiter-outreach-backdrop"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

@@ -1509,6 +1509,58 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("recruiter outreach entry point (ticket faa49d9, epic 7cb2f02)", () => {
+    it("renders the entry point as a plain control in the real dashboard, and opens/closes the pane", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [],
+        pagination: { limit: 20, offset: 0, total: 0 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      // Reachable even for a user with zero applications -- same
+      // "header renders regardless of the empty state" shape as
+      // settings-link/preferences-link just above, and consistent with
+      // not gating this behind a feature flag (2dd48a2) or behind
+      // lastSearchRun the way EmailToolsSection is.
+      await waitFor(() => {
+        expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
+      });
+
+      const entry = screen.getByTestId("recruiter-outreach-entry");
+      expect(entry).toHaveTextContent("Find and email old recruiters");
+      // A plain button, not a badge/toast -- ticket 633c31a's "the entry
+      // point is a control, not an announcement" applies here too.
+      expect(entry.tagName).toBe("BUTTON");
+
+      expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
+
+      fireEvent.click(entry);
+      expect(screen.getByTestId("recruiter-outreach-pane")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("close-recruiter-outreach-pane"));
+      expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
+    });
+
+    it("renders in the real dashboard for a user with real applications too, not only the empty state", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [makeApplication()],
+        pagination: { limit: 20, offset: 0, total: 1 },
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Acme Co")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId("recruiter-outreach-entry"));
+      expect(screen.getByTestId("recruiter-outreach-pane")).toBeInTheDocument();
+    });
+  });
+
   describe("application preferences nudge (ticket 476f4a3)", () => {
     // Every test here mocks GET /application-preferences explicitly by URL
     // (apps/api/src/application-preferences/routes.ts's `configured` flag --
