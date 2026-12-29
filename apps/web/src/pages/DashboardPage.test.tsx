@@ -3762,6 +3762,22 @@ describe("DashboardPage", () => {
       return { headerDiv, titleDiv, actionsDiv };
     }
 
+    it("left-justifies the actions cluster -- Nicole's own words, 'Let's left justify the buttons now' (ticket cardlayout, was justify-end)", () => {
+      const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const classes = actionsDiv.className.split(/\s+/);
+      expect(classes).toContain("justify-start");
+      expect(classes).not.toContain("justify-end");
+    });
+
     it("stacks the title and the actions cluster in a flex-col -- no shared row, no justify-between/items-start on the pair", () => {
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
