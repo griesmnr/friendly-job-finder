@@ -12779,7 +12779,7 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
     });
 
-    it("shows 'Tailored' with a working download link, and NO invented score, when the stored record's matchScore is null (the known gap from e974eb6's review)", async () => {
+    it("shows ONE compact icon control, not a pill plus a link, with a working download href and an accessible name reachable without hover (ticket bfd1536)", async () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
       render(
         <ApplicationRow
@@ -12791,10 +12791,10 @@ describe("DashboardPage", () => {
       );
 
       const indicator = await screen.findByTestId("tailored-resume-indicator");
-      expect(indicator).toHaveTextContent("Tailored");
-      // Show nothing rather than a zero: no "%" anywhere in this indicator
-      // when the server never scored this file.
-      expect(indicator.textContent ?? "").not.toMatch(/%/);
+      // ONE control inside the indicator wrapper, not two (a pill and a
+      // link) -- the link IS the whole control now.
+      expect(indicator.children.length).toBe(1);
+
       const link = screen.getByTestId("tailored-resume-download-link");
       expect(link).toHaveAttribute(
         "href",
@@ -12803,18 +12803,33 @@ describe("DashboardPage", () => {
       // A plain anchor -- works after a reload or in a later session,
       // unlike dialog state, because it isn't any.
       expect(link.tagName).toBe("A");
-      // Ticket 8b352c9: no `download` attribute. "acme-tailored.docx" above
-      // is the STALE stored name from before 3387ba3 -- the server's
+      // Ticket 8b352c9's trap: no `download` attribute. "acme-tailored.docx"
+      // above is the STALE stored name from before 3387ba3 -- the server's
       // Content-Disposition on the file route carries the real,
       // differentiated `<Company>-<Role>.docx` name, and nothing this
       // component has gives it that real name to put in a `download`
-      // attribute truthfully, so it carries none at all and the label says
-      // only "Download" (asserted below), never a filename.
+      // attribute truthfully. Pinned here so this trap cannot come back
+      // silently.
       expect(link).not.toHaveAttribute("download");
-      expect(link.textContent).toBe("Download");
+      // THE ACCESSIBILITY ACCEPTANCE CRITERION: the control's accessible
+      // name is asserted directly via role+name, not merely "does some
+      // element with this testid exist" -- an icon-only control can pass
+      // a bare existence check while being completely unlabelled for
+      // anyone not hovering it with a mouse.
+      expect(
+        screen.getByRole("link", { name: "Download tailored résumé" }),
+      ).toBe(link);
+      // The tooltip is a MOUSE-ONLY bonus on top of that accessible name,
+      // not the only way to learn what this control does.
+      expect(link).toHaveAttribute("title", "Download tailored résumé");
     });
 
-    it("shows the real stored score when the server has one, never a zero it didn't earn", async () => {
+    it("renders no match-score anywhere -- the pill that used to show one is gone, and nothing invents a replacement (ticket bfd1536)", async () => {
+      // `tailored_resumes.match_score` is never written today (known gap,
+      // e974eb6's review), so the collapsed control never had a score to
+      // show either way -- asserted here with a non-null score from the
+      // server, specifically to prove this isn't passing by accident
+      // because the fixture happened to be null.
       vi.stubGlobal(
         "fetch",
         vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord({ matchScore: 88 }))),
@@ -12829,7 +12844,47 @@ describe("DashboardPage", () => {
       );
 
       const indicator = await screen.findByTestId("tailored-resume-indicator");
-      expect(indicator).toHaveTextContent("Tailored, 88%");
+      expect(indicator.textContent ?? "").not.toMatch(/%/);
+      expect(indicator.textContent ?? "").not.toMatch(/\d/);
+    });
+
+    it("disables the 'Tailor resume' button once a tailored resume exists, so the button itself carries the done-ness (ticket bfd1536)", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1", currentStatus: "backlog" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      await screen.findByTestId("tailored-resume-indicator");
+      // Still rendered (not hidden -- that gate is `showTailorResume`'s own
+      // terminal-status rule, untouched), just disabled.
+      expect(screen.getByTestId("tailor-resume-button")).toBeDisabled();
+    });
+
+    it("leaves the 'Tailor resume' button enabled while no tailored resume exists yet", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(
+            jsonResponse({ error: "tailored_resume_not_found", message: "none" }, 404),
+          ),
+      );
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1", currentStatus: "backlog" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      await act(async () => {});
+      expect(screen.getByTestId("tailor-resume-button")).not.toBeDisabled();
     });
 
     it("treats a 200 response with no recognizable tailored-resume shape the same as 'none exists', rather than rendering a broken indicator", async () => {
@@ -12889,8 +12944,10 @@ describe("DashboardPage", () => {
         />,
       );
 
-      const indicator = await screen.findByTestId("tailored-resume-indicator");
-      expect(indicator).toHaveTextContent("Tailored, 70%");
+      await screen.findByTestId("tailored-resume-indicator");
+      expect(
+        screen.getByRole("link", { name: "Download tailored résumé" }),
+      ).toBeInTheDocument();
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   });

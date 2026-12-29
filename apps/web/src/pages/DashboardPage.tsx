@@ -3707,6 +3707,15 @@ export function ApplicationRow({
             doc comment for why) on an application in a terminal status,
             where tailoring is preparation for an application that is not
             going to happen.
+
+            Ticket bfd1536: disabled (not hidden) once `tailoredResume` is
+            non-null, so the BUTTON itself carries the done-ness instead of
+            a separate "Tailored" pill announcing it beside a "Download"
+            link -- the mismatch ("one is a status and one is a download",
+            her words) that ticket collapsed into the single compact
+            control just below. `showTailorResume`'s own gate (terminal
+            status -> hidden) still applies on top of this; the two are
+            independent.
           */}
           {showTailorResume ? (
             <Button
@@ -3716,6 +3725,7 @@ export function ApplicationRow({
               className="h-11 sm:h-9"
               data-testid="tailor-resume-button"
               onClick={() => onTailorResume(application)}
+              disabled={tailoredResume !== null}
             >
               Tailor resume
             </Button>
@@ -3809,19 +3819,36 @@ export function ApplicationRow({
         "hasn't answered yet" and "genuinely none exists" -- there is
         nothing more honest to show for either one.
 
-        matchScore is rendered exactly as the server sends it, NULL
-        INCLUDED -- `tailored_resumes.match_score` is never written today
-        (known gap, e974eb6's review), and showing a 0 here would invent a
-        number the server never produced. "Tailored" alone, with no
-        number, is the honest rendering of that gap.
+        Ticket bfd1536: this used to be a status pill ("Tailored" or
+        "Tailored, N%") sitting beside a separate plain-text "Download"
+        link -- state and action wearing two different shapes, which is
+        what Nicole was reacting to ("one is a status and one is a
+        download"). Collapsed into ONE control: a document icon that both
+        IS the download link and, by existing at all, says a tailored
+        resume exists -- the tailor button above is what now carries the
+        "done" status (disabled once this renders), so this no longer has
+        to.
+
+        MATCH SCORE: the pill's only differentiator used to be
+        `matchScore`, which `tailored_resumes.match_score` never actually
+        writes today (known gap, e974eb6's review) -- so the pill always
+        rendered bare "Tailored" in practice, and collapsing it costs
+        nothing real. Nothing in this control shows the score now. Where
+        it would land if that gap is ever filled: a second, equally
+        compact element here (e.g. a small percentage badge immediately
+        before or after this icon) -- not a reason to bring back a
+        separate pill.
+
+        ACCESSIBILITY (her own sketch was hover-only, amended here): a
+        bare icon with a tooltip that only appears on hover has no signal
+        for touch or keyboard/screen-reader use (9d54f27 is already open
+        about exactly that gap elsewhere on this page). The `sr-only` span
+        below is this link's ACCESSIBLE NAME regardless of input method;
+        `title` is a mouse-only bonus on top of it, not the only way to
+        learn what this does.
       */}
       {tailoredResume ? (
-        <div className="mt-1 flex items-center gap-2" data-testid="tailored-resume-indicator">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5 text-xs font-semibold text-secondary-foreground">
-            {tailoredResume.matchScore === null
-              ? "Tailored"
-              : `Tailored, ${tailoredResume.matchScore}%`}
-          </span>
+        <div className="mt-1" data-testid="tailored-resume-indicator">
           {/*
             Ticket 8b352c9: no `download` attribute here. One used to carry
             `tailoredResume.fileName` -- the stale, undifferentiated
@@ -3838,10 +3865,24 @@ export function ApplicationRow({
           */}
           <a
             href={tailoredResumeFileUrl(application.id)}
-            className="text-xs font-medium text-primary hover:underline"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
             data-testid="tailored-resume-download-link"
+            title="Download tailored résumé"
           >
-            Download
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="h-4 w-4"
+            >
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+              <path d="M14 2v6h6" />
+            </svg>
+            <span className="sr-only">Download tailored résumé</span>
           </a>
         </div>
       ) : null}
