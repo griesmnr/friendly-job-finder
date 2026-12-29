@@ -64,14 +64,7 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
 
 const JOBS = "applybot_jobs";
 
-const STATUSES = [
-  "queued",
-  "running",
-  "succeeded",
-  "failed",
-  "needs_human",
-  "cancelled",
-] as const;
+const STATUSES = ["queued", "running", "succeeded", "failed", "needs_human", "cancelled"] as const;
 const OLD_STATUSES = ["queued", "running", "succeeded", "failed", "needs_human"] as const;
 
 const STATUS_CHECK = "applybot_jobs_status_check";

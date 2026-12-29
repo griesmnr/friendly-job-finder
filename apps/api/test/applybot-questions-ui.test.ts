@@ -831,7 +831,11 @@ describe("POST /applybot/jobs/:jobId/abandon", () => {
     const app = buildApp({ logger: false });
     const fixture = await makeJob();
     const { leaseId } = await claimFixture(fixture);
-    await pauseFixture(fixture, leaseId, structuralQuestion("A multi-page form ApplyBot cannot complete."));
+    await pauseFixture(
+      fixture,
+      leaseId,
+      structuralQuestion("A multi-page form ApplyBot cannot complete."),
+    );
     const token = await signInAs(fixture.userId);
 
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/abandon`, token);
