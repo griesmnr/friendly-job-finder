@@ -81,7 +81,13 @@ import { getPool } from "../db/client.js";
 // statement that cannot write the column cannot clear it.
 // --------------------------------------------------------------------------
 
-export type ApplyJobStatus = "queued" | "running" | "succeeded" | "failed" | "needs_human";
+export type ApplyJobStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "needs_human"
+  | "cancelled";
 
 /**
  * How far a job got. Written durably as the job advances, and the only
@@ -1228,6 +1234,115 @@ export async function resumeApplyJob(
     return { kind: "not-resumable" };
   }
   return { kind: "resumed", job: mapJobRow(result.rows[0]) };
+}
+
+// --------------------------------------------------------------------------
+// ABANDON (ticket 5774682, following up on b1f1a40/a7c7578's pause-and-
+// resume and b3235ef's enqueue route).
+//
+// THE PROBLEM THIS EXISTS FOR, measured rather than assumed (see the
+// ticket's PM addendum): resumeApplyJob's `-1` and claimNextApplyJob's `+1`
+// on `attempts` cancel exactly, by design (jobs.ts:971's comment on resume
+// not consuming an attempt). That is correct for a job pausing on
+// ANSWERABLE questions -- a user who answers three questions in three
+// rounds must keep the whole crash-retry budget. It is a problem for a
+// STRUCTURAL pause (a multi-page form, an unresolvable submit control):
+// there is nothing to answer, so every press of Resume re-plans, pauses
+// again at the same place, costs nothing from `attempts`, and
+// `applybot_job_questions` grows an ordinal-continuing copy of the same
+// notice forever. Nothing else in the system bounds that loop. Abandon is
+// the bound: it gives the user a way to end the attempt instead of being
+// stuck re-pressing a button that can never resolve it.
+// --------------------------------------------------------------------------
+
+export type AbandonApplyJobOutcome =
+  | { kind: "abandoned"; job: ApplyJob }
+  /**
+   * No job of this user's with that id is in an abandonable state. Covers
+   * "not yours", "does not exist", "not paused" and "paused past the
+   * submit boundary" -- deliberately one outcome, the same posture
+   * ResumeApplyJobOutcome takes and for the same reason: distinguishing
+   * them would tell a caller whether someone else's job id exists.
+   */
+  | { kind: "not-abandonable" };
+
+/**
+ * The durable, human-readable record of why this job ended -- written for
+ * the same reason every other terminal transition in this file writes one
+ * (§6.8's "it writes down what happened"), even though the schema does not
+ * REQUIRE it for `cancelled` the way it does for `failed`/`needs_human`
+ * (see migration 1799200000000's header on why that CHECK was deliberately
+ * left unchanged).
+ */
+export const ABANDONED_REASON =
+  "Ended by the user before ApplyBot could finish. No application was submitted.";
+
+/**
+ * Ends a structural pause on the user's own say-so, with NO WORKER LEASE --
+ * the whole point, since the user does not have one and should not need
+ * one. Moves the job to `cancelled` (see migration 1799200000000 for why
+ * that is a new status rather than a reuse of `failed`) and, because
+ * `cancelled` is not in ACTIVE_STATUSES, the application becomes
+ * enqueueable again the instant this commits -- the same
+ * applybot_jobs_one_active_per_application index that blocked a second
+ * enqueue while this row was `needs_human` simply stops matching it.
+ *
+ * THE PREDICATE IS THE WHOLE FUNCTION, same shape and same reasoning as
+ * resumeApplyJob's (§5.3):
+ *
+ *     status = 'needs_human'
+ *     AND phase = ANY(PRE_SUBMIT_PHASES)
+ *     AND submit_attempted_at IS NULL
+ *
+ * ...plus `user_id`, so a job id belonging to someone else is simply not
+ * found -- the same composite scoping every route in this file uses, and
+ * the same 404-indistinguishable-from-not-found posture the caller (see
+ * routes.ts) gives it. All three non-ownership clauses are load-bearing:
+ * `status` keeps this from "abandoning" a job that already finished on its
+ * own, `phase` is the fail-closed allowlist the claim predicate and
+ * resumeApplyJob both use, and `submit_attempted_at IS NULL` is the one
+ * that still holds even if a phase is ever added to PRE_SUBMIT_PHASES by
+ * mistake. Together they are also exactly the acceptance criterion "refused
+ * from `running` and from any post-submit-boundary state": `running` fails
+ * the `status` clause, and every post-submit-boundary needs_human job fails
+ * BOTH the `phase` clause (its phase is 'submitting'/'submitted', never a
+ * member of PRE_SUBMIT_PHASES) and the `submit_attempted_at` clause (it is
+ * never NULL there -- that is what crossing the boundary means).
+ *
+ * NEVER WRITES submit_attempted_at, deliberately, same reasoning as
+ * resumeApplyJob: a statement that does not mention the column cannot clear
+ * it, and the column is write-once in the database besides (migration
+ * 1798700000000's trigger) -- so there is no spelling of abandon, here or
+ * later, that could un-submit a job that actually crossed the boundary.
+ *
+ * DOES NOT TOUCH applybot_job_questions OR applybot_job_plans (ticket
+ * scope, "Out"): the record of what ApplyBot asked and decided stays,
+ * exactly as it is after any other terminal transition. Only the job row
+ * moves.
+ */
+export async function abandonApplyJob(
+  userId: string,
+  jobId: string,
+): Promise<AbandonApplyJobOutcome> {
+  const result = await getPool().query<ApplyJobRow>(
+    `UPDATE applybot_jobs
+     SET status = 'cancelled',
+         finished_at = now(),
+         error = $4,
+         lease_id = NULL,
+         heartbeat_at = NULL
+     WHERE id = $1
+       AND user_id = $2
+       AND status = 'needs_human'
+       AND phase = ANY ($3::text[])
+       AND submit_attempted_at IS NULL
+     RETURNING ${JOB_COLUMNS}`,
+    [jobId, userId, [...PRE_SUBMIT_PHASES], ABANDONED_REASON],
+  );
+  if (result.rows.length === 0) {
+    return { kind: "not-abandonable" };
+  }
+  return { kind: "abandoned", job: mapJobRow(result.rows[0]) };
 }
 
 export async function findApplyJob(jobId: string): Promise<ApplyJob | null> {

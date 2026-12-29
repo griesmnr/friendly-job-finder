@@ -1921,6 +1921,17 @@ export interface ApplyBotResumeResponse {
   status: "resumed";
 }
 
+/**
+ * Ends a structural pause (ticket 5774682) -- POST
+ * /applybot/jobs/:jobId/abandon. Mirrors ApplyBotResumeResponse's shape;
+ * see apps/api/src/applybot/jobs.ts's abandonApplyJob for what moving to
+ * `cancelled` means and why it exists alongside resume rather than instead
+ * of it.
+ */
+export interface ApplyBotAbandonResponse {
+  status: "abandoned";
+}
+
 // --------------------------------------------------------------------------
 // ENQUEUEING A JOB, AND THE QUEUE DISPLAY (ticket b3235ef, child #7 of
 // epic 7dfa30b). This is the route and the button that reach

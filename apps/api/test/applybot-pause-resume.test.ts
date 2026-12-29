@@ -1,11 +1,13 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  ABANDONED_REASON,
   APPLY_JOB_PHASES,
   MAX_APPLY_JOB_ATTEMPTS,
   PRE_SUBMIT_PHASES,
   SUBMITTED_NOT_RECORDED_REASON,
   SUBMIT_BOUNDARY_PHASES,
   UNKNOWN_SUBMIT_REASON,
+  abandonApplyJob,
   beginApplyJobSubmit,
   claimNextApplyJob,
   employerServerAnsweredReason,
@@ -760,6 +762,160 @@ describe("resumeApplyJob's predicate", () => {
       // to move to a boundary phase instead for CHECK #2 to accept it
       // again. ('submitting' is the honest phase for a row that carries a
       // submit_attempted_at, which is exactly what the constraint says.)
+      async () => {
+        await pool.query("UPDATE applybot_jobs SET phase = 'submitting' WHERE id = $1", [
+          paused.jobId,
+        ]);
+      },
+    );
+  });
+});
+
+// --------------------------------------------------------------------------
+// Abandon (ticket 5774682): the only bound on a STRUCTURAL pause, which
+// Resume alone cannot terminate -- re-planning a multi-page form reaches the
+// same pause every time, at no cost to `attempts` (see jobs.ts's own header
+// on why resume giving the attempt back is correct and the gap it leaves).
+// Same predicate shape as resumeApplyJob's, so most of these mirror that
+// describe block's own cases one for one.
+// --------------------------------------------------------------------------
+const STRUCTURAL_NOTICE = [
+  {
+    questionText: "This application is a multi-page form ApplyBot cannot complete on its own.",
+    controlKind: "choice",
+    options: [],
+    kind: "structural",
+  },
+] as const;
+
+describe("abandonApplyJob's predicate", () => {
+  it("ends a structural pause as 'cancelled', leaves the questions in place, and makes the application enqueueable again", async () => {
+    const { userId, applicationId, jobId } = await makeJob();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(
+        claimed.id,
+        claimed.leaseId,
+        "Structural pause",
+        STRUCTURAL_NOTICE,
+      ),
+    ).toBe("paused");
+
+    const outcome = await abandonApplyJob(userId, jobId);
+    expect(outcome.kind).toBe("abandoned");
+
+    const ended = await requireJob(jobId);
+    expect(ended.status).toBe("cancelled");
+    expect(ended.error).toBe(ABANDONED_REASON);
+    expect(ended.finishedAt).toBeInstanceOf(Date);
+    expect(ended.leaseId).toBeNull();
+    expect(ended.heartbeatAt).toBeNull();
+    // Out of scope (ticket 5774682): abandoning does not delete the
+    // record of what ApplyBot asked.
+    expect(await listApplyJobQuestions(userId, jobId)).toHaveLength(1);
+
+    // THE ACCEPTANCE CRITERION: #7's ACTIVE_STATUSES no longer sees this
+    // row, so the application can be queued again -- asserted against the
+    // real enqueue path, not assumed from the status value alone.
+    const reenqueued = await enqueueApplyJob(userId, applicationId);
+    expect(reenqueued.kind).toBe("enqueued");
+    expect(reenqueued.kind === "enqueued" ? reenqueued.job.id : null).not.toBe(jobId);
+  });
+
+  it("also ends an ordinary field-question pause, not only a structural one -- the predicate does not distinguish them", async () => {
+    const { userId, jobId } = await makeJob();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+
+    expect((await abandonApplyJob(userId, jobId)).kind).toBe("abandoned");
+    expect((await requireJob(jobId)).status).toBe("cancelled");
+  });
+
+  it("is scoped to the owner: another user's id does not abandon it, and changes nothing", async () => {
+    const { jobId } = await makeJob();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "q", STRUCTURAL_NOTICE),
+    ).toBe("paused");
+    const stranger = await createUser("abandon-stranger@example.com");
+
+    expect(await abandonApplyJob(stranger.id, jobId)).toEqual({ kind: "not-abandonable" });
+    expect((await requireJob(jobId)).status).toBe("needs_human");
+  });
+
+  it("refuses a job that is queued, running or finished -- abandon is for a PAUSE, not a withdrawal of any job", async () => {
+    const { userId, jobId } = await makeJob();
+    expect(await abandonApplyJob(userId, jobId), "queued").toEqual({ kind: "not-abandonable" });
+
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(jobId);
+    expect(await abandonApplyJob(userId, jobId), "running").toEqual({ kind: "not-abandonable" });
+
+    expect(
+      await markApplyJobSucceeded(claimed.id, claimed.leaseId, {
+        finalUrl: "https://example.com/done",
+        pageTitle: "Thanks",
+        httpStatus: 200,
+      }),
+    ).toBe(true);
+    expect(await abandonApplyJob(userId, jobId), "succeeded").toEqual({ kind: "not-abandonable" });
+  });
+
+  it("refuses an id that does not exist", async () => {
+    const { userId } = await makeJob();
+    expect(await abandonApplyJob(userId, "00000000-0000-0000-0000-000000000000")).toEqual({
+      kind: "not-abandonable",
+    });
+  });
+
+  it("REFUSES a job parked past the submit boundary -- the acceptance criterion this ticket names explicitly: abandon must not let a maybe-submitted job become requeueable", async () => {
+    // Real production path: navigate -> fill -> cross the boundary -> an
+    // error recorded AT the boundary, exactly like
+    // test/applications.test.ts's "stuck PAST the submit boundary" case.
+    const { userId, jobId, leaseId } = await reachSubmitBoundary();
+    const outcome = await recordApplyJobError(jobId, leaseId, "the click timed out");
+    expect(outcome).toBe("needs_human");
+    const stuck = await requireJob(jobId);
+    expect(stuck.status).toBe("needs_human");
+    expect(stuck.submitAttemptedAt).toBeInstanceOf(Date);
+    expect(isPastSubmitBoundary(stuck.phase)).toBe(true);
+
+    expect(await abandonApplyJob(userId, jobId)).toEqual({ kind: "not-abandonable" });
+
+    const stillStuck = await requireJob(jobId);
+    expect(stillStuck.status).toBe("needs_human");
+    expect(stillStuck.submitAttemptedAt).toEqual(stuck.submitAttemptedAt);
+  });
+
+  it("the submit_attempted_at IS NULL clause is load-bearing on its own, same as resumeApplyJob's", async () => {
+    // Same scenario as resumeApplyJob's own version of this test: someone
+    // widens PRE_SUBMIT_PHASES or the phase filter without noticing the
+    // column, and this clause is the last thing standing. CHECK #2 is
+    // dropped here to build the row it is normally the backstop against.
+    const paused = await makeJob();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "q", STRUCTURAL_NOTICE),
+    ).toBe("paused");
+
+    await withoutChecks(
+      [SUBMIT_ATTEMPT_MATCHES_PHASE],
+      async () => {
+        await pool.query("UPDATE applybot_jobs SET submit_attempted_at = now() WHERE id = $1", [
+          paused.jobId,
+        ]);
+        const drifted = await requireJob(paused.jobId);
+        expect(drifted.status).toBe("needs_human");
+        expect(PRE_SUBMIT_PHASES as readonly string[]).toContain(drifted.phase);
+        expect(drifted.submitAttemptedAt).toBeInstanceOf(Date);
+
+        expect(await abandonApplyJob(paused.userId, paused.jobId)).toEqual({
+          kind: "not-abandonable",
+        });
+        expect((await requireJob(paused.jobId)).status).toBe("needs_human");
+      },
       async () => {
         await pool.query("UPDATE applybot_jobs SET phase = 'submitting' WHERE id = $1", [
           paused.jobId,
