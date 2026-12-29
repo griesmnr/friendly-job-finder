@@ -437,6 +437,32 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   the agent fully controls and "don't background it" is advice it cannot
   follow.
 
+  **AWARENESS OF THE TRAP PRODUCES A WORKAROUND WITH THE SAME DEFECT.**
+  Stranding twenty-nine, an hour after twenty-eight, same night. That agent
+  wrote: *"I've started a background watcher polling the full suite's output;
+  it will notify me when it finishes (I'm monitoring via an explicit polling
+  loop, **not relying on a bare background-task promise, per the known
+  stranding trap**)."*
+
+  It named the trap, in the prompt's own words, and then built something that
+  fails identically -- because **a polling loop requires the agent to be
+  running in order to poll.** The turn ends, nothing executes the loop, and
+  the watcher is not watching.
+
+  **The general form, which is the transferable part: any mechanism that
+  depends on the agent being alive to observe a result cannot report a result
+  that arrives after the agent stops.** A watcher, a poll loop, a `Monitor`
+  task, a second background job checking the first -- all the same. The only
+  thing that works is not stopping, which means the suite must finish *inside
+  a tool call that is still open*. That is what `timeout: 600000` buys and the
+  only thing that does.
+
+  So a prompt that explains the trap can make this **worse**, not better: an
+  agent that understands the failure mode will engineer around it, and the
+  engineering is where the defect reappears, now dressed as diligence. Put
+  `timeout: 600000` in the prompt as an instruction to follow, not as a
+  problem to solve.
+
   **WHY wording fails, found 2026-12-29 and the first causal explanation
   this section has had.** Stranding number twenty-eight (the `340ed9b`
   review-fix agent) reported: *"The full suite run is executing in the
