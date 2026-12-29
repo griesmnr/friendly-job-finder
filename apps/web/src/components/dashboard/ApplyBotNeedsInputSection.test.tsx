@@ -749,6 +749,29 @@ describe("ApplyBotNeedsInputSection", () => {
     expect(await screen.findByTestId("applybot-action-error-job-1")).toBeInTheDocument();
   });
 
+  /**
+   * Ticket b26ada9: the API now 404s (instead of a false 200) when the job
+   * moved on -- resumed, succeeded, failed, or abandoned -- while this form
+   * was still open. Retrying can never succeed, so this drops the card
+   * rather than showing the "Try again" line above, which only belongs to
+   * failures that might.
+   */
+  it("drops the job from the list (no 'try again' line) when saving 404s because the job is no longer answerable", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    mockAnswer.mockResolvedValue({ ok: false, status: 404 });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    fireEvent.change(await screen.findByTestId("applybot-question-job-1-q-1"), {
+      target: { value: "x" },
+    });
+    fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
+  });
+
   it("resumes a job and removes it from the list", async () => {
     mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
     mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
