@@ -6768,14 +6768,37 @@ describe("DashboardPage", () => {
           });
           vi.stubGlobal("fetch", fetchMock);
 
+          // Ticket f75fcd9: count requests to THIS poll loop's own endpoint
+          // only, not the page's total request count. The total is fragile
+          // by construction -- DashboardPage fires several OTHER one-shot
+          // mount-time fetches (session, preferences, the applybot queue,
+          // ApplyBotNeedsInputSection's own needs-input check, ...) whose
+          // React-effect flush timing relative to this test's `waitFor` is
+          // not something this test is about, and is not even stable
+          // across identical runs (ApplyBotNeedsInputSection's passive
+          // effect has been observed to flush either before the snapshot
+          // below or as a side effect of `unmount()` itself forcing a final
+          // flush of still-pending effects). Any one of those -- including
+          // one none of today's four tickets touch -- can shift the
+          // absolute total by exactly one and fail this test for a reason
+          // that has nothing to do with whether polling actually stopped.
+          // Scoping to `/search/status` makes the assertion about the one
+          // thing this test exists to guard: this endpoint, specifically,
+          // gets no further requests once unmounted.
+          function searchStatusCallCount() {
+            return fetchMock.mock.calls.filter(([input]) =>
+              String(input).includes("/search/status"),
+            ).length;
+          }
+
           const { unmount } = render(<DashboardPage />);
 
           await waitFor(() => {
             expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
           });
 
-          const callCountAtUnmount = fetchMock.mock.calls.length;
-          expect(callCountAtUnmount).toBeGreaterThan(0);
+          const searchStatusCallsAtUnmount = searchStatusCallCount();
+          expect(searchStatusCallsAtUnmount).toBeGreaterThan(0);
 
           unmount();
 
@@ -6787,7 +6810,7 @@ describe("DashboardPage", () => {
             await vi.advanceTimersByTimeAsync(120000);
           });
 
-          expect(fetchMock.mock.calls.length).toBe(callCountAtUnmount);
+          expect(searchStatusCallCount()).toBe(searchStatusCallsAtUnmount);
         } finally {
           vi.useRealTimers();
         }
