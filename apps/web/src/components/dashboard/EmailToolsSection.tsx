@@ -140,10 +140,12 @@ import { cn } from "@/lib/utils";
  * her tracker, and that this is acceptable because removal became cheap
  * (945e806's delete, ed55128's dedupe, 7e57bb7's thread grouping,
  * `application_deleted_at`). "Cheap" has to be literally true here: ONE CLICK,
- * NO CONFIRMATION DIALOG. DeleteApplicationDialog's confirmation is right for
- * a row she typed herself and has lived with for weeks; it is wrong for a row
- * this app created ten seconds ago without asking, where the dialog would be
- * the app asking her to confirm undoing its own guess.
+ * NO CONFIRMATION DIALOG. A confirmation dialog (the application card's own
+ * Delete button had one, until ticket 99caad6 removed both the button and
+ * the dialog) is right for a row she typed herself and has lived with for
+ * weeks; it is wrong for a row this app created ten seconds ago without
+ * asking, where the dialog would be the app asking her to confirm undoing
+ * its own guess.
  *
  * It goes through the ordinary DELETE /applications/:id, so 945e806's
  * `application_deleted_at` marker applies unchanged: the email it came from is
@@ -457,10 +459,11 @@ type RemovalState =
  * account's -- deliberately indistinguishable) or 400 (not a uuid), and
  * `deleteApplication` reports a dead fetch as status 0.
  *
- * A 404 IS NOT AN ERROR HERE, exactly as it is not in
- * DeleteApplicationDialog: the end state she asked for is the end state she
- * has, so the row leaves rather than showing her a complaint about an
- * application that is already gone. Everything else is retryable, because the
+ * A 404 IS NOT AN ERROR HERE, the same posture the application card's own
+ * delete path used before ticket 99caad6 removed it: the end state she
+ * asked for is the end state she has, so the row leaves rather than showing
+ * her a complaint about an application that is already gone. Everything
+ * else is retryable, because the
  * only honest thing a one-click removal can do on a transient failure is stay
  * where it is and let her click again.
  */

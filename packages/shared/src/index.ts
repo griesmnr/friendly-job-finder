@@ -21,11 +21,14 @@
  *   "rejected" (employer-initiated, post-application) and "closed"
  *   (posting-initiated); this one is user-initiated and pre-application.
  *   Like "rejected"/"closed", a dead end, not activity -- excluded from
- *   StatusFunnel's FUNNEL_STATUSES for the same reason (see that
- *   component's own doc comment). It was also excluded from
  *   StatusSummary's grid for the same reason, until ticket a005e8a
  *   deleted that component (Nicole: "i dont like it at all. lets axe
- *   it").
+ *   it"), and from StatusFunnel's own FUNNEL_STATUSES for the same
+ *   reason again, until ticket 10e2693 deleted THAT component too
+ *   (Nicole: "I think I'm ready to let go of the funnel"). Neither
+ *   component exists any more; StatusFilterPills is the only status
+ *   signal left on the dashboard, and it shows every status, this one
+ *   included.
  *   Withdrawing an application you've ALREADY applied to is a distinct,
  *   harder question this status does not cover -- deferred, not solved
  *   here.
@@ -1974,10 +1977,19 @@ export interface EnqueueApplyBotJobResponse {
  * your input" (child #6) already surfaces it on its own terms. Counting
  * it as "queue depth" would tell the user the bot is busy when it is
  * actually idle.
+ *
+ * `applicationIds` (ticket c7b29e1): every application with a `queued`
+ * or `running` job right now, so a dashboard row can tell whether IT is
+ * the one already queued -- `queuedCount`/`runningCount` are global
+ * totals with no application attached, so they cannot answer that on
+ * their own. See getApplyBotQueueStatusForUser's own doc comment in
+ * apps/api's jobs.ts for the exact scope (same `queued`/`running`-only
+ * rule as the counts above).
  */
 export interface ApplyBotQueueStatusResponse {
   queuedCount: number;
   runningCount: number;
+  applicationIds: string[];
 }
 
 // --------------------------------------------------------------------------

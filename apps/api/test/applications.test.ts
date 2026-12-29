@@ -1929,7 +1929,7 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0, applicationIds: [] });
   });
 
   it("counts queued and running separately, and never counts another user's jobs or a needs_human job", async () => {
@@ -1993,7 +1993,20 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     // One queued (queuedOnly), one running (toRun) -- toStick is
     // needs_human and must NOT be counted as either, and the other user's
     // queued job must not leak in.
-    expect(response.json()).toEqual({ queuedCount: 1, runningCount: 1 });
+    const body = response.json() as {
+      queuedCount: number;
+      runningCount: number;
+      applicationIds: string[];
+    };
+    expect(body.queuedCount).toBe(1);
+    expect(body.runningCount).toBe(1);
+    // Ticket c7b29e1: the per-application id set backing the "already
+    // queued" button state -- queuedOnly and toRun both present (order-
+    // independent), toStick (needs_human) and the other user's own
+    // application both absent.
+    expect(body.applicationIds.sort()).toEqual([queuedOnly.id, toRun.id].sort());
+    expect(body.applicationIds).not.toContain(toStick.id);
+    expect(body.applicationIds).not.toContain(otherApp.id);
   });
 
   it("reports zero/zero for a user whose ONLY job is needs_human -- the fixture that actually pins the exclusion", async () => {
@@ -2029,7 +2042,78 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0, applicationIds: [] });
+  });
+});
+
+describe("GET /applybot/jobs/queue applicationIds (ticket c7b29e1)", () => {
+  it("names the specific application whose button should read 'Added to ApplyBot queue.' -- a second application for the same user is NOT in the set", async () => {
+    // The narrow case `applicationIds` exists for: the counts alone
+    // (`queuedCount`/`runningCount`) cannot tell a dashboard row whether
+    // IT is the one already queued, only how many are queued/running
+    // somewhere. This pins that the set is scoped per-application, not
+    // just per-user.
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-ids-scoped@example.com");
+    const token = await signInAs(user.id);
+    const queued = await createApplication({ userId: user.id, company: "Queued Co", role: "1" });
+    const untouched = await createApplication({
+      userId: user.id,
+      company: "Untouched Co",
+      role: "2",
+    });
+    await enqueueApplyJob(user.id, queued.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { applicationIds: string[] };
+    expect(body.applicationIds).toEqual([queued.id]);
+    expect(body.applicationIds).not.toContain(untouched.id);
+  });
+
+  it("sums queuedCount across MULTIPLE queued applications, not just one -- the fixture gap that let `queuedCount += count` regress to `queuedCount = count` unnoticed", async () => {
+    // Review finding on this ticket: switching the route's SQL from
+    // `GROUP BY status` to `GROUP BY status, application_id` (needed so
+    // each row can carry its own application_id) means the per-status
+    // total is no longer a single row -- it is now one row PER
+    // (status, application_id) pair, and has to be SUMMED across them.
+    // Every other test in this file queues at most one application at a
+    // time, so `queuedCount = count` (last-group-wins, i.e. always 1 once
+    // any job exists) passed every one of them -- mutating `+=` back to
+    // `=` left the whole suite green. This fixture is deliberately THREE
+    // queued applications for the SAME user, none claimed, so a
+    // last-write-wins bug reports 1 instead of 3 and this is the only
+    // place that would catch it.
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-count-sums@example.com");
+    const token = await signInAs(user.id);
+    const first = await createApplication({ userId: user.id, company: "A", role: "1" });
+    const second = await createApplication({ userId: user.id, company: "B", role: "2" });
+    const third = await createApplication({ userId: user.id, company: "C", role: "3" });
+    await enqueueApplyJob(user.id, first.id);
+    await enqueueApplyJob(user.id, second.id);
+    await enqueueApplyJob(user.id, third.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      queuedCount: number;
+      runningCount: number;
+      applicationIds: string[];
+    };
+    expect(body.queuedCount).toBe(3);
+    expect(body.runningCount).toBe(0);
+    expect(body.applicationIds.sort()).toEqual([first.id, second.id, third.id].sort());
   });
 });
 

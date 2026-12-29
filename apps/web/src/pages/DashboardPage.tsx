@@ -12,14 +12,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ApplyBotNeedsInputSection } from "@/components/dashboard/ApplyBotNeedsInputSection";
-import { DeleteApplicationDialog } from "@/components/dashboard/DeleteApplicationDialog";
 import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
 import { ResumeScoreBars } from "@/components/dashboard/ResumeScoreBars";
 import {
   StatusFilterPills,
   type StatusFilterValue,
 } from "@/components/dashboard/StatusFilterPills";
-import { StatusFunnel } from "@/components/dashboard/StatusFunnel";
 import { TailoredResumeDialog } from "@/components/dashboard/TailoredResumeDialog";
 import { STATUS_ROW_ACCENT_CLASS } from "@/components/dashboard/statusVisuals";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
@@ -649,13 +647,6 @@ export default function DashboardPage() {
     null,
   );
 
-  // Ticket 945e806: which application (if any) the delete confirmation is
-  // open for. Same shape and same reasoning as `tailoringApplication` above
-  // -- one dialog for the whole page (only one can ever be open), holding the
-  // application object so the dialog can name the company and the role
-  // without looking the row back up.
-  const [deletingApplication, setDeletingApplication] = useState<ApplicationResponse | null>(null);
-
   // Ticket 900a49f: bumped every time the tailoring dialog closes, and
   // handed to every ApplicationRow as a dependency of its own
   // GET-tailored-resume effect. A row has no other signal that a NEW
@@ -688,13 +679,18 @@ export default function DashboardPage() {
    * `null` means "not loaded yet," same tri-state discipline as
    * `applicationPreferencesConfigured` above, so the calm queue display
    * below renders nothing rather than flashing "empty" for one frame.
-   * `isApplyBotBusy`, derived from this below, is what every row's button
-   * label reads -- see that constant's own comment for the GLOBAL-vs-
-   * per-application asymmetry this is deliberately on the global side of.
+   * `isApplyBotBusy`, derived from this below, is what every OTHER row's
+   * button label reads -- see that constant's own comment for the
+   * GLOBAL-vs-per-application asymmetry this is deliberately on the
+   * global side of. `applicationIds` (ticket c7b29e1) is the
+   * per-application half of that same asymmetry: a row checks whether
+   * ITS OWN application id is in this set to decide whether it is the
+   * one already queued.
    */
   const [applyBotQueue, setApplyBotQueue] = useState<{
     queuedCount: number;
     runningCount: number;
+    applicationIds: string[];
   } | null>(null);
 
   // Whether this user has permanently dismissed ApplicationPreferencesNudge
@@ -1629,8 +1625,8 @@ export default function DashboardPage() {
   // rendered next to "Run search now" further down) with its own retry,
   // rather than staying silent forever the way this effect did before.
   // Argued choice: this section's data is genuinely optional to the rest
-  // of the page (applications, status pills, the funnel, search are all
-  // unaffected by it), so a full-page error here would make a working
+  // of the page (applications, status pills, search are all unaffected
+  // by it), so a full-page error here would make a working
   // dashboard look broken over a section that, on its own, is not. See
   // `REQUEST_TIMEOUT_MS`'s own doc comment for why this mount-time call
   // now carries that budget too.
@@ -2109,9 +2105,9 @@ export default function DashboardPage() {
 
   /**
    * Applies a successful POST /applications/:id/not-interested result to
-   * local state, so the row (and the counts/funnel/summary/pills derived
-   * from `applications` below) reflect it immediately without a full
-   * refetch. Keyed by id and otherwise a no-op if that id isn't in the
+   * local state, so the row (and the counts/pills derived from
+   * `applications` below) reflect it immediately without a full refetch.
+   * Keyed by id and otherwise a no-op if that id isn't in the
    * currently-loaded page -- defensive only; ApplicationRow can't call
    * this for an id that didn't come from this same `applications` list.
    *
@@ -2159,37 +2155,6 @@ export default function DashboardPage() {
           }
         : application,
     );
-    applicationsRef.current = next;
-    setApplications(next);
-  }
-
-  /**
-   * Drops one deleted application from local state (ticket 945e806), so the
-   * row -- and the counts, funnel, summary and pills derived from
-   * `applications` below -- reflect the delete immediately without a full
-   * refetch.
-   *
-   * REMOVES rather than rewrites, which is the one way this differs from
-   * handleMarkedNotInterested above: "not interested" appends a status event
-   * to a row that is still there, while this row is gone from the server
-   * entirely. A refetch would also work and would cost a round trip for an
-   * answer this page already knows.
-   *
-   * It bumps BOTH refetch sequence refs for exactly the reason that function
-   * documents: this is a direct local write to `applications`, so a
-   * `refetchApplications` (or a slow initial `loadApplications`) issued
-   * BEFORE this moment but resolving after it would otherwise look "latest"
-   * and put the deleted row back on screen. See `refetchSequenceRef`'s and
-   * `lastAppliedSequenceRef`'s own doc comments above.
-   */
-  function handleApplicationDeleted(applicationId: string) {
-    refetchSequenceRef.current += 1;
-    lastAppliedSequenceRef.current = refetchSequenceRef.current;
-    // A plain, single assignment outside any `setApplications` updater, for
-    // the StrictMode reason handleMarkedNotInterested's comment spells out:
-    // an updater function may be invoked more than once per commit, so
-    // `applicationsRef` must not be written inside one.
-    const next = applications.filter((application) => application.id !== applicationId);
     applicationsRef.current = next;
     setApplications(next);
   }
@@ -2310,13 +2275,12 @@ export default function DashboardPage() {
   }, [lastSearchRun]);
 
   // Per-status counts across ALL loaded applications (not the
-  // search/filter-narrowed subset below) -- the summary bar and the pill
+  // search/filter-narrowed subset below) -- StatusFilterPills' own
   // counters must reflect what's actually loaded regardless of whatever
   // the user currently has filtered or searched for. Only the 9 known
   // statuses (APPLICATION_STATUSES, "not_interested" included as of ticket
   // f1c6cc0) are counted; a null ("no status yet") or unrecognized status
-  // (see STATUS_META's lookup comment) simply isn't part of this funnel
-  // summary.
+  // (see STATUS_META's lookup comment) simply isn't part of this count.
   const counts = useMemo(() => {
     const base = Object.fromEntries(APPLICATION_STATUSES.map((status) => [status, 0])) as Record<
       ApplicationStatus,
@@ -2404,8 +2368,8 @@ export default function DashboardPage() {
     // search-preferences and ApplyBot-preferences links, and "Run search
     // now", all render independently of `applications` and would still
     // work fine on their own -- this screen throws them away too, not
-    // just the status pills/funnel/search box/rows that genuinely do
-    // read from `applications`. Narrowing the blast radius to spare those
+    // just the status pills/search box/rows that genuinely do read from
+    // `applications`. Narrowing the blast radius to spare those
     // independent controls would be a real product improvement, but it's
     // a behavior change this ticket never asked for and didn't review --
     // it only reviewed "add a retry to the existing error screen" against
@@ -2539,9 +2503,9 @@ export default function DashboardPage() {
                 ROW below, rendered after both columns -- which meant its
                 vertical position was set by whichever column was
                 TALLER, not by the heading it actually belongs to. The
-                right column stacks up to six things (the funnel, two
-                links, the Run-search button, and up to three
-                status/error/uncertain lines), and every one of them
+                right column stacks up to five things (two links, the
+                Run-search button, and up to three status/error/uncertain
+                lines), and every one of them
                 pushed this further from "Your applications." Nicole,
                 live: "its a big gap between that and Your Applications.
                 the links on the right are doing it. can it be
@@ -2550,11 +2514,15 @@ export default function DashboardPage() {
                 Fix: move it here, directly under the `<h1>`, inside the
                 LEFT column. Greeting -> heading -> subtitle is now one
                 uninterrupted stack, and the right column's height
-                (which varies with search state, source failures, the
-                trigger error, and the funnel's own >= 2-statuses
-                visibility rule) cannot touch it any more -- verified in
-                a throwaway Chromium harness across all of those states;
-                the h1-baseline-to-subtitle distance didn't move.
+                (which varies with search state, source failures, and
+                the trigger error) cannot touch it any more -- verified
+                in a throwaway Chromium harness across all of those
+                states; the h1-baseline-to-subtitle distance didn't move.
+                (Originally also listed the status funnel's own
+                >= 2-statuses visibility rule among the things that
+                varied this column's height -- ticket 10e2693 removed
+                that component; the measurement and the fix it describes
+                are otherwise unaffected.)
               */}
               <p className="mt-2 text-lg text-muted-foreground" data-testid="dashboard-subtitle">
                 {pagination && pagination.total > applications.length
@@ -2563,11 +2531,11 @@ export default function DashboardPage() {
               </p>
             </div>
             {/*
-              Top-right, matching where Claude Duet places its own funnel
-              graphic. StatusFunnel renders nothing (returns null) when
-              fewer than two of its covered statuses have a count > 0, so
-              this is safe unconditionally -- including during the
-              empty-applications state below.
+              Top-right -- formerly also where StatusFunnel rendered
+              (removed, ticket 10e2693: it was the dashboard's last status
+              graphic, and Nicole decided to let it go rather than tune
+              its threshold again; StatusFilterPills, below, is now the
+              only status signal on this page).
 
               Ticket cdc84e2: this column itself used to be `shrink-0`,
               and the three links below carried `whitespace-nowrap` --
@@ -2599,9 +2567,8 @@ export default function DashboardPage() {
               removing either of THOSE two changes nothing pixel-wise
               (confirmed by ablation). Only the outer column's own
               `min-w-0` above is the one actually doing work -- removing
-              IT reintroduces the overflow. None of this touches
-              StatusFunnel itself (placement/props untouched, per ticket
-              20ba4c5) or the subtitle (still in the LEFT column, per
+              IT reintroduces the overflow. None of this touches the
+              subtitle (still in the LEFT column, per
               926e975 -- its distance from the `<h1>` is `mt-2`, a fixed
               margin with no dependency on this column's width or height,
               and stayed 8.00px in every state measured below).
@@ -2622,9 +2589,9 @@ export default function DashboardPage() {
               (no overflow there either way), and the right column's own
               container rect plus every one of settings-link,
               preferences-link, application-preferences-link,
-              run-search-now-button, search-status,
-              search-status-failed-sources and status-funnel (and its
-              bars) came back byte-for-byte identical before/after.
+              run-search-now-button, search-status, and
+              search-status-failed-sources came back byte-for-byte
+              identical before/after.
 
               CORRECTION (opus review on this ticket): the true trigger
               for `shrink-0`/`min-w-0`/wrap changing anything is "this
@@ -2648,7 +2615,6 @@ export default function DashboardPage() {
               there either way.
             */}
             <div className="flex min-w-0 flex-col items-end gap-3">
-              <StatusFunnel counts={counts} meta={STATUS_META} />
               {/*
                 Ticket 3e9fd91: entry point to the Settings page, which
                 owns the Gmail connect/disconnect control (ticket 3f76583)
@@ -2886,30 +2852,6 @@ export default function DashboardPage() {
             </div>
           </div>
         </motion.div>
-
-        {/*
-          The calm queue display (ticket b3235ef, child #7) -- Nicole's "we
-          can have somewhere on the screen tracking the queue," read
-          literally: plain muted text, no count badge that pulses, no
-          toast, no auto-expanding panel (633c31a's "pretty unsettling"
-          verdict on a prototype banner governs this exactly the way it
-          governs ApplyBotNeedsInputSection just below). A job queued an
-          hour ago reads exactly the same as one queued a minute ago -- no
-          relative time, no "NEW" marker, nothing that ages or decays
-          visually, and an empty queue says so in words rather than
-          disappearing (633c31a's own "distinguish nothing-ran from
-          nothing-happened" lesson, applied here even though this is
-          counts, not a scan report). Renders nothing only while
-          `applyBotQueue` hasn't loaded yet -- same "don't flash a wrong
-          state" posture as every other tri-state value on this page.
-        */}
-        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
-          <p data-testid="applybot-queue-status" className="mb-4 text-sm text-muted-foreground">
-            {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
-              ? "ApplyBot queue is empty."
-              : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
-          </p>
-        )}
 
         {/*
           "Needs your input" (ticket b1f1a40, ApplyBot child #6): every
@@ -3172,8 +3114,15 @@ export default function DashboardPage() {
                       // every row defaulting to "Apply with ApplyBot"
                       // before this page knows otherwise.
                       isApplyBotBusy={isApplyBotBusy}
+                      // Ticket c7b29e1: the PER-APPLICATION half of the
+                      // same queue data -- does THIS row's own
+                      // application have a queued/running job right now.
+                      // `?? false` for the same "not-yet-loaded reads as
+                      // not-queued" reason as `isApplyBotBusy` above.
+                      isApplyBotQueuedForThisApplication={
+                        applyBotQueue?.applicationIds.includes(application.id) ?? false
+                      }
                       onApplyBotEnqueued={handleApplyBotEnqueued}
-                      onDeleteApplication={setDeletingApplication}
                       onMarkedNotInterested={handleMarkedNotInterested}
                       onStatusConflict={refetchApplications}
                       onTailorResume={setTailoringApplication}
@@ -3185,6 +3134,38 @@ export default function DashboardPage() {
             )}
           </>
         )}
+
+        {/*
+          The calm queue display (ticket b3235ef, child #7; moved here and
+          right-aligned by ticket c7b29e1 per Nicole's own placement --
+          "right aligned, like... the search. You can put it under the
+          search results, the apply bot queue, or whatever"): plain muted
+          text, no count badge that pulses, no toast, no auto-expanding
+          panel (633c31a's "pretty unsettling" verdict on a prototype
+          banner governs this exactly the way it governs
+          ApplyBotNeedsInputSection above). A job queued an hour ago reads
+          exactly the same as one queued a minute ago -- no relative time,
+          no "NEW" marker, nothing that ages or decays visually, and an
+          empty queue says so in words rather than disappearing (633c31a's
+          own "distinguish nothing-ran from nothing-happened" lesson,
+          applied here even though this is counts, not a scan report).
+          Renders nothing only while `applyBotQueue` hasn't loaded yet --
+          same "don't flash a wrong state" posture as every other
+          tri-state value on this page. `text-right` matches the
+          right-aligned controls in the header's own right column
+          (Settings/preferences links, "Run search now" and its status
+          lines) rather than introducing a new alignment convention.
+        */}
+        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
+          <p
+            data-testid="applybot-queue-status"
+            className="mt-4 text-right text-sm text-muted-foreground"
+          >
+            {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
+              ? "ApplyBot queue is empty."
+              : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
+          </p>
+        )}
       </div>
       {/*
         Ticket da7ec2e: rendered as a sibling of the page's own content div,
@@ -3195,20 +3176,6 @@ export default function DashboardPage() {
         own `fixed inset-0` always covers the real viewport, regardless of
         where either animation is mid-flight.
       */}
-      {/*
-        Ticket 945e806. A sibling of the page content for the same reason the
-        tailoring dialog below is one: both animate under `motion.div`
-        ancestors, and a `fixed` descendant of a transformed ancestor is
-        positioned against THAT ancestor rather than the viewport.
-      */}
-      {deletingApplication ? (
-        <DeleteApplicationDialog
-          key={deletingApplication.id}
-          application={deletingApplication}
-          onClose={() => setDeletingApplication(null)}
-          onDeleted={handleApplicationDeleted}
-        />
-      ) : null}
       {tailoringApplication ? (
         <TailoredResumeDialog
           key={tailoringApplication.id}
@@ -3256,8 +3223,8 @@ export function ApplicationRow({
   application,
   applicationPreferencesConfigured,
   isApplyBotBusy = false,
+  isApplyBotQueuedForThisApplication = false,
   onApplyBotEnqueued = () => {},
-  onDeleteApplication = () => {},
   onMarkedNotInterested,
   onStatusConflict,
   onTailorResume = () => {},
@@ -3285,6 +3252,22 @@ export function ApplicationRow({
    */
   isApplyBotBusy?: boolean;
   /**
+   * Ticket c7b29e1: the PER-APPLICATION complement to `isApplyBotBusy`
+   * above -- true exactly when THIS row's own application has a queued
+   * or running ApplyBot job right now. Drives the button's disabled
+   * state and its "Added to ApplyBot queue." label, which take priority
+   * over `isApplyBotBusy`'s "Add to ApplyBot queue" (that label still
+   * applies to every OTHER row while the bot is busy; this one applies
+   * to the specific row that caused it, or that was already queued
+   * before this page loaded). DashboardPage computes this from the same
+   * GET /applybot/jobs/queue response as `isApplyBotBusy`, which as of
+   * this ticket also carries `applicationIds` for exactly this purpose
+   * -- see that response type's own doc comment in packages/shared.
+   * Defaults to false for the many existing tests that mount this row
+   * directly.
+   */
+  isApplyBotQueuedForThisApplication?: boolean;
+  /**
    * Ticket b3235ef: fired after ANY outcome of a press on this row's own
    * apply button (enqueued, already-queued, or the needs_human 409) --
    * see handleApplyWithApplyBot below. DashboardPage uses this to
@@ -3295,15 +3278,6 @@ export function ApplicationRow({
    * tests that mount this row directly.
    */
   onApplyBotEnqueued?: () => void;
-  /**
-   * Ticket 945e806: opens the delete confirmation for THIS application.
-   * Owned by DashboardPage (one dialog for the whole page, not one per row),
-   * exactly like `onTailorResume` below -- and, like it, defaulted to a no-op
-   * so the many existing tests that mount this row directly rather than
-   * through DashboardPage do not all need updating for a button they are not
-   * exercising.
-   */
-  onDeleteApplication?: (application: ApplicationResponse) => void;
   onMarkedNotInterested: (applicationId: string, event: ApplicationStatusEventResponse) => void;
   /** Called on a 409 (ineligible_status) response -- see its definition in DashboardPage for why. */
   onStatusConflict: () => Promise<void>;
@@ -3612,138 +3586,58 @@ export function ApplicationRow({
       )}
     >
       {/*
-        Ticket d2449cf: what actually stops the 375px/320px horizontal page
-        scroll is the INNER `flex-wrap` on the actions div below, plus that
-        div's `shrink-0` being removed -- both confirmed load-bearing by
-        ablation in real Chromium (reverting either one reintroduces
-        524/375, i.e. the badge/button cluster back to its unwrapped,
-        overflowing max-content width). Removing shrink-0 is what lets the
-        now-flex-wrap actions div shrink to fit the row's remaining width
-        in the first place, which is what triggers ITS OWN children to wrap
-        onto more than one line once that width is less than their
-        unwrapped total. None of that changes here; this ticket doesn't
-        touch the actions div's own flex properties.
+        Ticket ad1d910: the title and the control cluster are now ALWAYS
+        stacked (`flex-col`), title row then actions row -- not, as they
+        were under d2449cf/43d44d0, two items sharing one flex row with
+        the title wrapping internally and the actions cluster squeezed
+        into whatever width was left beside it. That sharing was exactly
+        Nicole's complaint: a card's rendered button layout (how many rows
+        the five controls split across) depended on that card's own job
+        title length, so otherwise-identical cards looked different --
+        her screenshot showed a short "Backend Engineer" title fitting all
+        five buttons on one line while two long titles pushed "Tailor
+        resume"/"Delete" onto a visible second row.
 
-        d2449cf ALSO gave this OUTER row its own `flex-wrap`, to solve a
-        legibility problem: without it, a long company/role pairing (which
-        at the time had no way to wrap internally) got crushed into
-        whatever sliver was left beside the actions cluster -- measured as
-        little as 92px on one line. Outer wrap fixed that by dropping the
-        actions cluster to its own line below the title, letting the title
-        have the row's FULL width on line one.
+        Stacking removes the dependency structurally: the actions cluster
+        now always gets the row's FULL width to wrap its own children
+        within (via its own `flex-wrap`, unchanged below), regardless of
+        how long or short the title is or how many lines it takes. Two
+        cards with different titles now wrap their buttons identically,
+        because the buttons are no longer competing with the title for
+        horizontal space at all.
 
-        Ticket 43d44d0 (Nicole, live): that fix traded one problem for
-        another -- "sometimes a title is long, it's making its own line
-        and pushing the buttons down to another line. I'd rather it
-        trickle to a second line over in its section and let those
-        buttons stay up on the top of each card." The outer wrap was never
-        load-bearing for the 320px/375px overflow fix itself (ablation:
-        320/320 at every width with it removed, confirmed again below) --
-        it only existed to stop the title from being crushed, and crushing
-        is solved more directly by giving the TITLE COLUMN somewhere to
-        put its own second line, instead of relocating the whole actions
-        cluster.
+        This also resolves the two narrow-viewport bugs in the same
+        family (d2449cf, d399571) at least as well as the row-sharing
+        design did: the actions cluster now has MORE width to work with
+        at every viewport (the full card width, not the card width minus
+        whatever the title took), so flex-wrap has strictly more room to
+        avoid horizontal overflow than it did when sharing a row with the
+        title. The title's own `flex-wrap`/`min-w-0`/`break-words` (on
+        its two spans below) are unchanged and still do the same job:
+        wrapping a long company or role within the title's own line
+        instead of overflowing it.
 
-        So: outer `flex-wrap` is REMOVED (this row no longer wraps as a
-        whole -- title and actions always share the row), `items-center`
-        becomes `items-start` (so the actions cluster pins to the TOP of
-        the row even once the title grows to two lines -- centering it
-        against the title's full multi-line height was exactly the
-        "buttons pushed down" symptom Nicole reported, just vertically
-        instead of as a dropped line), and the title column itself gets
-        `flex-wrap`, with BOTH `min-w-0` and `break-words` on its two
-        spans (below), so a long company or role wraps WITHIN its own
-        column -- shrunk by the row's ordinary flex-shrink math (the
-        title DIV already carried `min-w-0`; the actions cluster is
-        unaffected and keeps its own natural width) -- rather than being
-        crushed onto one unreadable line OR pushing the actions cluster
-        to a new line of its own.
-
-        A PREVIOUS version of this fix shipped `break-words` on the spans
-        WITHOUT `min-w-0` on them, on the (wrong) theory that
-        `overflow-wrap: break-word` alone would let Chromium's
-        automatic-minimum-size calculation shrink a span below its
-        unbroken word's width. An opus review built the branch both ways
-        and measured it: geometry was BYTE-IDENTICAL with and without
-        `break-words` in that configuration (title 110px, company span
-        206.1px, overflowing its own column by 96.1px at 320px, in both
-        builds) -- `overflow-wrap` does NOT change a flex item's
-        automatic minimum size; only `min-width: 0` does, by overriding
-        that automatic minimum outright. The 328/320 -> 320/320
-        improvement the previous version measured came ENTIRELY from the
-        title DIV's own `flex-wrap` (which changes the flex container's
-        min-content from the SUM of its items to the MAX of its items),
-        not from `break-words` on the spans, which was doing nothing
-        without a `min-width` override to pair with.
-
-        Adding `min-w-0` to the spans is what actually makes them able to
-        shrink below their own unbroken-word width in the first place;
-        `break-words` is what then makes the now-shrunk box WRAP that
-        text instead of just letting it overflow visibly past the box
-        edge -- the two have to be on the SAME element together. The
-        review measured the long company wrapping INSIDE its own column
-        with both present ("Finanzdienstlei" / "stungsaufsicht" on two
-        lines), 320/320 at 320px, 1280px byte-identical to the
-        `break-words`-only version, 442/0, lint clean.
-
-        Measured in a throwaway Chromium harness (real compiled Tailwind,
-        deleted before commit), company "Bundesanstalt fuer
-        Finanzdienstleistungsaufsicht" / role "Senior Backend Engineer
-        Platform Infrastructure" (both long, the worst-case for this row):
-          - 320px: scrollWidth/clientWidth 320/320 (was 372/320 before
-            d2449cf's outer wrap even existed; see the acceptance-test
-            notes for why the 320px-alone case no longer reproduces the
-            same way on current `main`).
-          - 375px: title column wraps to 2 lines; actions cluster's first
-            button sits at the SAME y as the title's first line (both at
-            the row's top), not below the title's second line.
-          - 414px: same -- 2-line title, actions still on the top line.
-          - 1280px: both company and role still fit on one line (plenty of
-            width), actions cluster unchanged pixel-for-pixel from before
-            this ticket -- confirmed by diffing a render with vs. without
-            this change at 1280px with a short, realistic title. The
-            TITLE itself, however, is NOT pixel-identical at >= sm: moving
-            the outer row from `items-center` to `items-start` shifts a
-            single-line title up ~6px relative to the actions cluster at
-            1280px (every one of Nicole's 68 cards). That's a deliberate,
-            recorded trade: `items-center` would instead push the title
-            DOWN 32-52px at 375px once it wraps to two lines, which is
-            the exact "buttons pushed away" complaint in miniature. If
-            she notices the 6px shift, `items-baseline` on the outer row
-            restores the old single-line vertical alignment without
-            reintroducing the 375px problem -- untried here because
-            nothing has asked for it yet.
-        The worst-case overflow fixture from d2449cf (`needs_action`, all
-        three buttons, longest badge label, toast showing, two score bars,
-        rationale open) stays clean (no new overflow) at
-        320/360/375/414/641/768/784/1280 -- re-measured, not assumed,
-        since this touches the same row d2449cf fixed.
-
-        A residual 0px-title edge case exists ONLY for a hypothetical
-        combination this app's real data cannot produce: the longest real
-        `STATUS_META` label is "Not interested" (14 chars) and the
-        longest company across Nicole's 68 real applications is
-        "Databricks" (10 chars) -- nothing here reaches the ~42-character
-        badge that forces the title column to 0px. Confirmed NOT a
-        character-by-character render (overflow:visible on a 0-width flex
-        item just paints the whole word across the row, since the span's
-        own `min-width:auto` still refuses to shrink below its min-content
-        -- `min-w-0` on the DIV doesn't cascade to its children). Adding a
-        min-width floor to avoid that invisible-in-practice case would
-        cost a GENUINE 393/320 overflow the moment that unreachable badge
-        existed, so it's left alone rather than "fixed" into a worse,
-        still-unreachable failure mode.
+        `data-testid`s on both halves (`application-row-title`,
+        `application-row-actions`) exist so a test can assert the
+        STRUCTURAL guarantee directly -- both are plain full-width block
+        children of the same `flex-col` container, for a short-title row
+        and a long-title row alike -- which is what jsdom can actually
+        verify. It cannot verify the pixels line up (ticket 611091f is
+        open about jsdom not catching additive-class layout breakage);
+        that remains a real-browser claim, not a jsdom one.
       */}
-      <div className="flex items-start justify-between gap-x-3 gap-y-2">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+      <div className="flex flex-col gap-2">
+        <div
+          className="flex min-w-0 flex-wrap items-baseline gap-2"
+          data-testid="application-row-title"
+        >
           <span className="min-w-0 break-words font-medium">{application.company}</span>
           {/*
             Ticket a4a782c: the title can be UNKNOWN, and this says so in
             words rather than rendering an empty span -- a gap here reads as a
             layout bug, and the row would then be identified by company alone
             with no sign the app knows a title is missing. See
-            UNKNOWN_ROLE_LABEL for why the copy is two words and why it adds
-            no new worst case to d2449cf's overflow geometry.
+            UNKNOWN_ROLE_LABEL for why the copy is two words.
           */}
           <span
             className="min-w-0 break-words text-sm text-muted-foreground"
@@ -3753,21 +3647,10 @@ export function ApplicationRow({
             {roleLabel(application.role)}
           </span>
         </div>
-        {/*
-          Ticket d2449cf review fix: `ml-auto` keeps this cluster pinned to
-          the row's right edge in the 560-783px band, where it wraps onto
-          its OWN full-width line (below the title) but is still a single
-          flex item on that line -- `justify-end` on ITS OWN children only
-          governs wrapping among those children, it does nothing for the
-          div's own position as an item of the OUTER flex row above, which
-          `justify-between` left at flex-start once it was alone on a line.
-          Below ~545px the div's natural width already fills the row (no
-          dead space to the right regardless), and at >=784px both items
-          fit on one line again, so `ml-auto` is a no-op at every other
-          width -- confirmed byte-identical geometry at 320/375/414/1280
-          with it added.
-        */}
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+        <div
+          className="flex flex-wrap items-center justify-end gap-2"
+          data-testid="application-row-actions"
+        >
           {actionError ? (
             <span className="text-xs text-destructive" data-testid="not-interested-error">
               {actionError}
@@ -3830,9 +3713,23 @@ export function ApplicationRow({
               className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
               onClick={handleApplyWithApplyBot}
-              disabled={!applicationPreferencesConfigured || isApplyBotSubmitting}
+              // Ticket c7b29e1: once THIS application is queued/running,
+              // disabled -- the courtesy on top of the real guarantee,
+              // which stays the database's ON CONFLICT (enqueueApplyJob),
+              // not this. A double press is refused there, unchanged;
+              // this only stops the button from pretending the action is
+              // still available once it has already happened.
+              disabled={
+                !applicationPreferencesConfigured ||
+                isApplyBotSubmitting ||
+                isApplyBotQueuedForThisApplication
+              }
             >
-              {isApplyBotBusy ? "Add to ApplyBot queue" : "Apply with ApplyBot"}
+              {isApplyBotQueuedForThisApplication
+                ? "Added to ApplyBot queue."
+                : isApplyBotBusy
+                  ? "Add to ApplyBot queue"
+                  : "Apply with ApplyBot"}
             </Button>
           ) : null}
           {isDismissible ? (
@@ -3862,6 +3759,15 @@ export function ApplicationRow({
             doc comment for why) on an application in a terminal status,
             where tailoring is preparation for an application that is not
             going to happen.
+
+            Ticket bfd1536: disabled (not hidden) once `tailoredResume` is
+            non-null, so the BUTTON itself carries the done-ness instead of
+            a separate "Tailored" pill announcing it beside a "Download"
+            link -- the mismatch ("one is a status and one is a download",
+            her words) that ticket collapsed into the single compact
+            control just below. `showTailorResume`'s own gate (terminal
+            status -> hidden) still applies on top of this; the two are
+            independent.
           */}
           {showTailorResume ? (
             <Button
@@ -3871,38 +3777,11 @@ export function ApplicationRow({
               className="h-11 sm:h-9"
               data-testid="tailor-resume-button"
               onClick={() => onTailorResume(application)}
+              disabled={tailoredResume !== null}
             >
               Tailor resume
             </Button>
           ) : null}
-          {/*
-            Ticket 945e806: the only way to remove an application, and the
-            last button in the cluster on purpose -- it is the destructive
-            one, so it does not sit where a mis-aimed click lands on the way
-            to "Tailor resume".
-
-            ON EVERY ROW, with no status gate at all, unlike "Not interested"
-            above. A wrong row is wrong whatever status it carries: Nicole's
-            actual cases include one correctly `rejected` and one `applied`
-            (ticket 7e57bb7's Dropbox pair), and gating this on status would
-            leave exactly the rows she asked to remove unremovable. The
-            protection against a mis-click is the confirmation dialog, which
-            names the company and the role -- not a hidden button.
-
-            `ghost`, like its neighbours, rather than a red button on all 136
-            rows: the destructive styling belongs on the confirm step, where
-            it is the one thing being decided.
-          */}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-11 text-muted-foreground hover:text-destructive sm:h-9"
-            data-testid="delete-application-button"
-            onClick={() => onDeleteApplication(application)}
-          >
-            Delete
-          </Button>
           {/*
             Ticket e270207: Nicole's own priority, verbatim -- "i really
             want the buttons to be in the same place vertically with
@@ -3931,9 +3810,10 @@ export function ApplicationRow({
             item, so the badge is ALWAYS pushed onto its own trailing
             line, never competing with the buttons for the first line's
             width regardless of title length or button count. The buttons
-            therefore always start the cluster's first line, pinned to
-            the row's top by `items-start` on the header row above --
-            unaffected by the badge's width or whether it wraps.
+            therefore always start the cluster's first line, unaffected
+            by the badge's width or whether it wraps -- and, per ad1d910
+            above, by the title's length either, since this cluster is
+            now the sole occupant of its own full-width row.
           */}
           {showActionsBadgeBreak ? (
             <span aria-hidden="true" className="h-0 basis-full" data-testid="actions-badge-break" />
@@ -3991,19 +3871,36 @@ export function ApplicationRow({
         "hasn't answered yet" and "genuinely none exists" -- there is
         nothing more honest to show for either one.
 
-        matchScore is rendered exactly as the server sends it, NULL
-        INCLUDED -- `tailored_resumes.match_score` is never written today
-        (known gap, e974eb6's review), and showing a 0 here would invent a
-        number the server never produced. "Tailored" alone, with no
-        number, is the honest rendering of that gap.
+        Ticket bfd1536: this used to be a status pill ("Tailored" or
+        "Tailored, N%") sitting beside a separate plain-text "Download"
+        link -- state and action wearing two different shapes, which is
+        what Nicole was reacting to ("one is a status and one is a
+        download"). Collapsed into ONE control: a document icon that both
+        IS the download link and, by existing at all, says a tailored
+        resume exists -- the tailor button above is what now carries the
+        "done" status (disabled once this renders), so this no longer has
+        to.
+
+        MATCH SCORE: the pill's only differentiator used to be
+        `matchScore`, which `tailored_resumes.match_score` never actually
+        writes today (known gap, e974eb6's review) -- so the pill always
+        rendered bare "Tailored" in practice, and collapsing it costs
+        nothing real. Nothing in this control shows the score now. Where
+        it would land if that gap is ever filled: a second, equally
+        compact element here (e.g. a small percentage badge immediately
+        before or after this icon) -- not a reason to bring back a
+        separate pill.
+
+        ACCESSIBILITY (her own sketch was hover-only, amended here): a
+        bare icon with a tooltip that only appears on hover has no signal
+        for touch or keyboard/screen-reader use (9d54f27 is already open
+        about exactly that gap elsewhere on this page). The `sr-only` span
+        below is this link's ACCESSIBLE NAME regardless of input method;
+        `title` is a mouse-only bonus on top of it, not the only way to
+        learn what this does.
       */}
       {tailoredResume ? (
-        <div className="mt-1 flex items-center gap-2" data-testid="tailored-resume-indicator">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5 text-xs font-semibold text-secondary-foreground">
-            {tailoredResume.matchScore === null
-              ? "Tailored"
-              : `Tailored, ${tailoredResume.matchScore}%`}
-          </span>
+        <div className="mt-1" data-testid="tailored-resume-indicator">
           {/*
             Ticket 8b352c9: no `download` attribute here. One used to carry
             `tailoredResume.fileName` -- the stale, undifferentiated
@@ -4020,10 +3917,24 @@ export function ApplicationRow({
           */}
           <a
             href={tailoredResumeFileUrl(application.id)}
-            className="text-xs font-medium text-primary hover:underline"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
             data-testid="tailored-resume-download-link"
+            title="Download tailored résumé"
           >
-            Download
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="h-4 w-4"
+            >
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+              <path d="M14 2v6h6" />
+            </svg>
+            <span className="sr-only">Download tailored résumé</span>
           </a>
         </div>
       ) : null}
