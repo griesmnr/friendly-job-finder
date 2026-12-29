@@ -1002,6 +1002,103 @@ describe("a later live search fills in the posting's structured fields (ticket 8
     const stored = await findTailoringJobDescriptionForUser(user.id, applicationId);
     expect(stored?.jobDescription).toBe(FIXTURE_JD);
   });
+
+  it("never pairs an existing range's bounds with an incoming currency that never described them (opus review, Finding 2)", async () => {
+    const app = newApp();
+    const user = await createUser("merge-partial-triple@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+
+    expect((await putDescription(app, cookie, applicationId, FIXTURE_JD)).statusCode).toBe(200);
+
+    // Seed the shape sanitizeSalaryRangeForStorage itself produces for a
+    // posting whose source states a range but no currency (USAJOBS, per
+    // migration 1798800000000's header) -- a range with a NULL currency.
+    // Not reachable through this app's own routes today (same caveat as
+    // the "never overwrites" test above: the only two writers of this
+    // table are this merge and the hand-description path, and the latter
+    // never touches these columns), seeded directly to pin the merge's
+    // behaviour against this shape regardless of how it could arise.
+    await pool.query(
+      `UPDATE application_postings
+          SET salary_range_min = 100000, salary_range_max = 120000,
+              salary_range_currency = NULL
+        WHERE application_id = $1`,
+      [applicationId],
+    );
+
+    const upgraded = await createApplicationFromSearch({
+      userId: user.id,
+      company: "Widgetworks",
+      role: "Widget Reliability Engineer",
+      jobUrl: "https://jobs.example.com/widget-reliability-partial-triple",
+      rawNote: "found by live search after the row already had a currency-less range",
+      posting: {
+        description: "The board's own copy, scraped later.",
+        salaryRange: { min: 80_000, max: 90_000, currency: "GBP" },
+      },
+    });
+    expect(upgraded, "ed55128 upgrades in place and returns null").toBeNull();
+
+    const row = await pool.query<{
+      salary_range_min: string | null;
+      salary_range_max: string | null;
+      salary_range_currency: string | null;
+    }>(
+      `SELECT salary_range_min, salary_range_max, salary_range_currency
+         FROM application_postings WHERE application_id = $1`,
+      [applicationId],
+    );
+    expect(row.rows).toHaveLength(1);
+
+    // The existing bounds win (min was already set, so the row is
+    // protected like every other already-present field) -- AND the
+    // currency stays with them rather than being taken from the incoming
+    // posting. A bare COALESCE on currency alone would take the incoming
+    // "GBP" here, pairing it with bounds it never described.
+    expect(row.rows[0].salary_range_min).toBe("100000");
+    expect(row.rows[0].salary_range_max).toBe("120000");
+    expect(row.rows[0].salary_range_currency).toBeNull();
+  });
+
+  it("leaves captured_at alone on this merge, unlike an edit which deliberately bumps it", async () => {
+    const app = newApp();
+    const user = await createUser("merge-captured-at@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+
+    await putDescription(app, cookie, applicationId, FIXTURE_JD);
+    expect(await capturedAt(applicationId)).not.toBeNull();
+    // Backdated so the comparison does not depend on two now() calls
+    // landing in different microseconds -- same technique as the "moves
+    // captured_at forward on an edit" test above, which pins the OPPOSITE
+    // behaviour on the hand-edit path.
+    await pool.query(
+      "UPDATE application_postings SET captured_at = captured_at - interval '2 days' WHERE application_id = $1",
+      [applicationId],
+    );
+    const backdated = await capturedAt(applicationId);
+
+    const upgraded = await createApplicationFromSearch({
+      userId: user.id,
+      company: "Widgetworks",
+      role: "Widget Reliability Engineer",
+      jobUrl: "https://jobs.example.com/widget-reliability-captured-at",
+      rawNote: "found by live search well after the user's description was captured",
+      posting: {
+        description: "The board's own copy, scraped later.",
+        location: "Remote (US)",
+      },
+    });
+    expect(upgraded, "ed55128 upgrades in place and returns null").toBeNull();
+
+    const after = await capturedAt(applicationId);
+    expect(after).not.toBeNull();
+    // Not bumped: the merge fills structured fields but never re-captures
+    // the description, so captured_at -- "how stale is the text we would
+    // re-score against" -- has nothing to update.
+    expect((after as Date).getTime()).toBe((backdated as Date).getTime());
+  });
 });
 
 // ---------------------------------------------------------------------------
