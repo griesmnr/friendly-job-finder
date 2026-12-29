@@ -712,13 +712,40 @@ describe("a request that never finishes arriving (real socket)", () => {
    * this ticket the connection and a paused busboy stream stayed open with
    * no response, forever, on the UNAUTHENTICATED route -- measured still
    * open and silent at 6 seconds with nothing that would ever end it.
+   *
+   * TIMING, ticket 340ed9b. The inner guard used to be `SHORT_TIMEOUT_MS *
+   * 10` (6,000ms) -- INSIDE vitest's own default 5,000ms per-test budget,
+   * so it could never fire; the outer budget always won first and the
+   * guard's specific "timed out waiting for an HTTP response" message was
+   * unreachable. Measured quiet (no other vitest process running, `ps -eo
+   * pid,comm,args | awk '$2 ~ /^node/ && /vitest/'` empty): the 408
+   * actually arrives at ~1,200ms (`requestTimeoutMs` 600ms plus one
+   * `connectionsCheckingInterval` sweep, also 600ms since both are
+   * `Math.min(default, 600)` -- see buildApp), with the whole test
+   * finishing in 1,216-1,479ms. There is no deliberate sleep and no
+   * hoistable CPU burn here (unlike db21f9b's resume-upload.test.ts fix --
+   * TEST_DOCX is already built once at module load, above), so there is
+   * nothing a bigger test budget would buy. LOWERED the guard instead, to
+   * `SHORT_TIMEOUT_MS * 4` (2,400ms) -- reusing the exact "timeout plus one
+   * sweep interval, doubled for headroom" convention the sibling test below
+   * already uses for the identical underlying mechanism (its own comment:
+   * "long enough for the timeout plus one sweep interval to have passed").
+   * 2,400ms sits comfortably inside the untouched 5,000ms test budget (over
+   * 2,500ms of margin for connect/write/DB overhead) while still being 2x
+   * the measured real firing time, so a genuine hang is still caught with
+   * this guard's own specific error rather than vitest's generic one.
+   * Verified reachable: temporarily raising the test's own
+   * `requestTimeoutMs` past the guard (so the 408 never arrives in time)
+   * makes this test fail with "timed out waiting for an HTTP response" in
+   * ~2.4s, not vitest's generic "Test timed out in 5000ms" -- see the
+   * ticket report for the exact mutation and revert.
    */
   it("answers 408 and stops waiting", async () => {
     const socket = await connect(app);
     const buffered = { data: Buffer.alloc(0) };
     try {
       const whole = multipartBody([RESUME_PART]);
-      const responsePromise = readOneResponse(socket, buffered, SHORT_TIMEOUT_MS * 10);
+      const responsePromise = readOneResponse(socket, buffered, SHORT_TIMEOUT_MS * 4);
       await writeChunk(
         socket,
         Buffer.concat([
@@ -742,43 +769,69 @@ describe("a request that never finishes arriving (real socket)", () => {
    * answers" is not. A fresh connection being served normally straight
    * afterwards is asserted too, because a released stream is no use if the
    * listener has stopped accepting.
+   *
+   * TIMING, ticket 340ed9b. This test was left on vitest's default 5,000ms
+   * budget while carrying a 2,400ms DELIBERATE sleep (below) plus a second,
+   * real multipart upload round trip on a fresh connection afterwards --
+   * the same "real-time cost inside a tight default budget" shape db21f9b
+   * found flaky under CPU contention in resume-upload.test.ts, just without
+   * a guard number written down to make the arithmetic obviously wrong.
+   * Measured quiet: the sleep itself takes 2,403ms (it has to -- it is
+   * waiting for the same requestTimeout-plus-sweep interval the previous
+   * test observes directly, so this is not CPU burn to hoist out, unlike
+   * db21f9b's zip-building fix), and the whole test finishes in
+   * 2,418-2,505ms -- leaving under 2,500ms of margin inside the old 5,000ms
+   * budget for a test whose own ticket warns that exact margin is what
+   * contention eats. RAISED the test's own budget instead of shrinking the
+   * sleep, to `SHORT_TIMEOUT_MS * 25` (15,000ms) -- the same modest-headroom
+   * number this repo already uses for genuinely real-time socket tests
+   * (resume-upload.test.ts's `REAL_SOCKET_TEST_TIMEOUT_MS`), giving roughly
+   * 6x headroom over the measured quiet total instead of under 2x. The
+   * second `readOneResponse` call below still uses its default 10,000ms
+   * guard, unchanged -- that default was already incoherent against the old
+   * 5,000ms budget too, and is now comfortably under the new 15,000ms one,
+   * so there was nothing left to fix there once the outer budget moved.
    */
-  it("releases the suspended part iteration, and keeps serving other connections", async () => {
-    const stalled = await connect(app);
-    const whole = multipartBody([RESUME_PART]);
-    await writeChunk(
-      stalled,
-      Buffer.concat([
-        requestHead({ url: "/__drain-probe", contentLength: whole.length }),
-        whole.subarray(0, 48),
-      ]),
-    );
-    expect(drainOutcomes).toEqual([]);
-    // Long enough for the timeout plus one sweep interval to have passed.
-    await new Promise((resolve) => setTimeout(resolve, SHORT_TIMEOUT_MS * 4));
-    expect(drainOutcomes).toHaveLength(1);
-    expect(drainOutcomes[0]).toMatch(/^settled: /);
-
-    const fresh = await connect(app);
-    const buffered = { data: Buffer.alloc(0) };
-    try {
-      const responsePromise = readOneResponse(fresh, buffered);
-      const body = multipartBody([RESUME_PART]);
+  it(
+    "releases the suspended part iteration, and keeps serving other connections",
+    async () => {
+      const stalled = await connect(app);
+      const whole = multipartBody([RESUME_PART]);
       await writeChunk(
-        fresh,
+        stalled,
         Buffer.concat([
-          requestHead({ url: "/onboarding/resume", contentLength: body.length }),
-          body,
+          requestHead({ url: "/__drain-probe", contentLength: whole.length }),
+          whole.subarray(0, 48),
         ]),
       );
-      const response = await responsePromise;
-      expect(response.statusCode).toBe(200);
-      expect(await countResumeRows()).toBe(1);
-    } finally {
-      fresh.destroy();
-      stalled.destroy();
-    }
-  });
+      expect(drainOutcomes).toEqual([]);
+      // Long enough for the timeout plus one sweep interval to have passed.
+      await new Promise((resolve) => setTimeout(resolve, SHORT_TIMEOUT_MS * 4));
+      expect(drainOutcomes).toHaveLength(1);
+      expect(drainOutcomes[0]).toMatch(/^settled: /);
+
+      const fresh = await connect(app);
+      const buffered = { data: Buffer.alloc(0) };
+      try {
+        const responsePromise = readOneResponse(fresh, buffered);
+        const body = multipartBody([RESUME_PART]);
+        await writeChunk(
+          fresh,
+          Buffer.concat([
+            requestHead({ url: "/onboarding/resume", contentLength: body.length }),
+            body,
+          ]),
+        );
+        const response = await responsePromise;
+        expect(response.statusCode).toBe(200);
+        expect(await countResumeRows()).toBe(1);
+      } finally {
+        fresh.destroy();
+        stalled.destroy();
+      }
+    },
+    SHORT_TIMEOUT_MS * 25,
+  );
 
   /**
    * BLAST RADIUS. requestTimeout is a Node http.Server property, so it is
@@ -787,29 +840,51 @@ describe("a request that never finishes arriving (real socket)", () => {
    * a handler that takes longer than the timeout on an already-received
    * request is untouched. Measured the same way against a real socket rather
    * than argued from Node's documentation.
+   *
+   * TIMING, ticket 340ed9b. The inner guard, `SHORT_TIMEOUT_MS * 20`
+   * (12,000ms), was already inside vitest's default 5,000ms budget --
+   * unreachable, same defect as the first test above. Unlike that one,
+   * this test's real cost is NOT small: `/__slow-handler` (in beforeEach)
+   * deliberately sleeps `SHORT_TIMEOUT_MS * 4` (2,400ms) to stand in for a
+   * slow handler, and that is the whole point of the test -- it exists to
+   * prove a slow HANDLER is not cancelled, so shrinking that sleep would
+   * weaken what the test demonstrates. Measured quiet: the response arrives
+   * at essentially exactly that 2,400ms mark (2,404ms observed), test total
+   * 2,404-2,482ms. Rather than shrink the already-reasoned 12,000ms guard
+   * (5x the deliberate sleep, generous headroom for the handler's wakeup
+   * being delayed under event-loop contention, which is the realistic
+   * failure mode for a timer-based wait, not a byte-level socket stall),
+   * RAISED the test's own budget to `SHORT_TIMEOUT_MS * 25` (15,000ms,
+   * matching the sibling test above) so the existing guard is reachable
+   * with 3,000ms of margin left for the (trivial, no DB, no multipart body)
+   * connect/write/parse overhead around it.
    */
-  it("does not cancel a request whose body already arrived, however slow its handler", async () => {
-    const socket = await connect(app);
-    const buffered = { data: Buffer.alloc(0) };
-    try {
-      const responsePromise = readOneResponse(socket, buffered, SHORT_TIMEOUT_MS * 20);
-      await writeChunk(
-        socket,
-        Buffer.from(
-          [
-            "GET /__slow-handler HTTP/1.1",
-            "Host: 127.0.0.1",
-            "Connection: keep-alive",
-            "",
-            "",
-          ].join("\r\n"),
-        ),
-      );
-      const response = await responsePromise;
-      expect(response.statusCode).toBe(200);
-      expect(JSON.parse(response.body)).toEqual({ finished: true });
-    } finally {
-      socket.destroy();
-    }
-  });
+  it(
+    "does not cancel a request whose body already arrived, however slow its handler",
+    async () => {
+      const socket = await connect(app);
+      const buffered = { data: Buffer.alloc(0) };
+      try {
+        const responsePromise = readOneResponse(socket, buffered, SHORT_TIMEOUT_MS * 20);
+        await writeChunk(
+          socket,
+          Buffer.from(
+            [
+              "GET /__slow-handler HTTP/1.1",
+              "Host: 127.0.0.1",
+              "Connection: keep-alive",
+              "",
+              "",
+            ].join("\r\n"),
+          ),
+        );
+        const response = await responsePromise;
+        expect(response.statusCode).toBe(200);
+        expect(JSON.parse(response.body)).toEqual({ finished: true });
+      } finally {
+        socket.destroy();
+      }
+    },
+    SHORT_TIMEOUT_MS * 25,
+  );
 });
