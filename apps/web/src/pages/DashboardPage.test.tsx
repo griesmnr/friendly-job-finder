@@ -1530,8 +1530,9 @@ describe("DashboardPage", () => {
 
       const entry = screen.getByTestId("recruiter-outreach-entry");
       expect(entry).toHaveTextContent("Find and email old recruiters");
-      // A plain button, not a badge/toast -- ticket 633c31a's "the entry
-      // point is a control, not an announcement" applies here too.
+      // A plain button, not a badge/toast -- ticket faa49d9's "the entry
+      // point is a control, not an announcement" (built on ticket 633c31a's
+      // no-pulsing-badge/no-toast/no-auto-expand precedent).
       expect(entry.tagName).toBe("BUTTON");
 
       expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
