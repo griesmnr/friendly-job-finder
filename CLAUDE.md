@@ -607,7 +607,11 @@ The reviewer runs in the implementer's worktree and reads the actual diff (`git 
 
 **Record the verdict in git-bug the moment the review returns — not at merge
 time, and not only when it is bad news.** One comment on the ticket: the
-verdict, the findings that drove it, and anything left unfixed. Until that
+verdict, the findings that drove it, and anything left unfixed. **Write that
+comment with `-m`, never `-F <file>`** -- `-F` strips every markdown heading,
+which is usually where the verdict line sits; see the Known Traps subsection
+on it, and verify the write with `--format json` (added 2026-12-29, ticket
+`a742d3c`, after it deleted a live verdict). Until that
 comment exists the reviewer's reasoning lives only in the PM's session
 context, and that context does not survive a container recreate.
 
@@ -807,6 +811,45 @@ and two more symbols sharing that prefix. So the name is **verified**, not
 unverifiable -- it is the swap BEHAVIOUR that rests on the body-phase probe
 above, and the name attached to it checks out too, independently, in under
 a second.
+
+### `git-bug comment -F <file>` SILENTLY DELETES EVERY MARKDOWN HEADING
+
+Found 2026-12-29 while recording a review verdict, and it had already
+destroyed part of that verdict before it was noticed. **`-F` treats the file
+as a git commit message template, so every line beginning with `#` is
+stripped as a comment.** The verdict line itself is usually a heading, so the
+one thing the gate rule exists to preserve is the first thing lost -- and
+`git-bug bug show` renders the survivors normally, so the comment looks
+complete.
+
+Probed in a scratch git-bug repo the same day, same body sent three ways:
+
+| how | `#` lines stored |
+|---|---|
+| `-F msg.md` | **0** -- `## HEADING` and `### SECOND HEADING` both gone |
+| `-m "$(cat msg.md)"` | 2 -- intact, including backticks and apostrophes |
+| `-m` with the text inline | 2 -- intact |
+
+**So the safe forms are `-m "$(cat file)"` or passing the message as argv from
+python (`subprocess.run([... , '-m', open(f).read()])`); `-F` is never safe
+for markdown.** Command substitution is safe for backticks specifically
+because `$(...)` output is **not re-parsed** -- the backticks arrive as data,
+not as syntax. That is the opposite of a literal backtick typed inside a
+double-quoted `-m "..."` in script source, which DOES execute and eats
+everything up to the next backtick, newlines included; that trap is older and
+has already eaten a ticket id out of a comment heading on this project.
+
+**This is retroactive damage, not just a future hazard.** A sweep of every
+comment in the tracker on 2026-12-29 found **about forty** bodies carrying the
+signature -- zero `#` lines plus the doubled blank line a stripped heading
+leaves behind. Several begin mid-sentence with an unmatched `**`, so more than
+the heading was lost in those. The text never entered git and is not
+recoverable from it. **Do not read an old review comment's missing verdict as
+a verdict that was never recorded**, and when a comment reads as though it
+starts in the middle, it probably does.
+
+Verify after writing, not before: `git-bug bug show <id> --format json` and
+count the lines that start with `#`. The rendered view will not tell you.
 
 ## Session Recovery
 
