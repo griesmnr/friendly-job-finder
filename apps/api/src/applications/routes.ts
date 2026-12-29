@@ -1,4 +1,5 @@
 import type {
+  ApplicationJobDescriptionResponse,
   ApplicationResponse,
   ApplicationResumeScoreResponse,
   ApplicationStatusEventResponse,
@@ -16,11 +17,13 @@ import {
   type ApplicationSortOrder,
   type RecordPostingClickResult,
   findApplicationIdsWithPostings,
+  findTailoringJobDescriptionForUser,
   getApplicationStatusHistory,
   listApplicationsForUser,
   listResumeScoresForApplications,
   markApplicationNotInterested,
   recordPostingClick,
+  saveApplicationJobDescriptionForUser,
 } from "../db/queries.js";
 import type { ApplicationResumeScore } from "../db/types.js";
 import { requireResume } from "../resumes/routes.js";
@@ -224,6 +227,84 @@ function toResumeScoreResponse(score: ApplicationResumeScore): ApplicationResume
 // SQLSTATE reach the client" concern parseOffset's MAX_OFFSET clamp above
 // exists for).
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Hard cap on a stored job description, in UTF-16 code units (plain
+ * `.length`, the same metric MAX_ENTRY_LENGTH uses -- see
+ * src/validation/constants.ts for why that metric rather than code
+ * points).
+ *
+ * CHOSEN AGAINST TWO REAL NUMBERS rather than picked for roundness:
+ *
+ *  - The scorer truncates at MAX_JOB_DESCRIPTION_CHARS = 6,000
+ *    (src/matching/scoring.ts), so anything past that is already not
+ *    reaching the scoring prompt. 50,000 is eight times that, which
+ *    leaves generous room for a long posting whose later sections the
+ *    TAILORING prompt (which does not truncate) still wants.
+ *  - Fastify's default bodyLimit is 1 MiB and this route does not raise
+ *    it, so a 50,000-character description JSON-encodes to comfortably
+ *    inside it: the cap below is what a too-long paste trips, producing a
+ *    clean 400 that names the limit, rather than the body limit's opaque
+ *    413.
+ *
+ * Its job is the one MAX_ENTRY_LENGTH's comment states for the short
+ * fields: bound how much one request can force the app to store and hand
+ * back on every later read. It is NOT a claim that a real posting is never
+ * longer -- a paste that trips it is refused with its own length in the
+ * message so the user can see what happened, not silently truncated,
+ * because silently storing less text than the user pasted is exactly the
+ * "the data reached us and we threw it away" shape this ticket exists to
+ * fix.
+ */
+export const MAX_JOB_DESCRIPTION_LENGTH = 50_000;
+
+/**
+ * Reads and validates PUT /applications/:id/job-description's body.
+ *
+ * `trim()`ed before anything else is decided about it, so a paste that
+ * picked up surrounding whitespace saves the same text as a clean one, and
+ * so a box containing only spaces or newlines is the empty box it looks
+ * like rather than a one-character description.
+ *
+ * CONTROL CHARACTERS ARE NOT REJECTED HERE, deliberately, and this is the
+ * one place this route's validation differs from every short free-text
+ * field in this app (CONTROL_CHARACTER_PATTERN, src/validation/
+ * constants.ts). A job description is MULTI-LINE by nature: `\n`, `\r` and
+ * `\t` are U+0000-U+001F control characters, and a pasted posting is full
+ * of them. Rejecting the set would refuse essentially every real paste.
+ * The one character that genuinely cannot be stored -- NUL -- is stripped
+ * at the write boundary by toJsonbSafeText, which is where every other
+ * posting-text field in src/db/queries.ts already has it stripped, so
+ * there is no path from here to the raw-Postgres-encoding-error 500 that
+ * motivated the pattern in the first place.
+ */
+function parseJobDescriptionBody(
+  body: unknown,
+): { ok: true; description: string } | { ok: false; message: string } {
+  const raw =
+    typeof body === "object" && body !== null && "description" in body
+      ? (body as { description: unknown }).description
+      : undefined;
+
+  if (typeof raw !== "string") {
+    return { ok: false, message: "description must be a string." };
+  }
+
+  const description = raw.trim();
+  if (description === "") {
+    // See the route's doc comment: an empty box from a human is an
+    // accident, not the "the source stated no description" that live
+    // search legitimately stores as "".
+    return { ok: false, message: "description must not be empty." };
+  }
+  if (description.length > MAX_JOB_DESCRIPTION_LENGTH) {
+    return {
+      ok: false,
+      message: `description must be at most ${MAX_JOB_DESCRIPTION_LENGTH} characters (got ${description.length}).`,
+    };
+  }
+  return { ok: true, description };
+}
 
 export function registerApplicationRoutes(app: FastifyInstance): void {
   /**
@@ -691,6 +772,169 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         surface: result.click.surface,
         clickedAt: result.click.clickedAt.toISOString(),
       } satisfies PostingClickResponse);
+    },
+  );
+
+  /**
+   * THE JOB DESCRIPTION STORED FOR ONE APPLICATION (ticket b42b56b) --
+   * read it, so the editor can be prefilled with whatever is already
+   * there.
+   *
+   * ITS OWN ENDPOINT, NOT A FIELD ON GET /applications, and that is a size
+   * decision rather than a taste one: the dashboard asks for up to
+   * MAX_LIMIT applications in one request and renders no description text
+   * at all (Nicole, 2026-12-29: "the regular apps dont show JDs, so these
+   * ones dont need to either"), so carrying kilobytes of posting text per
+   * row on the list response would multiply the one request that has to be
+   * fast by the one thing nothing on the page displays.
+   *
+   * 404, never 403, for an id that does not exist OR belongs to another
+   * account -- same deliberate indistinguishability as every other
+   * per-application route in this file.
+   *
+   * `description: null` is NOT an error and NOT a 404. It is the honest
+   * answer for an application with no `application_postings` row, which is
+   * every email-imported row and every hand-typed one -- precisely the
+   * state the PUT below exists to let a user leave. `hasPosting` reports
+   * the same fact under the same name GET /applications already uses for
+   * it.
+   */
+  app.get<{ Params: { id: string } }>(
+    "/applications/:id/job-description",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const found = await findTailoringJobDescriptionForUser(user.id, request.params.id);
+      if (found === null) {
+        return reply.code(404).send({
+          error: "application_not_found",
+          message: "No application with that id exists for this account.",
+        });
+      }
+
+      return reply.code(200).send({
+        applicationId: found.applicationId,
+        hasPosting: found.jobDescription !== null,
+        description: found.jobDescription,
+      } satisfies ApplicationJobDescriptionResponse);
+    },
+  );
+
+  /**
+   * SAVES (OR REPLACES) THE JOB DESCRIPTION ON ONE OF THE SIGNED-IN USER'S
+   * APPLICATIONS -- ticket b42b56b, the manual half of "the data reached us
+   * and we threw it away".
+   *
+   * WHAT THIS IS ACTUALLY FOR, because "edit a text field" undersells it.
+   * An email-imported application has no posting snapshot, and that absence
+   * is exactly what makes it unscorable and untailorable (epic c7015f7's
+   * two-tier split; see saveApplicationJobDescriptionForUser's own comment
+   * for the three queries that gate on it). On Nicole's own account the
+   * split is about 130 imported rows against 14 from search, so roughly
+   * nine in ten of her applications sit in the tier that cannot use the two
+   * most valuable features in the product. One successful call to this
+   * route moves one of them across -- `hasPosting` flips true, the re-score
+   * sweep starts seeing its pairs, and the tailoring route stops 409ing.
+   *
+   * PUT, NOT PATCH, and not POST. The body carries the COMPLETE new value
+   * of a single named sub-resource and the operation is idempotent --
+   * sending the same description twice leaves the same state -- which is
+   * PUT's exact contract. PATCH would imply a partial merge into a
+   * document with other fields; there are none here. POST would imply a
+   * new resource each time, which is what the editor must NOT do.
+   *
+   * WHY AN EMPTY DESCRIPTION IS REFUSED (400 `invalid_description`), even
+   * though the column itself permits the empty string. `""` is what live
+   * search writes when a source stated no description, and it means "we
+   * looked and there was nothing" -- a legitimate state that is still
+   * scorable (migration 1797700000000's header makes that explicit). A
+   * HUMAN sending an empty box means something different and much more
+   * likely to be an accident: a mis-click, a failed paste, or a clipboard
+   * that was empty. Accepting it would promote the row to scorable on the
+   * strength of nothing, and then spend an Anthropic call per checked
+   * resume scoring a resume against an empty posting. Refusing it costs
+   * the user one sentence and nothing else. The consequence, stated rather
+   * than hidden: this route can create and replace a description but it
+   * cannot REMOVE one, and nothing in this ticket can -- removing a
+   * posting is "un-promote this application", a different operation with
+   * different consequences (it would strand existing score rows), and it
+   * is not something anyone has asked for.
+   *
+   * THE LENGTH CAP IS A STORE-SIZE CAP, not a judgement about postings.
+   * See MAX_JOB_DESCRIPTION_LENGTH.
+   *
+   * NOTHING HERE LOGS THE TEXT. A job description that arrived by email is
+   * third-party content, and the message it arrived in carries a
+   * recruiter's name, address and signature (this ticket's own PRIVACY
+   * note). The one log line records the application id and the character
+   * count -- enough to answer "did the save land and roughly how big was
+   * it", nothing that reproduces the content. `err.code`/`err.constraint`
+   * on a database failure, for the reason this codebase's Known Traps name
+   * (a pg DatabaseError's `.name` is literally the string "error").
+   */
+  app.put<{ Params: { id: string }; Body: unknown }>(
+    "/applications/:id/job-description",
+    { preHandler: [requireSession, requireResume] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+
+      if (!UUID_PATTERN.test(request.params.id)) {
+        return badRequest(reply, "invalid_id", "id must be a valid application id.");
+      }
+
+      const parsed = parseJobDescriptionBody(request.body);
+      if (!parsed.ok) {
+        return badRequest(reply, "invalid_description", parsed.message);
+      }
+
+      const applicationNotFound = (): FastifyReply =>
+        reply.code(404).send({
+          error: "application_not_found",
+          message: "No application with that id exists for this account.",
+        });
+
+      let result: Awaited<ReturnType<typeof saveApplicationJobDescriptionForUser>>;
+      try {
+        result = await saveApplicationJobDescriptionForUser(
+          user.id,
+          request.params.id,
+          parsed.description,
+        );
+      } catch (err) {
+        // The same delete-concurrently race POST /posting-clicks documents:
+        // the application exists when the INSERT ... SELECT reads it and is
+        // gone before the foreign-key check runs, which raises 23503 rather
+        // than returning zero rows.
+        if (err instanceof DatabaseError && err.code === "23503") {
+          request.log.info(
+            { code: err.code, constraint: err.constraint },
+            "job description: application was deleted concurrently, answering application_not_found",
+          );
+          return applicationNotFound();
+        }
+        throw err;
+      }
+
+      if (!result.ok) return applicationNotFound();
+
+      // The id and a length. Never the text -- see this route's doc comment.
+      request.log.info(
+        { applicationId: request.params.id, descriptionChars: parsed.description.length },
+        "job description saved",
+      );
+
+      return reply.code(200).send({
+        applicationId: request.params.id,
+        // Always true on a successful save: the row this just wrote IS the
+        // capability (see ApplicationResponse.hasPosting in shared).
+        hasPosting: true,
+        description: parsed.description,
+      } satisfies ApplicationJobDescriptionResponse);
     },
   );
 

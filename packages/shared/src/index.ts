@@ -2334,3 +2334,36 @@ export interface PostingClickResponse {
   /** ISO 8601. */
   clickedAt: string;
 }
+
+/**
+ * The job description stored for one application -- GET and PUT
+ * /applications/:id/job-description (ticket b42b56b).
+ *
+ * WHY THIS IS ITS OWN ENDPOINT RATHER THAN A FIELD ON ApplicationResponse.
+ * A description is kilobytes of third-party text; the dashboard fetches up
+ * to 1000 applications in ONE request (see listApplications's `limit`) and
+ * renders none of it -- Nicole's own 2026-12-29 decision was that these
+ * rows show no description, exactly as search-sourced rows already don't.
+ * Putting it on the list response would multiply that payload by the one
+ * thing nothing on the page displays. So it is fetched only when the user
+ * opens the editor for one specific row.
+ *
+ * `description` is null when the application has no `application_postings`
+ * snapshot at all -- which is the same thing `ApplicationResponse.
+ * hasPosting` reports as false, and the state this endpoint exists to let
+ * a user leave. It is NEVER null for an application that has a snapshot:
+ * that column is NOT NULL and may be the empty string (see migration
+ * 1797700000000's header).
+ */
+export interface ApplicationJobDescriptionResponse {
+  applicationId: string;
+  /**
+   * CAPABILITY, the same field and the same meaning as
+   * ApplicationResponse.hasPosting -- true iff an `application_postings`
+   * row exists, which is the only thing that makes this application
+   * scorable and tailorable. A successful PUT always returns true.
+   */
+  hasPosting: boolean;
+  /** Null iff `hasPosting` is false. */
+  description: string | null;
+}

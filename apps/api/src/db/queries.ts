@@ -4360,6 +4360,125 @@ export async function findTailoringJobDescriptionForUser(
 }
 
 /**
+ * SAVES A JOB DESCRIPTION THE USER TYPED (or pasted) ONTO ONE OF THEIR OWN
+ * APPLICATIONS -- ticket b42b56b, and the one write in this file that puts
+ * a human's text into `application_postings`.
+ *
+ * -----------------------------------------------------------------------
+ * WHY THIS TABLE, WHICH IS THE WHOLE TICKET
+ * -----------------------------------------------------------------------
+ *
+ * Nicole's own decision, 2026-12-29: "the regular apps dont show JDs, so
+ * these ones dont need to either... wherever we store the others, lets just
+ * do that." The others are here. And this is not merely the matching
+ * convention -- it IS the payoff: scoring and tailoring are gated on the
+ * PRESENCE OF A ROW IN THIS TABLE and nothing else
+ * (findUnscoredScorePairsForUser INNER JOINs it,
+ * findTailoringJobDescriptionForUser LEFT JOINs it and 409s on a null,
+ * findApplicationIdsWithPostings answers `hasPosting` from it). An
+ * email-imported application has no row here, which is exactly what
+ * `c7015f7`'s two-tier split means in storage terms. Writing one promotes
+ * it. The storage choice and the promotion are the same fact.
+ *
+ * -----------------------------------------------------------------------
+ * WHAT THIS MAKES TRUE THAT MIGRATION 1797700000000 SAID WAS NOT
+ * -----------------------------------------------------------------------
+ *
+ * That migration's header argues against a description column on
+ * `applications` partly because "Mixing them invites a future 'the user
+ * edited the description' shape that must not exist", and describes this
+ * table as "an immutable snapshot of what a source said on one day...
+ * written once ... never updated". This function is that shape, placed
+ * where Nicole asked for it rather than where that header forbade it --
+ * so state the delta plainly instead of leaving a reader to find the
+ * contradiction:
+ *
+ *  - A row here no longer means "a source said this on this day". It means
+ *    "this is the posting text we hold for this application", which is what
+ *    every reader of it actually wants and what every reader already does
+ *    with it. No reader distinguishes the two, and none has to: the scoring
+ *    prompt and the tailoring prompt send the text, not its provenance.
+ *  - `captured_at` IS updated here, against that header's "Never updated".
+ *    Its documented purpose is "how stale is the text we would re-score
+ *    against", and leaving a years-old timestamp beside text typed a minute
+ *    ago answers that question wrongly. Updating it keeps the column honest
+ *    at the cost of making the comment stale; the comment is corrected
+ *    here rather than silently diverged from.
+ *
+ * -----------------------------------------------------------------------
+ * WHAT IT DOES NOT TOUCH, AND WHY THAT MATTERS
+ * -----------------------------------------------------------------------
+ *
+ * ONLY `description` AND `captured_at`. location/location_type/pay_type/
+ * commitment/salary_range_* are left exactly as they are -- NULL on a row
+ * this function creates, untouched on a row live search created. A user
+ * pasting a description is answering one question, and inventing values
+ * for six others from the same paste is the fabrication
+ * `ScorableJob`'s own doc comment refuses on the read side.
+ *
+ * NO STATUS EVENT, NO `origin` CHANGE. Same reasoning the ed55128 upgrade
+ * path gives for both: where a row came from did not change when what it
+ * knows did, and appending an event would rewrite a history the user owns.
+ *
+ * NOTHING IS RE-SCORED HERE. The application becomes a candidate for the
+ * re-score sweep (src/search/missingScores.ts, "has a posting, has no score
+ * row"), which runs after the user's next search. Scoring on save is
+ * deliberately out of this ticket's scope -- it spends money on a schedule
+ * nobody asked for.
+ *
+ * -----------------------------------------------------------------------
+ * SHAPE, OWNERSHIP AND THE CONFLICT
+ * -----------------------------------------------------------------------
+ *
+ * `INSERT ... SELECT ... WHERE a.user_id = $2`, not a check-then-insert:
+ * ownership is enforced inside the one statement, so an id belonging to
+ * someone else cannot be written to at all and reports exactly the same
+ * `not_found` as an id that does not exist (same posture as
+ * markApplicationNotInterested and every other per-user write here). A
+ * foreign-key violation (23503) is therefore unreachable by a wrong user
+ * and reachable only by the delete-concurrently race, which the caller
+ * maps to the same 404 -- see the route.
+ *
+ * `ON CONFLICT (application_id) DO UPDATE` is what makes EDITING work, and
+ * editing is an acceptance criterion in its own right ("a user who pastes
+ * the wrong thing can fix it"), not a bonus. It is also the only path by
+ * which a live-search snapshot's description is ever overwritten; that is
+ * intended -- the user looking at the row is a better authority on what
+ * the posting says than a scrape from an arbitrary earlier day.
+ *
+ * THE TEXT IS SANITIZED, NOT TRUSTED. toJsonbSafeText strips NUL (which
+ * Postgres `text` cannot hold at all) and replaces lone surrogates, exactly
+ * as every source-derived snapshot string in this file already is -- a
+ * pasted description is third-party text that arrived through a recruiter's
+ * email or an employer's page, and `fdeb402` already paid for learning what
+ * an unsanitized NUL costs on the import path. LENGTH is the caller's
+ * business (see the route's MAX_JOB_DESCRIPTION_LENGTH); this layer's job
+ * is the characters Postgres itself refuses.
+ *
+ * IT IS NEVER LOGGED, HERE OR ANYWHERE. A job description that arrived by
+ * email is third-party content and the thread around it carries a
+ * recruiter's name and signature. Nothing in this function logs, and the
+ * route logs only the application id and the length.
+ */
+export async function saveApplicationJobDescriptionForUser(
+  userId: string,
+  applicationId: string,
+  description: string,
+): Promise<{ ok: true } | { ok: false; reason: "not_found" }> {
+  const result = await getPool().query(
+    `INSERT INTO application_postings (application_id, description)
+     SELECT a.id, $3
+       FROM applications a
+      WHERE a.id = $1 AND a.user_id = $2
+     ON CONFLICT (application_id) DO UPDATE
+        SET description = EXCLUDED.description,
+            captured_at = now()`,
+    [applicationId, userId, toJsonbSafeText(description)],
+  );
+  return (result.rowCount ?? 0) === 1 ? { ok: true } : { ok: false, reason: "not_found" };
+}
+
+/**
  * One of `userId`'s own resumes WITH ITS BYTES, for the tailoring round
  * trip. Null when it does not exist for this user.
  *
