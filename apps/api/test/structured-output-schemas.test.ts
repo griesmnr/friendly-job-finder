@@ -86,7 +86,7 @@ function jsonTypeOf(value: unknown): string {
  * `required`, `maxLength` on a string) is not a violation here, so this
  * cannot go red against a schema the API is happily accepting.
  */
-export function structuredOutputSchemaViolations(schema: unknown, path = "$"): string[] {
+function structuredOutputSchemaViolations(schema: unknown, path = "$"): string[] {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return [];
   const node = schema as Record<string, unknown>;
   const problems: string[] = [];
@@ -99,9 +99,7 @@ export function structuredOutputSchemaViolations(schema: unknown, path = "$"): s
   if (Array.isArray(node.enum)) {
     if (Array.isArray(type)) {
       problems.push(
-        `${path}: \`enum\` beside a type array (${JSON.stringify(type)}) is rejected by the API ` +
-          "whatever the enum contains -- removing the null will NOT fix it. Write it as " +
-          "`anyOf: [{ type: \"string\", enum: [...] }, { type: \"null\" }]`.",
+        `${path}: \`enum\` beside a type array (${JSON.stringify(type)}) is rejected by the API whatever the enum contains -- removing the null will NOT fix it. Write it as \`anyOf: [{ type: "string", enum: [...] }, { type: "null" }]\`.`,
       );
     } else if (typeof type === "string") {
       for (const member of node.enum) {
@@ -127,11 +125,16 @@ export function structuredOutputSchemaViolations(schema: unknown, path = "$"): s
   }
 
   // RULE 3 -- numeric bounds are not supported on integer/number.
-  for (const keyword of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]) {
+  for (const keyword of [
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+  ]) {
     if (keyword in node) {
       problems.push(
-        `${path}: \`${keyword}\` is not supported by structured outputs. State the range in the ` +
-          "field description and enforce it in code after parsing.",
+        `${path}: \`${keyword}\` is not supported by structured outputs. State the range in the field description and enforce it in code after parsing.`,
       );
     }
   }
