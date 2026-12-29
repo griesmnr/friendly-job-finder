@@ -7,7 +7,7 @@ import type {
   ApplyBotPlanEntry,
   ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,9 +29,14 @@ import { roleLabel } from "@/lib/unknownRole";
  * plan ApplyBot built before it got stuck, a way to answer, and a way to
  * resume.
  *
- * SELF-CONTAINED, like EmailToolsSection -- fetches its own data on mount
- * rather than taking it as a prop, since nothing else on the dashboard
- * needs to react to it. `applications` IS a prop, though: the API
+ * SELF-CONTAINED, like EmailToolsSection -- fetches its own data rather
+ * than taking the paused jobs as a prop. `refreshToken` (ticket c348eaa)
+ * does not change that: the dashboard tells this section WHEN something
+ * may have changed, not WHAT changed, so this section still owns the
+ * fetch, the decode and the failure posture. See that prop's own comment
+ * for why the dashboard is the thing that knows "when".
+ *
+ * `applications` IS a prop, though: the API
  * deliberately returns only `applicationId` (see routes.ts's comment),
  * so this section looks up the company/role label from the SAME
  * applications list DashboardPage already has in state, rather than the
@@ -222,10 +227,48 @@ function withoutJobId<T>(map: Record<string, T>, jobId: string): Record<string, 
   return rest;
 }
 
+/**
+ * `withoutJobId` for several ids at once -- what a refetch uses to hand an
+ * ARRIVING job clean per-job state (ticket c348eaa; see the fetch effect's
+ * own comment for why arrival is the moment that matters). Inherits the
+ * same-reference bail-out, so a set whose ids are all absent is a no-op.
+ */
+function withoutJobIds<T>(map: Record<string, T>, jobIds: ReadonlySet<string>): Record<string, T> {
+  let next = map;
+  for (const jobId of jobIds) next = withoutJobId(next, jobId);
+  return next;
+}
+
 export function ApplyBotNeedsInputSection({
   applications,
+  refreshToken = 0,
 }: {
   applications: readonly Pick<ApplicationResponse, "id" | "company" | "role">[];
+  /**
+   * Bumped by DashboardPage every time its ApplyBot queue poll reads the
+   * queue again, which is what makes a pause reach an ALREADY-OPEN
+   * dashboard (ticket c348eaa). Before this, the fetch below ran once per
+   * mount and nothing ever re-ran it, so a job that paused while the page
+   * was open was invisible until a reload -- measured, not inferred: with
+   * the queue reporting `1 running` and then `0 running / 0 queued`, this
+   * endpoint was called exactly ONCE and no card ever appeared.
+   *
+   * WHY THE DASHBOARD DRIVES THIS RATHER THAN A POLL OF OUR OWN. The
+   * queue poll already runs exactly while the bot can still produce a
+   * pause, and -- this is the part that makes the coupling pay -- its
+   * LAST tick is the one that observes the pause, because a `needs_human`
+   * job is counted as neither queued nor running and so is precisely what
+   * drains the queue to zero. So the signal this section needs is already
+   * being generated, on a loop that already has a correct stop condition.
+   * A second poll in here would have to invent its own, and an unbounded
+   * poll is a different defect, not a fix.
+   *
+   * OPTIONAL, defaulting to 0, so this section still works rendered on its
+   * own -- it then behaves exactly as it did before this ticket (one fetch
+   * per mount). The real wiring is pinned by DashboardPage's own tests,
+   * not by this default.
+   */
+  refreshToken?: number;
 }) {
   const [state, setState] = useState<LoadState>({ phase: "loading" });
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -240,11 +283,17 @@ export function ApplyBotNeedsInputSection({
    * 0513370). Before this, each of the five removal paths below was a
    * byte-identical copy of just the `jobs` filter, leaving `drafts`,
    * `expanded`, `saving`, `resuming`, `abandoning` and `actionError` entries
-   * behind for the life of this mount -- see the ticket for why that leak
-   * is real but, as this component is built today (one fetch per mount, no
-   * polling, nothing that ever re-adds a job to `jobs`), not reachable as a
-   * visible bug: a removed jobId cannot currently return to this list for
-   * the leftover state to affect.
+   * behind for the life of this mount.
+   *
+   * That leak was unreachable when `0513370` landed, because a removed
+   * jobId could never return to the list -- one fetch per mount, no
+   * polling, nothing that re-added a job. TICKET c348eaa CHANGED THAT: the
+   * fetch effect below now re-runs on `refreshToken`, so a removed jobId
+   * CAN come back. This clear is therefore load-bearing now rather than
+   * merely tidy -- and it is still not sufficient on its own, because it
+   * runs at the instant it is called and an in-flight handler writes back
+   * after it. The fetch effect's arrival clearing is the half that covers
+   * that; see its comment.
    */
   function removeJob(jobId: string) {
     setState((prev) =>
@@ -260,6 +309,52 @@ export function ApplyBotNeedsInputSection({
     setActionError((prev) => withoutJobId(prev, jobId));
   }
 
+  /**
+   * The jobIds in `jobs` as of the last commit, mirrored into a ref
+   * (ticket c348eaa). The fetch effect below needs to tell an ARRIVING
+   * job from one that was already on screen, and it cannot take `state`
+   * as a dependency to find out -- that would re-fetch on every list
+   * change, including the ones the fetch itself causes.
+   */
+  const knownJobIdsRef = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    knownJobIdsRef.current = new Set(
+      state.phase === "loaded" ? state.jobs.map((job) => job.jobId) : [],
+    );
+  }, [state]);
+
+  /**
+   * Re-runs whenever `refreshToken` changes -- see that prop's comment for
+   * who bumps it and why that is the right clock.
+   *
+   * A JOB THAT ARRIVES IN THE LIST ARRIVES CLEAN. This is the hazard
+   * recorded on this ticket by `0513370`'s reviewer, and a refetch is
+   * exactly what makes it reachable: `removeJob` clears a job's per-job
+   * state at the instant it is called, but a concurrently in-flight
+   * handler writes back AFTERWARDS. Save, resume and abandon are each
+   * disabled only by their own flag, so a user can start a save and then a
+   * resume on the same job; if the resume resolves first and removes the
+   * card, the save's later `setSaving(..., false)` and its error write
+   * re-add entries for a jobId no longer in `jobs`. Benign while a removed
+   * jobId could never come back -- and from here it can. So every per-job
+   * entry of an arriving jobId is dropped, and its drafts are reseeded
+   * from what the SERVER says it has answered. The user cannot see a
+   * "Couldn't save your answers just now." belonging to an action they
+   * already superseded, cannot inherit a stuck `saving` flag, and gets a
+   * collapsed card rather than one mysteriously pre-expanded.
+   *
+   * Equally important, a job ALREADY on screen is left completely alone:
+   * its draft is the thing the user may be typing into right now, and a
+   * five-second refetch that reseeded it from the server would delete what
+   * they were writing. That is why this diffs arrivals instead of
+   * reseeding everything.
+   *
+   * Departures are deliberately NOT pruned here. A job dropping out of a
+   * refetch leaves its per-job entries behind, exactly as `0513370`
+   * describes -- but arrival clearing means nothing can ever read them
+   * again, so pruning twice would buy nothing.
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshToken is a deliberate re-run trigger, not a value this effect reads -- same pattern as DashboardPage's applicationsRetryToken.
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -268,22 +363,43 @@ export function ApplyBotNeedsInputSection({
       if (!result.ok) {
         // See LoadState's comment: a failed fetch renders exactly like
         // "nothing paused", not as a visible error.
-        setState({ phase: "loaded", jobs: [] });
+        //
+        // ONLY WHILE STILL LOADING, though (ticket c348eaa). At mount that
+        // is unchanged behaviour -- there is nothing on screen to keep. On
+        // a REFETCH there is, and blanking it would make every card on the
+        // dashboard vanish and then silently reappear on one hiccup of a
+        // poll that now runs every few seconds -- the "unsettling" the
+        // whole section is built to avoid (633c31a). A failed refetch
+        // simply tells us nothing, so it changes nothing.
+        setState((prev) => (prev.phase === "loaded" ? prev : { phase: "loaded", jobs: [] }));
         return;
       }
-      setState({ phase: "loaded", jobs: result.data.jobs });
+      const jobs = result.data.jobs;
+      const arrived = new Set(
+        jobs.map((job) => job.jobId).filter((jobId) => !knownJobIdsRef.current.has(jobId)),
+      );
+      setState({ phase: "loaded", jobs });
       setDrafts((prev) => {
         const next = { ...prev };
-        for (const job of result.data.jobs) {
-          if (next[job.jobId] === undefined) next[job.jobId] = seedDrafts(job);
+        for (const job of jobs) {
+          if (arrived.has(job.jobId) || next[job.jobId] === undefined) {
+            next[job.jobId] = seedDrafts(job);
+          }
         }
         return next;
       });
+      if (arrived.size > 0) {
+        setExpanded((prev) => withoutJobIds(prev, arrived));
+        setSaving((prev) => withoutJobIds(prev, arrived));
+        setResuming((prev) => withoutJobIds(prev, arrived));
+        setAbandoning((prev) => withoutJobIds(prev, arrived));
+        setActionError((prev) => withoutJobIds(prev, arrived));
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshToken]);
 
   function setDraft(jobId: string, questionId: string, value: string | string[]) {
     setDrafts((prev) => ({ ...prev, [jobId]: { ...(prev[jobId] ?? {}), [questionId]: value } }));

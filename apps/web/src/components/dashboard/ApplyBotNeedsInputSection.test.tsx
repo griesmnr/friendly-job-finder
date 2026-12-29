@@ -5,7 +5,7 @@ import type {
   ApplyBotPlanEntry,
   ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -923,5 +923,169 @@ describe("ApplyBotNeedsInputSection", () => {
     );
     expect(await screen.findByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
     expect(screen.getByTestId("applybot-paused-job-job-2")).toBeInTheDocument();
+  });
+
+  /**
+   * Ticket c348eaa -- `refreshToken`, and what a job that RETURNS to the
+   * list does with the per-job state it left behind.
+   *
+   * Until this ticket a removed jobId structurally could not come back
+   * (one fetch per mount, no polling, nothing that re-added a job), which
+   * is why `0513370` found its stale-draft consequence unreachable and
+   * why its reviewer recorded the stale-error one as "benign today". The
+   * refetch is exactly what makes both reachable, so both are pinned here.
+   */
+  describe("refetch on refreshToken (ticket c348eaa)", () => {
+    it("re-reads the paused list when refreshToken changes, surfacing a job that was not there before", async () => {
+      mockList
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [] } })
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [makeJob()] } });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      await waitFor(() => expect(mockList).toHaveBeenCalledTimes(1));
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+
+      expect(await screen.findByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+    });
+
+    it("leaves an on-screen job's typed draft and open card alone across a refetch", async () => {
+      // The counterpart to the two clearing tests below, and the reason
+      // this diffs ARRIVALS instead of reseeding everything: once this
+      // fires every few seconds while ApplyBot works, reseeding a job the
+      // user is already looking at would delete what they are typing.
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.change(screen.getByTestId("applybot-question-job-1-q-1"), {
+        target: { value: "Three years" },
+      });
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+      await waitFor(() => expect(mockList).toHaveBeenCalledTimes(2));
+
+      expect(screen.getByTestId("applybot-question-job-1-q-1")).toHaveValue("Three years");
+    });
+
+    it("does not surface a stale error line on a returning job -- state written after its removal is cleared on arrival", async () => {
+      // The hazard recorded on this ticket by `0513370`'s reviewer. Save
+      // and Resume are each disabled only by their OWN flag, so starting a
+      // save and then a resume on the same job is something an ordinary
+      // user can do. The resume wins, removes the card, and only then does
+      // the save come back and write an error for a jobId that is no
+      // longer in the list.
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+      let failTheSave: (() => void) | undefined;
+      mockAnswer.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            failTheSave = () => resolve({ ok: false, status: 500 });
+          }),
+      );
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.change(screen.getByTestId("applybot-question-job-1-q-1"), {
+        target: { value: "Three years" },
+      });
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+      await act(async () => {
+        failTheSave?.();
+      });
+
+      // The job comes back -- resumed into another pause, re-queued from
+      // another tab, whatever: the list is the server's answer, not ours.
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+
+      expect(await screen.findByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+      // Collapsed, like any other job it has never opened -- `expanded` is
+      // cleared on arrival too, so nothing is mysteriously pre-expanded.
+      expect(screen.queryByTestId("applybot-save-answers-job-1")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("applybot-paused-job-toggle-job-1"));
+      expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
+      // And the save button is usable, not stuck "Saving…" from the flag
+      // that in-flight handler wrote back after the removal.
+      expect(screen.getByTestId("applybot-save-answers-job-1")).not.toBeDisabled();
+      expect(screen.getByTestId("applybot-save-answers-job-1")).toHaveTextContent("Save answers");
+    });
+
+    it("reseeds a returning job's draft from the server instead of preserving the answer it left with", async () => {
+      // `0513370`'s own premise, finally reachable: the seeding guard
+      // writes a draft only when there isn't one, so without arrival
+      // clearing a half-typed answer would be PRESERVED rather than
+      // reseeded and would reappear on a job that had moved on.
+      //
+      // THE JOB LEAVES VIA A REFETCH, NOT VIA A BUTTON, and that is the
+      // whole point of this test: `removeJob` already clears `drafts`, so
+      // every path through a button leaves nothing for the arrival reseed
+      // to do. A job that simply stops being in the server's answer --
+      // resumed from another tab, answered on a phone, whatever -- never
+      // touches `removeJob`, so its draft survives, and only the reseed on
+      // arrival stops it coming back attached to a job that has moved on.
+      mockList
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [makeJob()] } })
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [] } })
+        .mockResolvedValueOnce({
+          ok: true,
+          data: { jobs: [makeJob({ questions: [makeQuestion({ answer: "Two years" })] })] },
+        });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.change(screen.getByTestId("applybot-question-job-1-q-1"), {
+        target: { value: "Three years" },
+      });
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={2} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      expect(screen.getByTestId("applybot-question-job-1-q-1")).toHaveValue("Two years");
+    });
+
+    it("keeps the cards on screen when a refetch fails, rather than blanking the section", async () => {
+      // At MOUNT a failed fetch still renders as "nothing paused" (see
+      // LoadState) -- there is nothing on screen to keep. On a REFETCH
+      // there is, and a card that vanishes and silently reappears on one
+      // hiccup of a now-repeating read is the "unsettling" this section
+      // exists to avoid (633c31a).
+      mockList
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [makeJob()] } })
+        .mockResolvedValueOnce({ ok: false, status: 500 });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+      expect(await screen.findByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+      await waitFor(() => expect(mockList).toHaveBeenCalledTimes(2));
+
+      expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+    });
   });
 });

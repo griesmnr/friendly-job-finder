@@ -5862,6 +5862,285 @@ describe("DashboardPage", () => {
     });
   });
 
+  /**
+   * Ticket c348eaa. Before this, a job that paused while the dashboard was
+   * open was invisible until a reload, and BOTH halves of that were
+   * measured on `main` before anything was built:
+   *
+   *   - GET /applybot/jobs/needs-input was called exactly ONCE, ever --
+   *     ApplyBotNeedsInputSection fetched on mount and nothing re-ran it.
+   *   - The queue poll made exactly TWO reads and then stopped: `1 running`,
+   *     then `0 running / 0 queued`. It stops when the queue drains, and a
+   *     `needs_human` job is counted as neither queued nor running, so it
+   *     stopped on the very transition the user needed to hear about --
+   *     leaving the display reading "ApplyBot queue is empty.", which reads
+   *     exactly like "finished".
+   *
+   * These tests drive that transition through the server mock (what the
+   * queue said on call 1 versus call 2, and what the paused list said on
+   * call 1 versus call 2) rather than poking component state, because the
+   * defect lived entirely in when each endpoint got asked.
+   */
+  describe("a job that pauses while the dashboard is open (ticket c348eaa)", () => {
+    const oneApplicationBody: ListApplicationsResponse = {
+      applications: [
+        makeApplication({
+          id: "app-1",
+          company: "Acme",
+          role: "Engineer",
+          currentStatus: "backlog",
+        }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+
+    /** One paused job on the wire, as GET /applybot/jobs/needs-input returns it. */
+    const pausedJob = {
+      jobId: "job-1",
+      applicationId: "app-1",
+      summary: "ApplyBot needs one answer before it can fill this application in.",
+      pausedAt: "2026-12-29T12:00:00.000Z",
+      questions: [
+        {
+          id: "q-1",
+          ordinal: 1,
+          questionText: "How many years of Kubernetes experience do you have?",
+          controlKind: "text",
+          options: null,
+          structural: false,
+          answer: null,
+          answeredAt: null,
+        },
+      ],
+      plan: null,
+    };
+
+    /**
+     * Both ApplyBot reads an open dashboard makes, scripted per call: GET
+     * /applybot/jobs/queue and GET /applybot/jobs/needs-input. Each list is
+     * consumed in order and then sticks on its last entry, same shape as
+     * `mockFetchWithQueue` above.
+     */
+    function mockFetchForPause(
+      queueResponses: readonly { queuedCount: number; runningCount: number }[],
+      needsInputResponses: readonly { jobs: unknown[] }[],
+    ): ReturnType<typeof vi.fn> {
+      let queueCall = 0;
+      let needsInputCall = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          const response = queueResponses[Math.min(queueCall, queueResponses.length - 1)];
+          queueCall += 1;
+          return Promise.resolve(jsonResponse({ applicationIds: [], ...response }));
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          const response =
+            needsInputResponses[Math.min(needsInputCall, needsInputResponses.length - 1)];
+          needsInputCall += 1;
+          return Promise.resolve(jsonResponse(response));
+        }
+        return Promise.resolve(jsonResponse(oneApplicationBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function callsTo(fetchMock: ReturnType<typeof vi.fn>, fragment: string): number {
+      return fetchMock.mock.calls.filter((call) => String(call[0]).includes(fragment)).length;
+    }
+
+    it("surfaces the card for a job that pauses while the page is open, with no reload", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const fetchMock = mockFetchForPause(
+          [
+            { queuedCount: 0, runningCount: 1 },
+            { queuedCount: 0, runningCount: 0 },
+          ],
+          [{ jobs: [] }, { jobs: [pausedJob] }],
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 1 running, 0 queued.",
+          );
+        });
+        // Nothing paused yet, and the paused list has been read exactly
+        // once -- the mount fetch. Any later card has to come from a
+        // SECOND read, which is the thing this ticket adds.
+        await act(async () => {});
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+        expect(callsTo(fetchMock, "/applybot/jobs/needs-input")).toBe(1);
+
+        // The job pauses: the next queue read reports nothing queued and
+        // nothing running, because `needs_human` is counted as neither.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+        });
+        expect(screen.getByTestId("applybot-needs-input")).toHaveTextContent("Needs your input");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("stops re-reading the paused list once the queue has drained -- the refetch is bounded by the poll's own stop condition", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const fetchMock = mockFetchForPause(
+          [
+            { queuedCount: 0, runningCount: 1 },
+            { queuedCount: 0, runningCount: 0 },
+          ],
+          [{ jobs: [] }, { jobs: [pausedJob] }],
+        );
+
+        render(<DashboardPage />);
+
+        // Wait for the first queue read to land before advancing: the poll
+        // timer does not exist until it resolves.
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 1 running, 0 queued.",
+          );
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+        });
+        expect(callsTo(fetchMock, "/applybot/jobs/queue")).toBe(2);
+        expect(callsTo(fetchMock, "/applybot/jobs/needs-input")).toBe(2);
+
+        // An unbounded poll is a different defect, not a fix. Nothing here
+        // invents a new stop condition: the refetch is driven by the queue
+        // read, and the queue read already stops the instant the queue
+        // comes back empty -- so both go quiet together, forever, with the
+        // card still on screen.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 6);
+        });
+        expect(callsTo(fetchMock, "/applybot/jobs/queue")).toBe(2);
+        expect(callsTo(fetchMock, "/applybot/jobs/needs-input")).toBe(2);
+        expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not re-read the paused list at all on a quiet dashboard -- one read per load when nothing is happening", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        // The queue read is held open until the section has mounted and
+        // made its OWN read. That ordering is the whole point: the
+        // mount-time queue read deliberately does not bump the token,
+        // because the section fetched concurrently with it and a second
+        // read of the same endpoint milliseconds later cannot tell anyone
+        // anything new. Let the queue win the race instead and this test
+        // passes whether or not that skip exists -- the section would
+        // simply mount with the already-bumped token and read once anyway.
+        let releaseQueue: (() => void) | undefined;
+        let needsInputCalls = 0;
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/application-preferences")) {
+            return Promise.resolve(jsonResponse({ configured: true }));
+          }
+          if (url.includes("/applybot/jobs/queue")) {
+            return new Promise<Response>((resolve) => {
+              releaseQueue = () =>
+                resolve(jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }));
+            });
+          }
+          if (url.includes("/applybot/jobs/needs-input")) {
+            needsInputCalls += 1;
+            return Promise.resolve(jsonResponse({ jobs: [] }));
+          }
+          return Promise.resolve(jsonResponse(oneApplicationBody));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => expect(needsInputCalls).toBe(1));
+        await act(async () => {
+          releaseQueue?.();
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot queue is empty.",
+          );
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 6);
+        });
+
+        // One read of each, and the page stays quiet.
+        expect(needsInputCalls).toBe(1);
+        expect(callsTo(fetchMock, "/applybot/jobs/queue")).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the cards on screen when a refetch fails, rather than blanking the section", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let needsInputCall = 0;
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/application-preferences")) {
+            return Promise.resolve(jsonResponse({ configured: true }));
+          }
+          if (url.includes("/applybot/jobs/queue")) {
+            return Promise.resolve(
+              jsonResponse({ queuedCount: 0, runningCount: 1, applicationIds: [] }),
+            );
+          }
+          if (url.includes("/applybot/jobs/needs-input")) {
+            needsInputCall += 1;
+            // First read succeeds, every later one 500s.
+            return Promise.resolve(
+              needsInputCall === 1
+                ? jsonResponse({ jobs: [pausedJob] })
+                : jsonResponse({ error: "boom" }, 500),
+            );
+          }
+          return Promise.resolve(jsonResponse(oneApplicationBody));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+        });
+
+        // The queue stays non-empty, so the poll keeps ticking and the
+        // paused list keeps being re-read -- and keeps failing. A hiccup
+        // must not make the card vanish and silently reappear: that is the
+        // "pretty unsettling" this section exists to avoid (633c31a).
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 3);
+        });
+        expect(needsInputCall).toBeGreaterThan(1);
+        expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe("'Apply manually' button (ticket f33049c)", () => {
     it("renders as a real link that opens the job URL in a new tab, with noopener/noreferrer", async () => {
       const body: ListApplicationsResponse = {
