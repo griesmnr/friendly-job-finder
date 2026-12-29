@@ -1844,7 +1844,7 @@ served, and assert:
 
 1. the resume call **succeeds** — it is not refused, because the row is
    still exactly as resumable as a field-question pause is;
-2. the job is `needs_human` again, at the same `ordinal`-continuing table;
+2. the job is `needs_human` again, leaving the question record to assertion 3;
 3. `applybot_job_questions` now holds **two** `structural` rows for the
    job at increasing ordinals, not one row updated in place;
 4. `attempts` is unchanged across the round trip (resume's `-1` and the
@@ -1854,6 +1854,8 @@ served, and assert:
 5. bound the loop: a second resume behaves identically (three
    `structural` rows, not a special case on the second), so the test pins
    "no progress," not merely "progress didn't happen once."
+
+Scaffolding note (ticket `9ceb281`): `apps/api/test/applybot-pause-resume.test.ts:564` already pins the `attempts` round-trip (resume's `-1` and the next claim's `+1` cancelling) for the field-question case. This structural test extends that same mechanism and should reuse that harness rather than build a new one.
 
 This is the behaviour §6.8 now asserts in prose
 ("resuming does not help... appending a near-duplicate notice"); this is
@@ -1983,7 +1985,7 @@ predecessor merges.
 - **Not numbered above, and shipped after all nine: the abandon route
   (`5774682`), see §11.5.** It landed after #7 (the button that made the
   triggering state reachable) and touches `jobs.ts` (the #3-owned file)
-  and `routes.ts`/`DashboardPage.tsx` (the #6/#7/#8 file), so by the rules
+  and `routes.ts`/`ApplyBotNeedsInputSection.tsx` (the #6/#7/#8 file), so by the rules
   stated here it had to come after all of them — which it did, by the
   calendar, without needing a rule written for it in advance.
 
@@ -2276,7 +2278,7 @@ user.
   would make every `failed` row ambiguous to anyone reading the column
   later. `succeeded` was simply false.
 - `abandonApplyJob(userId, jobId)` (`apps/api/src/applybot/jobs.ts`), with
-  **no worker lease involved at all** — the whole point, since the user
+  **no lease required of the caller** — the whole point, since the user
   does not have one. Its predicate is exactly §5.3's resumability shape,
   user-scoped: `status = 'needs_human' AND phase = ANY(PRE_SUBMIT_PHASES)
   AND submit_attempted_at IS NULL AND user_id = $2`. That is also exactly
