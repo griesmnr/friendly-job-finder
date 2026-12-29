@@ -623,6 +623,61 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    tests that touch no database at all. The advice is unchanged; the cause is
    now only the second one.
 
+   **Corrected 2026-12-28 (`d5fbb00`): "check `ps` for other vitest processes"
+   above does not say HOW, and the obvious way to check is wrong.** Use this
+   form, which keys on the executable name (`comm`), not just the args, so a
+   process whose *arguments* merely mention vitest is excluded:
+
+       ps -eo pid,comm,args | awk '$2 ~ /^node/ && /vitest/'
+
+   Empty output means quiet; any line means a real vitest process is running.
+
+   **Do not use this instead** -- it is the idiom that looks right and isn't:
+
+       # WRONG -- can self-match, reports SUITE RUNNING with nothing running
+       ps aux | command grep "[v]itest" >/dev/null && echo "SUITE RUNNING" || echo "quiet"
+
+   **The mechanism:** the Bash tool runs this whole pipeline by handing the
+   entire command STRING to an outer wrapper shell, invoked as
+   `/bin/bash -c '<the whole command, verbatim>'` -- and that wrapper's own
+   `args`, as `ps aux` sees them, contain the literal text `vitest` because
+   the command being run mentions it. So `ps aux` lists a match even when no
+   vitest process exists at all. **This is not the bracketed `grep`
+   process, and not `ps` itself** -- confirmed by substituting a needle no
+   real process could ever contain (`[z]qxqwerty8877`): the broken form
+   still matched, and the matching line was the outer wrapper, not the grep
+   invocation or the ps pipeline. The `[v]itest` bracket trick doesn't help
+   because it was never grep matching itself in the first place -- it's a
+   completely different process (the wrapper that launched this whole
+   check) whose command line happens to mention the word.
+
+   **The generalisation, which is the transferable part: a bare `ps | grep`
+   for a tool name matches any process whose command line contains that
+   name, including the one doing the checking.** Same family as this file's
+   other instrument traps (the RTK section's `-a`-less grep, the `ugrep`
+   working-tree skip) -- a check that cannot tell "not there" from "the
+   instrument is confused about its own command line."
+
+   Confirmed on 2026-12-27 during the `1cf0a21` gate: the `ps aux | grep`
+   idiom above printed `SUITE RUNNING`, the `awk` form printed nothing
+   (`wc -l` gave 0), and no suite was in fact running.
+
+   Failure direction of the bad idiom is safe -- false positives (an
+   unnecessary deferral), never false negatives -- so this has only ever
+   cost a wasted wait, not an undetected-contention merge. But a check that
+   cries wolf gets ignored, which is how it eventually fails the unsafe way:
+   use the `awk` form above, not the `ps aux | grep` one.
+
+   **The `awk` form has its own sub-second blind spot, observed directly:**
+   right after a suite is launched, its top process is briefly
+   `sh -c vitest run` (`comm` is `sh`, not yet `node`) before the shell execs
+   into the node vitest process -- during that window `$2 ~ /^node/` is
+   false and the check reports quiet even though a suite is, in fact,
+   starting. It closes within about a second once node takes over, so this
+   only matters if you check at the exact instant a suite launches; it is
+   not a reason to prefer the broken idiom, which has no such window only
+   because it is wrong in the other direction all the time.
+
    git merge --no-ff ticket/<branch>
    git worktree remove .worktrees/<id>
    git-bug bug status close <BUG_ID>
