@@ -65,6 +65,57 @@ text.
 - Claude may commit but never pushes. There are no SSH keys or git credentials in the container. Nicole pushes from her Mac.
 - Worktrees live in `.worktrees/` inside the repo, which is gitignored. Never write outside /workspace, because anything else vanishes when the container restarts.
 
+## What This Product Is For
+
+Nicole, 2026-12-29, asked for this to be written down so that ticket priority
+can be argued against it rather than against whatever is most interesting to
+build:
+
+> "My absolute dream here is to make a thing that finds people a job... I
+> really want it to help people find a job and know where they're at in their
+> job search."
+
+> "Intention is to serve job seekers by finding them a job. By whatever means
+> possible. And it's our job to know what that person needs most of."
+
+**Two halves, and they are not equal in difficulty.** *Finding them a job* is
+the doing: search, score, tailor, apply, email recruiters. *Knowing where
+they're at* is the state: a tracker that accumulates across months and knows
+what happened. She is explicit that both are the product.
+
+**The second half is the one a chat window cannot do, and it is the reason
+this is an app at all.** Her own framing: Claude Duet can apply for her, search
+for her, email recruiters for her and reply to her mail -- *"but it can't give
+me a UI."* It starts fresh every time. **State between conversations is the
+only thing here that is structurally unavailable to a better model**, so a
+feature that makes the app remember is worth more than one that makes it act.
+
+**The doing is more fun to build, and it shows.** On 2026-12-29 a single
+evening of her own dogfooding found three defects, and **all three were
+failures of knowing**: a rejection reported as an addition, a duplicate
+application row, and a status email that vanished into an unrendered count.
+When this list is next prioritised, weight that.
+
+**Her own evidence about what works, which argues against the core loop.**
+Recorded 2026-12-24: *"all of the actual positive movement that I've had has
+just dropped into my lap, or been via conversation. So I don't know how much I
+believe in grinding cold applications anymore."* She kept building anyway, and
+said so. **But it means volume -- search, score, tailor, apply -- is the half
+she doubts, and recruiter outreach (`7cb2f02`) is the first feature that serves
+what she believes actually works.** Weight high-signal, human-attached leads
+over raw throughput. Raise this as an argument, never as a veto: the tailoring
+and ApplyBot lines are hers and they stay.
+
+**What she keeps for herself**, in her words (`e8ee08b`): *"product, disclosure
+and ethics, not implementation. Needs her judgment and she needs to be able to
+explain it to the friends using this."* That explainability test is also what
+`owner:nicole` means -- see the label conventions below.
+
+**One thing named and not yet on the board:** she listed *replying to emails in
+general* among what Duet does for her. Nothing here does that. `7cb2f02` is
+outbound nudges only, deliberately -- a reply is a conversation already in
+progress, where getting the tone wrong costs more than a cold opener does.
+
 ## Project Stack
 
 **friendly-job-finder**: a job-application tracker and manager. Not a job
