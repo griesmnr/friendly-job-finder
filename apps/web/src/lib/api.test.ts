@@ -1414,7 +1414,14 @@ describe("getApplyBotQueueStatus (ticket b3235ef)", () => {
     await expect(getApplyBotQueueStatus()).resolves.toEqual({ ok: false, status: 0 });
   });
 
-  it("returns the counts on a well-formed 200", async () => {
+  /**
+   * Ticket c7b29e1: `applicationIds` is now part of the well-formed
+   * shape too -- a body missing it (e.g. an OLDER server, or a test mock
+   * nobody updated) must be treated the same as any other malformed 200,
+   * not silently answered with an empty array that then disables nothing
+   * and discloses nothing wrong.
+   */
+  it("returns a failure result for a 200 body missing applicationIds", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
@@ -1424,9 +1431,48 @@ describe("getApplyBotQueueStatus (ticket b3235ef)", () => {
         }),
       ),
     );
+    await expect(getApplyBotQueueStatus()).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  it("returns the counts and application ids on a well-formed 200", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ queuedCount: 2, runningCount: 1, applicationIds: ["app-1", "app-2"] }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      ),
+    );
     await expect(getApplyBotQueueStatus()).resolves.toEqual({
       ok: true,
-      data: { queuedCount: 2, runningCount: 1 },
+      data: { queuedCount: 2, runningCount: 1, applicationIds: ["app-1", "app-2"] },
+    });
+  });
+
+  it("filters out non-string entries from applicationIds rather than trusting a malformed array", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            queuedCount: 1,
+            runningCount: 0,
+            applicationIds: ["app-1", 42, null, "app-2"],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      ),
+    );
+    await expect(getApplyBotQueueStatus()).resolves.toEqual({
+      ok: true,
+      data: { queuedCount: 1, runningCount: 0, applicationIds: ["app-1", "app-2"] },
     });
   });
 });

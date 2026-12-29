@@ -5509,7 +5509,14 @@ describe("DashboardPage", () => {
   describe("ApplyBot queue display and busy wiring (ticket b3235ef, child #7)", () => {
     function mockFetchWithQueue(
       body: ListApplicationsResponse,
-      queueResponses: readonly { queuedCount: number; runningCount: number }[],
+      queueResponses: readonly {
+        queuedCount: number;
+        runningCount: number;
+        // Ticket c7b29e1: optional, defaults to `[]` -- every existing
+        // caller of this helper predates `applicationIds` and is testing
+        // the GLOBAL busy wiring, not any particular row's own state.
+        applicationIds?: string[];
+      }[],
     ): ReturnType<typeof vi.fn> {
       let call = 0;
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
@@ -5520,7 +5527,7 @@ describe("DashboardPage", () => {
         if (url.includes("/applybot/jobs/queue")) {
           const response = queueResponses[Math.min(call, queueResponses.length - 1)];
           call += 1;
-          return Promise.resolve(jsonResponse(response));
+          return Promise.resolve(jsonResponse({ applicationIds: [], ...response }));
         }
         return Promise.resolve(jsonResponse(body));
       });
@@ -5604,6 +5611,52 @@ describe("DashboardPage", () => {
       for (const button of screen.getAllByTestId("apply-for-me-button")) {
         expect(button).toHaveTextContent(/^Add to ApplyBot queue$/);
       }
+    });
+
+    it("disables and relabels ONLY the row whose own application is in applicationIds, leaving a different row on the global busy label (ticket c7b29e1)", async () => {
+      const body: ListApplicationsResponse = {
+        applications: [
+          makeApplication({
+            id: "queued-app",
+            company: "Acme",
+            role: "Engineer",
+            currentStatus: "backlog",
+          }),
+          makeApplication({
+            id: "other-app",
+            company: "Globex",
+            role: "Designer",
+            currentStatus: "backlog",
+          }),
+        ],
+        pagination: { limit: 20, offset: 0, total: 2 },
+      };
+      mockFetchWithQueue(body, [
+        { queuedCount: 1, runningCount: 0, applicationIds: ["queued-app"] },
+      ]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 1 queued.",
+        );
+      });
+
+      const queuedRow = screen.getByText("Acme").closest('[data-testid="application-row"]');
+      const otherRow = screen.getByText("Globex").closest('[data-testid="application-row"]');
+      if (!queuedRow || !otherRow) throw new Error("expected both rows to render");
+
+      const queuedButton = within(queuedRow as HTMLElement).getByTestId("apply-for-me-button");
+      expect(queuedButton).toHaveTextContent("Added to ApplyBot queue.");
+      expect(queuedButton).toBeDisabled();
+
+      // The courtesy label is per-application; the OTHER row still reads
+      // the global busy label (b3235ef's own rule), not disabled, and NOT
+      // the "Added to ApplyBot queue." sentence -- it was never queued.
+      const otherButton = within(otherRow as HTMLElement).getByTestId("apply-for-me-button");
+      expect(otherButton).toHaveTextContent(/^Add to ApplyBot queue$/);
+      expect(otherButton).not.toBeDisabled();
     });
 
     it("QUEUED ALONE (nothing running yet) also counts as busy -- not just runningCount > 0", async () => {
@@ -5722,6 +5775,27 @@ describe("DashboardPage", () => {
       rerender(<DashboardPage />);
 
       expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
+    });
+
+    it("is right-aligned and sits after the application list in the DOM -- under the search results, per Nicole's placement (ticket c7b29e1)", async () => {
+      mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 1, runningCount: 0 }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+      });
+      const queueStatus = screen.getByTestId("applybot-queue-status");
+      expect(queueStatus.className.split(/\s+/)).toContain("text-right");
+
+      // "Under the search results" -- the application list (the search
+      // results themselves) must come BEFORE this line in document order,
+      // not after. This was previously the other way around: the queue
+      // line rendered above the header's status/search block entirely.
+      const applicationList = screen.getByTestId("application-list");
+      expect(
+        applicationList.compareDocumentPosition(queueStatus) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
     });
   });
 
@@ -12816,9 +12890,7 @@ describe("DashboardPage", () => {
       // element with this testid exist" -- an icon-only control can pass
       // a bare existence check while being completely unlabelled for
       // anyone not hovering it with a mouse.
-      expect(
-        screen.getByRole("link", { name: "Download tailored résumé" }),
-      ).toBe(link);
+      expect(screen.getByRole("link", { name: "Download tailored résumé" })).toBe(link);
       // The tooltip is a MOUSE-ONLY bonus on top of that accessible name,
       // not the only way to learn what this control does.
       expect(link).toHaveAttribute("title", "Download tailored résumé");
@@ -12945,9 +13017,7 @@ describe("DashboardPage", () => {
       );
 
       await screen.findByTestId("tailored-resume-indicator");
-      expect(
-        screen.getByRole("link", { name: "Download tailored résumé" }),
-      ).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Download tailored résumé" })).toBeInTheDocument();
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   });

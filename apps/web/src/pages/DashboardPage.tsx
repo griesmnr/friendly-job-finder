@@ -3157,7 +3157,10 @@ export default function DashboardPage() {
           lines) rather than introducing a new alignment convention.
         */}
         {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
-          <p data-testid="applybot-queue-status" className="mt-4 text-right text-sm text-muted-foreground">
+          <p
+            data-testid="applybot-queue-status"
+            className="mt-4 text-right text-sm text-muted-foreground"
+          >
             {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
               ? "ApplyBot queue is empty."
               : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
