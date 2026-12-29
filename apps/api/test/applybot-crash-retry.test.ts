@@ -671,12 +671,13 @@ describe("the boundary this code draws is the boundary the database draws", () =
   // Ticket 8a20944: the status counterpart to the phase guard above.
   //
   // WHY THIS IS NOT A COPY OF THE PHASE TEST. That one works because
-  // APPLY_JOB_PHASES already has a reason to exist independent of this
-  // test -- isPastSubmitBoundary, PRE_SUBMIT_PHASES and
-  // SUBMIT_BOUNDARY_PHASES all consume it. ApplyJobStatus had no such
-  // thing: the 8a20944 review searched the repo and found no status
-  // array, no Record<ApplyJobStatus, ...>, no switch, no zod schema, and
-  // no web badge/label map. Two designs were on the table --
+  // the PHASE DESIGN is the established precedent in this file: the two
+  // phase lists (PRE_SUBMIT_PHASES, SUBMIT_BOUNDARY_PHASES) compose into
+  // APPLY_JOB_PHASES, and the type is derived from that one array. The
+  // STATUS DESIGN is in exactly the same position -- this test uses the
+  // same pattern. ApplyJobStatus had no runtime counterpart: the 8a20944
+  // review searched the repo and found no status array, no Record<ApplyJobStatus,
+  // ...>, no switch, no zod schema, and no web badge/label map. Two designs were on the table --
   //
   //   1. Introduce a runtime array and derive the type from it
   //      (`as const` + `typeof`), as src/applybot/jobs.ts now does for
@@ -685,13 +686,13 @@ describe("the boundary this code draws is the boundary the database draws", () =
   //      explicitly maintained list written directly in this test.
   //
   // THIS TEST USES (1), and the reason is not taste -- it is that (2)
-  // provably cannot satisfy this ticket's own acceptance criterion in one
-  // direction. A TypeScript union has no runtime representation once
-  // compiled: `vitest run` does not typecheck (that is tsconfig.check.json's
-  // job, wired into `build`, not `test`), so a hand-maintained list in this
-  // file has no structural tie to ApplyJobStatus -- adding a value to the
-  // union while leaving this test's own list untouched would change
-  // nothing this test can see, and the suite would stay green. That is
+  // cannot satisfy this ticket's own acceptance criterion in one direction.
+  // The criterion requires a TEST to break when value is added to the union
+  // without updating the CHECK; a hand-maintained list in this file has no
+  // structural tie to ApplyJobStatus at runtime, so a **divergence cannot
+  // break a test**. (A type-level exhaustiveness map would cause the
+  // *build* to fail -- tsconfig.check.json includes test/ -- but the
+  // acceptance criterion specifically names a test, not the build.) That is
   // exactly the "to the union without the CHECK" direction the ticket
   // requires this guard to catch.
   //
