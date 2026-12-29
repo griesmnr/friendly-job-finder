@@ -3762,6 +3762,22 @@ describe("DashboardPage", () => {
       return { headerDiv, titleDiv, actionsDiv };
     }
 
+    it("left-justifies the actions cluster -- Nicole's own words, 'Let's left justify the buttons now' (ticket cardlayout, was justify-end)", () => {
+      const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const classes = actionsDiv.className.split(/\s+/);
+      expect(classes).toContain("justify-start");
+      expect(classes).not.toContain("justify-end");
+    });
+
     it("stacks the title and the actions cluster in a flex-col -- no shared row, no justify-between/items-start on the pair", () => {
       const application = makeApplication({ id: "1", company: "Acme", role: "Engineer" });
       render(
@@ -3954,6 +3970,68 @@ describe("DashboardPage", () => {
       // fifth button. The number is incidental; what this assertion is for is
       // that NOTHING sits between an action element and this div.
       expect(actionsDiv.children.length).toBe(7);
+      // This test is synchronous and does not mock fetch, so it asserts
+      // "not rendered *before data arrives*" -- true regardless of the
+      // move, and would stay true if reverted. The real pin for the
+      // "indicator absent" case is the pre-existing test around line
+      // 13682 that mocks a 404 and awaits act(), which genuinely pins
+      // the no-résumé outcome. The children.length === 7 assertion above
+      // is what this test actually pins: the cluster structure is
+      // unaffected when there is no tailored résumé.
+      expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
+    });
+
+    it("places the tailored-resume download icon as a FLAT sibling in the actions cluster, immediately before the status badge and after the break span, left of the pill -- not in its own trailing container at the bottom of the card (ticket cardlayout, Nicole's own words: 'I don't want it just sitting by itself in the left-hand bottom corner')", async () => {
+      // Old count (no tailored resume, the 43d44d0 guard above): 7.
+      // New count, with a tailored resume present: 8 -- one more direct
+      // child (the icon's own single-element wrapper div), still flat,
+      // still a sibling of the badge and every button, nothing nested
+      // between it and the actions cluster div.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          jsonResponse({
+            id: "tr-1",
+            applicationId: "1",
+            resumeId: "resume-1",
+            fileName: "acme-tailored.docx",
+            contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            fileSize: 1234,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            matchScore: null,
+            approvedChanges: [],
+          }),
+        ),
+      );
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const indicator = await screen.findByTestId("tailored-resume-indicator");
+      // Flat: the indicator is a DIRECT child of the actions cluster, same
+      // as every button and the badge -- not nested inside a wrapper that
+      // also holds the badge (that would reintroduce 43d44d0's overflow
+      // bug for a combined icon+badge width floor).
+      expect(indicator.parentElement).toBe(actionsDiv);
+      const badge = screen.getByTestId("status-badge");
+      const breakSpan = screen.getByTestId("actions-badge-break");
+      const children = Array.from(actionsDiv.children);
+      expect(children.indexOf(breakSpan)).toBeLessThan(children.indexOf(indicator));
+      // Immediately before the badge -- no element between them.
+      expect(indicator.nextElementSibling).toBe(badge);
+      expect(children.length).toBe(8);
     });
 
     it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
@@ -13791,6 +13869,36 @@ describe("DashboardPage", () => {
       await screen.findByTestId("tailored-resume-indicator");
       expect(screen.getByRole("link", { name: "Download tailored résumé" })).toBeInTheDocument();
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("renders the indicator and badge as the only two children in a terminal-status row's cluster, sharing that single line", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
+      render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            currentStatus: "not_interested",
+            jobUrl: null,
+            hasPosting: false,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const indicator = await screen.findByTestId("tailored-resume-indicator");
+      const badge = screen.getByTestId("status-badge");
+      const actionsDiv = within(screen.getByTestId("application-row")).getByTestId(
+        "application-row-actions",
+      );
+
+      // Terminal status renders no buttons and no break span, so the
+      // cluster has only two children: the indicator and the badge,
+      // sharing the cluster's single line.
+      expect(actionsDiv.children.length).toBe(2);
+      // Indicator immediately precedes the badge with no element between.
+      expect(indicator.nextElementSibling).toBe(badge);
     });
   });
   // ------------------------------------------------------------------
