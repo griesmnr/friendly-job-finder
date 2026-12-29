@@ -482,6 +482,27 @@ function requestHead(options: {
   return Buffer.from(`${lines.join("\r\n")}\r\n\r\n`);
 }
 
+/**
+ * ticket 340ed9b, FIX 1 (review-fix pass). readOneResponse's own default
+ * (10,000ms) is incoherent against THIS block's test budget: every `it`
+ * below is on vitest's unraised default 5,000ms, so a guard of 10,000ms
+ * can never fire -- the outer budget always wins first, and a real hang
+ * here (the exact bug this file exists to catch -- see "a request that
+ * never finishes arriving" below) would be reported as vitest's generic
+ * "Test timed out in 5000ms" instead of this guard's own "timed out
+ * waiting for an HTTP response", losing the diagnostic.
+ *
+ * These are real-socket round trips against a server built with
+ * production's 5-minute requestTimeout (buildApp's default, untouched in
+ * this block -- unlike "a request that never finishes arriving" below,
+ * which shortens it on purpose), and the response in every case here comes
+ * from parse/validation handling, not from any timeout firing, so it
+ * resolves in low tens of milliseconds. An explicit guard well under the
+ * 5,000ms budget is both reachable and generous. See the ticket report for
+ * the measured quiet arrival times at each of the four call sites below.
+ */
+const TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS = 3_000;
+
 for (const route of ROUTES) {
   describe(`${route.label} -- a truncated body (real socket)`, () => {
     let app: ReturnType<typeof buildApp>;
@@ -554,7 +575,11 @@ for (const route of ROUTES) {
         const buffered = { data: Buffer.alloc(0) };
         try {
           const cut = cutCase.build();
-          const responsePromise = readOneResponse(socket, buffered);
+          const responsePromise = readOneResponse(
+            socket,
+            buffered,
+            TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS,
+          );
           await writeChunk(
             socket,
             Buffer.concat([
@@ -583,7 +608,11 @@ for (const route of ROUTES) {
         const buffered = { data: Buffer.alloc(0) };
         try {
           const cut = cutCase.build();
-          const responsePromise = readOneResponse(socket, buffered);
+          const responsePromise = readOneResponse(
+            socket,
+            buffered,
+            TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS,
+          );
           await writeChunk(
             socket,
             Buffer.concat([
@@ -624,7 +653,11 @@ for (const route of ROUTES) {
       const buffered = { data: Buffer.alloc(0) };
       try {
         const cut = cuts[0].build();
-        const firstPromise = readOneResponse(socket, buffered);
+        const firstPromise = readOneResponse(
+          socket,
+          buffered,
+          TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS,
+        );
         await writeChunk(
           socket,
           Buffer.concat([requestHead({ url: route.url, contentLength: cut.length, cookie }), cut]),
@@ -639,7 +672,11 @@ for (const route of ROUTES) {
             ),
           ),
         );
-        const second = await readOneResponse(socket, buffered);
+        const second = await readOneResponse(
+          socket,
+          buffered,
+          TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS,
+        );
         expect(second.statusCode).toBe(200);
       } finally {
         socket.destroy();
@@ -717,24 +754,38 @@ describe("a request that never finishes arriving (real socket)", () => {
    * 10` (6,000ms) -- INSIDE vitest's own default 5,000ms per-test budget,
    * so it could never fire; the outer budget always won first and the
    * guard's specific "timed out waiting for an HTTP response" message was
-   * unreachable. Measured quiet (no other vitest process running, `ps -eo
-   * pid,comm,args | awk '$2 ~ /^node/ && /vitest/'` empty): the 408
-   * actually arrives at ~1,200ms (`requestTimeoutMs` 600ms plus one
-   * `connectionsCheckingInterval` sweep, also 600ms since both are
-   * `Math.min(default, 600)` -- see buildApp), with the whole test
-   * finishing in 1,216-1,479ms. There is no deliberate sleep and no
-   * hoistable CPU burn here (unlike db21f9b's resume-upload.test.ts fix --
-   * TEST_DOCX is already built once at module load, above), so there is
-   * nothing a bigger test budget would buy. LOWERED the guard instead, to
-   * `SHORT_TIMEOUT_MS * 4` (2,400ms) -- reusing the exact "timeout plus one
-   * sweep interval, doubled for headroom" convention the sibling test below
-   * already uses for the identical underlying mechanism (its own comment:
-   * "long enough for the timeout plus one sweep interval to have passed").
-   * 2,400ms sits comfortably inside the untouched 5,000ms test budget (over
-   * 2,500ms of margin for connect/write/DB overhead) while still being 2x
-   * the measured real firing time, so a genuine hang is still caught with
-   * this guard's own specific error rather than vitest's generic one.
-   * Verified reachable: temporarily raising the test's own
+   * unreachable. The DURABLE fact, from the mechanism rather than any one
+   * sample: the 408 fires after `requestTimeoutMs` (600ms), but the
+   * connection is not actually closed until Node's own
+   * `connectionsCheckingInterval` sweep next runs -- also 600ms, since both
+   * are `Math.min(default, 600)` in buildApp (src/app.ts:290-293) -- so
+   * arrival is bounded at **600-1,200ms**, not a point value. Measured
+   * quiet (no other vitest process running, `ps -eo pid,comm,args | awk
+   * '$2 ~ /^node/ && /vitest/'` empty, load average checked low) as a
+   * SAMPLE, not a bound -- five runs, 2026-12-29: whole-test totals of
+   * 1,394/1,479/1,514/1,573/1,444ms, consistent with the mechanism bound
+   * plus connect/write/parse overhead. (An earlier 2026-12-25 sample
+   * reported 1,216-1,479ms; the ranges disagree only by ordinary
+   * run-to-run variance, not because either measurement is wrong -- date
+   * any sampled figure rather than trusting it as current.) There is no
+   * deliberate sleep and no hoistable CPU burn here (unlike
+   * db21f9b's resume-upload.test.ts fix -- TEST_DOCX is already built once
+   * at module load, above), so there is nothing a bigger test budget would
+   * buy. LOWERED the guard instead, to `SHORT_TIMEOUT_MS * 4` (2,400ms) --
+   * reusing the same 2,400ms the sibling test below already waits on for
+   * the identical underlying mechanism -- but that sibling's own comment
+   * ("long enough for the timeout plus one sweep interval to have
+   * passed") states a LOWER bound on how long it must sleep before
+   * asserting, not a guard. This is an UPPER bound on how long to wait
+   * before giving up. The same number is right for both only because both
+   * derive from the same 1,200ms mechanism ceiling, doubled -- one as a
+   * floor, one as a ceiling; it is not that one is precedent for the
+   * other. 2,400ms sits comfortably inside the untouched
+   * 5,000ms test budget (over 2,500ms of margin for connect/write/DB
+   * overhead even against the slowest sample above) while still being
+   * roughly 2x the mechanism's own upper bound, so a genuine hang is still
+   * caught with this guard's own specific error rather than vitest's
+   * generic one. Verified reachable: temporarily raising the test's own
    * `requestTimeoutMs` past the guard (so the 408 never arrives in time)
    * makes this test fail with "timed out waiting for an HTTP response" in
    * ~2.4s, not vitest's generic "Test timed out in 5000ms" -- see the
@@ -779,10 +830,14 @@ describe("a request that never finishes arriving (real socket)", () => {
    * Measured quiet: the sleep itself takes 2,403ms (it has to -- it is
    * waiting for the same requestTimeout-plus-sweep interval the previous
    * test observes directly, so this is not CPU burn to hoist out, unlike
-   * db21f9b's zip-building fix), and the whole test finishes in
-   * 2,418-2,505ms -- leaving under 2,500ms of margin inside the old 5,000ms
-   * budget for a test whose own ticket warns that exact margin is what
-   * contention eats. RAISED the test's own budget instead of shrinking the
+   * db21f9b's zip-building fix). The whole test's finish time is a SAMPLE,
+   * not a bound, and has been measured twice: 2,418-2,505ms (2026-12-25)
+   * and 2,488-2,523ms across five quiet runs (2026-12-29) -- the two
+   * disagree by tens of milliseconds, which is ordinary run-to-run
+   * variance on top of the fixed 2,403ms sleep, not a misstatement either
+   * time. Either way it leaves under 2,500ms of margin inside the old
+   * 5,000ms budget for a test whose own ticket warns that exact margin is
+   * what contention eats. RAISED the test's own budget instead of shrinking the
    * sleep, to `SHORT_TIMEOUT_MS * 25` (15,000ms) -- the same modest-headroom
    * number this repo already uses for genuinely real-time socket tests
    * (resume-upload.test.ts's `REAL_SOCKET_TEST_TIMEOUT_MS`), giving roughly
@@ -848,9 +903,12 @@ describe("a request that never finishes arriving (real socket)", () => {
    * deliberately sleeps `SHORT_TIMEOUT_MS * 4` (2,400ms) to stand in for a
    * slow handler, and that is the whole point of the test -- it exists to
    * prove a slow HANDLER is not cancelled, so shrinking that sleep would
-   * weaken what the test demonstrates. Measured quiet: the response arrives
-   * at essentially exactly that 2,400ms mark (2,404ms observed), test total
-   * 2,404-2,482ms. Rather than shrink the already-reasoned 12,000ms guard
+   * weaken what the test demonstrates. Measured quiet, as a SAMPLE rather
+   * than a bound: the response arrives at essentially exactly that 2,400ms
+   * mark, test total 2,404-2,482ms on 2026-12-25 and 2,483-2,504ms across
+   * five quiet runs on 2026-12-29 -- again tens of milliseconds apart,
+   * ordinary run-to-run variance on top of the fixed 2,400ms sleep. Rather
+   * than shrink the already-reasoned 12,000ms guard
    * (5x the deliberate sleep, generous headroom for the handler's wakeup
    * being delayed under event-loop contention, which is the realistic
    * failure mode for a timer-based wait, not a byte-level socket stall),
