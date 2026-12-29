@@ -6041,10 +6041,41 @@ describe("DashboardPage", () => {
     it("does not re-read the paused list at all on a quiet dashboard -- one read per load when nothing is happening", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
-        const fetchMock = mockFetchForPause([{ queuedCount: 0, runningCount: 0 }], [{ jobs: [] }]);
+        // The queue read is held open until the section has mounted and
+        // made its OWN read. That ordering is the whole point: the
+        // mount-time queue read deliberately does not bump the token,
+        // because the section fetched concurrently with it and a second
+        // read of the same endpoint milliseconds later cannot tell anyone
+        // anything new. Let the queue win the race instead and this test
+        // passes whether or not that skip exists -- the section would
+        // simply mount with the already-bumped token and read once anyway.
+        let releaseQueue: (() => void) | undefined;
+        let needsInputCalls = 0;
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/application-preferences")) {
+            return Promise.resolve(jsonResponse({ configured: true }));
+          }
+          if (url.includes("/applybot/jobs/queue")) {
+            return new Promise<Response>((resolve) => {
+              releaseQueue = () =>
+                resolve(jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }));
+            });
+          }
+          if (url.includes("/applybot/jobs/needs-input")) {
+            needsInputCalls += 1;
+            return Promise.resolve(jsonResponse({ jobs: [] }));
+          }
+          return Promise.resolve(jsonResponse(oneApplicationBody));
+        });
+        vi.stubGlobal("fetch", fetchMock);
 
         render(<DashboardPage />);
 
+        await waitFor(() => expect(needsInputCalls).toBe(1));
+        await act(async () => {
+          releaseQueue?.();
+        });
         await waitFor(() => {
           expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
             "ApplyBot queue is empty.",
@@ -6054,11 +6085,8 @@ describe("DashboardPage", () => {
           await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 6);
         });
 
-        // The mount-time queue read deliberately does NOT bump the token:
-        // the section fetched concurrently with it, so a second read of the
-        // same endpoint milliseconds later would just double a request on
-        // every dashboard load. One read, and the page stays quiet.
-        expect(callsTo(fetchMock, "/applybot/jobs/needs-input")).toBe(1);
+        // One read of each, and the page stays quiet.
+        expect(needsInputCalls).toBe(1);
         expect(callsTo(fetchMock, "/applybot/jobs/queue")).toBe(1);
       } finally {
         vi.useRealTimers();
