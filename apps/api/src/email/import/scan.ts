@@ -1426,6 +1426,24 @@ export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Prom
  *                    three, a rejection for a job applied to outside the
  *                    lookback window, and the case where creating is the only
  *                    honest outcome.
+ *
+ * WHICH OF THOSE CLAUSES ACTUALLY CHANGE AN OUTCOME, measured by mutation
+ * rather than asserted, because this subsystem has already shipped one guard
+ * whose header claimed a protection it did not provide:
+ *
+ *  - `apply` and `choose` are LOAD-BEARING. Deleting either changes what the
+ *    tracker ends up holding, and test/email-import-create-on-scan.test.ts
+ *    scenario 6 fails -- one test per clause, found by mutating this function
+ *    to `decision.kind === "apply"` and watching the whole file stay green
+ *    until the ambiguity test was written.
+ *  - `no_legal_change` via "exact" is REDUNDANT with ed55128's dedupe and is
+ *    kept anyway. An exact match means `approveEmailImportCandidate` would
+ *    refuse the create as a `duplicate` from inside its own transaction, so
+ *    removing this clause changes no observable outcome -- it only spends a
+ *    transaction to be told what this function already knew. It is here so the
+ *    predicate reads the classification pass's rule WHOLE rather than in the
+ *    two places it happens to bite; a clause that is currently redundant with
+ *    a guard one layer down is the kind that stops being redundant quietly.
  */
 function shouldDeferToStatusPath(
   candidate: Pick<EmailImportCandidate, "company" | "role" | "category">,
