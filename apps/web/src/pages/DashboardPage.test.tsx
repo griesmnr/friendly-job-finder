@@ -3994,8 +3994,7 @@ describe("DashboardPage", () => {
             applicationId: "1",
             resumeId: "resume-1",
             fileName: "acme-tailored.docx",
-            contentType:
-              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             fileSize: 1234,
             createdAt: "2026-12-18T00:00:00.000Z",
             matchScore: null,
