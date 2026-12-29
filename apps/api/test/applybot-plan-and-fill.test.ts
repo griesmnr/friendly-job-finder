@@ -92,6 +92,27 @@ const FILLABLE_FORM = `<!doctype html><html lang="en">
 </form></body></html>`;
 
 /**
+ * Ticket 0c6494c, FIX 3 (review finding): every other fixture in this
+ * file has `label === value` on its yes/no radios (`FILLABLE_FORM`'s own
+ * "Yes"/"Yes" and "No"/"No", and the real `lever.html` capture is the
+ * same), so nothing anywhere pins that `fill` keeps submitting the real
+ * DOM VALUE once the plan also carries a human LABEL alongside it. A
+ * mutation that swapped `setOneOption`/`setManyOptions` to type the
+ * LABEL into the page instead of the VALUE survived the entire suite.
+ *
+ * This fixture is the one place `label !== value` on a control fill can
+ * actually address -- unlike `ashby.html`'s own capture, both options
+ * carry a REAL, present `value=` attribute (`auth_yes`/`auth_no`), so
+ * this tests THIS ticket's fix in isolation from the separate, already
+ * filed defect in `resolveControl` for a value-less control (measured
+ * during this ticket, ticket 9e2933a).
+ */
+const LABEL_NOT_VALUE_FORM = FILLABLE_FORM.replace(
+  '<label><input type="radio" name="work_auth" value="Yes" required> Yes</label>\n    <label><input type="radio" name="work_auth" value="No" required> No</label>',
+  '<label><input type="radio" name="work_auth" value="auth_yes" required> Yes</label>\n    <label><input type="radio" name="work_auth" value="auth_no" required> No</label>',
+);
+
+/**
  * The same form, with one script: the FIRST NAME box silently truncates
  * whatever is typed into it. This is design §3.1's "typeahead comboboxes
  * that silently discarded the typed text", reduced to the smallest page
@@ -166,6 +187,7 @@ const PAGES: Record<string, string> = {
   "/unsatisfiable": UNSATISFIABLE_FORM,
   "/multi-page-with-submit": MULTI_PAGE_WITH_SUBMIT,
   "/continue-only": CONTINUE_ONLY_FORM,
+  "/label-not-value": LABEL_NOT_VALUE_FORM,
 };
 
 function routeFor(method: string, pathname: string): FixtureRoute {
@@ -901,6 +923,43 @@ describe("fill, against a real page", () => {
     // The radio group's chosen MEMBER, reached by the option it carries.
     expect(await page.locator('input[name="work_auth"][value="Yes"]').isChecked()).toBe(true);
     expect(await page.locator('input[name="work_auth"][value="No"]').isChecked()).toBe(false);
+  });
+
+  it('ticket 0c6494c FIX 3: fill submits the DOM VALUE, not the label, when the two differ ("auth_yes"/"auth_no" vs "Yes"/"No")', async () => {
+    await page.goto(`${server.origin}/label-not-value`);
+    // The positive control: this fixture really did change the markup --
+    // a silent no-op `.replace()` on `FILLABLE_FORM` would otherwise make
+    // this whole test meaningless.
+    expect(await page.locator('input[name="work_auth"][value="auth_yes"]').count()).toBe(1);
+    expect(await page.locator('input[name="work_auth"][value="auth_no"]').count()).toBe(1);
+
+    const prepared = await prepare(page);
+    const authEntry = prepared.plan.entries.find((entry) =>
+      entry.label.toLowerCase().includes("authorized to work"),
+    );
+    // Sanity: the plan itself carries the label/value split this test
+    // exists to pin -- if this stops being true the test below would
+    // pass for the wrong reason (nothing to tell apart).
+    expect(authEntry).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "auth_yes", optionLabel: "Yes" },
+    });
+
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+    expect(outcome).toEqual({ kind: "filled" });
+
+    // THE PIN: the page received the submission VALUE. Before a mutation
+    // that swaps `setOneOption`/`setManyOptions` to type the LABEL
+    // instead, this reads "Yes" ticked under `value="auth_yes"`'s
+    // sibling -- which does not exist, so BOTH radios read unchecked --
+    // not "auth_yes" ticked. Checking both the chosen and the NOT-chosen
+    // member is what makes a label/value swap visible either way.
+    expect(await page.locator('input[name="work_auth"][value="auth_yes"]').isChecked()).toBe(
+      true,
+    );
+    expect(await page.locator('input[name="work_auth"][value="auth_no"]').isChecked()).toBe(
+      false,
+    );
   });
 
   it("attaches the resume as an in-memory Buffer: the page receives the bytes, nothing touches the disk", async () => {
