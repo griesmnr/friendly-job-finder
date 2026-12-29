@@ -623,6 +623,48 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    tests that touch no database at all. The advice is unchanged; the cause is
    now only the second one.
 
+   **Corrected 2026-12-28 (`d5fbb00`): "check `ps` for other vitest processes"
+   above does not say HOW, and the obvious way to check is wrong.** The idiom
+   that looks right --
+
+       ps aux | command grep "[v]itest" >/dev/null && echo "SUITE RUNNING" || echo "quiet"
+
+   -- can report `SUITE RUNNING` with zero suites actually running. **The
+   mechanism:** the Bash tool runs this whole pipeline by handing it to a
+   shell as a command string, and that string is itself one of the spawned
+   shell's own process arguments -- so `ps aux` lists a process (the `grep`
+   invocation, or the shell running it) whose *arguments* contain the text
+   `vitest`, even though no vitest process exists. The `[v]itest`
+   bracket trick does not help: it only stops `grep` from matching *grep's
+   own* pattern argument, not a *different* process (the shell, or the `ps`
+   pipeline itself) whose command line happens to mention `vitest` for an
+   unrelated reason -- here, because the check is written in a command that
+   contains the word.
+
+   **The generalisation, which is the transferable part: a bare `ps | grep`
+   for a tool name matches any process whose command line contains that
+   name, including the one doing the checking.** Same family as this file's
+   other instrument traps (the RTK section's `-a`-less grep, the `ugrep`
+   working-tree skip) -- a check that cannot tell "not there" from "the
+   instrument is confused about its own command line."
+
+   **The reliable form** keys on the executable name, not just the args, so
+   a process whose *arguments* merely mention vitest (rather than one that
+   *is* a vitest/node process) is excluded:
+
+       ps -eo pid,comm,args | awk '$2 ~ /^node/ && /vitest/'
+
+   Empty output means quiet; any line means a real vitest process is
+   running. Confirmed on 2026-12-27 during the `1cf0a21` gate: the `ps aux |
+   grep` idiom above printed `SUITE RUNNING`, this form printed nothing
+   (`wc -l` gave 0), and no suite was in fact running.
+
+   Failure direction of the bad idiom is safe -- false positives (an
+   unnecessary deferral), never false negatives -- so this has only ever
+   cost a wasted wait, not an undetected-contention merge. But a check that
+   cries wolf gets ignored, which is how it eventually fails the unsafe way:
+   use the `awk` form above, not the `ps aux | grep` one.
+
    git merge --no-ff ticket/<branch>
    git worktree remove .worktrees/<id>
    git-bug bug status close <BUG_ID>
