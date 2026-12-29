@@ -1535,10 +1535,10 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!APPLYBOT_UI_ENABLED) return;
     applyBotQueueUnmountedRef.current = false;
-    // Ticket c348eaa: reset alongside the unmount flag, so a remount's
-    // first read is treated as a first read again rather than bumping the
-    // token at the same moment the section is doing its own mount fetch.
-    applyBotQueueFirstReadRef.current = true;
+    // Note: in React StrictMode (dev builds only), this effect runs twice.
+    // The first fetch consumes the `applyBotQueueFirstReadRef` skip; the
+    // second effect run will bump the token and trigger a second request.
+    // This is harmless and dev-only; production builds make one request.
     void refreshApplyBotQueue();
     return () => {
       applyBotQueueUnmountedRef.current = true;
