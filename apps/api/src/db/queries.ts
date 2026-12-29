@@ -1182,15 +1182,104 @@ function sanitizeSalaryRangeForStorage(
  * six sanitized values -- the upgrade path -- so the two cannot drift into
  * snapshotting different things.
  *
- * `ifAbsent` is the ONE difference between the two call sites and each
- * passes it (or doesn't) for a documented reason; see
+ * `onConflictMerge` is the ONE difference between the two call sites and
+ * each passes it (or doesn't) for a documented reason; see
  * createApplicationFromSearch.
+ *
+ * CORRECTED 2026-12-29, ticket 8232a6d: this used to be `ifAbsent`,
+ * compiling to `ON CONFLICT (application_id) DO NOTHING` -- which, at the
+ * one call site that passed it, protected the user's hand-typed
+ * `description` (the thing `b42b56b`'s mutant B pins) but did so by
+ * discarding the REST of the posting too: `location`, `location_type`,
+ * `pay_type`, `commitment` and `salary_range_*` stayed null on the
+ * existing row even when the posting that triggered the conflict carried
+ * every one of them. That was lossy for no reason -- nothing about those
+ * columns needed protecting, because a hand-described row
+ * (`saveApplicationJobDescriptionForUser`) never writes them, they are
+ * left null. See that function's own doc comment.
+ *
+ * Now a real `DO UPDATE`: every column except `description` and
+ * `captured_at` is filled from the incoming posting only where the
+ * existing row lacks it, except `salary_range_currency`, which is filled
+ * based on whether a numeric range exists, following whichever side the
+ * numbers came from. `description` is not in the SET list at all --
+ * not "coalesced the other way", simply never touched -- which is what
+ * keeps the user's text immune regardless of what the incoming posting
+ * says.
+ *
+ * `captured_at` is likewise left out of the SET list. On its own terms,
+ * that is right for this path: the column's documented purpose is "how
+ * stale is the text we would re-score against", and this merge never
+ * changes the description, only fills structured fields describing the
+ * same document, so there is nothing fresher to date. That reasoning does
+ * NOT need migration `1797700000000`'s `captured_at` column doc comment in
+ * `up()`, which calls this column "never updated" -- `saveApplicationJobDescriptionForUser`'s own doc
+ * comment already overrides that for its path (it DOES bump `captured_at`,
+ * deliberately, on an edit, "against that header's 'Never updated'"),
+ * so citing the migration as authority here would lean on a comment the
+ * codebase has already declared stale. [CORRECTED 2026-12-29, ticket
+ * 8232a6d review-fix: the previous version of this paragraph cited that
+ * migration comment as though it still held, and asserted the two
+ * definitions of `captured_at` do not conflict after this merge. They do:
+ * the migration also defines the column as "when this snapshot was
+ * taken", and a row that went through this merge can hold structured
+ * fields captured later than that timestamp while `captured_at` stays
+ * where the description last changed it. Leaving `captured_at` alone here
+ * is the better of two imperfect options, not a clean fit for either
+ * definition -- after this merge the column describes the description
+ * only, not the row as a whole.]
+ *
+ * `salary_range_min/max/currency` are filled the same way as everything
+ * else above for min and max -- plain `COALESCE(existing, incoming)` --
+ * but NOT for currency, which uses
+ *
+ *     CASE WHEN application_postings.salary_range_min IS NULL
+ *          THEN EXCLUDED.salary_range_currency
+ *          ELSE application_postings.salary_range_currency END
+ *
+ * instead of a bare `COALESCE(existing, incoming)`. [CORRECTED 2026-12-29,
+ * ticket 8232a6d review-fix: a bare COALESCE on currency shipped in the
+ * first version of this function, on the claim below that it was safe
+ * because the triple is always whole on both sides. That claim is false.
+ * `sanitizeSalaryRangeForStorage` writes a range with NO currency
+ * whenever the source states a range but not a currency -- the documented
+ * USAJOBS case (migration `1798800000000`'s `salary_range_currency` column
+ * doc comment in `up()`) -- and the table's
+ * own CURRENCY_CHECK is one-directional
+ * (`currency IS NULL OR min IS NOT NULL`, forbidding currency without a
+ * range, not the reverse), so nothing in the schema rules that shape out
+ * either. A bare COALESCE on currency next to plain COALESCE on min/max
+ * could then pair an EXISTING range with an INCOMING currency that never
+ * described it: existing 100000-120000/NULL (read downstream as USD)
+ * merged with an incoming 80000-90000/GBP would store 100000/120000/GBP
+ * -- bounds from one posting, currency from another, silently flipping
+ * `findPostedSalaryRangeForApplication` from a usable USD range to
+ * `salary_no_posting_range`. Not reachable today, because the merge fires
+ * only when `UPDATE applications SET job_url = $1 WHERE job_url IS NULL`
+ * affects a row, and every application the search create path makes
+ * carries a non-empty `job_url` (enforced around line 1507). So no row
+ * that `insertPostingSnapshot` populated directly can ever be an upgrade
+ * target -- and the upgrade sets `job_url`, so it cannot fire twice either.
+ * But that reachability argument is exactly the kind of thing that stops
+ * being true the day a third writer is added, so the CASE above removes the
+ * hazard instead of resting on it.]
+ *
+ * What the CASE preserves, and is worth keeping stated: the merge can
+ * never violate any of the four salary CHECK constraints. min/max coalesce
+ * from two sides each already individually paired (both null or both set,
+ * by the pair CHECK), and a currency can only ever arrive alongside
+ * numbers -- either the existing row's own numbers (currency kept) or
+ * EXCLUDED's own numbers (currency taken from EXCLUDED only when EXCLUDED
+ * is also supplying the numbers) -- never a currency with no corresponding
+ * range on its own side. Worth stating explicitly: `sanitizeSalaryRangeForStorage`
+ * exists precisely because a CHECK violation (23514) here used to destroy
+ * whole applications, and this merge must not reopen that path.
  */
 async function insertPostingSnapshot(
   client: PoolClient,
   applicationId: string,
   posting: SearchPostingSnapshotInput,
-  opts: { ifAbsent?: boolean } = {},
+  opts: { onConflictMerge?: boolean } = {},
 ): Promise<void> {
   // Sanitized BEFORE the INSERT, not left to the CHECK constraints --
   // see sanitizeSalaryRangeForStorage's own comment for why a malformed
@@ -1203,7 +1292,20 @@ async function insertPostingSnapshot(
        (application_id, description, location, location_type, pay_type, commitment,
         salary_range_min, salary_range_max, salary_range_currency)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-     ${opts.ifAbsent === true ? "ON CONFLICT (application_id) DO NOTHING" : ""}`,
+     ${
+       opts.onConflictMerge === true
+         ? `ON CONFLICT (application_id) DO UPDATE SET
+              location = COALESCE(application_postings.location, EXCLUDED.location),
+              location_type = COALESCE(application_postings.location_type, EXCLUDED.location_type),
+              pay_type = COALESCE(application_postings.pay_type, EXCLUDED.pay_type),
+              commitment = COALESCE(application_postings.commitment, EXCLUDED.commitment),
+              salary_range_min = COALESCE(application_postings.salary_range_min, EXCLUDED.salary_range_min),
+              salary_range_max = COALESCE(application_postings.salary_range_max, EXCLUDED.salary_range_max),
+              salary_range_currency = CASE WHEN application_postings.salary_range_min IS NULL
+                                         THEN EXCLUDED.salary_range_currency
+                                         ELSE application_postings.salary_range_currency END`
+         : ""
+     }`,
     [
       applicationId,
       // NOT NULL in the schema: "no description" is stored as the empty
@@ -1508,17 +1610,18 @@ export async function createApplicationFromSearch(
             // of failing the whole posting over a snapshot we would only
             // be re-stating.
             //
-            // KNOWN GAP, ticket 8232a6d, not fixed here: `ifAbsent` is
-            // ON CONFLICT DO NOTHING, so when a hand-described row is
-            // upgraded this way the snapshot's OTHER fields (location,
-            // location_type, pay_type, commitment, salary_range_*) stay
-            // null even though the posting carried them. The user's
-            // description must be preserved -- that is b42b56b's whole
-            // point -- but the fields they never typed should be filled
-            // in. The fix shape is a DO UPDATE with
-            // COALESCE(application_postings.<col>, EXCLUDED.<col>) per
-            // field, leaving `description` alone.
-            ifAbsent: true,
+            // FIXED 2026-12-29, ticket 8232a6d (this comment used to record this as
+            // a known gap: `ON CONFLICT DO NOTHING` left the structured
+            // fields null forever even when the incoming posting carried
+            // them). `onConflictMerge` now fills location, location_type,
+            // pay_type, commitment and salary_range_* from the incoming
+            // posting wherever the existing row has them null: numeric
+            // bounds coalesce per column, while currency is taken from
+            // whichever side the numbers came from, via a CASE on
+            // `salary_range_min`. Never touches `description` or
+            // `captured_at` -- see insertPostingSnapshot's own doc comment
+            // for why both are excluded from the SET list rather than coalesced.
+            onConflictMerge: true,
           });
           await client.query("COMMIT");
           // Not a NEW application: the user already had this one, and the
@@ -1556,7 +1659,7 @@ export async function createApplicationFromSearch(
     // conflict here would mean a snapshot for an application that did not
     // exist a statement ago, which is a bug worth the raised error rather
     // than something to absorb. (The ed55128 upgrade path above passes
-    // ifAbsent for the opposite reason -- see there.)
+    // onConflictMerge for the opposite reason -- see there.)
     await insertPostingSnapshot(client, application.id, input.posting);
     await client.query("COMMIT");
     return application;
