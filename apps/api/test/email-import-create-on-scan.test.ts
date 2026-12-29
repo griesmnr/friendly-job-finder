@@ -1594,6 +1594,40 @@ describe("scenario 6: one employer, one scan, a role-less confirmation and a tit
     }
   });
 
+  it("still creates a SECOND untitled rejection's row at the same employer -- not a merge", async () => {
+    // THE OVER-REACH THIS FIX MUST NOT COMMIT, and the reason the predicate is
+    // not simply `kind !== "not_a_status_email"`.
+    //
+    // Two untitled rejections, one employer, two conversations. The first
+    // creates a role-less row at `rejected`. Re-asked against that row, the
+    // second one's decision is `no_legal_change` through the WIDENED path --
+    // the employer matches, the role is unknown on both sides, and a terminal
+    // status cannot move. `classifyEmailImportMessages` deliberately lets that
+    // outcome fall THROUGH to its create branch (904e7bc's review fix, case 3)
+    // because all that was established is that the EMPLOYER matches, and this
+    // loop must read the rule the same way: two untitled emails from one
+    // employer are two applications until proven otherwise (a4a782c).
+    //
+    // A fix that deferred on every non-`not_a_status_email` outcome turns this
+    // into one row and no second status change -- a silent merge of an
+    // application she really made, which is the one failure this subsystem
+    // refuses in every other layer. The duplicate is hers to delete; the merge
+    // would be an application that never existed.
+    const h = await harness([
+      msg("m-rej-1", "thread-one", "Andesite", null, "application_rejection", 50),
+      msg("m-rej-2", "thread-two", "Andesite", null, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    expect(body.createdApplications).toHaveLength(2);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+      { company: "Andesite", role: null, status: "rejected" },
+    ]);
+    expect(body.statusUpdates).toEqual([]);
+  });
+
   it("creates two rows if the rejection is OLDER than the confirmation -- the limit of this fix, measured", async () => {
     // THE PREMISE REMOVED, SO THE DEPENDENCE IS VISIBLE RATHER THAN IMPLIED.
     // With the titled rejection older, it is attempted first and creates a
