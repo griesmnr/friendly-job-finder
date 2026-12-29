@@ -1362,6 +1362,20 @@ async function existingApplication(
   return application.id;
 }
 
+/** GET /email-import/pending-count -- the number behind the button, which is
+ * `rows + statusChoices + dismissedCount` across EVERY scan this user has run
+ * (countPendingEmailImportDecisions). Scenario 6's last test needs it: it is
+ * the one population a candidate stranded by the deferral still shows up in. */
+async function pendingCount(h: Harness): Promise<number> {
+  const response = await h.app.inject({
+    method: "GET",
+    url: "/email-import/pending-count",
+    headers: { cookie: h.cookie },
+  });
+  expect(response.statusCode).toBe(200);
+  return (response.json() as { pendingCount: number }).pendingCount;
+}
+
 /** The email_import_messages row id for a fixture's Gmail id. `messageId` on
  * the wire is the ROW id, not Gmail's, so correlating a created application or
  * a status update back to the message it came from needs this. */
@@ -1695,6 +1709,93 @@ describe("scenario 6: one employer, one scan, a role-less confirmation and a tit
       { company: "Andesite", role: null, status: "applied" },
       { company: "Andesite", role: ANDESITE_ROLE, status: "rejected" },
     ]);
+  });
+
+  it("strands a SECOND differently-titled rejection outside this scan's rendered report -- the reporting hole, measured", async () => {
+    // THE ONE PLACE THIS FIX'S OWN PRINCIPLE DOES NOT HOLD, written down here
+    // rather than left to be rediscovered. `shouldDeferToStatusPath` exists so
+    // "the create loop must not reach a different answer than the status pass
+    // would" -- and for this shape it does reach a different answer, for one
+    // scan.
+    //
+    // THE SHAPE: a role-less confirmation and TWO rejections with DIFFERENT
+    // titles, one employer, three conversations. Both rejections defer (each
+    // sees the role-less row the loop just created and a legal
+    // `applied -> rejected`). The second status pass applies the first and is
+    // refused the second, because by then the row is terminal. The leftover is
+    // not created, not applied, not a choice and not counted unchanged -- it
+    // lands ONLY in `rows`, which apps/web's EmailToolsSection says is
+    // "NORMALLY EMPTY now and is deliberately not rendered". So within this
+    // scan's report it is in NO rendered population, which is the
+    // numbers-do-not-add-up failure this subsystem refuses everywhere else.
+    //
+    // WHY IT IS NOT A BLOCKER, and all three are asserted below rather than
+    // argued: it self-corrects on the next scan with ZERO extra Anthropic
+    // calls and zero extra fetches; it IS counted meanwhile, by
+    // countPendingEmailImportDecisions, which is the number on the button; and
+    // the branch converges to the BETTER end state -- two rows, where creating
+    // eagerly converges to three, the third being a role-less `applied` row
+    // that no rejection will ever move because both rejections have been
+    // consumed.
+    //
+    // AND IT IS GENUINELY AN ORDERING ARTEFACT, not a rule: present the same
+    // three emails as case two -- confirmation in an earlier scan, both
+    // rejections in this one -- and the first status pass applies one, the
+    // other falls to create, and she has her two rows immediately.
+    const OTHER_ROLE = "Platform Engineer";
+    const h = await harness([
+      msg("m-conf", "thread-greenhouse", "Andesite", null, "application_confirmation", 50),
+      msg("m-rej-1", "thread-rej-one", "Andesite", ANDESITE_ROLE, "application_rejection", 20),
+      msg("m-rej-2", "thread-rej-two", "Andesite", OTHER_ROLE, "application_rejection", 5),
+    ]);
+
+    const first = await runScan(h);
+
+    // SCAN 1: one row, one of the two rejections applied, and the other one
+    // sitting in `rows` where nothing renders it.
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+    ]);
+    expect(first.createdApplications).toHaveLength(1);
+    expect(first.createdApplications[0]).toMatchObject({ role: null, status: "applied" });
+    expect(first.statusUpdates).toHaveLength(1);
+    expect(first.statusUpdates[0]).toMatchObject({
+      messageId: await messageRowId("m-rej-1"),
+      status: "rejected",
+    });
+    // THE HOLE ITSELF: the leftover is in `rows` and in nothing else.
+    expect(first.rows.map((r) => r.role)).toEqual([OTHER_ROLE]);
+    expect(first.statusChoices).toEqual([]);
+    expect(first.statusUnchangedCount).toBe(0);
+    expect(first.alreadyTrackedCount).toBe(0);
+    // ...and the button's number is honest about it the whole time.
+    expect(await pendingCount(h)).toBe(1);
+
+    const classifiedAfterFirst = h.classified.length;
+    const fetchedAfterFirst = h.fetched.length;
+    expect(classifiedAfterFirst).toBe(3);
+
+    // SCAN 2: she presses the button again. The leftover now decides
+    // `no_legal_change` through the WIDENED path -- the employer matches and
+    // the one row is terminal -- which this loop deliberately lets through to
+    // create, so it becomes the row it should have been.
+    const second = await runFreshScan(h);
+
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0]).toMatchObject({
+      role: OTHER_ROLE,
+      status: "rejected",
+    });
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+      { company: "Andesite", role: OTHER_ROLE, status: "rejected" },
+    ]);
+    expect(second.rows).toEqual([]);
+    expect(await pendingCount(h)).toBe(0);
+    // NOT RE-CLASSIFIED AND NOT RE-FETCHED. The self-correction is free: no
+    // Anthropic call and no Gmail message read is repeated to get it.
+    expect(h.classified).toHaveLength(classifiedAfterFirst);
+    expect(h.fetched).toHaveLength(fetchedAfterFirst);
   });
 });
 
