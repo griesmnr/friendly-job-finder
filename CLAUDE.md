@@ -723,6 +723,34 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    cries wolf gets ignored, which is how it eventually fails the unsafe way:
    use the `awk` form above, not the `ps aux | grep` one.
 
+   **THE SAME DEFECT APPLIES TO `pkill -f` AND IT IS WORSE, because it does
+   not report a wrong answer -- it kills the shell asking the question.**
+   Added 2026-12-29, after it killed the `340ed9b` reviewer's own wrapper
+   mid-pass and left a mutation in the tree until `git status` revealed it.
+   Demonstrated here in one command, with a pattern that matches **nothing
+   that exists**:
+
+       echo "before"; pkill -f 'zqxw-canary-77231' ; echo "after: $?"
+
+   `before` printed; the command then **died with exit 144** and `after`
+   never ran. The pattern occurs nowhere on the machine except inside the
+   arguments of the wrapper shell running this very command -- the identical
+   mechanism to the `ps aux | grep` trap above -- so `pkill -f` found it and
+   killed it.
+
+   **So never use `pkill -f '<pattern>'` to clean up a background process
+   you started. Kill by explicit PID**, captured with `$!` when you launch
+   it or read from `ps`. The failure direction here is the dangerous one:
+   `ps | grep` costs a wasted wait, while `pkill -f` destroys the shell
+   mid-sequence and whatever it was part-way through doing -- in the
+   observed case, a mutation that was still awaiting its restore.
+
+   **The generalisation now has three members** (`ps | grep`, `pkill -f`,
+   and the token-filtering greps in the RTK section): **any tool that
+   matches against process arguments or file contents can match the command
+   that is doing the matching.** Before trusting such a check, ask what it
+   would do if the thing it looks for appears in its own invocation.
+
    **The `awk` form has its own sub-second blind spot, observed directly:**
    right after a suite is launched, its top process is briefly
    `sh -c vitest run` (`comm` is `sh`, not yet `node`) before the shell execs
