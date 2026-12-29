@@ -372,8 +372,7 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     const app = buildApp({ logger: false });
     const user = await createUser("cascade@example.com");
     const token = await signInAs(user.id);
-    const { applicationId, resumeId, postingClickId } =
-      await applicationWithEveryChildRow(user.id);
+    const { applicationId, resumeId, postingClickId } = await applicationWithEveryChildRow(user.id);
 
     // Every child table has a row before the delete. Asserted, so a later
     // schema change that stops the fixture writing one cannot make the

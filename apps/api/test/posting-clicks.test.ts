@@ -182,7 +182,8 @@ describe("POST /applications/:id/posting-clicks", () => {
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({
       error: "no_posting_url",
-      message: "This application has no stored job URL, so there is nothing to record a click against.",
+      message:
+        "This application has no stored job URL, so there is nothing to record a click against.",
     });
 
     const rows = await pool.query("SELECT 1 FROM application_posting_clicks WHERE user_id = $1", [

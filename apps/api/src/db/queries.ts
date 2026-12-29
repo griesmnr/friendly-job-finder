@@ -2191,7 +2191,7 @@ export async function recordPostingClick(
     return { ok: true, click: mapPostingClickRow(result.rows[0]) };
   }
   const exists = await getPool().query<{ one: number }>(
-    `SELECT 1 AS one FROM applications WHERE id = $1 AND user_id = $2`,
+    "SELECT 1 AS one FROM applications WHERE id = $1 AND user_id = $2",
     [applicationId, userId],
   );
   if (exists.rows.length === 0) {
