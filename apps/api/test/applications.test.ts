@@ -1750,7 +1750,7 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
     expect(rows.rows).toHaveLength(1);
   });
 
-  it("409s with needs_human for a job stuck PAST the submit boundary too -- but points nowhere near \"Needs your input\", because that job provably never shows up there", async () => {
+  it('409s with needs_human for a job stuck PAST the submit boundary too -- but points nowhere near "Needs your input", because that job provably never shows up there', async () => {
     // Review fix (b3235ef, blocking): EnqueueOutcome's "needs-human" kind
     // collapses TWO real situations that are told apart only by
     // `job.phase` -- a pre-submit PAUSE (the test above) and a job that
@@ -1978,6 +1978,42 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     // needs_human and must NOT be counted as either, and the other user's
     // queued job must not leak in.
     expect(response.json()).toEqual({ queuedCount: 1, runningCount: 1 });
+  });
+
+  it("reports zero/zero for a user whose ONLY job is needs_human -- the fixture that actually pins the exclusion", async () => {
+    // Review fix (b3235ef, FIX 2): the test above has a REAL 'running'
+    // row present alongside its needs_human one, so mutating the route's
+    // SQL to `status IN ('queued', 'running', 'needs_human')` survives it
+    // -- the needs_human row's count (1) just overwrites `runningCount`
+    // with the SAME value (1) the real running row already set. This
+    // fixture has NOTHING running, so that same mutant would report
+    // `runningCount: 1` here instead of `0` -- the one case that actually
+    // distinguishes "needs_human is excluded" from "needs_human is
+    // miscounted as running by coincidence".
+    const app = buildApp({ logger: false });
+    const user = await createUser("queue-needs-human-only@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({ userId: user.id, company: "Z", role: "9" });
+
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error("expected enqueued");
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    const paused = await pauseApplyJobForQuestions(enqueued.job.id, claimed.leaseId, "stuck", [
+      { questionText: "Q", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applybot/jobs/queue",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ queuedCount: 0, runningCount: 0 });
   });
 });
 

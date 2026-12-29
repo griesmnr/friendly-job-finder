@@ -5604,6 +5604,31 @@ describe("DashboardPage", () => {
       }
     });
 
+    it("QUEUED ALONE (nothing running yet) also counts as busy -- not just runningCount > 0", async () => {
+      // Review fix (b3235ef, FIX 3): the test above has BOTH counts
+      // non-zero, so a mutant that changes isApplyBotBusy's definition to
+      // `runningCount > 0` (dropping the `queuedCount` half) survives it
+      // unnoticed -- runningCount alone is already positive there. This
+      // fixture has queuedCount: 1, runningCount: 0, which is exactly the
+      // case that definition gets wrong: a user who already has something
+      // waiting its turn is "busy" by Nicole's own rule even before the
+      // worker claims it (see isApplyBotBusy's own comment on
+      // DashboardPage for why "queued OR running" is the deliberate
+      // choice, not just "running").
+      mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 1, runningCount: 0 }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 1 queued.",
+        );
+      });
+      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+        /^Add to ApplyBot queue$/,
+      );
+    });
+
     it("polls while non-empty and stops the instant a fetch comes back empty", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
@@ -5667,6 +5692,34 @@ describe("DashboardPage", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("the display's own JSX guard hides it when the flag flips off mid-session -- not just the effect that feeds it (review FIX 4)", async () => {
+      // Review (b3235ef, FIX 4, optional): removing `APPLYBOT_UI_ENABLED
+      // &&` from the queue display's JSX survived every other test here,
+      // because the mount effect ALSO checks the flag and never
+      // populates `applyBotQueue` while it's off -- so with the flag off
+      // from the start, the effect guard alone already keeps the display
+      // from ever appearing. That's real defence in depth, but it means
+      // nothing here was pinning the JSX guard SPECIFICALLY. This test
+      // flips the flag off AFTER `applyBotQueue` is already populated
+      // (the mount effect runs once and never re-runs on a flag change,
+      // so that state does not clear itself) -- the only thing that can
+      // still hide the display at that point is the JSX guard itself.
+      mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 1, runningCount: 0 }]);
+
+      const { rerender } = render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 1 queued.",
+        );
+      });
+
+      featureFlags.applybotUiEnabled = false;
+      rerender(<DashboardPage />);
+
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
     });
   });
 
