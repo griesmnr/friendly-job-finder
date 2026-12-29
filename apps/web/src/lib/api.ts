@@ -1,4 +1,5 @@
 import type {
+  ApplicationJobDescriptionResponse,
   ApplicationPreferences,
   ApplicationPreferencesNudgeDismissedResponse,
   ApplicationPreferencesResponse,
@@ -2302,6 +2303,97 @@ export async function getApplyBotQueueStatus(): Promise<GetApplyBotQueueStatusRe
         applicationIds: data.applicationIds.filter((id): id is string => typeof id === "string"),
       },
     };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+// --------------------------------------------------------------------------
+// The manual job-description editor (ticket b42b56b) -- GET and PUT
+// /applications/:id/job-description.
+//
+// WHY THESE ARE TWO CALLS AND NOT PART OF listApplications: a description is
+// kilobytes of posting text that the dashboard renders NOWHERE (Nicole's own
+// 2026-12-29 decision -- search-sourced rows have always had descriptions and
+// the card has never shown them), and listApplications fetches up to 1000
+// rows in one request. So the text is fetched only when the editor for one
+// specific row is opened.
+//
+// Same never-rejects, discriminated-result contract as every other call in
+// this module -- see listApplications' comment for the two failure modes
+// (fetch itself rejecting; a 200 whose body isn't valid JSON) both folded
+// into `{ ok: false, status: 0 }`.
+// --------------------------------------------------------------------------
+
+export type JobDescriptionResult =
+  | { ok: true; data: ApplicationJobDescriptionResponse }
+  | { ok: false; status: number; message?: string };
+
+function jobDescriptionUrl(applicationId: string): string {
+  return `${API_BASE_URL}/applications/${encodeURIComponent(applicationId)}/job-description`;
+}
+
+/**
+ * Reads the job description currently stored for one application, so the
+ * editor opens on what is actually there rather than on an empty box.
+ *
+ * `data.description` is `null` for an application with no posting snapshot --
+ * not an error, and the common case: it is every email-imported row and every
+ * hand-typed one. `data.hasPosting` says the same thing under the name the
+ * dashboard already uses for it.
+ */
+export async function getJobDescription(applicationId: string): Promise<JobDescriptionResult> {
+  let response: Response;
+  try {
+    response = await fetch(jobDescriptionUrl(applicationId));
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ApplicationJobDescriptionResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+/**
+ * Saves (or replaces) the job description on one application.
+ *
+ * CARRIES THE SERVER'S OWN 400 MESSAGE (readBadRequestMessage), for the
+ * reason that helper's doc comment gives: the two refusals a real user can
+ * actually provoke here are "description must not be empty" and "description
+ * must be at most 50000 characters (got N)", and both are precisely
+ * actionable. Replacing either with a generic "something went wrong" would
+ * invite re-saving the identical rejected paste forever.
+ */
+export async function saveJobDescription(
+  applicationId: string,
+  description: string,
+): Promise<JobDescriptionResult> {
+  let response: Response;
+  try {
+    response = await fetch(jobDescriptionUrl(applicationId), {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ description }),
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status, message: await readBadRequestMessage(response) };
+  }
+
+  try {
+    const data = (await response.json()) as ApplicationJobDescriptionResponse;
+    return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };
   }
