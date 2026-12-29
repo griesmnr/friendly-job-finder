@@ -12,6 +12,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
+  abandonApplyBotJob,
   answerApplyBotJobQuestions,
   listApplyBotJobsNeedingInput,
   resumeApplyBotJob,
@@ -218,6 +219,7 @@ export function ApplyBotNeedsInputSection({
   const [drafts, setDrafts] = useState<Record<string, AnswerDrafts>>({});
   const [saving, setSaving] = useState<Record<string, boolean>>({});
   const [resuming, setResuming] = useState<Record<string, boolean>>({});
+  const [abandoning, setAbandoning] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState<Record<string, string | null>>({});
 
   useEffect(() => {
@@ -288,6 +290,34 @@ export function ApplyBotNeedsInputSection({
       setActionError((prev) => ({
         ...prev,
         [jobId]: "Couldn't resume this application just now. Try again.",
+      }));
+      return;
+    }
+    setState((prev) =>
+      prev.phase === "loaded"
+        ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+        : prev,
+    );
+  }
+
+  /**
+   * Ends a structural pause (ticket 5774682) -- the only way out of a pause
+   * that Resume can never actually resolve, since re-planning a multi-page
+   * form reaches the same pause every time. Same shape as handleResume:
+   * no confirmation step (`633c31a` -- a modal or warning banner is
+   * exactly what this dashboard has already rejected), and success removes
+   * the job from this list the same way a resume does, because the job has
+   * left `needs_human` either way.
+   */
+  async function handleAbandon(jobId: string) {
+    setAbandoning((prev) => ({ ...prev, [jobId]: true }));
+    setActionError((prev) => ({ ...prev, [jobId]: null }));
+    const result = await abandonApplyBotJob(jobId);
+    setAbandoning((prev) => ({ ...prev, [jobId]: false }));
+    if (!result.ok) {
+      setActionError((prev) => ({
+        ...prev,
+        [jobId]: "Couldn't end this application just now. Try again.",
       }));
       return;
     }
@@ -437,6 +467,16 @@ export function ApplyBotNeedsInputSection({
                       onClick={() => handleResume(job.jobId)}
                     >
                       {resuming[job.jobId] === true ? "Resuming…" : "Resume"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`applybot-abandon-${job.jobId}`}
+                      disabled={abandoning[job.jobId] === true}
+                      onClick={() => handleAbandon(job.jobId)}
+                    >
+                      {abandoning[job.jobId] === true ? "Ending…" : "End this application"}
                     </Button>
                   </div>
                 </div>

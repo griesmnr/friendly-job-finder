@@ -1740,6 +1740,10 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
     // boundary) must NOT get this same sentence -- see the test right
     // after this one.
     expect(body.message).toMatch(/needs your input/i);
+    // Ticket 5774682: this pause can now also be ABANDONED from "Needs your
+    // input", not only answered -- the message says so, so the two really
+    // offered actions don't drift from what it tells the user.
+    expect(body.message).toMatch(/abandon/i);
     expect((await listApplyJobsNeedingInputForUser(user.id)).map((job) => job.id)).toContain(
       enqueued.job.id,
     );
@@ -1817,6 +1821,9 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
     // point at a section that cannot possibly contain this job.
     expect(body.message).not.toMatch(/needs your input/i);
     expect(body.message).toMatch(/can't tell|cannot tell|do not know|doesn't know/i);
+    // Ticket 5774682: abandon is refused for exactly this case (past the
+    // submit boundary), so this message must not start offering it either.
+    expect(body.message).not.toMatch(/abandon/i);
 
     const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
       application.id,

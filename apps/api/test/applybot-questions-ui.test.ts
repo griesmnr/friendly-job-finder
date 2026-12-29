@@ -494,6 +494,7 @@ describe("authentication", () => {
     ["GET", "/applybot/jobs/needs-input"],
     ["POST", "/applybot/jobs/00000000-0000-4000-8000-000000000000/answers"],
     ["POST", "/applybot/jobs/00000000-0000-4000-8000-000000000000/resume"],
+    ["POST", "/applybot/jobs/00000000-0000-4000-8000-000000000000/abandon"],
   ] as const)("%s %s without a session is 401", async (method, url) => {
     const app = buildApp({ logger: false });
     const response = await request(app, method, url);
@@ -814,5 +815,113 @@ describe("POST /applybot/jobs/:jobId/resume", () => {
     const token = await signInAs(fixture.userId);
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/resume`, token);
     expect(response.statusCode).toBe(404);
+  });
+});
+
+// --------------------------------------------------------------------------
+// POST /applybot/jobs/:jobId/abandon (ticket 5774682): the bound on a
+// structural pause that Resume alone cannot provide. Same test shape as
+// the resume block above, since abandonApplyJob's predicate is the same
+// shape as resumeApplyJob's -- plus the two mutation-sensitive cases the
+// ticket's acceptance criteria call out by name: the ownership predicate,
+// and the 404-not-403 posture.
+// --------------------------------------------------------------------------
+describe("POST /applybot/jobs/:jobId/abandon", () => {
+  it("ends a structural pause and it drops off the needs-input list, with the application enqueueable again", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(
+      fixture,
+      leaseId,
+      structuralQuestion("A multi-page form ApplyBot cannot complete."),
+    );
+    const token = await signInAs(fixture.userId);
+
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/abandon`, token);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "abandoned" });
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("cancelled");
+
+    const stillNeedsInput = await listApplyJobsNeedingInputForUser(fixture.userId);
+    expect(stillNeedsInput).toEqual([]);
+
+    // The acceptance criterion: child #7's ACTIVE_STATUSES no longer sees
+    // this application as having an active job.
+    const reenqueued = await enqueueApplyJob(fixture.userId, fixture.applicationId);
+    expect(reenqueued.kind).toBe("enqueued");
+  });
+
+  /**
+   * MUTATION-SENSITIVE (ticket 5774682's acceptance criteria name this
+   * case explicitly): removing the `user_id = $2` clause from
+   * abandonApplyJob's UPDATE would make this pass too (any user's row
+   * would be found), so the 404 alone is not proof the ownership
+   * predicate exists. The job's own status, re-read below, is the part
+   * that actually catches that mutation.
+   */
+  it("404s for a job that is not the caller's, and leaves the job untouched", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, fieldQuestion());
+
+    const intruder = await createUser(`intruder-abandon-${counter}@example.com`);
+    const token = await signInAs(intruder.id);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/abandon`, token);
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("needs_human");
+  });
+
+  it("400s on a malformed jobId", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", "/applybot/jobs/not-a-uuid/abandon", token);
+    expect(response.statusCode).toBe(400);
+  });
+
+  it("404s for a job that is not currently paused (e.g. still queued)", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/abandon`, token);
+    expect(response.statusCode).toBe(404);
+  });
+
+  it("is refused -- 404, not 403 -- for a job running under a worker's lease", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    await claimFixture(fixture);
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/abandon`, token);
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("running");
+  });
+
+  it("is refused for a job parked past the submit boundary (an unknown-submit needs_human, not a pause)", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    const filling = await markApplyJobFilling(fixture.jobId, leaseId);
+    if (!filling) throw new Error("expected to advance to filling");
+    const submitting = await beginApplyJobSubmit(fixture.jobId, leaseId);
+    if (!submitting) throw new Error("expected to cross the submit boundary");
+    const outcome = await recordApplyJobError(fixture.jobId, leaseId, "the click timed out");
+    expect(outcome).toBe("needs_human");
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/abandon`, token);
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("needs_human");
+    expect(job?.submitAttemptedAt).not.toBeNull();
   });
 });

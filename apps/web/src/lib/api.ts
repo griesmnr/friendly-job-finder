@@ -4,6 +4,7 @@ import type {
   ApplicationPreferencesResponse,
   ApplicationStatus,
   ApplicationStatusEventResponse,
+  ApplyBotAbandonResponse,
   ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsResponse,
   ApplyBotQueueStatusResponse,
@@ -2147,6 +2148,42 @@ export async function resumeApplyBotJob(jobId: string): Promise<ResumeApplyBotJo
 
   try {
     const data = (await response.json()) as ApplyBotResumeResponse;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+export type AbandonApplyBotJobResult =
+  | { ok: true; data: ApplyBotAbandonResponse }
+  | { ok: false; status: number };
+
+/**
+ * Ends a structural pause via POST /applybot/jobs/:jobId/abandon (ticket
+ * 5774682) -- the dashboard's other way out of "Needs your input", for the
+ * pause Resume can never actually resolve: a multi-page form or an
+ * unresolvable submit control reaches the same pause every time it is
+ * re-planned, so Resume alone leaves the user re-pressing a button that
+ * cannot help. See apps/api/src/applybot/jobs.ts's abandonApplyJob for the
+ * server-side predicate (refused once a worker owns the job, or once it has
+ * crossed the submit boundary).
+ */
+export async function abandonApplyBotJob(jobId: string): Promise<AbandonApplyBotJobResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/jobs/${encodeURIComponent(jobId)}/abandon`, {
+      method: "POST",
+    });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  try {
+    const data = (await response.json()) as ApplyBotAbandonResponse;
     return { ok: true, data };
   } catch {
     return { ok: false, status: 0 };

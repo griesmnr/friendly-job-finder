@@ -9,6 +9,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  abandonApplyBotJob,
   answerApplyBotJobQuestions,
   listApplyBotJobsNeedingInput,
   resumeApplyBotJob,
@@ -23,12 +24,14 @@ vi.mock("@/lib/api", async () => {
     listApplyBotJobsNeedingInput: vi.fn(),
     answerApplyBotJobQuestions: vi.fn(),
     resumeApplyBotJob: vi.fn(),
+    abandonApplyBotJob: vi.fn(),
   };
 });
 
 const mockList = vi.mocked(listApplyBotJobsNeedingInput);
 const mockAnswer = vi.mocked(answerApplyBotJobQuestions);
 const mockResume = vi.mocked(resumeApplyBotJob);
+const mockAbandon = vi.mocked(abandonApplyBotJob);
 
 afterEach(() => {
   vi.resetAllMocks();
@@ -767,6 +770,38 @@ describe("ApplyBotNeedsInputSection", () => {
 
     fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
     fireEvent.click(await screen.findByTestId("applybot-resume-job-1"));
+
+    expect(await screen.findByTestId("applybot-action-error-job-1")).toBeInTheDocument();
+    expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+  });
+
+  /**
+   * Ticket 5774682: the only bound on a STRUCTURAL pause, which Resume
+   * alone can never actually resolve -- re-planning the same multi-page
+   * form reaches the same pause again. Same calm, no-confirmation
+   * interaction as Resume (`633c31a` -- no modal, no warning banner).
+   */
+  it("abandons a job and removes it from the list", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    mockAbandon.mockResolvedValue({ ok: true, data: { status: "abandoned" } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    fireEvent.click(await screen.findByTestId("applybot-abandon-job-1"));
+
+    await waitFor(() => expect(mockAbandon).toHaveBeenCalledWith("job-1"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows a calm error line and keeps the job visible when abandoning fails", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    mockAbandon.mockResolvedValue({ ok: false, status: 500 });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    fireEvent.click(await screen.findByTestId("applybot-abandon-job-1"));
 
     expect(await screen.findByTestId("applybot-action-error-job-1")).toBeInTheDocument();
     expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();

@@ -1,4 +1,5 @@
 import type {
+  ApplyBotAbandonResponse,
   ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsRequest,
   ApplyBotAnswerQuestionsResponse,
@@ -13,6 +14,7 @@ import { requireSession } from "../auth/session.js";
 import {
   type ApplyJob,
   type ApplyJobQuestion,
+  abandonApplyJob,
   answerApplyJobQuestions,
   findApplyJob,
   getApplyBotQueueStatusForUser,
@@ -37,6 +39,8 @@ import { findApplyJobPlan } from "./submission/store.js";
 //                                              questions and plan
 //   POST /applybot/jobs/:jobId/answers     -- answer collection
 //   POST /applybot/jobs/:jobId/resume      -- resume
+//   POST /applybot/jobs/:jobId/abandon     -- end a structural pause
+//                                              (ticket 5774682)
 //   GET  /applybot/jobs/queue              -- this user's own queue depth
 //
 // Every route requires a session, and every job lookup is scoped to the
@@ -243,6 +247,41 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
         return reply.code(404).send({ error: "job_not_resumable" });
       }
       const response: ApplyBotResumeResponse = { status: "resumed" };
+      return response;
+    },
+  );
+
+  /**
+   * Abandon (ticket 5774682): ends a structural pause -- a multi-page form,
+   * an unresolvable submit control -- that Resume can never actually
+   * resolve, since re-planning the same form reaches the same pause every
+   * time. A thin wrapper over jobs.ts's abandonApplyJob; see that function
+   * for the predicate (identical in shape to resumeApplyJob's) and for why
+   * it is refused for `running` and for any post-submit-boundary job.
+   *
+   * 404, not 403, for both "not yours" and "not in an abandonable state" --
+   * same composite-ownership, indistinguishable-from-not-found posture
+   * every route in this file uses. `abandonApplyJob`'s WHERE clause already
+   * makes the ownership check and the state check inseparable (a stranger's
+   * job and a running job are both just zero rows back), so there is
+   * nothing here for this handler to get wrong independently of that
+   * query -- which is also why the acceptance criteria mutate THAT
+   * predicate, not this handler, to prove the guard is real.
+   */
+  app.post<{ Params: { jobId: string } }>(
+    "/applybot/jobs/:jobId/abandon",
+    { preHandler: [requireSession] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const { jobId } = request.params;
+      if (!UUID_PATTERN.test(jobId)) {
+        return badRequest(reply, "invalid_job_id", "jobId must be a uuid.");
+      }
+      const outcome = await abandonApplyJob(user.id, jobId);
+      if (outcome.kind === "not-abandonable") {
+        return reply.code(404).send({ error: "job_not_abandonable" });
+      }
+      const response: ApplyBotAbandonResponse = { status: "abandoned" };
       return response;
     },
   );

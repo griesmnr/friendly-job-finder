@@ -521,8 +521,14 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         // listApplyJobsNeedingInputForUser filters to PRE_SUBMIT_PHASES,
         // so a post-submit-boundary job NEVER shows up there. Naming that
         // section for a job it provably does not contain would be a dead
-        // end with no way out (the abandon route, ticket 5774682, does
-        // not exist yet) dressed up as an instruction to go do something.
+        // end with no way out dressed up as an instruction to go do
+        // something -- and that is still true even though the abandon
+        // route (ticket 5774682) now exists: its own predicate
+        // DELIBERATELY REFUSES a post-submit-boundary job (abandonApplyJob
+        // in jobs.ts), on purpose, so there is still no dashboard
+        // resolution for this case. See the `isPastSubmitBoundary` branch
+        // right below, which is exactly where that refusal's message is
+        // written.
         //
         // SECOND review fix, same ticket: the first pass gave the two
         // cases different MESSAGES but the same `error` CODE
@@ -541,6 +547,14 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         // string the client would have to display verbatim (and trust)
         // rather than reason about.
         if (isPastSubmitBoundary(outcome.job.phase)) {
+          // Ticket 5774682 added an abandon route, but it is refused for
+          // exactly this case -- any post-submit-boundary job -- by its own
+          // predicate (see abandonApplyJob in jobs.ts): the whole point is
+          // that nobody may decide on the user's behalf whether a job that
+          // may have submitted gets requeued, which abandoning this job
+          // would otherwise let happen once it became enqueueable again.
+          // So this message still says what it said before 5774682 landed:
+          // "isn't possible from the dashboard yet" remains true.
           return reply.code(409).send({
             error: "needs_human_unknown_submit",
             message:
@@ -548,10 +562,18 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
             jobId: outcome.job.id,
           });
         }
+        // Ticket 5774682: "Needs your input" now offers a second way to
+        // resolve a pre-submit pause besides answering it -- abandoning it
+        // outright, which is the only real bound on a STRUCTURAL pause
+        // (one with no question Resume could ever get past). Updated from
+        // "answer it ... before queuing again" so this message does not
+        // describe only one of the two paths available at that same
+        // destination; the destination itself (`"Needs your input"`)
+        // still genuinely contains this job, so that part is unchanged.
         return reply.code(409).send({
           error: "needs_human",
           message:
-            'A previous ApplyBot job for this application is waiting on your input -- answer it in "Needs your input" before queuing again.',
+            'A previous ApplyBot job for this application is waiting on your input -- resolve it (answer it, or abandon it) in "Needs your input" before queuing again.',
           jobId: outcome.job.id,
         });
       }
