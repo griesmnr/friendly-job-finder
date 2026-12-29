@@ -10507,6 +10507,18 @@ describe("DashboardPage", () => {
       //    element from the status line it wraps, and the one that now
       //    carries the border, the background and the page position. The
       //    status line vanishing does not prove the panel did.
+      //
+      //    MEASURED LIMIT OF THIS ASSERTION, found by mutating the panel's
+      //    own `APPLYBOT_UI_ENABLED &&` guard away: this test still
+      //    passes. It is the same defence in depth the mid-session
+      //    flip test above was written for -- with the flag off the queue
+      //    effect never fetches, so `applyBotQueue` stays null and the
+      //    panel cannot render whatever its JSX guard says. That test,
+      //    which flips the flag AFTER the state is populated, is what
+      //    actually kills that mutant (confirmed: it is the only failure).
+      //    Keep this line anyway -- it pins the surface list, which is
+      //    what this test is for -- but do not read it as covering the
+      //    guard.
       expect(screen.queryByTestId("applybot-queue")).not.toBeInTheDocument();
       // 8. the paused-jobs section (ticket b1f1a40). Gated by the same
       //    flag, and from ticket 78a59aa it is also what feeds the queue
