@@ -13889,7 +13889,9 @@ describe("DashboardPage", () => {
 
       const indicator = await screen.findByTestId("tailored-resume-indicator");
       const badge = screen.getByTestId("status-badge");
-      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const actionsDiv = within(screen.getByTestId("application-row")).getByTestId(
+        "application-row-actions",
+      );
 
       // Terminal status renders no buttons and no break span, so the
       // cluster has only two children: the indicator and the badge,
