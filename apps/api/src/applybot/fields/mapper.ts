@@ -147,8 +147,24 @@ export const FIELD_MAPPING_SCHEMA = {
               "copied exactly. Null for ask and skip.",
           },
           polarity: {
-            type: ["string", "null"],
-            enum: ["direct", "negated", null],
+            // A NULLABLE ENUM IS `anyOf`, NEVER `type: [..] ` PLUS `enum` (ticket ec5de2a).
+            // The API's schema validator requires every enum member to match a
+            // SINGLE declared type, so an `enum` beside a type ARRAY is rejected
+            // outright -- and not because of the `null` in it. Measured against
+            // /v1/messages/count_tokens (which validates the schema for free,
+            // before any inference), 2026-12-29:
+            //
+            //   type ["string","null"] + enum ["direct","negated",null] -> 400
+            //   type ["string","null"] + enum ["direct","negated"]      -> 400 (same message)
+            //   type "string"          + enum ["direct","negated",null] -> 400
+            //   anyOf [{string,enum},{null}]                            -> accepted
+            //   enum ["direct","negated",null] with no `type` at all    -> accepted
+            //
+            // So "drop the null from the enum" -- the obvious reading of the
+            // error -- does not fix it. Two shapes work; this is the one that
+            // still declares a type for each branch, rather than leaving the
+            // type to be inferred from the enum members.
+            anyOf: [{ type: "string", enum: ["direct", "negated"] }, { type: "null" }],
             description:
               "For a yes/no question only. direct: answering 'yes' to this control means the " +
               "same as 'yes' to the preference's own question. negated: the control asks the " +

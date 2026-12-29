@@ -236,8 +236,12 @@ const MIN_CURRENT_FIELD_TITLES = 6;
  *
  * Array sizes are stated in the prompt and enforced in code, because
  * structured outputs do not support array-length constraints.
+ *
+ * Exported only so test/structured-output-schemas.test.ts can hold it to
+ * the same shape rules the API enforces (ticket ec5de2a) -- nothing else
+ * reads it from outside this module.
  */
-const RESPONSE_SCHEMA = {
+export const RESPONSE_SCHEMA = {
   type: "object",
   properties: {
     readable: { type: "boolean" },
