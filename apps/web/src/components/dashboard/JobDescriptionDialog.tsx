@@ -214,7 +214,7 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
             className={`text-[11px] ${overLimit ? "font-medium text-destructive" : "text-muted-foreground"}`}
             data-testid="job-description-counter"
           >
-            {draft.length.toLocaleString()} / {MAX_JOB_DESCRIPTION_LENGTH.toLocaleString()}{" "}
+            {trimmed.length.toLocaleString()} / {MAX_JOB_DESCRIPTION_LENGTH.toLocaleString()}{" "}
             characters
             {/*
               The only indication the user gets before pressing Save, now that

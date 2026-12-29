@@ -460,4 +460,68 @@ describe("JobDescriptionDialog", () => {
 
     expect(screen.getByText(/Unknown role/)).toBeInTheDocument();
   });
+
+  it("displays the counter using trimmed length, so 50,000 characters plus trailing whitespace reads as within the limit", async () => {
+    stubFetch({ description: null });
+
+    render(
+      <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    const textarea = await screen.findByTestId("job-description-textarea");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+    });
+
+    // 50,000 'w's plus a trailing newline = 50,001 total chars
+    // But trimmed length is 50,000, which is exactly at the limit (not over)
+    fireEvent.change(textarea, { target: { value: "w".repeat(50_000) + "\n" } });
+
+    const counter = screen.getByTestId("job-description-counter");
+    // Counter should show 50,000 (the trimmed length), not 50,001
+    expect(counter).toHaveTextContent("50,000 / 50,000 characters");
+    expect(counter).not.toHaveTextContent("too long");
+    expect(counter.className).not.toContain("text-destructive");
+  });
+
+  it("displays the counter in red when genuinely over-limit after trimming", async () => {
+    stubFetch({ description: null });
+
+    render(
+      <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    const textarea = await screen.findByTestId("job-description-textarea");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+    });
+
+    // 50,001 'w's after trimming = truly over the limit
+    fireEvent.change(textarea, { target: { value: "w".repeat(50_001) } });
+
+    const counter = screen.getByTestId("job-description-counter");
+    // Counter should show 50,001 and be red
+    expect(counter).toHaveTextContent("50,001 / 50,000 characters");
+    expect(counter).toHaveTextContent("too long");
+    expect(counter.className).toContain("text-destructive");
+  });
+
+  it("displays the counter using trimmed length, including leading whitespace", async () => {
+    stubFetch({ description: null });
+
+    render(
+      <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    const textarea = await screen.findByTestId("job-description-textarea");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+    });
+
+    // Leading and trailing whitespace should be trimmed from the count
+    const content = "real content";
+    fireEvent.change(textarea, { target: { value: "   \n\t  " + content + "  \n  " } });
+
+    const counter = screen.getByTestId("job-description-counter");
+    // Counter should show the trimmed length (12 chars for "real content"), not the untrimmed length
+    expect(counter).toHaveTextContent(`${content.length} / 50,000 characters`);
+    expect(counter).not.toHaveTextContent("too long");
+  });
 });
