@@ -929,7 +929,9 @@ describe("a later live search fills in the posting's structured fields (ticket 8
     expect(posting.salary_range_currency).toBe("USD");
 
     // And the description the user typed is untouched -- the property the
-    // ifAbsent flag existed to protect, which this fix must not undo.
+    // old `ifAbsent` flag protected (by discarding the rest of the
+    // posting) and `onConflictMerge`'s real DO UPDATE must keep protecting
+    // without that collateral loss.
     const stored = await findTailoringJobDescriptionForUser(user.id, applicationId);
     expect(stored?.jobDescription).toBe(FIXTURE_JD);
   });

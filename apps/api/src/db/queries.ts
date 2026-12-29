@@ -1186,38 +1186,89 @@ function sanitizeSalaryRangeForStorage(
  * each passes it (or doesn't) for a documented reason; see
  * createApplicationFromSearch.
  *
- * CORRECTED, ticket 8232a6d: this used to be `ifAbsent`, compiling to
- * `ON CONFLICT (application_id) DO NOTHING` -- which, at the one call site
- * that passed it, protected the user's hand-typed `description` (the thing
- * `b42b56b`'s mutant B pins) but did so by discarding the REST of the
- * posting too: `location`, `location_type`, `pay_type`, `commitment` and
- * `salary_range_*` stayed null on the existing row even when the posting
- * that triggered the conflict carried every one of them. That was lossy
- * for no reason -- nothing about those columns needed protecting, because a
- * hand-described row (`saveApplicationJobDescriptionForUser`) never writes
- * them, they are left null. See that function's own doc comment.
+ * CORRECTED 2026-12-29, ticket 8232a6d: this used to be `ifAbsent`,
+ * compiling to `ON CONFLICT (application_id) DO NOTHING` -- which, at the
+ * one call site that passed it, protected the user's hand-typed
+ * `description` (the thing `b42b56b`'s mutant B pins) but did so by
+ * discarding the REST of the posting too: `location`, `location_type`,
+ * `pay_type`, `commitment` and `salary_range_*` stayed null on the
+ * existing row even when the posting that triggered the conflict carried
+ * every one of them. That was lossy for no reason -- nothing about those
+ * columns needed protecting, because a hand-described row
+ * (`saveApplicationJobDescriptionForUser`) never writes them, they are
+ * left null. See that function's own doc comment.
  *
- * Now a real `DO UPDATE`: every column EXCEPT `description` and
- * `captured_at` is set to `COALESCE(existing, incoming)`, which fills a
- * null without ever replacing a value that was already there. `description`
- * is not in the SET list at all -- not "coalesced the other way", simply
- * never touched -- which is what keeps the user's text immune regardless of
- * what the incoming posting says. `captured_at` is likewise left out: its
- * own doc comment (migration `1797700000000`) calls it "never updated" for
- * exactly this path, and it already continues to mean "when this
- * application's description was captured" for a row the user edited by
- * hand (`saveApplicationJobDescriptionForUser` DOES bump it, deliberately,
- * on an edit -- a different write path with a different meaning for the
- * `salary_range_min/max/currency` are coalesced independently, column by
- * column, same as everything else in the SET list -- and that is still
- * safe, not merely convenient, because `sanitizeSalaryRangeForStorage`
- * guarantees the triple on EITHER side of the COALESCE is whole: a row
- * this function has ever written has min/max/currency either all null or
- * all set (the salary-ordering CHECK constraint enforces the same pairing
- * in the database itself), and `saveApplicationJobDescriptionForUser` --
- * the only other writer of this table -- never touches these three
- * columns at all. So there is no existing row with, say, a stored min and
- * no stored currency for an incoming currency to wrongly pair with.
+ * Now a real `DO UPDATE`: every column except `description` and
+ * `captured_at` is filled from the incoming posting only where the
+ * existing row lacks it. `description` is not in the SET list at all --
+ * not "coalesced the other way", simply never touched -- which is what
+ * keeps the user's text immune regardless of what the incoming posting
+ * says.
+ *
+ * `captured_at` is likewise left out of the SET list. On its own terms,
+ * that is right for this path: the column's documented purpose is "how
+ * stale is the text we would re-score against", and this merge never
+ * changes the description, only fills structured fields describing the
+ * same document, so there is nothing fresher to date. That reasoning does
+ * NOT need migration `1797700000000`'s header, which calls this column
+ * "never updated" -- `saveApplicationJobDescriptionForUser`'s own doc
+ * comment already overrides that for its path (it DOES bump `captured_at`,
+ * deliberately, on an edit, "against that header's 'Never updated'"),
+ * so citing the migration as authority here would lean on a comment the
+ * codebase has already declared stale. [CORRECTED 2026-12-29, ticket
+ * 8232a6d review-fix: the previous version of this paragraph cited that
+ * migration comment as though it still held, and asserted the two
+ * definitions of `captured_at` do not conflict after this merge. They do:
+ * the migration also defines the column as "when this snapshot was
+ * taken", and a row that went through this merge can hold structured
+ * fields captured later than that timestamp while `captured_at` stays
+ * where the description last changed it. Leaving `captured_at` alone here
+ * is the better of two imperfect options, not a clean fit for either
+ * definition -- after this merge the column describes the description
+ * only, not the row as a whole.]
+ *
+ * `salary_range_min/max/currency` are filled the same way as everything
+ * else above for min and max -- plain `COALESCE(existing, incoming)` --
+ * but NOT for currency, which uses
+ *
+ *     CASE WHEN application_postings.salary_range_min IS NULL
+ *          THEN EXCLUDED.salary_range_currency
+ *          ELSE application_postings.salary_range_currency END
+ *
+ * instead of a bare `COALESCE(existing, incoming)`. [CORRECTED 2026-12-29,
+ * ticket 8232a6d review-fix: a bare COALESCE on currency shipped in the
+ * first version of this function, on the claim below that it was safe
+ * because the triple is always whole on both sides. That claim is false.
+ * `sanitizeSalaryRangeForStorage` writes a range with NO currency
+ * whenever the source states a range but not a currency -- the documented
+ * USAJOBS case (migration `1798800000000`'s header) -- and the table's
+ * own CURRENCY_CHECK is one-directional
+ * (`currency IS NULL OR min IS NOT NULL`, forbidding currency without a
+ * range, not the reverse), so nothing in the schema rules that shape out
+ * either. A bare COALESCE on currency next to plain COALESCE on min/max
+ * could then pair an EXISTING range with an INCOMING currency that never
+ * described it: existing 100000-120000/NULL (read downstream as USD)
+ * merged with an incoming 80000-90000/GBP would store 100000/120000/GBP
+ * -- bounds from one posting, currency from another, silently flipping
+ * `findPostedSalaryRangeForApplication` from a usable USD range to
+ * `salary_no_posting_range`. Not reachable today, since
+ * `insertPostingSnapshot` and `saveApplicationJobDescriptionForUser` are
+ * the only two writers of this table and the latter never touches these
+ * three columns, so the partial-triple row this needs cannot currently
+ * exist outside a direct SQL seed -- but that reachability argument is
+ * exactly the kind of thing that stops being true the day a third writer
+ * is added, so the CASE above removes the hazard instead of resting on it.]
+ *
+ * What the CASE preserves, and is worth keeping stated: the merge can
+ * never violate any of the four salary CHECK constraints. min/max coalesce
+ * from two sides each already individually paired (both null or both set,
+ * by the pair CHECK), and a currency can only ever arrive alongside
+ * numbers -- either the existing row's own numbers (currency kept) or
+ * EXCLUDED's own numbers (currency taken from EXCLUDED only when EXCLUDED
+ * is also supplying the numbers) -- never a currency with no corresponding
+ * range on its own side. Worth stating explicitly: `sanitizeSalaryRangeForStorage`
+ * exists precisely because a CHECK violation (23514) here used to destroy
+ * whole applications, and this merge must not reopen that path.
  */
 async function insertPostingSnapshot(
   client: PoolClient,
@@ -1245,7 +1296,9 @@ async function insertPostingSnapshot(
               commitment = COALESCE(application_postings.commitment, EXCLUDED.commitment),
               salary_range_min = COALESCE(application_postings.salary_range_min, EXCLUDED.salary_range_min),
               salary_range_max = COALESCE(application_postings.salary_range_max, EXCLUDED.salary_range_max),
-              salary_range_currency = COALESCE(application_postings.salary_range_currency, EXCLUDED.salary_range_currency)`
+              salary_range_currency = CASE WHEN application_postings.salary_range_min IS NULL
+                                         THEN EXCLUDED.salary_range_currency
+                                         ELSE application_postings.salary_range_currency END`
          : ""
      }`,
     [
@@ -1552,7 +1605,7 @@ export async function createApplicationFromSearch(
             // of failing the whole posting over a snapshot we would only
             // be re-stating.
             //
-            // FIXED, ticket 8232a6d (this comment used to record this as
+            // FIXED 2026-12-29, ticket 8232a6d (this comment used to record this as
             // a known gap: `ON CONFLICT DO NOTHING` left the structured
             // fields null forever even when the incoming posting carried
             // them). `onConflictMerge` now fills location, location_type,
