@@ -9,7 +9,7 @@ import type {
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { DatabaseError } from "pg";
-import { enqueueApplyJob } from "../applybot/jobs.js";
+import { enqueueApplyJob, isPastSubmitBoundary } from "../applybot/jobs.js";
 import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
@@ -450,15 +450,25 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    *                     not any disabling of the button client-side. 200,
    *                     not 409: a repeat press is not an error, it is the
    *                     same intent the user already expressed once.
-   *   "needs-human"     a previous job for this application is parked
-   *                     waiting on the user's own answer (see
-   *                     ACTIVE_STATUSES's comment in jobs.ts for why that
-   *                     blocks re-enqueueing THIS application rather than
-   *                     being silently superseded). 409: unlike
-   *                     "already-queued", this one IS something the user
-   *                     needs to act on (answer the paused job in "Needs
-   *                     your input", child #6) before this application can
-   *                     be queued again.
+   *   "needs-human"     a previous job for this application is parked in
+   *                     `needs_human` (see ACTIVE_STATUSES's comment in
+   *                     jobs.ts for why that blocks re-enqueueing THIS
+   *                     application rather than being silently
+   *                     superseded). 409, but the MESSAGE is NOT one
+   *                     fixed sentence -- review of this ticket found
+   *                     `needs_human` means two different things
+   *                     (EnqueueOutcome's own doc comment in jobs.ts),
+   *                     and only ONE of them is answerable in "Needs your
+   *                     input" (child #6): `listApplyJobsNeedingInputFor-
+   *                     User` filters to PRE_SUBMIT_PHASES only, so a job
+   *                     parked post-submit-boundary (phase 'submitting'/
+   *                     'submitted' -- ApplyBot doesn't know whether it
+   *                     went through) never appears there at all.
+   *                     Pointing a user at a section that provably does
+   *                     not contain their job is worse than saying
+   *                     nothing, so this branches on `job.phase` via
+   *                     isPastSubmitBoundary before naming "Needs your
+   *                     input" -- see the handler below.
    *
    * Same preHandler chain as every other route on this file (requireSession
    * then requireResume): dashboard-only surface, gated exactly the way the
@@ -488,6 +498,22 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
       }
 
       if (outcome.kind === "needs-human") {
+        // Review fix (b3235ef): `needs_human` covers two different real
+        // situations (see EnqueueOutcome's doc comment in jobs.ts), and
+        // only the pre-submit one is answerable in "Needs your input" --
+        // listApplyJobsNeedingInputForUser filters to PRE_SUBMIT_PHASES,
+        // so a post-submit-boundary job NEVER shows up there. Naming that
+        // section for a job it provably does not contain would be a dead
+        // end with no way out (the abandon route, ticket 5774682, does
+        // not exist yet) dressed up as an instruction to go do something.
+        if (isPastSubmitBoundary(outcome.job.phase)) {
+          return reply.code(409).send({
+            error: "needs_human",
+            message:
+              "A previous ApplyBot attempt for this application may or may not have gone through, and ApplyBot can't tell -- this application can't be queued again until that's resolved, which isn't possible from the dashboard yet.",
+            jobId: outcome.job.id,
+          });
+        }
         return reply.code(409).send({
           error: "needs_human",
           message:

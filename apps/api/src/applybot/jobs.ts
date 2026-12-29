@@ -235,9 +235,31 @@ export type EnqueueOutcome =
   /** This application already has a queued or running job; that one is returned. */
   | { kind: "already-active"; job: ApplyJob }
   /**
-   * A previous attempt stopped at or after the submit boundary and nobody
-   * has told ApplyBot whether it went through. Re-queuing is refused until
-   * the user resolves that job.
+   * `needs_human` -- and review of b3235ef found this doc comment used to
+   * describe only ONE of the two real meanings that collapse into this
+   * kind, which is exactly how the bug below shipped. There are two,
+   * told apart by `job.phase` (see isPastSubmitBoundary):
+   *
+   *   - PRE-SUBMIT (phase in PRE_SUBMIT_PHASES): a PAUSE -- ApplyBot
+   *     stopped to ask the user something (pauseApplyJobForQuestions).
+   *     This one DOES show up in listApplyJobsNeedingInputForUser's
+   *     "Needs your input" -- it's resumable, and answering it there is
+   *     the resolution.
+   *   - AT OR PAST THE SUBMIT BOUNDARY (phase 'submitting'/'submitted'):
+   *     a previous attempt stopped and nobody knows whether it went
+   *     through (recordApplyJobError at the boundary). This one does
+   *     NOT show up in "Needs your input" -- listApplyJobsNeedingInput-
+   *     ForUser filters to PRE_SUBMIT_PHASES only (see its own comment),
+   *     because there is nothing to answer and no resume predicate for
+   *     it. Any caller surfacing THIS kind must check `job.phase` itself
+   *     rather than assuming "needs-human" always means "go answer it in
+   *     Needs your input" -- see applications/routes.ts's enqueue route
+   *     for the one that got this wrong until b3235ef's review caught it.
+   *
+   * Re-queuing is refused either way until the user's own resolution path
+   * (answering the pause, or -- for the post-boundary case -- whatever
+   * ticket 5774682's abandon route eventually provides; it does not exist
+   * yet) lets a fresh job take over.
    */
   | { kind: "needs-human"; job: ApplyJob }
   /** No application with that id belongs to that user. */

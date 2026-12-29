@@ -1,10 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import {
+  beginApplyJobSubmit,
   claimNextApplyJob,
   enqueueApplyJob,
   findApplyJob,
+  listApplyJobsNeedingInputForUser,
+  markApplyJobFilling,
   pauseApplyJobForQuestions,
+  recordApplyJobError,
 } from "../src/applybot/jobs.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
@@ -1727,9 +1731,83 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
     });
 
     expect(response.statusCode).toBe(409);
-    const body = response.json() as { error: string; jobId: string };
+    const body = response.json() as { error: string; jobId: string; message: string };
     expect(body.error).toBe("needs_human");
     expect(body.jobId).toBe(enqueued.job.id);
+    // This is the PRE-submit-boundary case -- a real pause, genuinely
+    // answerable in "Needs your input" (asserted below, not just assumed).
+    // Review fix (b3235ef): the OTHER needs_human case (past the submit
+    // boundary) must NOT get this same sentence -- see the test right
+    // after this one.
+    expect(body.message).toMatch(/needs your input/i);
+    expect((await listApplyJobsNeedingInputForUser(user.id)).map((job) => job.id)).toContain(
+      enqueued.job.id,
+    );
+
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(1);
+  });
+
+  it("409s with needs_human for a job stuck PAST the submit boundary too -- but points nowhere near \"Needs your input\", because that job provably never shows up there", async () => {
+    // Review fix (b3235ef, blocking): EnqueueOutcome's "needs-human" kind
+    // collapses TWO real situations that are told apart only by
+    // `job.phase` -- a pre-submit PAUSE (the test above) and a job that
+    // stopped AT OR PAST the submit boundary, where ApplyBot genuinely
+    // does not know whether the application was submitted
+    // (recordApplyJobError, reached in production by the worker at
+    // worker.ts's submit-error handling). listApplyJobsNeedingInputForUser
+    // filters to PRE_SUBMIT_PHASES only (see its own comment in jobs.ts),
+    // so THIS job can never appear in "Needs your input" -- the route must
+    // not tell the user to go look for it there.
+    const app = buildApp({ logger: false });
+    const user = await createUser("stuck-past-boundary@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Epsilon Co",
+      role: "Recruiter",
+    });
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    // The real production path: navigating -> filling -> submitting (the
+    // boundary) -> an error recorded while AT that boundary.
+    const filling = await markApplyJobFilling(enqueued.job.id, claimed.leaseId);
+    if (!filling) throw new Error("expected to advance to filling");
+    const submitting = await beginApplyJobSubmit(enqueued.job.id, claimed.leaseId);
+    if (!submitting) throw new Error("expected to cross the submit boundary");
+    const outcome = await recordApplyJobError(
+      enqueued.job.id,
+      claimed.leaseId,
+      "the click timed out",
+    );
+    if (outcome !== "needs_human") throw new Error(`expected needs_human, got ${outcome}`);
+
+    // Pin the premise this test exists to check: this job is NOT in
+    // "Needs your input", full stop.
+    expect((await listApplyJobsNeedingInputForUser(user.id)).map((job) => job.id)).not.toContain(
+      enqueued.job.id,
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+
+    expect(response.statusCode).toBe(409);
+    const body = response.json() as { error: string; jobId: string; message: string };
+    expect(body.error).toBe("needs_human");
+    expect(body.jobId).toBe(enqueued.job.id);
+    // The one thing this fix exists to guarantee: the message must NOT
+    // point at a section that cannot possibly contain this job.
+    expect(body.message).not.toMatch(/needs your input/i);
+    expect(body.message).toMatch(/can't tell|cannot tell|do not know|doesn't know/i);
 
     const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
       application.id,
