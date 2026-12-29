@@ -263,9 +263,16 @@ export type EnqueueOutcome =
    *     for the one that got this wrong until b3235ef's review caught it.
    *
    * Re-queuing is refused either way until the user's own resolution path
-   * (answering the pause, or -- for the post-boundary case -- whatever
-   * ticket 5774682's abandon route eventually provides; it does not exist
-   * yet) lets a fresh job take over.
+   * lets a fresh job take over. For the PRE-SUBMIT case, that path now
+   * exists: answer the pause and resume it, or abandon it (ticket
+   * 5774682, abandonApplyJob below). For the POST-BOUNDARY case, there is
+   * still no resolution path at all -- and abandonApplyJob's own predicate
+   * (status='needs_human' AND phase IN PRE_SUBMIT_PHASES AND
+   * submit_attempted_at IS NULL) DELIBERATELY REFUSES this case rather
+   * than providing it, because nobody may decide on the user's behalf
+   * whether a job that may have submitted becomes requeueable. Resolving
+   * this one is still open work (design doc §11.4's
+   * resolveApplyJobAfterSubmit, not yet built).
    */
   | { kind: "needs-human"; job: ApplyJob }
   /** No application with that id belongs to that user. */

@@ -521,8 +521,14 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         // listApplyJobsNeedingInputForUser filters to PRE_SUBMIT_PHASES,
         // so a post-submit-boundary job NEVER shows up there. Naming that
         // section for a job it provably does not contain would be a dead
-        // end with no way out (the abandon route, ticket 5774682, does
-        // not exist yet) dressed up as an instruction to go do something.
+        // end with no way out dressed up as an instruction to go do
+        // something -- and that is still true even though the abandon
+        // route (ticket 5774682) now exists: its own predicate
+        // DELIBERATELY REFUSES a post-submit-boundary job (abandonApplyJob
+        // in jobs.ts), on purpose, so there is still no dashboard
+        // resolution for this case. See the `isPastSubmitBoundary` branch
+        // right below, which is exactly where that refusal's message is
+        // written.
         //
         // SECOND review fix, same ticket: the first pass gave the two
         // cases different MESSAGES but the same `error` CODE

@@ -923,6 +923,42 @@ describe("abandonApplyJob's predicate", () => {
       },
     );
   });
+
+  // REVIEW NOTE (ticket 5774682, second pass): two clauses in
+  // abandonApplyJob's UPDATE are UNPINNED by this suite, measured by
+  // mutation rather than assumed -- noted here rather than "fixed" with a
+  // test, because in both cases the SHIPPED CODE is correct and the gap is
+  // in what this suite happens to exercise, not in the query.
+  //
+  //  - `AND phase = ANY ($3::text[])` -- making this vacuous (e.g.
+  //    `OR true`) still passes the suite. It is not a live hole: the
+  //    SAME-STATEMENT CHECK `applybot_jobs_submit_attempt_matches_phase`
+  //    already makes "post-submit-boundary phase with a NULL
+  //    `submit_attempted_at`" unwritable, so the `submit_attempted_at IS
+  //    NULL` clause two lines below already covers every row the phase
+  //    clause would otherwise be the only thing excluding. Removing the
+  //    phase clause would still leave a defence-in-depth property worse
+  //    (one fewer independent check, same shape as resumeApplyJob's own
+  //    "the submit_attempted_at IS NULL clause is load-bearing on its
+  //    own" test two tests up, which is the one place this suite DOES pin
+  //    that column directly) -- but it would not let a post-boundary row
+  //    through.
+  //  - `finished_at = now()` -- replacing this with the no-op
+  //    `finished_at = finished_at` still passes the suite, because a
+  //    `needs_human` row already has a non-NULL `finished_at` from the
+  //    pause itself (pauseApplyJobForQuestions sets it), so the assertion
+  //    `ended.finishedAt` being an instance of `Date` is satisfied by that
+  //    STALE value rather than by abandon's own write. No test here
+  //    distinguishes "abandon re-stamped finished_at" from "abandon left
+  //    the pause's old timestamp alone".
+  //
+  // Both measured directly: mutating each clause in turn and re-running
+  // this file's abandon tests. Neither mutation is worth chasing with a
+  // new assertion on its own -- the first is provably redundant with an
+  // existing CHECK, and the second would only be interesting if a caller
+  // ever needed "how long has this been cancelled" measured from THIS
+  // transition rather than from the original pause, which nothing today
+  // does.
 });
 
 // --------------------------------------------------------------------------
