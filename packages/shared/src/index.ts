@@ -1610,13 +1610,25 @@ export type ApplyBotDerivation =
  * `option`/`options` must be values the control itself offered, `boolean`
  * is one of two, `number` is computed from stored numbers, and `file`
  * names the resume rather than carrying it.
+ *
+ * `option`/`optionLabel` and `options`/`optionLabels` are two views of the
+ * SAME choice: `option(s)` is what the control's DOM actually carries --
+ * including HTML's own `"on"` default for a value-less checkbox/radio --
+ * and is what `fill` submits, unchanged (ticket 0c6494c is explicit that
+ * changing what reaches the employer is out of scope). `optionLabel(s)` is
+ * the visible text the human reads for that same choice, carried
+ * alongside rather than instead, so a vendor that omits `value=` (Ashby,
+ * measured: 0 of 28 radio/checkbox inputs) no longer forces the plan the
+ * user reviews to show the submission detail ("on") in place of the
+ * answer ("Yes"). `optionLabels` is parallel to `options`, same order,
+ * same length.
  */
 export type ApplyBotFillValue =
   | { kind: "text"; text: string }
   | { kind: "number"; number: number }
   | { kind: "boolean"; checked: boolean }
-  | { kind: "option"; option: string }
-  | { kind: "options"; options: string[] }
+  | { kind: "option"; option: string; optionLabel: string }
+  | { kind: "options"; options: string[]; optionLabels: string[] }
   | { kind: "file"; source: "selected_resume" };
 
 export interface ApplyBotFillEntry {

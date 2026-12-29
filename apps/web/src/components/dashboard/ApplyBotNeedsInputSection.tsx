@@ -105,9 +105,23 @@ function renderFillValue(value: ApplyBotFillValue): string {
     case "boolean":
       return value.checked ? "Yes" : "No";
     case "option":
-      return value.option;
+      // `optionLabel` is what the human reads for this choice; `option`
+      // is only what the DOM requires (ticket 0c6494c -- a vendor that
+      // ships no `value=` attribute, measured on Ashby, otherwise shows
+      // HTML's own "on" fallback here instead of the answer, "Yes").
+      //
+      // FALLS BACK TO `option` WHEN THE LABEL IS MISSING OR EMPTY --
+      // review finding (0c6494c): `applybot_job_plans.plan` is persisted
+      // jsonb that `findApplyJobPlan` casts with no validation, so a row
+      // written before this ticket has neither new field at all, and an
+      // `aria-label`-only control can legitimately produce an empty
+      // label today (`classifyYesNoOption` accepts label OR value, so a
+      // control with no visible label text still classifies). Either
+      // way this must render SOMETHING rather than an empty string or a
+      // crash on `.join` of `undefined`.
+      return value.optionLabel || value.option;
     case "options":
-      return value.options.join(", ");
+      return (value.optionLabels ?? value.options).join(", ");
     case "file":
       return "the resume ApplyBot chose";
   }

@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ApplicationPreferences, ApplyBotPlanRecord } from "@friendly-job-finder/shared";
+import type {
+  ApplicationPreferences,
+  ApplyBotPlanRecord,
+  VoluntaryDisclosures,
+} from "@friendly-job-finder/shared";
 import { type Browser, type Page, chromium } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
@@ -13,6 +17,7 @@ import type { FieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type { PostedSalaryRange } from "../src/applybot/fields/types.js";
+import { isBooleanControl, yesNoOptionFor } from "../src/applybot/fields/vocabulary.js";
 import { type ClaimedApplyJob, isStructuralPauseQuestion } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
 import { type SubmitStep, createApplyBotSubmissionFor } from "../src/applybot/submission/index.js";
@@ -85,6 +90,27 @@ const FILLABLE_FORM = `<!doctype html><html lang="en">
   </fieldset>
   <button type="submit">Submit application</button>
 </form></body></html>`;
+
+/**
+ * Ticket 0c6494c, FIX 3 (review finding): every other fixture in this
+ * file has `label === value` on its yes/no radios (`FILLABLE_FORM`'s own
+ * "Yes"/"Yes" and "No"/"No", and the real `lever.html` capture is the
+ * same), so nothing anywhere pins that `fill` keeps submitting the real
+ * DOM VALUE once the plan also carries a human LABEL alongside it. A
+ * mutation that swapped `setOneOption`/`setManyOptions` to type the
+ * LABEL into the page instead of the VALUE survived the entire suite.
+ *
+ * This fixture is the one place `label !== value` on a control fill can
+ * actually address -- unlike `ashby.html`'s own capture, both options
+ * carry a REAL, present `value=` attribute (`auth_yes`/`auth_no`), so
+ * this tests THIS ticket's fix in isolation from the separate, already
+ * filed defect in `resolveControl` for a value-less control (measured
+ * during this ticket, ticket 9e2933a).
+ */
+const LABEL_NOT_VALUE_FORM = FILLABLE_FORM.replace(
+  '<label><input type="radio" name="work_auth" value="Yes" required> Yes</label>\n    <label><input type="radio" name="work_auth" value="No" required> No</label>',
+  '<label><input type="radio" name="work_auth" value="auth_yes" required> Yes</label>\n    <label><input type="radio" name="work_auth" value="auth_no" required> No</label>',
+);
 
 /**
  * The same form, with one script: the FIRST NAME box silently truncates
@@ -161,6 +187,7 @@ const PAGES: Record<string, string> = {
   "/unsatisfiable": UNSATISFIABLE_FORM,
   "/multi-page-with-submit": MULTI_PAGE_WITH_SUBMIT,
   "/continue-only": CONTINUE_ONLY_FORM,
+  "/label-not-value": LABEL_NOT_VALUE_FORM,
 };
 
 function routeFor(method: string, pathname: string): FixtureRoute {
@@ -898,6 +925,39 @@ describe("fill, against a real page", () => {
     expect(await page.locator('input[name="work_auth"][value="No"]').isChecked()).toBe(false);
   });
 
+  it('ticket 0c6494c FIX 3: fill submits the DOM VALUE, not the label, when the two differ ("auth_yes"/"auth_no" vs "Yes"/"No")', async () => {
+    await page.goto(`${server.origin}/label-not-value`);
+    // The positive control: this fixture really did change the markup --
+    // a silent no-op `.replace()` on `FILLABLE_FORM` would otherwise make
+    // this whole test meaningless.
+    expect(await page.locator('input[name="work_auth"][value="auth_yes"]').count()).toBe(1);
+    expect(await page.locator('input[name="work_auth"][value="auth_no"]').count()).toBe(1);
+
+    const prepared = await prepare(page);
+    const authEntry = prepared.plan.entries.find((entry) =>
+      entry.label.toLowerCase().includes("authorized to work"),
+    );
+    // Sanity: the plan itself carries the label/value split this test
+    // exists to pin -- if this stops being true the test below would
+    // pass for the wrong reason (nothing to tell apart).
+    expect(authEntry).toMatchObject({
+      action: "fill",
+      value: { kind: "option", option: "auth_yes", optionLabel: "Yes" },
+    });
+
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+    expect(outcome).toEqual({ kind: "filled" });
+
+    // THE PIN: the page received the submission VALUE. Before a mutation
+    // that swaps `setOneOption`/`setManyOptions` to type the LABEL
+    // instead, this reads "Yes" ticked under `value="auth_yes"`'s
+    // sibling -- which does not exist, so BOTH radios read unchecked --
+    // not "auth_yes" ticked. Checking both the chosen and the NOT-chosen
+    // member is what makes a label/value swap visible either way.
+    expect(await page.locator('input[name="work_auth"][value="auth_yes"]').isChecked()).toBe(true);
+    expect(await page.locator('input[name="work_auth"][value="auth_no"]').isChecked()).toBe(false);
+  });
+
   it("attaches the resume as an in-memory Buffer: the page receives the bytes, nothing touches the disk", async () => {
     await page.goto(`${server.origin}/fillable`);
     const prepared = await prepare(page);
@@ -1236,6 +1296,223 @@ describe("plan, against the three captured vendor forms", () => {
       }
     }, 60_000);
   }
+});
+
+// ==========================================================================
+// Ticket 0c6494c: the plan carries an option's visible LABEL alongside its
+// submission value, so a vendor that ships radio/checkbox inputs with no
+// `value=` attribute does not force the plan a human reads to show HTML's
+// own value-less-checkbox default ("on") in place of the answer the
+// control's label actually describes ("Yes", "He/Him", ...).
+//
+// Every assertion below runs against the REAL committed captures, not a
+// hand-written fixture -- the ticket's own instruction, because a fixture
+// written for this ticket would only prove agreement with itself. Two
+// things were measured here, rather than assumed, before writing the fix:
+//
+//   1. ashby.html's own capture has NO literal two-option yes/no
+//      radio/checkbox group. Its three EEOC demographic questions (gender,
+//      race, veteran status) sit behind Ashby's progressive-disclosure
+//      toggle and never reach `readFieldInventory`'s rendered-and-visible
+//      walk at all in this static capture -- only the five-option pronoun
+//      question does. So the real-capture test below exercises THAT
+//      control: still a genuine, measured instance of every option on a
+//      real Ashby radio group sharing the identical "on" fallback value,
+//      just not literally phrased as yes/no. The literal yes/no case
+//      (`isBooleanControl`/`yesNoOptionFor` with an Ashby-shaped "on"
+//      value) is covered directly below it with the project's normal
+//      hand-built-InventoryControl style, the same style every other test
+//      in this suite's sibling file (applybot-fill-plan.test.ts) uses for
+//      the rule table -- consistent with "do not hand-write a fixture"
+//      being about the FORM capture, not about every unit-level check.
+//   2. lever.html's real two-option yes/no radio group (a bespoke
+//      "work night shift" question) already carries real, human-readable
+//      DOM values ("Yes"/"No"), and greenhouse.html's capture has no
+//      radio/checkbox/multi_select controls at all -- so there is nothing
+//      for this ticket to regress on either vendor, and the tests below
+//      assert exactly that.
+// ==========================================================================
+describe("ticket 0c6494c: a plan's option carries a label, not just the DOM value", () => {
+  let browser: Browser;
+  let server: Awaited<ReturnType<typeof startApplyBotFormFixtureServer>>;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startApplyBotFormFixtureServer();
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  const CHOICE_KINDS = new Set(["radio_group", "checkbox", "multi_select"]);
+
+  it("reproduces the measurement: every one of ashby's real choice options shares the DOM fallback value, lever's real yes/no carries a genuine one, and greenhouse has no choice controls at all", async () => {
+    await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
+    const ashbyContext = await readAtsContext(page);
+    const { inventory: ashbyInventory } = await readFieldInventory(
+      page,
+      ashbyContext.resolution.adapter,
+    );
+    const ashbyChoiceOptions = ashbyInventory.controls
+      .filter((control) => CHOICE_KINDS.has(control.kind))
+      .flatMap((control) => control.options ?? []);
+    // The ticket's own measurement, re-run against the live DOM rather
+    // than raw markup: every option on every real ashby choice control
+    // this extractor can see carries HTML's own value-less fallback.
+    expect(ashbyChoiceOptions.length).toBeGreaterThan(0);
+    expect(ashbyChoiceOptions.every((option) => option.value === "on")).toBe(true);
+    // The positive control: the labels are NOT all identical, so the
+    // options really are distinguishable to a human -- just not by value.
+    expect(new Set(ashbyChoiceOptions.map((option) => option.label)).size).toBeGreaterThan(1);
+
+    await page.goto(server.urlFor(CAPTURED_FORMS.lever));
+    const leverContext = await readAtsContext(page);
+    const { inventory: leverInventory } = await readFieldInventory(
+      page,
+      leverContext.resolution.adapter,
+    );
+    const leverChoiceOptions = leverInventory.controls
+      .filter((control) => CHOICE_KINDS.has(control.kind))
+      .flatMap((control) => control.options ?? []);
+    expect(leverChoiceOptions.length).toBeGreaterThan(0);
+    // The regression check: lever was already correct, and must stay so.
+    expect(leverChoiceOptions.every((option) => option.value !== "on")).toBe(true);
+
+    await page.goto(server.urlFor(CAPTURED_FORMS.greenhouse));
+    const ghContext = await readAtsContext(page);
+    const { inventory: ghInventory } = await readFieldInventory(page, ghContext.resolution.adapter);
+    expect(ghInventory.controls.filter((control) => CHOICE_KINDS.has(control.kind))).toEqual([]);
+    expect(ghInventory.controls.length).toBeGreaterThan(10);
+  }, 60_000);
+
+  it('carries "He/Him" for ashby\'s real pronoun question, whose every real DOM value is the "on" fallback', async () => {
+    await page.goto(server.urlFor(CAPTURED_FORMS.ashby));
+    const context = await readAtsContext(page);
+    const { inventory } = await readFieldInventory(page, context.resolution.adapter);
+    const pronounControl = inventory.controls.find((control) => control.kind === "radio_group");
+    expect(pronounControl, "ashby.html's real pronoun question").toBeDefined();
+    if (!pronounControl) return;
+
+    // The measured defect, on this exact real control: every option's DOM
+    // value is "on", so the value alone cannot tell He/Him from She/Her
+    // from any of the others.
+    expect(pronounControl.options?.map((option) => option.value)).toEqual([
+      "on",
+      "on",
+      "on",
+      "on",
+      "on",
+    ]);
+    expect(pronounControl.options?.map((option) => option.label)).toEqual([
+      "He/Him",
+      "She/Her",
+      "They/Them",
+      "Prefer not to say",
+      "Not represented here",
+    ]);
+
+    const claims = claimStructuralAll(inventory.controls);
+    const pronounClaim = claims.find((claim) => claim.controlId === pronounControl.controlId);
+    expect(pronounClaim, "structural.ts's own pronoun rule should claim this real control").toEqual(
+      { controlId: pronounControl.controlId, preferenceKey: "pronouns", polarity: "direct" },
+    );
+
+    const disclosures: VoluntaryDisclosures = {
+      race: null,
+      gender: null,
+      veteranStatus: null,
+      disabilityStatus: null,
+      pronouns: "he_him",
+    };
+    const plan = buildFillPlan({
+      inventory,
+      preferences: DEFAULT_APPLICATION_PREFERENCES,
+      disclosures,
+      postedSalaryRange: null,
+      resume: null,
+      maxAnnualSalaryUsd: 10_000_000,
+      structuralClaims: claims,
+      semantic: await agreeingMapper().map({ inventory }),
+    });
+    const pronounEntry = plan.entries.find(
+      (planEntry) => planEntry.controlId === pronounControl.controlId,
+    );
+    expect(pronounEntry).toMatchObject({
+      action: "fill",
+      preferenceKey: "pronouns",
+      // The bug, reproduced end to end: before the fix, this `value` is
+      // ALL the plan carried, and "on" is indistinguishable from any of
+      // the other four options.
+      value: { kind: "option", option: "on" },
+    });
+    if (pronounEntry?.action !== "fill") throw new Error("expected a fill entry");
+    // The fix: the label travels alongside the value, all the way out to
+    // the plan a human reads.
+    expect(pronounEntry.value).toMatchObject({ optionLabel: "He/Him" });
+  }, 60_000);
+
+  it("does not regress lever's real yes/no question: its DOM already carries a real, human-readable value", async () => {
+    await page.goto(server.urlFor(CAPTURED_FORMS.lever));
+    const context = await readAtsContext(page);
+    const { inventory } = await readFieldInventory(page, context.resolution.adapter);
+    const nightShift = inventory.controls.find((control) =>
+      control.visibleLabel.includes("night shift"),
+    );
+    expect(nightShift, "lever.html's real night-shift yes/no question").toBeDefined();
+    if (!nightShift) return;
+
+    expect(nightShift.options?.map((option) => option.value)).toEqual(["Yes", "No"]);
+    expect(isBooleanControl(nightShift)).toBe(true);
+    // The "must not regress" half of the ticket: a vendor whose DOM
+    // already carries a real, human-readable value keeps carrying it as
+    // BOTH the value and the label -- the fix adds a field, it does not
+    // change what was already correct.
+    expect(yesNoOptionFor(nightShift, true)).toEqual({ value: "Yes", label: "Yes" });
+    expect(yesNoOptionFor(nightShift, false)).toEqual({ value: "No", label: "No" });
+  }, 60_000);
+
+  it("greenhouse has no radio/checkbox-shaped control at all, so nothing here applies", async () => {
+    await page.goto(server.urlFor(CAPTURED_FORMS.greenhouse));
+    const context = await readAtsContext(page);
+    const { inventory } = await readFieldInventory(page, context.resolution.adapter);
+    expect(inventory.controls.filter((control) => CHOICE_KINDS.has(control.kind))).toEqual([]);
+    expect(inventory.controls.length).toBeGreaterThan(10);
+  }, 60_000);
+
+  it('a hand-built Ashby-shaped yes/no control (the literal case the ticket named): "on" for both options, distinguished only by label', () => {
+    // ashby.html's own capture has no LITERAL two-option yes/no control
+    // (see the block comment above) -- its EEOC radios never reach the
+    // inventory, and its one real radio group (pronouns) has five
+    // options. This test fills that one gap with the exact shape
+    // `inventory.ts:302`'s `?? "on"` fallback produces for a real
+    // Ashby-style yes/no control, in the same hand-built-InventoryControl
+    // style every other rule-table test in this suite's sibling file
+    // uses -- not a second HTML fixture.
+    const control = {
+      controlId: "ctl-auth",
+      kind: "radio_group" as const,
+      required: true,
+      visibleLabel: "Authorized to work?",
+      options: [
+        { value: "on", label: "Yes" },
+        { value: "on", label: "No" },
+      ],
+    };
+    expect(isBooleanControl(control)).toBe(true);
+    const yes = yesNoOptionFor(control, true);
+    const no = yesNoOptionFor(control, false);
+    // The bug, named directly: without the fix, this is "on" -- it is not
+    // "Yes", and it is indistinguishable from the "No" answer right next
+    // to it, which is also "on".
+    expect(yes).toEqual({ value: "on", label: "Yes" });
+    expect(no).toEqual({ value: "on", label: "No" });
+    expect(yes?.value).toBe(no?.value);
+    expect(yes?.label).not.toBe(no?.label);
+  });
 });
 
 // ==========================================================================

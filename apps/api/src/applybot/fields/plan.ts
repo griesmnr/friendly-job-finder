@@ -20,6 +20,7 @@ import { BOOLEAN_PREFERENCE_KEYS } from "./structural.js";
 import type {
   FieldInventory,
   InventoryControl,
+  InventoryOption,
   PostedSalaryRange,
   StructuralClaim,
 } from "./types.js";
@@ -805,7 +806,9 @@ function freeTextOnlyFill(
 function booleanValue(control: InventoryControl, answer: boolean): ApplyBotFillValue | null {
   if (control.kind === "checkbox") return { kind: "boolean", checked: answer };
   const option = yesNoOptionFor(control, answer);
-  return option === null ? null : { kind: "option", option };
+  return option === null
+    ? null
+    : { kind: "option", option: option.value, optionLabel: option.label };
 }
 
 function booleanFill(
@@ -971,7 +974,7 @@ function travelFill(
       return {
         kind: "fill",
         preferenceKey: key,
-        value: { kind: "option", option: exact },
+        value: { kind: "option", option: exact.value, optionLabel: exact.label },
         derivation: "exact_option_match",
         polarity: "direct",
       };
@@ -1022,7 +1025,11 @@ function yearsOfExperienceFill(stored: number | null, control: InventoryControl)
       return {
         kind: "fill",
         preferenceKey: key,
-        value: { kind: "option", option: containing[0].value },
+        value: {
+          kind: "option",
+          option: containing[0].value,
+          optionLabel: containing[0].label,
+        },
         derivation: "experience_bucket",
         polarity: "direct",
       };
@@ -1075,7 +1082,11 @@ function skillRatingFill(skillRatings: Record<string, number>, control: Inventor
   return {
     kind: "fill",
     preferenceKey: key,
-    value: { kind: "option", option: options[index].value },
+    value: {
+      kind: "option",
+      option: options[index].value,
+      optionLabel: options[index].label,
+    },
     derivation: "stored",
     polarity: "direct",
   };
@@ -1090,24 +1101,26 @@ function aiToolsFill(aiToolsUsed: string[], control: InventoryControl): Outcome 
   if (!isChoiceControl(control)) return unanswered("shape_mismatch", "no_matching_option", key);
   const stored = new Set(aiToolsUsed.map(normalizeForOptionMatch).filter((entry) => entry !== ""));
   if (stored.size === 0) return unanswered("no_stored_answer", "no_stored_answer", key);
-  const chosen = (control.options ?? [])
-    .filter(
-      (option) =>
-        stored.has(normalizeForOptionMatch(option.value)) ||
-        stored.has(normalizeForOptionMatch(option.label)),
-    )
-    .map((option) => option.value);
+  const chosen = (control.options ?? []).filter(
+    (option) =>
+      stored.has(normalizeForOptionMatch(option.value)) ||
+      stored.has(normalizeForOptionMatch(option.label)),
+  );
   if (chosen.length === 0) return unanswered("no_stored_answer", "no_matching_option", key);
   return {
     kind: "fill",
     preferenceKey: key,
-    value: { kind: "options", options: chosen },
+    value: {
+      kind: "options",
+      options: chosen.map((option) => option.value),
+      optionLabels: chosen.map((option) => option.label),
+    },
     derivation: "option_intersection",
     polarity: "direct",
   };
 }
 
-function exactOptionMatch(control: InventoryControl, stored: string): string | null {
+function exactOptionMatch(control: InventoryControl, stored: string): InventoryOption | null {
   const wanted = normalizeForOptionMatch(stored);
   if (wanted === "") return null;
   for (const option of control.options ?? []) {
@@ -1115,7 +1128,7 @@ function exactOptionMatch(control: InventoryControl, stored: string): string | n
       normalizeForOptionMatch(option.value) === wanted ||
       normalizeForOptionMatch(option.label) === wanted
     ) {
-      return option.value;
+      return option;
     }
   }
   return null;
@@ -1311,7 +1324,7 @@ function voluntaryDisclosureFill(
   return {
     kind: "fill",
     preferenceKey: key,
-    value: { kind: "option", option },
+    value: { kind: "option", option: option.value, optionLabel: option.label },
     derivation: "exact_option_match",
     polarity: "direct",
   };
