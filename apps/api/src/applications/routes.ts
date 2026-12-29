@@ -24,6 +24,7 @@ import {
   markApplicationNotInterested,
   recordPostingClick,
   saveApplicationJobDescriptionForUser,
+  toJsonbSafeText,
 } from "../db/queries.js";
 import type { ApplicationResumeScore } from "../db/types.js";
 import { requireResume } from "../resumes/routes.js";
@@ -261,10 +262,36 @@ export const MAX_JOB_DESCRIPTION_LENGTH = 50_000;
 /**
  * Reads and validates PUT /applications/:id/job-description's body.
  *
- * `trim()`ed before anything else is decided about it, so a paste that
+ * SANITIZED FIRST, THEN TRIMMED, THEN CHECKED -- and that order is the
+ * whole point. `toJsonbSafeText` runs here, before `trim()` and before the
+ * emptiness check, rather than only at the write boundary in
+ * src/db/queries.ts. The earlier shape (trim here, sanitize there) had a
+ * real hole, found by `b42b56b`'s adversarial review and pinned by a test:
+ * NUL IS NOT WHITESPACE, so a body of nothing but NUL survived `trim()`,
+ * passed the emptiness check as a "two-character description", and was then
+ * emptied by the sanitizer AFTER the check had already approved it. The
+ * result was a 200 that promoted the row to scorable with a stored
+ * description of `""` -- precisely the "on the strength of nothing" state
+ * the route's own doc comment says it refuses, and then an Anthropic call
+ * per checked resume spent against an empty string. Sanitizing first closes
+ * it: the check now sees exactly the text the database will hold.
+ *
+ * It also means the returned `description` is what was STORED, which is
+ * what the route echoes back and what the editor prefills from. The old
+ * order echoed the unsanitized text, so the response could disagree with
+ * the row by the characters Postgres had just refused.
+ *
+ * `trim()`ed before anything else is DECIDED about it, so a paste that
  * picked up surrounding whitespace saves the same text as a clean one, and
  * so a box containing only spaces or newlines is the empty box it looks
  * like rather than a one-character description.
+ *
+ * LENGTH is measured on the sanitized, trimmed text for the same reason:
+ * the limit is a statement about what we store, so a paste that is only
+ * over the line because of characters we are about to drop is not over the
+ * line. Sanitizing never lengthens a string (NUL is removed, a lone
+ * surrogate becomes one U+FFFD), so this can only ever accept slightly
+ * more than the old order, never store more than the limit.
  *
  * CONTROL CHARACTERS ARE NOT REJECTED HERE, deliberately, and this is the
  * one place this route's validation differs from every short free-text
@@ -273,10 +300,12 @@ export const MAX_JOB_DESCRIPTION_LENGTH = 50_000;
  * `\t` are U+0000-U+001F control characters, and a pasted posting is full
  * of them. Rejecting the set would refuse essentially every real paste.
  * The one character that genuinely cannot be stored -- NUL -- is stripped
- * at the write boundary by toJsonbSafeText, which is where every other
- * posting-text field in src/db/queries.ts already has it stripped, so
- * there is no path from here to the raw-Postgres-encoding-error 500 that
- * motivated the pattern in the first place.
+ * by toJsonbSafeText, the same function every other posting-text field in
+ * src/db/queries.ts goes through (and which still runs again at the write
+ * boundary; it is idempotent, and that layer must stay safe for callers
+ * that do not come through here). So there is no path from here to the
+ * raw-Postgres-encoding-error 500 that motivated the pattern in the first
+ * place.
  */
 function parseJobDescriptionBody(
   body: unknown,
@@ -290,11 +319,16 @@ function parseJobDescriptionBody(
     return { ok: false, message: "description must be a string." };
   }
 
-  const description = raw.trim();
+  // Sanitize BEFORE trimming and before the emptiness check -- see this
+  // function's doc comment. NUL is not whitespace, so doing this at the
+  // write boundary alone let a NUL-only body pass the check and then be
+  // emptied behind it.
+  const description = toJsonbSafeText(raw).trim();
   if (description === "") {
     // See the route's doc comment: an empty box from a human is an
     // accident, not the "the source stated no description" that live
-    // search legitimately stores as "".
+    // search legitimately stores as "". A box holding only characters
+    // Postgres cannot store is the same accident.
     return { ok: false, message: "description must not be empty." };
   }
   if (description.length > MAX_JOB_DESCRIPTION_LENGTH) {

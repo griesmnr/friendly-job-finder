@@ -1494,12 +1494,30 @@ export async function createApplicationFromSearch(
           await insertPostingSnapshot(client, matches[0].id, input.posting, {
             // Unlike the create path below, this application_id is NOT one
             // this transaction just made, so a snapshot could already
-            // exist (an application with a posting but no URL is not a
-            // shape anything writes today, but it is not a shape the
-            // schema forbids). Absorbing that keeps the URL upgrade, which
+            // exist. This comment used to add "an application with a
+            // posting but no URL is not a shape anything writes today" --
+            // TICKET b42b56b MADE THAT FALSE and is the reason this
+            // branch now matters in practice rather than in theory: PUT
+            // /applications/:id/job-description
+            // (saveApplicationJobDescriptionForUser, below) writes exactly
+            // that shape, a hand-typed description on an email-imported
+            // row that has no job_url, and the modal case for this branch
+            // is now live search later finding the posting for one of
+            // those. Absorbing the conflict keeps the URL upgrade, which
             // is the half that cannot be recovered any other way, instead
             // of failing the whole posting over a snapshot we would only
             // be re-stating.
+            //
+            // KNOWN GAP, ticket 8232a6d, not fixed here: `ifAbsent` is
+            // ON CONFLICT DO NOTHING, so when a hand-described row is
+            // upgraded this way the snapshot's OTHER fields (location,
+            // location_type, pay_type, commitment, salary_range_*) stay
+            // null even though the posting carried them. The user's
+            // description must be preserved -- that is b42b56b's whole
+            // point -- but the fields they never typed should be filled
+            // in. The fix shape is a DO UPDATE with
+            // COALESCE(application_postings.<col>, EXCLUDED.<col>) per
+            // field, leaving `description` alone.
             ifAbsent: true,
           });
           await client.query("COMMIT");

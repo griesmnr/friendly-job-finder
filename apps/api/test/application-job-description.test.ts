@@ -274,6 +274,28 @@ describe("PUT /applications/:id/job-description -- the door", () => {
     expect(await findApplicationIdsWithPostings(user.id, [applicationId])).toEqual(new Set());
   });
 
+  it("refuses a description that is EMPTY ONLY AFTER SANITIZING -- NUL is not whitespace, so trim() alone let a body of nothing but NUL promote the row", async () => {
+    const app = newApp();
+    const user = await createUser("nul-only@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+
+    // The ordering bug the fable review of b42b56b found: trim() ran in the
+    // route and toJsonbSafeText ran in the query, and NUL is not whitespace.
+    // So the emptiness check APPROVED a body that the sanitizer then emptied,
+    // and the row was promoted to scorable on the strength of nothing -- the
+    // exact state this route's doc comment says it refuses, costing an
+    // Anthropic call per checked resume on a description of "".
+    const NUL = String.fromCharCode(0);
+    for (const candidate of [NUL, `${NUL}${NUL}`, `  ${NUL} \n${NUL}\t `]) {
+      const response = await putDescription(app, cookie, applicationId, candidate);
+      expect(response.statusCode, JSON.stringify(candidate)).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_description");
+    }
+    // Still unscorable: nothing was promoted.
+    expect(await findApplicationIdsWithPostings(user.id, [applicationId])).toEqual(new Set());
+  });
+
   it("refuses a non-string description with 400 invalid_description", async () => {
     const app = newApp();
     const user = await createUser("nonstring@example.com");
@@ -351,6 +373,16 @@ describe("PUT /applications/:id/job-description -- the door", () => {
     expect(response.statusCode).toBe(200);
     const stored = await findTailoringJobDescriptionForUser(user.id, applicationId);
     expect(stored?.jobDescription).toBe("Widgetworks role");
+    // The 200 echoes WHAT WAS STORED, not what arrived. Before the
+    // sanitize-first fix the response carried the raw text, so the body and
+    // the row disagreed by exactly the characters Postgres had refused --
+    // and the editor prefills from this field.
+    expect((response.json() as ApplicationJobDescriptionResponse).description).toBe(
+      "Widgetworks role",
+    );
+    expect(
+      (response.json() as ApplicationJobDescriptionResponse).description,
+    ).not.toContain(String.fromCharCode(0));
   });
 });
 
