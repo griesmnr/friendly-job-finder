@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   APPLY_JOB_PHASES,
+  APPLY_JOB_STATUSES,
   MAX_APPLY_JOB_ATTEMPTS,
   PRE_SUBMIT_PHASES,
   SUBMIT_BOUNDARY_PHASES,
@@ -665,6 +666,49 @@ describe("the boundary this code draws is the boundary the database draws", () =
       (check.rows[0].def.match(/'[a-z_]+'/g) ?? []).map((q) => q.slice(1, -1)),
     );
     expect([...inDatabase].sort()).toEqual([...APPLY_JOB_PHASES].sort());
+  });
+
+  // Ticket 8a20944: the status counterpart to the phase guard above.
+  //
+  // WHY THIS IS NOT A COPY OF THE PHASE TEST. That one works because
+  // APPLY_JOB_PHASES already has a reason to exist independent of this
+  // test -- isPastSubmitBoundary, PRE_SUBMIT_PHASES and
+  // SUBMIT_BOUNDARY_PHASES all consume it. ApplyJobStatus had no such
+  // thing: the 8a20944 review searched the repo and found no status
+  // array, no Record<ApplyJobStatus, ...>, no switch, no zod schema, and
+  // no web badge/label map. Two designs were on the table --
+  //
+  //   1. Introduce a runtime array and derive the type from it
+  //      (`as const` + `typeof`), as src/applybot/jobs.ts now does for
+  //      APPLY_JOB_STATUSES.
+  //   2. Leave the type as a bare union and assert the CHECK against an
+  //      explicitly maintained list written directly in this test.
+  //
+  // THIS TEST USES (1), and the reason is not taste -- it is that (2)
+  // provably cannot satisfy this ticket's own acceptance criterion in one
+  // direction. A TypeScript union has no runtime representation once
+  // compiled: `vitest run` does not typecheck (that is tsconfig.check.json's
+  // job, wired into `build`, not `test`), so a hand-maintained list in this
+  // file has no structural tie to ApplyJobStatus -- adding a value to the
+  // union while leaving this test's own list untouched would change
+  // nothing this test can see, and the suite would stay green. That is
+  // exactly the "to the union without the CHECK" direction the ticket
+  // requires this guard to catch.
+  //
+  // Deriving the type FROM the array instead closes that gap structurally:
+  // there is only one declaration, so there is no way to add a status to
+  // ApplyJobStatus without editing APPLY_JOB_STATUSES in the same edit --
+  // which is exactly what the mutation below exercises. This also means
+  // the array is not "a second thing to keep in sync" the way the ticket
+  // warns against; it IS the type, not a parallel copy of it.
+  it("agrees with the database about which statuses exist", async () => {
+    const check = await pool.query<{ def: string }>(
+      "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'applybot_jobs_status_check'",
+    );
+    const inDatabase = new Set(
+      (check.rows[0].def.match(/'[a-z_]+'/g) ?? []).map((q) => q.slice(1, -1)),
+    );
+    expect([...inDatabase].sort()).toEqual([...APPLY_JOB_STATUSES].sort());
   });
 
   it("agrees with the one-active-per-application index about which statuses block a re-enqueue", async () => {
