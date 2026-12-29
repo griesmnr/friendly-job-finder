@@ -68,18 +68,27 @@
 //                                       (same migration)
 //   application_posting_clicks.user_id        -> users CASCADE
 //                                       (..._create-application-posting-clicks.ts)
-//   application_posting_clicks.application_id -> applications CASCADE
-//                                       (same migration)
+//   application_posting_clicks.application_id -> applications SET NULL
+//                                       (1799100000000_posting-click-retention.ts,
+//                                       ticket 579a412 -- see below)
 //
 // application_posting_clicks (ticket 2533436, Part 1) carries its own
 // user_id, like applybot_jobs above, so the user path is direct; its
 // application_id is a SECOND, redundant route to the same deletion, not
-// the only one, same shape as applybot_jobs.application_id. Unlike
-// email_import_messages.application_id two lines up, this one really is
-// CASCADE: a click record has no recomputation cost and is only ever
-// meaningful attached to the application it was about, so there is no
-// "don't destroy the thing that cost money to learn" reason to SET NULL
-// here -- see that migration's header.
+// the only one, same shape as applybot_jobs.application_id.
+//
+// **CORRECTED by ticket 579a412: this key is no longer CASCADE.** It
+// shipped as CASCADE in 1799000000000_create-application-posting-clicks.ts
+// on the reasoning that a click record has no recomputation cost and is
+// only ever meaningful attached to the application it was about -- but
+// Nicole decided ("we should probably save the record") that a click is
+// evidence that cannot be reconstructed and should outlive the application
+// it points at, same posture as email_import_messages.application_id
+// above. 1799100000000_posting-click-retention.ts made `posting_url`
+// mandatory at insert (so an orphaned row stays self-describing) and only
+// then swapped the FK to SET NULL -- see that migration's header for why
+// the swap alone, without the NOT NULL, would make
+// DELETE /applications/:id fail outright on this table's own CHECK.
 //
 // application_resume_scores (ticket 2b94cb8) is the one table here that
 // reaches the user through TWO parents and has no user_id of its own: a
@@ -317,7 +326,6 @@ export interface ResetUserResult {
  * header for which migration created each one.
  */
 export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
-  "application_posting_clicks.application_id -> applications",
   "application_posting_clicks.user_id -> users",
   "application_preferences.user_id -> users",
   "application_postings.application_id -> applications",
@@ -358,8 +366,9 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
 
 /**
  * The foreign keys into user data that are deliberately NOT ON DELETE
- * CASCADE. Two, both on the same table, and both are decisions with a ticket
- * behind them.
+ * CASCADE. Three now, not two -- `application_posting_clicks.application_id`
+ * joined this list under ticket 579a412; the other two are both on the same
+ * table and both decisions with a ticket behind them.
  *
  * `email_import_messages.application_id` became ON DELETE SET NULL in
  * migration 1798300000000 (ticket 945e806), because cascading destroyed the
@@ -375,16 +384,30 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
  * email has already had its say, and the next scan would then apply the same
  * rejection a second time.
  *
- * NEITHER CHANGES ANYTHING FOR THIS SCRIPT. `email_import_messages` carries
- * its own `user_id` with a direct CASCADE to `users`, so every one of this
- * user's message rows is still removed by deleting the user; both of these
- * were only ever an additional route to the same deletion. The counts below
- * are unaffected for the same reason.
+ * `application_posting_clicks.application_id` became ON DELETE SET NULL in
+ * migration 1799100000000 (ticket 579a412): Nicole decided a recorded click
+ * is evidence that cannot be reconstructed and should outlive the
+ * application it points at, the same posture as the two above. Unlike
+ * them, there was a real obstacle -- an orphaned row with a NULL
+ * `application_id` and a NULL `posting_url` identifies nothing and trips
+ * this table's own CHECK -- so that migration also made `posting_url`
+ * mandatory at insert before touching the FK. See that migration's header.
+ *
+ * NEITHER OF THE FIRST TWO CHANGES ANYTHING FOR THIS SCRIPT.
+ * `email_import_messages` carries its own `user_id` with a direct CASCADE
+ * to `users`, so every one of this user's message rows is still removed by
+ * deleting the user; both of those were only ever an additional route to
+ * the same deletion. `application_posting_clicks` is the same shape, via
+ * ITS OWN direct `user_id -> users` CASCADE (still in
+ * EXPECTED_CASCADE_FOREIGN_KEYS above) -- so this one doesn't change
+ * anything for this script either. The counts below are unaffected for
+ * the same reason, for all three.
  *
  * Kept as its own list rather than by softening the check: anything else that
  * stops cascading is still drift, and this script still refuses to run on it.
  */
 export const EXPECTED_SET_NULL_FOREIGN_KEYS: readonly string[] = [
+  "application_posting_clicks.application_id -> applications",
   "email_import_messages.application_id -> applications",
   "email_import_messages.status_application_id -> applications",
 ];

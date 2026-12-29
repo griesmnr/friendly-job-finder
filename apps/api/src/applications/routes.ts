@@ -443,6 +443,14 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    * for anyone but the id's real owner; this route adds no separate
    * ownership check of its own.
    *
+   * 409 (no_posting_url), DIFFERENT from the 404 above, when the
+   * application IS this user's but has no `job_url` to capture (ticket
+   * 579a412: `posting_url` became mandatory, so there is nothing
+   * self-describing such a click could ever be -- see recordPostingClick's
+   * own comment for why this is "not recordable" rather than recorded with
+   * some other identifier). The application existing is not in question
+   * here, which is why this isn't folded into the 404.
+   *
    * THE SAME 404 ALSO COVERS A RACE recordPostingClick's own comment now
    * documents: the application existing when its INSERT ... SELECT reads
    * it and being deleted before that statement's foreign-key check runs.
@@ -497,6 +505,13 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
       }
 
       if (!result.ok) {
+        if (result.reason === "no_posting_url") {
+          return reply.code(409).send({
+            error: "no_posting_url",
+            message:
+              "This application has no stored job URL, so there is nothing to record a click against.",
+          });
+        }
         return applicationNotFound();
       }
 

@@ -127,11 +127,17 @@ async function count(table: string, applicationId: string): Promise<number> {
  */
 async function applicationWithEveryChildRow(
   userId: string,
-): Promise<{ applicationId: string; resumeId: string }> {
+): Promise<{ applicationId: string; resumeId: string; postingClickId: string }> {
   const application = await createApplication({
     userId,
     company: "Dropbox",
     role: "Staff Engineer",
+    // A real job_url, so the posting-click row below has something to
+    // capture (ticket 579a412: recordPostingClick refuses to record one
+    // without it). This fixture is about every child table having a row,
+    // not about the no-job_url case -- that is covered separately in
+    // test/posting-clicks.test.ts.
+    jobUrl: "https://jobs.example.com/dropbox/staff-engineer",
   });
   const resumes = await listResumesForUser(userId);
   const resumeId = resumes[0].id;
@@ -167,9 +173,12 @@ async function applicationWithEveryChildRow(
   );
   // Ticket 2533436, Part 1. Through the real write path, like
   // addStatusEvent/saveJobScore above.
-  expect((await recordPostingClick(userId, application.id, "dashboard_row")).ok).toBe(true);
+  const click = await recordPostingClick(userId, application.id, "dashboard_row");
+  if (!click.ok) {
+    throw new Error(`expected recordPostingClick to succeed, got reason: ${click.reason}`);
+  }
 
-  return { applicationId: application.id, resumeId };
+  return { applicationId: application.id, resumeId, postingClickId: click.click.id };
 }
 
 /** One examined, approved email-import message pointing at `applicationId`. */
@@ -207,12 +216,15 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     // cascade" and "the cascade cannot change without us hearing about it".
     //
     // 'c' is CASCADE and 'n' is SET NULL (pg_constraint.confdeltype). Every
-    // one is deliberate, and the two 'n's are the same decision made twice:
-    // migration 1798300000000 (ticket 945e806) on why destroying an imported
-    // message's classifier VERDICT along with its application turned delete
-    // into a paid-for loop, and migration 1798500000000 (ticket 904e7bc) on
-    // why destroying the record that the same email has already MOVED a
-    // status would make the next scan apply the same rejection again.
+    // one is deliberate, and the three 'n's are the same decision made three
+    // times: migration 1798300000000 (ticket 945e806) on why destroying an
+    // imported message's classifier VERDICT along with its application
+    // turned delete into a paid-for loop, migration 1798500000000 (ticket
+    // 904e7bc) on why destroying the record that the same email has already
+    // MOVED a status would make the next scan apply the same rejection
+    // again, and migration 1799100000000 (ticket 579a412) on why a recorded
+    // click is evidence that cannot be reconstructed and should outlive the
+    // application it points at.
     //
     // A new child table makes this fail with its own name in the diff, which
     // is the moment to decide whether its rows SHOULD go with an application
@@ -231,15 +243,19 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     );
 
     expect(keys.rows).toEqual([
-      // Ticket 2533436, Part 1: a click record has no recomputation cost
-      // and is only ever meaningful attached to the application it was
-      // about, so this really does cascade -- see that migration's header
-      // for why this one is unlike the two 'n's below.
-      { fk: "application_posting_clicks.application_id", on_delete: "c" },
+      // Ticket 579a412 (migration 1799100000000): was CASCADE under ticket
+      // 2533436, Part 1's original reasoning (no recomputation cost, only
+      // ever meaningful attached to the application). Nicole decided
+      // otherwise -- a click is unrecoverable evidence, and should survive
+      // the same way the two 'n's below do. Safe only because that same
+      // migration made `posting_url` mandatory first; see its header for
+      // why the FK alone would make this table's own CHECK reject the
+      // delete outright.
+      { fk: "application_posting_clicks.application_id", on_delete: "n" },
       { fk: "application_postings.application_id", on_delete: "c" },
       { fk: "application_resume_scores.application_id", on_delete: "c" },
       { fk: "applybot_jobs.application_id", on_delete: "c" },
-      // THE TWO THAT MUST NOT CASCADE (tickets 945e806 and 904e7bc).
+      // THE THREE THAT MUST NOT CASCADE (tickets 945e806, 904e7bc, 579a412).
       { fk: "email_import_messages.application_id", on_delete: "n" },
       { fk: "email_import_messages.status_application_id", on_delete: "n" },
       { fk: "status_events.application_id", on_delete: "c" },
@@ -356,7 +372,8 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     const app = buildApp({ logger: false });
     const user = await createUser("cascade@example.com");
     const token = await signInAs(user.id);
-    const { applicationId, resumeId } = await applicationWithEveryChildRow(user.id);
+    const { applicationId, resumeId, postingClickId } =
+      await applicationWithEveryChildRow(user.id);
 
     // Every child table has a row before the delete. Asserted, so a later
     // schema change that stops the fixture writing one cannot make the
@@ -375,9 +392,9 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     });
     expect(response.statusCode).toBe(204);
 
-    // GONE, all of it. This is ticket 945e806's recorded CASCADE decision:
-    // a user deleting an application loses its score history too, and that
-    // is what she is asking for.
+    // GONE, all of it except the click log. This is ticket 945e806's
+    // recorded CASCADE decision: a user deleting an application loses its
+    // score history too, and that is what she is asking for.
     //
     // This list is exhaustive only because the catalog assertion at the top
     // of this describe says there are no other children -- on its own, this
@@ -387,7 +404,31 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     expect(await count("application_postings", applicationId)).toBe(0);
     expect(await count("tailored_resumes", applicationId)).toBe(0);
     expect(await count("applybot_jobs", applicationId)).toBe(0);
+    // `count` filters on `application_id = $1`, which is correctly 0 now --
+    // the FK's SET NULL cleared exactly that column. That is NOT the same
+    // claim as "the row is gone", which is why the row is also looked up by
+    // its own id directly below (ticket 579a412's whole point: the click
+    // outlives the application).
     expect(await count("application_posting_clicks", applicationId)).toBe(0);
+
+    // SURVIVED (ticket 579a412): the click row itself, with its
+    // application_id nulled by the FK and its posting_url intact -- the
+    // evidence that the user clicked through to that posting is still
+    // there, and still identifies the posting, after the application it
+    // pointed at is gone.
+    const survivingClick = await pool.query<{
+      application_id: string | null;
+      posting_url: string;
+    }>(
+      `SELECT application_id::text AS application_id, posting_url
+         FROM application_posting_clicks WHERE id = $1`,
+      [postingClickId],
+    );
+    expect(survivingClick.rows).toHaveLength(1);
+    expect(survivingClick.rows[0].application_id).toBeNull();
+    expect(survivingClick.rows[0].posting_url).toBe(
+      "https://jobs.example.com/dropbox/staff-engineer",
+    );
 
     // NOT GONE: the resume itself and the user. The cascade runs from the
     // application downward, never sideways into things the application
@@ -443,6 +484,111 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     // ...and the delete recorded WHY it is null, which is the whole
     // difference between "never approved" and "approved, then removed".
     expect(row.rows[0].application_deleted_at).toBeInstanceOf(Date);
+  });
+
+  // Ticket 579a412: "A posting click must outlive the application it points
+  // at." Measured during the 2533436 review that flipping the FK to SET
+  // NULL alone made DELETE /applications/:id fail outright (23514 on
+  // application_posting_clicks_identifies_something_check) for any click
+  // whose posting_url was NULL -- so these tests assert the real DELETE
+  // route against a real click, not just the schema in isolation.
+  describe("posting clicks outlive the application (ticket 579a412)", () => {
+    it("DELETE succeeds for an application with a posting click, and the click still identifies the posting afterward", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("click-survives@example.com");
+      const token = await signInAs(user.id);
+      const application = await createApplication({
+        userId: user.id,
+        company: "Toast",
+        role: "Engineer",
+        jobUrl: "https://jobs.example.com/toast/engineer",
+      });
+      const click = await recordPostingClick(user.id, application.id, "dashboard_row");
+      if (!click.ok) {
+        throw new Error(`expected recordPostingClick to succeed, got reason: ${click.reason}`);
+      }
+
+      // THE EXACT CASE the ticket measured breaking: this must be a 204,
+      // not a 500 from the CHECK constraint.
+      const response = await app.inject({
+        method: "DELETE",
+        url: `/applications/${application.id}`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(response.statusCode).toBe(204);
+
+      const row = await pool.query<{ application_id: string | null; posting_url: string }>(
+        `SELECT application_id::text AS application_id, posting_url
+           FROM application_posting_clicks WHERE id = $1`,
+        [click.click.id],
+      );
+      expect(row.rows).toHaveLength(1);
+      expect(row.rows[0].application_id).toBeNull();
+      expect(row.rows[0].posting_url).toBe("https://jobs.example.com/toast/engineer");
+    });
+
+    it("DELETE succeeds and every click survives when an application has MULTIPLE recorded clicks", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("multi-click-survives@example.com");
+      const token = await signInAs(user.id);
+      const application = await createApplication({
+        userId: user.id,
+        company: "Toast",
+        role: "Engineer",
+        jobUrl: "https://jobs.example.com/toast/engineer",
+      });
+      const first = await recordPostingClick(user.id, application.id, "dashboard_row");
+      const second = await recordPostingClick(user.id, application.id, "dashboard_row");
+      if (!first.ok || !second.ok) {
+        throw new Error("expected both recordPostingClick calls to succeed");
+      }
+
+      const response = await app.inject({
+        method: "DELETE",
+        url: `/applications/${application.id}`,
+        cookies: { [SESSION_COOKIE_NAME]: token },
+      });
+      expect(response.statusCode).toBe(204);
+
+      const rows = await pool.query<{ id: string; application_id: string | null }>(
+        `SELECT id, application_id::text AS application_id FROM application_posting_clicks
+           WHERE id = ANY ($1::bigint[])`,
+        [[first.click.id, second.click.id]],
+      );
+      expect(rows.rows).toHaveLength(2);
+      for (const row of rows.rows) {
+        expect(row.application_id).toBeNull();
+      }
+    });
+
+    it("a click row that would identify nothing cannot be created, even bypassing the API", async () => {
+      // The CHECK (application_posting_clicks_identifies_something_check)
+      // is still in place, but since ticket 579a412 made `posting_url`
+      // mandatory, a row with neither identifier is rejected by the NOT
+      // NULL constraint before the CHECK is ever reached -- this asserts
+      // the rejection happens, not which constraint's name appears in the
+      // error, since either is a correct refusal.
+      const user = await createUser("click-identifies-nothing@example.com");
+      const application = await createApplication({
+        userId: user.id,
+        company: "Toast",
+        role: "Engineer",
+        jobUrl: "https://jobs.example.com/toast/engineer",
+      });
+
+      await expect(
+        pool.query(
+          `INSERT INTO application_posting_clicks (user_id, application_id, posting_url, surface)
+           VALUES ($1, NULL, NULL, 'dashboard_row')`,
+          [user.id],
+        ),
+      ).rejects.toThrow(/null value in column "posting_url"/);
+
+      // Sanity: the application's own click (with a real posting_url) is
+      // unaffected and still insertable.
+      const result = await recordPostingClick(user.id, application.id, "dashboard_row");
+      expect(result.ok).toBe(true);
+    });
   });
 
   it("reports how many imported messages it marked, and marks none for an application nothing imported", async () => {

@@ -717,18 +717,23 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(28);
-    // Tickets 945e806 and 904e7bc: the two foreign keys into user data that
-    // deliberately do NOT cascade, both on email_import_messages and both for
-    // the same reason -- deleting an application must not destroy the row
-    // recording what the app already PAID to learn about that email
-    // (its classifier verdict, migration 1798300000000) or what that email has
-    // already DONE (its status change, migration 1798500000000). Both are
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(27);
+    // Tickets 945e806, 904e7bc and 579a412: the three foreign keys into user
+    // data that deliberately do NOT cascade. The first two are both on
+    // email_import_messages, and both for the same reason -- deleting an
+    // application must not destroy the row recording what the app already
+    // PAID to learn about that email (its classifier verdict, migration
+    // 1798300000000) or what that email has already DONE (its status
+    // change, migration 1798500000000). The third, added by this ticket, is
+    // application_posting_clicks.application_id: a recorded click is
+    // evidence that cannot be reconstructed, so it now outlives the
+    // application it points at too (migration 1799100000000). All three are
     // still DECLARED -- the guard refuses to run on any key it does not know
     // about, whatever that key's action -- and declared in the list that says
     // which action to expect, so a key that silently stopped cascading is
     // still caught.
     expect([...EXPECTED_SET_NULL_FOREIGN_KEYS].sort()).toEqual([
+      "application_posting_clicks.application_id -> applications",
       "email_import_messages.application_id -> applications",
       "email_import_messages.status_application_id -> applications",
     ]);
@@ -795,11 +800,12 @@ describe("resetUser safety checks", () => {
     expect(result.counts.applicationPostings).toBe(1);
     // And application_posting_clicks (ticket 2533436), which carries its
     // own user_id (direct, like applybot_jobs) AND an application_id
-    // (redundant route, also like applybot_jobs). seedUser writes one
-    // click per application via the real write path, so this user
-    // (seeded with 1) has 1.
+    // (redundant route, also like applybot_jobs -- but SET NULL, not
+    // CASCADE, since ticket 579a412: see EXPECTED_SET_NULL_FOREIGN_KEYS's
+    // own comment). seedUser writes one click per application via the real
+    // write path, so this user (seeded with 1) has 1.
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("application_posting_clicks.user_id -> users");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+    expect(EXPECTED_SET_NULL_FOREIGN_KEYS).toContain(
       "application_posting_clicks.application_id -> applications",
     );
     expect(result.counts.applicationPostingClicks).toBe(1);

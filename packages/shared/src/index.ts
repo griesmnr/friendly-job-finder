@@ -2236,7 +2236,11 @@ export interface RecordPostingClickRequest {
 export interface PostingClickResponse {
   id: string;
   applicationId: string;
-  postingUrl: string | null;
+  /** Mandatory since ticket 579a412 -- a click with no job_url to capture
+   * is refused at record time (409 `no_posting_url`) rather than created
+   * with a null posting_url, so every click that DOES get created has
+   * one. */
+  postingUrl: string;
   surface: string;
   /** ISO 8601. */
   clickedAt: string;

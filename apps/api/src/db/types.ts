@@ -443,8 +443,12 @@ export interface PostingClick {
   // same posture as TailoredResume.approvedChanges's own doc comment.
   applicationId: string;
   /** Captured from the application's job_url at click time; see the
-   * migration's header for why this is not joined on read. */
-  postingUrl: string | null;
+   * migration's header for why this is not joined on read. Mandatory as of
+   * 1799100000000_posting-click-retention.ts (ticket 579a412) -- every row
+   * must stay self-describing once its application is gone, so
+   * recordPostingClick refuses to create a row for an application with no
+   * job_url rather than writing one with a null posting_url. */
+  postingUrl: string;
   surface: PostingClickSurface;
   clickedAt: Date;
 }
