@@ -436,12 +436,16 @@ export interface PostingClick {
   // columns as strings by default to avoid precision loss outside
   // Number.MAX_SAFE_INTEGER.
   id: string;
-  // The DB column is nullable (the migration's header: a future surface
-  // may record a posting with no application row yet), but
-  // recordPostingClick -- the only write path Part 1 has -- always writes
-  // one, so this is a claim about our write path, not about the database,
-  // same posture as TailoredResume.approvedChanges's own doc comment.
-  applicationId: string;
+  // Nullable, and -- as of ticket 579a412 -- that is no longer only the
+  // hypothetical "a future surface may record a posting with no
+  // application row yet" case the original comment here named. Deleting
+  // the application a click pointed at now SETs this NULL as the routine
+  // result of a normal user action (the whole point of that ticket), so an
+  // orphaned row is not hypothetical for any reader of this type, even
+  // though recordPostingClick -- the only WRITE path Part 1 has -- still
+  // always inserts a fresh row with one. Part 2's correlation logic reads
+  // existing rows, not just fresh inserts, and must handle this null.
+  applicationId: string | null;
   /** Captured from the application's job_url at click time; see the
    * migration's header for why this is not joined on read. Mandatory as of
    * 1799100000000_posting-click-retention.ts (ticket 579a412) -- every row

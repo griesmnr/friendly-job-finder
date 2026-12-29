@@ -33,11 +33,18 @@ const FK = `${TABLE}_application_id_fkey`;
  *
  * So this migration does three things together, not one:
  *
- *  1. Makes `posting_url` MANDATORY, so every row stays self-describing
- *     once its application is gone -- the ticket's own recommendation,
- *     endorsed over the alternative of relaxing the CHECK to permit a row
- *     that identifies nothing. A row that points at nothing is not
- *     evidence.
+ *  1. Makes `posting_url` MANDATORY (NOT NULL), so a row can no longer be
+ *     NULL on both identifying columns at once -- the ticket's own
+ *     recommendation, endorsed over the alternative of relaxing the CHECK
+ *     to permit that shape outright. This is weaker than "every row stays
+ *     self-describing": the CHECK itself
+ *     (application_posting_clicks_identifies_something_check) only ever
+ *     required NOT NULL, never non-empty, so `posting_url = ''` still
+ *     satisfies both it and this NOT NULL -- a pre-existing gap this
+ *     migration does not close, unreachable through recordPostingClick
+ *     (which only ever writes a real job_url or refuses), and left alone
+ *     rather than tightened here, since tightening it is a separate,
+ *     smaller decision than the one this ticket was asked to make.
  *  2. Backfills any existing row whose `posting_url` is NULL from its
  *     application's own `job_url`, mirroring exactly what the insert path
  *     (recordPostingClick, src/db/queries.ts) has always captured at click
@@ -62,7 +69,7 @@ const FK = `${TABLE}_application_id_fkey`;
  * argument fa0a422 made urgent.
  *
  * -----------------------------------------------------------------------
- * WHY THE FK IS LOOKED UP, NOT HARDCODED
+ * WHY THE FK IS LOOKED UP, NOT HARDCODED -- IN BOTH DIRECTIONS
  * -----------------------------------------------------------------------
  *
  * Same reasoning as 1798300000000_delete-application-import-link.ts's
@@ -71,6 +78,11 @@ const FK = `${TABLE}_application_id_fkey`;
  * since 1799000000000 named it only via the `references` shorthand, not
  * explicitly) is read from the catalog rather than assumed, so this cannot
  * fail obscurely against a database whose name differs for any reason.
+ * down() does the same lookup before dropping the constraint up() added --
+ * an earlier draft hardcoded that drop to `${FK}` while up() looked its
+ * own target up dynamically, which was exactly the inconsistency this
+ * paragraph argues against: a non-default name on either end wouldn't
+ * round-trip.
  *
  * -----------------------------------------------------------------------
  * THE CHECK IS LEFT ALONE, ON PURPOSE
@@ -139,7 +151,35 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
 export async function down(pgm: MigrationBuilder): Promise<void> {
   // Restore CASCADE first, then relax the NOT NULL -- the reverse order of
   // up(), same as every other paired structural change in this schema.
-  pgm.sql(`ALTER TABLE ${TABLE} DROP CONSTRAINT "${FK}"`);
+  //
+  // LOOKED UP, not hardcoded to "${FK}" -- up() does the same lookup
+  // before ITS drop, for the same reason: this migration names the
+  // constraint it adds, but it should not assume that name is still what
+  // the live database calls it by the time down() runs (anything could
+  // have renamed it since, the same way 1799000000000's own unnamed
+  // `references` shorthand was not what this migration's up() assumed
+  // either). Keeping up() dynamic and down() hardcoded would have been the
+  // inconsistency ticket 579a412's review called out.
+  pgm.sql(`
+    DO $$
+    DECLARE
+      existing text;
+    BEGIN
+      SELECT con.conname INTO existing
+        FROM pg_constraint con
+        JOIN pg_attribute att
+          ON att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
+       WHERE con.conrelid = '${TABLE}'::regclass
+         AND con.contype = 'f'
+         AND att.attname = 'application_id';
+      IF existing IS NULL THEN
+        RAISE EXCEPTION
+          '579a412 down: no foreign key on ${TABLE}.application_id to replace.';
+      END IF;
+      EXECUTE format('ALTER TABLE ${TABLE} DROP CONSTRAINT %I', existing);
+    END
+    $$;
+  `);
   pgm.sql(`
     ALTER TABLE ${TABLE}
       ADD CONSTRAINT "${FK}"
