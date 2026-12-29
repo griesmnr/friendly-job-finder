@@ -1066,7 +1066,12 @@ Four more things the resume path needs:
   pause becomes a third, told apart the same way: `needs_human` **with a
   pre-submit `phase`** means "paused, waiting for an answer, safe to
   resume"; with a boundary phase it means "never resume".
-  `isPastSubmitBoundary` already answers this and already fails closed. The
+  **Corrected 2026-12-29 (§17f5e3d, prose only — this does not change the
+  invariant above): "safe to resume" is true of every pre-submit pause,
+  but "waiting for an answer" is not — §6.8 distinguishes a field question,
+  which is, from a structural notice, which has no answer to wait for and
+  for which resuming only re-pauses.** `isPastSubmitBoundary` already
+  answers this and already fails closed. The
   resume operation's predicate is therefore
   `WHERE status='needs_human' AND phase = ANY(PRE_SUBMIT_PHASES) AND submit_attempted_at IS NULL`.
 - **Resume must not be an enqueue.** `ACTIVE_STATUSES` includes
@@ -1488,7 +1493,7 @@ vendor, not a theoretical one.
 | **Pay expectation ApplyBot cannot derive** | compensation vocabulary in the label, and either `salaryAsk IS NULL` or (`salaryAsk` is range-relative and no range was parsed from the posting) | Three of `a2830b9`'s four options are range-relative, and the fourth is NULL-able with no "don't ask" choice. Two different uncertainties with two different fixes — worked through in §4.4. |
 | **Page content contradicts stored preferences** | the plan builder finds a required answer that contradicts a stored preference (e.g. computed ask < `minAnnualSalaryUsd`; posting requires on-site and `officeDaysOk` is false) | The epic's "default to pause rather than guess whenever page content and stored preferences appear to conflict". |
 | **Prompt-injection attempt** | page text that reads as an instruction never reaches the model (§3) — but if layer 4 returns a `preferenceKey` the rule table forbids for that control, record it and pause | Makes an attempted injection a visible event rather than a silent one. |
-| **Posting gone / closed / no form** | HTTP status, or no form found after resolution | `failed`, **not** `needs_human` — there is nothing the user can answer. Same reasoning as `SsrfBlockedError` being a hard failure. |
+| **Posting gone / closed / no form** | HTTP status, or no form found after resolution | `failed`, **not** `needs_human` — there is no form to pause on at all, not even a structural notice. Same reasoning as `SsrfBlockedError` being a hard failure. **Corrected 2026-12-29: the original reasoning said "there is nothing the user can answer," which reads as though `needs_human` always means something answerable — §6.8 (`17f5e3d`) distinguishes field questions from structural notices precisely because it does not. This row's rule is unaffected; a gone posting has nothing to pause on, of either kind.** |
 
 **The attestation carve-out, and why it is needed.** The attestation
 vocabulary above contains *consent*, which would match the one consent
@@ -1513,8 +1518,10 @@ and ApplyBot can never use.
 rewritten: this section described a pause as one thing. Building child #6
 (`b1f1a40`) proved it is two — a **field** question and a **structural**
 notice — and children #7 and #8 were being designed against the one-thing
-version. Nothing below is deleted; the parts that misled are marked where
-they stood.*
+version. The parts that misled are marked where they stood, not deleted.
+**One correction to that sentence, 2026-12-29: the second bullet's `error`
+rationale was condensed on the first pass, which read as the same thing as
+deleting it and was reported that way in review. Restored below.***
 
 - Status `needs_human`, phase pre-submit, `submit_attempted_at IS NULL` →
   structurally resumable (§5.3). **Corrected 2026-12-28: that is true of
@@ -1539,32 +1546,35 @@ they stood.*
     multi-choice / file / date), and the option list where there is one.
     The user answers it, and the answer is what resuming consumes.
   - **A structural notice** — a multi-page form (§6.5) or a submit control
-    ApplyBot could not resolve, including an adapter refusing to submit —
-    has none of that. There is no control shape, no option list, and **no
-    answer to give**: what ApplyBot got stuck on is the form's *shape*, not
-    one of its fields, so "the question text exactly as the user would
-    read it on the form" cannot apply. It renders as a sentence describing
-    what stopped ApplyBot, with a present-but-empty option list for
-    display (`STRUCTURAL_PAUSE_OPTIONS`) and deliberately no input —
-    an earlier version of this notice phrased it as a yes/no question the
-    dashboard had no way to accept an answer to, caught in `b1f1a40`'s own
-    review and fixed there. **Resuming does not help**: `plan` re-reads the
-    same page, hits the same refusal, and pauses again, appending a
-    near-duplicate notice at the next ordinal rather than changing the
-    row's state — the history grows, the user's situation does not. The
-    row stays structurally resumable in the §5.3 sense the whole time;
-    that sense is about what the schema permits, not about whether doing
-    it helps. The user's actual way out of a structural pause is the
-    abandon route (ticket `5774682`), **in flight as of this writing and
-    referenced here as the exit once it exists — this section does not
-    assert it exists yet.** Until it lands, a structural pause's only
-    other exit is finishing the application outside ApplyBot, on the apply
-    link the plan recorded.
+    that submit-control resolution, using the adapter's declared probe,
+    could not resolve — has none of that. There is no control shape, no
+    option list, and **no answer to give**: what ApplyBot got stuck on is
+    the form's *shape*, not one of its fields, so "the question text
+    exactly as the user would read it on the form" cannot apply. It
+    renders as a sentence describing what stopped ApplyBot, with a
+    present-but-empty option list for display
+    (`STRUCTURAL_PAUSE_OPTIONS`) and deliberately no input — an earlier
+    version of this notice phrased it as a yes/no question the dashboard
+    had no way to accept an answer to, caught in `b1f1a40`'s own review and
+    fixed there. **Resuming does not help**: `plan` re-reads the same page,
+    hits the same refusal, and pauses again, appending a near-duplicate
+    notice at the next ordinal rather than changing the row's state — the
+    history grows, the user's situation does not. The row stays
+    structurally resumable in the §5.3 sense the whole time; that sense is
+    about what the schema permits, not about whether doing it helps. The
+    user's actual way out of a structural pause is the abandon route
+    (ticket `5774682`), **in flight as of 2026-12-29 and referenced here as
+    the exit once it exists — this section does not assert it exists
+    yet.** Until it lands, a structural pause's only other exit is
+    finishing the application outside ApplyBot, on the apply link the plan
+    recorded.
 
-  `error` stays the one-line summary `applybot_jobs_error_explains_status`
-  requires; the questions — of either kind — live in their own table
-  (`applybot_job_questions`, one row per question, FK to the job), which is
-  also the shape a later answer bank can read (§4.3).
+  The existing `error` text column is the wrong home for either kind of
+  reason — it is a human sentence, and `applybot_jobs_error_explains_status`
+  requires one. `error` stays the one-line summary; the questions — of
+  either kind — live in their own table (`applybot_job_questions`, one row
+  per question, FK to the job), which is also the shape a later answer
+  bank can read (§4.3).
 - The fill plan is recorded alongside, so the user sees what ApplyBot *did*
   decide, not only what it got stuck on. That is the reviewable artifact
   `prep_only` needs (§7.2) and it is also the best possible debugging
