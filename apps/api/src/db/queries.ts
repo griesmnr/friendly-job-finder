@@ -3440,7 +3440,16 @@ export interface UnscoredScorePair {
    * checked against each other by the compiler.
    */
   posting: {
-    title: string;
+    /**
+     * NULL when the application has no known role. `applications.role` has
+     * been nullable since migration 1798200000000 (the email importer
+     * records an application whose role it could not resolve rather than
+     * inventing one), but this field was typed `string` against
+     * `a.role AS title` until ticket b42b56b -- a lie the compiler could
+     * not catch and the scoring prompt rendered as the literal `Title:
+     * null`. See ScorableJob's `title` in src/matching/scoring.ts.
+     */
+    title: string | null;
     company: string;
     description: string;
     location?: string;
@@ -3543,7 +3552,8 @@ export async function findUnscoredScorePairsForUser(
     total_pairs: string;
     application_id: string;
     resume_id: string;
-    title: string;
+    // Nullable: see UnscoredScorePair.posting.title (ticket b42b56b).
+    title: string | null;
     company: string;
     description: string;
     location: string | null;
@@ -4590,7 +4600,8 @@ export async function findScoreProjectionInputsForUser(
 } | null> {
   const result = await getPool().query<{
     application_id: string;
-    title: string;
+    // Nullable: see UnscoredScorePair.posting.title (ticket b42b56b).
+    title: string | null;
     company: string;
     description: string | null;
     location: string | null;

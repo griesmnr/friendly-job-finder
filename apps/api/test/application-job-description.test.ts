@@ -705,25 +705,42 @@ describe("the tier change: an imported application becomes scorable and tailorab
    * findUnscoredScorePairsForUser's SELECT (`a.role AS title`) is typed
    * `title: string` while the column can be NULL.
    *
-   * THIS TEST DOCUMENTS THAT GAP; IT DOES NOT ENDORSE IT. A role-less
-   * application IS promoted and IS scored -- which is the right outcome, since
-   * a description plus an employer is a real thing to score against -- but the
-   * title reaches the scorer as `null`, and buildJobSuffix interpolates it
-   * directly, so the prompt reads `Title: null` (measured, not inferred).
-   * Every other absent field in that prompt reads "not stated".
+   * THIS TEST WAS WRITTEN AS A PIN ON A DEFECT AND IS NOW A PIN ON THE FIX --
+   * deliberately the same test, flipped, not a new one, so that anyone who
+   * remembers "there's a test that says the prompt reads `Title: null`" finds
+   * it here saying the opposite rather than wondering where it went. The
+   * earlier version asserted `toContain("Title: null")` and this comment said
+   * fixing it "belongs in its own ticket" (filed as `15f70a1`). The fable
+   * review of b42b56b argued the opposite and the PM agreed: this ticket was
+   * asked to establish what scoring actually REQUIRES, the answer turned out
+   * to be "a title, or a fallback for one", so deferring left the ticket
+   * answering its own central question incompletely -- and a test that
+   * asserts a defect is a strange thing to merge when the fix is one `??`.
+   * `15f70a1` is closed as absorbed here.
    *
-   * WHY THIS TICKET MAKES IT MATTER WHEN IT DID NOT BEFORE: a role-less
-   * application is almost always one the email importer created (42 of the 53
-   * messages Nicole's real import could not resolve were `no_role` -- see that
-   * migration's header), and before this route existed such a row had no
-   * posting snapshot and therefore could never be scored at all. The gap was
-   * unreachable. It is reachable now, for exactly the rows this feature is
-   * for. Fixing it means widening ScorableJob's `title` and buildJobSuffix,
-   * which is a change to the shared scoring prompt and belongs in its own
-   * ticket; this test is what makes the current behaviour checkable from
-   * outside that ticket.
+   * WHAT WAS WRONG: `applications.role` has been nullable since migration
+   * 1798200000000, findUnscoredScorePairsForUser's SELECT (`a.role AS title`)
+   * was typed `title: string` against it, and buildJobSuffix interpolated
+   * `job.title` with no fallback while every other field in that prompt uses
+   * `?? "not stated"`. So a role-less application scored against a prompt
+   * reading the literal four characters `Title: null`.
+   *
+   * WHY IT MATTERED HERE AND NOT BEFORE: a role-less application is almost
+   * always one the email importer created (42 of the 53 messages Nicole's real
+   * import could not resolve were `no_role` -- see that migration's header),
+   * and before this route existed such a row had no posting snapshot and could
+   * therefore never reach the sweep at all. The gap was unreachable. This
+   * route makes it reachable -- and an untitled imported row is the MODAL
+   * shape of what this feature is for, so it is the common case rather than a
+   * corner. The fix was also zero-risk for prompt caching: the suffix sits
+   * after the cached prefix's cache_control breakpoint, so editing it
+   * invalidates nothing.
+   *
+   * The promotion half is unchanged and still the point: a role-less
+   * application IS promoted and IS scored, because a description plus an
+   * employer is a real thing to score against.
    */
-  it("promotes an application with NO KNOWN ROLE too -- and carries its title through as null, which the scoring prompt renders literally (known gap, see this test's comment)", async () => {
+  it("promotes an application with NO KNOWN ROLE too -- and its null title reaches the scoring prompt as 'not stated', like every other absent field (was a pin on `Title: null`; b42b56b fixed it)", async () => {
     const app = newApp();
     const user = await createUser("tier-no-role@example.com");
     const cookie = await signIn(user.id);
@@ -743,11 +760,18 @@ describe("the tier change: an imported application becomes scorable and tailorab
     });
     expect(found.totalPairs).toBe(1);
     expect(found.pairs[0].posting.company).toBe("Widgetworks");
-    // The declared type says `string`. The column says otherwise.
+    // Still null all the way out of the database -- nothing invents a title.
+    // The type now SAYS so, too (it read `title: string` before b42b56b).
     expect(found.pairs[0].posting.title).toBeNull();
-    // And this is what that becomes in the prompt -- the literal four
-    // characters, not "not stated" the way every other absent field reads.
-    expect(buildJobSuffix(toScorableJob(found.pairs[0].posting))).toContain("Title: null");
+
+    // And this is what that becomes in the prompt. The inverted assertion is
+    // the fix: it used to read toContain("Title: null").
+    const suffix = buildJobSuffix(toScorableJob(found.pairs[0].posting));
+    expect(suffix).toContain("Title: not stated");
+    expect(suffix).not.toContain("Title: null");
+    // Not a one-off: it now reads exactly like the other absent fields, which
+    // is the whole argument for "not stated" over any other placeholder.
+    expect(suffix).toContain("Location: not stated");
   });
 
   /**
