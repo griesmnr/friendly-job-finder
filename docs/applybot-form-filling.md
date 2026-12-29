@@ -1823,6 +1823,44 @@ Also worth a test, because it is the new hole: a pre-submit pause →
 answer → resume → fill → submit, with the fixture receiving exactly one
 POST across the whole sequence.
 
+**Added 2026-12-29 (ticket `9ceb281`): a test for the case §9.3 did not
+have one for — a structural pause failing to progress on resume.** §9.3
+until now named only the answer→resume happy path above. Verified in code
+rather than assumed: `resumeApplyJob`'s predicate carries no precondition
+on question *kind* — it is exactly as satisfied by a structural notice as
+by a field question, because §5.3's resumability is a fact about the row,
+not about whether resuming gets the user anywhere (§6.8). So resuming a
+structural pause genuinely **succeeds**: the job goes back to `queued`,
+`plan` re-reads the same page, hits the same unresolved structure, and
+pauses again — and `pauseApplyJobForQuestions` continues the ordinal
+sequence (`coalesce(max(ordinal), 0) + q.ordinal`) rather than replacing
+the prior questions, so the second pause's notice lands as a near-duplicate
+copy at the next ordinals, not in place of the first.
+
+Test: enqueue a job against a fixture page whose structure ApplyBot cannot
+resolve (e.g. the §9.1 multi-page edge case), let it pause with a
+`structural` question, call resume with that same unresolved page still
+served, and assert:
+
+1. the resume call **succeeds** — it is not refused, because the row is
+   still exactly as resumable as a field-question pause is;
+2. the job is `needs_human` again, leaving the question record to assertion 3;
+3. `applybot_job_questions` now holds **two** `structural` rows for the
+   job at increasing ordinals, not one row updated in place;
+4. `attempts` is unchanged across the round trip (resume's `-1` and the
+   next claim's `+1` still cancel, per §5.3's "resume does not consume an
+   attempt" — this path shares that mechanism and should not silently lose
+   it); and
+5. bound the loop: a second resume behaves identically (three
+   `structural` rows, not a special case on the second), so the test pins
+   "no progress," not merely "progress didn't happen once."
+
+Scaffolding note (ticket `9ceb281`): `apps/api/test/applybot-pause-resume.test.ts:564` already pins the `attempts` round-trip (resume's `-1` and the next claim's `+1` cancelling) for the field-question case. This structural test extends that same mechanism and should reuse that harness rather than build a new one.
+
+This is the behaviour §6.8 now asserts in prose
+("resuming does not help... appending a near-duplicate notice"); this is
+where it becomes a checkable test rather than a claim about `jobs.ts`.
+
 ### 9.4 Catching adapter drift against reality, without submitting
 
 A manually-run operator script in the style of `verify-scoring.ts`:
@@ -1944,6 +1982,12 @@ predecessor merges.
   filed first, or two agents will both scaffold a Fastify plugin.
 - **#9** is parallel with everything once `e8ee08b` is decided; it only
   writes a table and some copy.
+- **Not numbered above, and shipped after all nine: the abandon route
+  (`5774682`), see §11.5.** It landed after #7 (the button that made the
+  triggering state reachable) and touches `jobs.ts` (the #3-owned file)
+  and `routes.ts`/`ApplyBotNeedsInputSection.tsx` (the #6/#7/#8 file), so by the rules
+  stated here it had to come after all of them — which it did, by the
+  calendar, without needing a rule written for it in advance.
 
 **Must serialize, and why:**
 
@@ -2197,6 +2241,79 @@ choice, not a branch through the resolver.
 If #8 looks too big at dispatch time, **this is the clean seam to split
 on** — the API + UI half separates from the worker half without either
 losing its argument.
+
+### 11.5 The gap this plan had: no way out of a structural pause — shipped as `5774682`
+
+*Added 2026-12-29 (ticket `9ceb281`), found by the `opus` review of
+`17f5e3d`. Until now the abandon route existed in exactly one sentence of
+this document (§6.8) and nowhere in §11 — a reader working through this
+section to see what is built, excluded, or still open would not find it at
+all.*
+
+**Same shape as §11.4, pre-submit side.** §11.4 exists because a
+post-submit-boundary `needs_human` row had no terminal exit the user could
+reach. A **structural** pre-submit pause (§6.8) has the identical problem
+one boundary earlier: resuming it is not refused — §5.3's resumability is a
+fact about the row, not about whether resuming helps — so the user can
+press Resume forever and never make progress (see §9.3's new test for the
+duplicate-append behaviour this produces). Unlike §11.4's gap, this one was
+not folded into an existing child; it shipped as its own ticket, `5774682`,
+after child #7 (`b3235ef`) put the triggering button in front of a real
+user.
+
+**What shipped, read from the merged code rather than assumed:**
+
+- A sixth `applybot_jobs.status` value, `cancelled` (migration
+  `1799200000000`), terminal and carrying `finished_at` like
+  `succeeded`/`failed`/`needs_human` do — but, deliberately, **not**
+  required to carry an `error` the way those two are:
+  `applybot_jobs_error_explains_status` was not extended to `cancelled`,
+  because there is nothing to explain about a user choosing to stop.
+  `abandonApplyJob` still writes one anyway, for the audit trail
+  (`ABANDONED_REASON`, a fixed sentence), but the schema does not demand
+  it.
+- `cancelled` was deliberately **not** a reuse of `failed`: `failed` is a
+  *worker's* verdict (`recordApplyJobError`, the recovery sweep's give-up
+  branch), and conflating "the bot gave up" with "the user walked away"
+  would make every `failed` row ambiguous to anyone reading the column
+  later. `succeeded` was simply false.
+- `abandonApplyJob(userId, jobId)` (`apps/api/src/applybot/jobs.ts`), with
+  **no lease required of the caller** — the whole point, since the user
+  does not have one. Its predicate is exactly §5.3's resumability shape,
+  user-scoped: `status = 'needs_human' AND phase = ANY(PRE_SUBMIT_PHASES)
+  AND submit_attempted_at IS NULL AND user_id = $2`. That is also exactly
+  the acceptance criterion this ticket's review checked for: `running`
+  fails the `status` clause, and every post-submit-boundary `needs_human`
+  row fails both the `phase` clause and the `submit_attempted_at` clause —
+  so the route **structurally cannot reach a post-boundary row**, the
+  §11.4 case stays §11.4's alone, and the two resolution paths can never
+  both match the same row.
+- It never writes `submit_attempted_at` (same reasoning as `resumeApplyJob`
+  — a statement that does not mention the column cannot clear it, and the
+  column is write-once besides, per the write-once trigger §5.3 added).
+- Because `cancelled` is not in `ACTIVE_STATUSES`
+  (`['queued','running','needs_human']`), a cancelled row drops out of
+  `applybot_jobs_one_active_per_application` the instant the transaction
+  commits, and the application becomes enqueueable again immediately — no
+  separate "clear the lock" step exists or is needed.
+- `applybot_job_questions` and `applybot_job_plans` are untouched by
+  abandon — same posture as every other terminal transition: the record of
+  what ApplyBot asked and decided stays exactly as it is.
+- The route: `POST /applybot/jobs/:jobId/abandon`
+  (`apps/api/src/applybot/routes.ts`), 404 (not 403) for both "not yours"
+  and "not in an abandonable state" — the same not-found posture every
+  route in this file already takes, so the response cannot be used to
+  probe whether a job id exists. The dashboard exposes it as an "End this
+  application" button next to Save answers / Resume on a `needs_human`
+  card (`apps/web/src/components/dashboard/ApplyBotNeedsInputSection.tsx`).
+
+**What did not ship, and is not claimed here:** the button above renders on
+every `needs_human` card the component shows, not only on a structural one
+— the UI does not currently distinguish "abandon is the only real exit"
+(structural) from "answering would also work" (field). That is a product
+question for whoever owns the needs-input UI next, not something this
+ticket's scope (documentation only) decides; this document should not
+assert a kind-based gate that the code does not have.
 
 ---
 
