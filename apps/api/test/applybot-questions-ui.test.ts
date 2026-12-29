@@ -865,6 +865,48 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     expect(after.answer).toBeNull();
   });
 
+  it("404s for a needs_human job PAST the submit boundary, whose question row is still unanswered", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, fieldQuestion());
+    const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+
+    // The user resumes WITHOUT answering -- resume has no answer
+    // precondition -- so the question row stays live while the worker runs on.
+    expect((await resumeApplyJob(fixture.userId, fixture.jobId)).kind).toBe("resumed");
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== fixture.jobId) {
+      throw new Error(`expected to reclaim ${fixture.jobId}`);
+    }
+    expect(await markApplyJobFilling(fixture.jobId, claimed.leaseId)).toBe(true);
+    expect(await beginApplyJobSubmit(fixture.jobId, claimed.leaseId)).toBe(true);
+    // Past the boundary, recordApplyJobError lands needs_human, NOT failed.
+    expect(await recordApplyJobError(fixture.jobId, claimed.leaseId, "the click timed out")).toBe(
+      "needs_human",
+    );
+
+    const boundaryJob = await findApplyJob(fixture.jobId);
+    expect(boundaryJob?.status).toBe("needs_human");
+    expect(boundaryJob?.phase).toBe("submitting");
+    // Not in "Needs your input" (that view filters to PRE_SUBMIT_PHASES), so
+    // only an already-open form can still reach this job's question ids.
+    expect(await listApplyJobsNeedingInputForUser(fixture.userId)).toHaveLength(0);
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+      answers: [{ questionId: question.id, answer: "too late" }],
+    });
+    // `status` is still 'needs_human' here, so the phase clause is the ONLY
+    // thing between this request and an answer stamped onto a job that may
+    // already have submitted.
+    expect(response.statusCode).toBe(404);
+
+    const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(after.answer).toBeNull();
+    expect(after.answeredAt).toBeNull();
+  });
+
   it.each([
     ["not an object", "garbage"],
     ["answers missing", {}],
