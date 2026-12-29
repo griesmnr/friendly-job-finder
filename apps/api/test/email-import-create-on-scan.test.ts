@@ -97,6 +97,12 @@ beforeEach(async () => {
     "email_import_scans",
     "email_import_messages",
     "google_oauth_tokens",
+    // Ticket b42b56b's describe block at the bottom of this file writes a
+    // manual job description, which is an application_postings row. CASCADE
+    // from `applications` would take it anyway; listed explicitly so the
+    // table a test in this file writes to is visible in the reset list.
+    "application_postings",
+    "resumes",
   ]);
 });
 
@@ -258,7 +264,18 @@ async function harness(
 
   const client: GmailClient = {
     async listMessageIds(): Promise<GmailMessageIdPage> {
-      return { messageIds: order, pagesFetched: 1, capped: false, nextPageToken: null };
+      // RECOMPUTED PER CALL when the fixtures decide the order (ticket
+      // b42b56b), not captured once at construction: a test that runs two
+      // whole scans with a NEW MESSAGE ARRIVING IN BETWEEN -- which is what a
+      // real mailbox does between two of her sessions -- needs the second
+      // scan's listing to see the bigger mailbox. Pushing onto `messages` is
+      // how such a test says "another email came in".
+      //
+      // An explicit `listOrder` still wins and is still fixed: that option
+      // exists to pin ONE exact ordering (scenario 4), and silently extending
+      // it would defeat its own purpose.
+      const messageIds = options.listOrder === undefined ? messages.map((m) => m.id) : order;
+      return { messageIds, pagesFetched: 1, capped: false, nextPageToken: null };
     },
     async getMessage(messageId: string): Promise<GmailMessage> {
       h.fetched.push(messageId);
@@ -1903,5 +1920,139 @@ describe("creating during the scan costs no extra Anthropic call", () => {
     expect(h.classified).toEqual(classifiedOnce);
     expect(h.fetched).toEqual(fetchedOnce);
     expect(await tracker(h.userId)).toHaveLength(2);
+  });
+});
+
+// ===========================================================================
+// TICKET b42b56b: A MANUALLY SAVED JOB DESCRIPTION SURVIVES A RE-SCAN
+// ===========================================================================
+
+/**
+ * THE CRITERION, AND WHY IT IS TESTED *HERE* RATHER THAN IN THAT TICKET'S OWN
+ * FILE.
+ *
+ * b42b56b lets a user paste a job description onto an application that has
+ * none, which writes the `application_postings` row that makes it scorable.
+ * One of its acceptance criteria is that the description "survives a re-scan
+ * and is not clobbered by the import path" -- and the import path is this
+ * file's whole subject. test/application-job-description.test.ts owns the
+ * route, the storage and the tier change; proving a claim about what A REAL
+ * SCAN does to an existing row belongs next to the fake mailbox that can
+ * actually run one.
+ *
+ * WHAT THE RISK ACTUALLY IS, stated rather than assumed. The scan creates
+ * applications now (ticket 762db9a, this file's subject), and it reaches an
+ * application that ALREADY EXISTS by three different routes: ed55128's dedup,
+ * 7e57bb7's thread grouping, and the status-update path. None of the three
+ * writes to `application_postings` today -- so what these tests pin is an
+ * ABSENCE, and an absence is exactly the kind of thing a later ticket removes
+ * by accident. The day someone teaches the scan to extract descriptions from
+ * email (`7cb2f02`'s territory, deliberately out of b42b56b's scope), these
+ * are the tests that decide whether a scrape is allowed to overwrite what a
+ * human typed.
+ *
+ * PRIVACY: the description below is INVENTED, per that ticket's own note.
+ */
+describe("ticket b42b56b: a job description the user typed survives the scan", () => {
+  /** Wholly invented -- not captured from anyone's mailbox. */
+  const TYPED_DESCRIPTION = [
+    "Widget Reliability Engineer, Platform",
+    "",
+    "You will keep the widget fleet upright and write the runbook nobody has",
+    "written yet.",
+  ].join("\n");
+
+  function putDescription(h: Harness, applicationId: string, description: string) {
+    return h.app.inject({
+      method: "PUT",
+      url: `/applications/${applicationId}/job-description`,
+      headers: { cookie: h.cookie },
+      payload: { description },
+    });
+  }
+
+  async function storedDescriptions(userId: string): Promise<string[]> {
+    const rows = await pool.query<{ description: string }>(
+      `SELECT p.description
+         FROM application_postings p
+         JOIN applications a ON a.id = p.application_id
+        WHERE a.user_id = $1
+        ORDER BY p.description ASC`,
+      [userId],
+    );
+    return rows.rows.map((row) => row.description);
+  }
+
+  /**
+   * One application, created by a first scan, with a description she then
+   * typed onto it -- the state every test below starts from. `mailbox` is
+   * returned mutable so a test can post another email into it and scan again.
+   */
+  async function describedApplication(
+    mailbox: FakeMessage[],
+  ): Promise<{ h: Harness; applicationId: string }> {
+    const h = await harness(mailbox);
+    await linkResumeFor(h.userId);
+    const first = await runScan(h);
+    expect(first.createdApplications).toHaveLength(1);
+    const applicationId = first.createdApplications[0].applicationId;
+    expect((await putDescription(h, applicationId, TYPED_DESCRIPTION)).statusCode).toBe(200);
+    expect(await storedDescriptions(h.userId)).toEqual([TYPED_DESCRIPTION]);
+    return { h, applicationId };
+  }
+
+  it("is untouched by a WHOLE SECOND SCAN over the same window -- the steady state, pressed again", async () => {
+    const { h } = await describedApplication([
+      msg("m1", "t1", "Widgetworks", "Widget Reliability Engineer", "application_confirmation", 5),
+    ]);
+
+    const second = await runScan(h);
+
+    expect(second.createdApplications).toEqual([]);
+    expect(await tracker(h.userId)).toHaveLength(1);
+    expect(await storedDescriptions(h.userId)).toEqual([TYPED_DESCRIPTION]);
+  });
+
+  it("is untouched when a LATER MESSAGE IN THE SAME THREAD arrives and the next scan reaches the row she described", async () => {
+    const mailbox = [
+      msg("m1", "t1", "Widgetworks", "Widget Reliability Engineer", "application_confirmation", 5),
+    ];
+    const { h } = await describedApplication(mailbox);
+
+    // Another email lands in the same conversation, about the same job. The
+    // next scan reaches the EXISTING application through ed55128's dedup and
+    // 7e57bb7's thread guard rather than creating a second row -- which is the
+    // premise that makes this a clobbering test rather than a counting one.
+    mailbox.push(
+      msg("m2", "t1", "Widgetworks", "Widget Reliability Engineer", "application_confirmation", 1),
+    );
+    const second = await runScan(h);
+
+    expect(second.examinedCount).toBeGreaterThan(0);
+    expect(second.createdApplications).toEqual([]);
+    expect(await tracker(h.userId)).toHaveLength(1);
+    // Her text, byte for byte, and still exactly one snapshot row.
+    expect(await storedDescriptions(h.userId)).toEqual([TYPED_DESCRIPTION]);
+  });
+
+  it("is untouched when a REJECTION for the same application arrives and moves its status", async () => {
+    // The third route by which a scan reaches an existing row: the
+    // status-update path. It writes to `status_events`, a different table
+    // entirely -- but "a later email changed this application" is precisely
+    // the shape a future change would hang a description write on.
+    const mailbox = [
+      msg("m1", "t1", "Widgetworks", "Widget Reliability Engineer", "application_confirmation", 5),
+    ];
+    const { h, applicationId } = await describedApplication(mailbox);
+
+    mailbox.push(
+      msg("m2", "t1", "Widgetworks", "Widget Reliability Engineer", "application_rejection", 1),
+    );
+    await runScan(h);
+
+    // The rejection really did land -- otherwise this test would be asserting
+    // that nothing happened, which nothing could clobber.
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("rejected");
+    expect(await storedDescriptions(h.userId)).toEqual([TYPED_DESCRIPTION]);
   });
 });
