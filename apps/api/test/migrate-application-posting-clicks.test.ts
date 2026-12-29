@@ -28,7 +28,11 @@ import { readPostgresConfig } from "../src/db/config.js";
 // end to end against the real route). `identifies_something_check` is not
 // re-homed anywhere: 1799100000000 made `posting_url` NOT NULL, which now
 // always satisfies that CHECK's own OR clause first, so it can no longer
-// fail via ordinary INSERT -- see that migration's header, point 1.
+// fail via ordinary INSERT -- see that migration's header, point 1. See
+// test/application-posting-clicks-schema.test.ts's own header for the full,
+// exhaustive accounting of where every one of the original 16 assertions
+// (not just these four) lives now -- this paragraph is a summary, not the
+// ledger.
 //
 // What THIS file still checks, and only this: up() creates a usable table
 // and down() really removes it -- which can only ever be exercised while

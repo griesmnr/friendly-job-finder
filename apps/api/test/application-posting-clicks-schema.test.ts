@@ -17,14 +17,26 @@ import { truncateTestTables } from "./helpers/test-db-guard.js";
 // newest. This file is their permanent home, so landing migration N+1 can
 // never again silently stop exercising them.
 //
-// Deliberately NOT re-covering here (see c8c199b's own scope):
+// NOT re-covered here -- the full list, not a sample, because this ticket
+// exists precisely because an earlier "not re-covered" accounting turned
+// out to be wrong by omission. Every one of the retired test's original 16
+// assertions beyond the rollback is accounted for below, either restored
+// in THIS file or already pinned, behaviourally, somewhere else:
+//
 //   - `application_posting_clicks_identifies_something_check`. Since
 //     1799100000000 made `posting_url` NOT NULL, this CHECK's own OR clause
 //     ("application_id IS NOT NULL OR posting_url IS NOT NULL") can never
 //     fail via ordinary INSERT any more -- posting_url's own NOT NULL
 //     constraint is stricter and fires first. It's effectively dead code
 //     now (see that migration's header, point 1), so there is nothing live
-//     left here to pin.
+//     left here to pin. THAT NOT NULL ITSELF IS PINNED, not merely assumed:
+//     test/delete-application.test.ts's "a click row that would identify
+//     nothing cannot be created, even bypassing the API" asserts the
+//     rejection against the live schema this file also uses. If `posting_url`
+//     NOT NULL is ever relaxed, that test goes red in the same commit, and
+//     `identifies_something_check` becomes reachable again -- at which
+//     point IT needs rescuing back into a live test, the same way this
+//     ticket just did for `surface_not_blank`.
 //   - Both parents' cascade behaviour. `user_id -> users` ON DELETE CASCADE
 //     is pinned by test/reset-user.test.ts's catalog-driven foreign-key
 //     check (EXPECTED_CASCADE_FOREIGN_KEYS); `application_id -> applications`
@@ -33,7 +45,28 @@ import { truncateTestTables } from "./helpers/test-db-guard.js";
 //     real DELETE route by test/delete-application.test.ts's "posting
 //     clicks outlive the application (ticket 579a412)" describe block.
 //     Neither of those is a self-retiring migration test, so neither needed
-//     rescuing.
+//     rescuing. ONE CAVEAT, worth being honest about rather than presenting
+//     as equivalent: reset-user.test.ts's check reads the DECLARED ON
+//     DELETE action out of pg_catalog, where the retired test observed an
+//     ACTUAL DELETE removing rows. Postgres guarantees the declaration
+//     implies the behaviour, and a mutation that broke the declared action
+//     was caught loudly when this was checked -- but it is a trade of a
+//     live catalog read for a live DELETE, not a strictly stronger
+//     replacement.
+//   - `clicked_at`'s default, the bigserial `id`'s type, and the
+//     stored-row round-trip (what you insert is what comes back) are all
+//     asserted together by test/posting-clicks.test.ts's "records a click,
+//     capturing the application's job_url ... and answers 201", which
+//     checks `body.clickedAt` is a real date, `typeof body.id === "string"`,
+//     and the stored row matches exactly.
+//   - APPEND-ONLY -- a second click on the same application is a second
+//     row, not a conflict -- is pinned by that same file's "APPEND-ONLY:
+//     two clicks on the same application are two independent rows, not a
+//     conflict".
+//   - `application_id`'s nullability (the column accepts NULL and the row
+//     survives) is pinned by test/delete-application.test.ts's "posting
+//     clicks outlive the application (ticket 579a412)" block, which reads
+//     the row back with `application_id` NULL after the SET NULL fires.
 //
 // Runs against the already-migrated per-run test database, same as
 // test/posting-clicks.test.ts and test/db.test.ts -- no throwaway schema,
