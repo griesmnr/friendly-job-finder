@@ -2,6 +2,7 @@ import type {
   ApplicationResponse,
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
+  ApplyBotPlanEntry,
   ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -403,6 +404,63 @@ describe("ApplyBotNeedsInputSection", () => {
     expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-file")).toHaveTextContent(
       /resume/i,
     );
+  });
+
+  it("falls back to the submission value when a stale/invalid persisted plan carries no label (review finding, ticket 0c6494c)", async () => {
+    // `applybot_job_plans.plan` is persisted jsonb that `findApplyJobPlan`
+    // casts with no validation -- a row written before this ticket has
+    // neither new field at all, and the real type cast lies about that at
+    // compile time. `as unknown as ApplyBotPlanEntry[]` simulates exactly
+    // that: a runtime shape TypeScript would otherwise refuse to let this
+    // test construct.
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            plan: makePlan({
+              plan: {
+                entries: [
+                  {
+                    action: "fill",
+                    controlId: "c-option-no-label",
+                    preferenceKey: "authorizedToWorkInUs",
+                    value: { kind: "option", option: "Yes" },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "Authorized to work?",
+                  },
+                  {
+                    action: "fill",
+                    controlId: "c-options-no-labels",
+                    preferenceKey: "aiToolsUsed",
+                    value: { kind: "options", options: ["Claude", "Cursor"] },
+                    derivation: "stored",
+                    polarity: "direct",
+                    label: "AI tools used",
+                  },
+                ] as unknown as ApplyBotPlanEntry[],
+                questions: [],
+                rejectedMappings: [],
+              },
+            }),
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    // Before the fix: empty string for "option" and a thrown TypeError
+    // (`Cannot read properties of undefined (reading 'join')`) for
+    // "options", which `DashboardPage.tsx` has no `ErrorBoundary` around
+    // and which would therefore unmount the whole tree.
+    expect(
+      screen.getByTestId("applybot-plan-entry-fill-job-1-c-option-no-label"),
+    ).toHaveTextContent("Yes");
+    expect(
+      screen.getByTestId("applybot-plan-entry-fill-job-1-c-options-no-labels"),
+    ).toHaveTextContent("Claude, Cursor");
   });
 
   it("does not render the plan's own ask entries a second time (job.questions already shows them)", async () => {
