@@ -1509,20 +1509,71 @@ and ApplyBot can never use.
 
 ### 6.8 What a pause looks like
 
+*Amended 2026-12-28 (ticket `17f5e3d`), corrected in place rather than
+rewritten: this section described a pause as one thing. Building child #6
+(`b1f1a40`) proved it is two — a **field** question and a **structural**
+notice — and children #7 and #8 were being designed against the one-thing
+version. Nothing below is deleted; the parts that misled are marked where
+they stood.*
+
 - Status `needs_human`, phase pre-submit, `submit_attempted_at IS NULL` →
-  structurally resumable (§5.3).
-- A durable, structured reason: a list of questions, each with the question
-  text **exactly as the user would read it on the form**, the control shape
-  (text / choice / multi-choice / file / date), and the option list where
-  there is one. The existing `error` text column is the wrong home for
-  this — it is a human sentence, and `applybot_jobs_error_explains_status`
-  requires one. Keep `error` as the one-line summary and put the questions
-  in their own table (`applybot_job_questions`, one row per question, FK to
-  the job), which is also the shape a later answer bank can read (§4.3).
+  structurally resumable (§5.3). **Corrected 2026-12-28: that is true of
+  the row and is not a claim about the user's situation.** The status,
+  phase and column combination is exactly what §5.3's CHECKs and write-once
+  trigger make safe to resume — the schema permits the write. Whether
+  resuming gets the *user* anywhere depends on which of the two kinds below
+  paused the job: for a field question it does; for a structural notice it
+  does not, because the row's resumability and the user's ability to make
+  progress are not the same fact. See the second bullet for the split, and
+  §5.3 for the row-level guarantee itself, which this amendment does not
+  change.
+- A durable, structured reason — and, as of `fa0a422` (merged), the reason
+  comes in one of **two kinds**, carried by the explicit, CHECK-constrained
+  `applybot_job_questions.kind` column (`'field' | 'structural'`, NOT NULL
+  — migration `1798900000000_applybot-question-kind.ts`), not by a
+  convention over an empty `options` array:
+  - **A field question** — "Years of experience with Python?" — is what
+    this bullet originally described, and every clause of the original
+    text is true of this kind only: the question text **exactly as the
+    user would read it on the form**, the control shape (text / choice /
+    multi-choice / file / date), and the option list where there is one.
+    The user answers it, and the answer is what resuming consumes.
+  - **A structural notice** — a multi-page form (§6.5) or a submit control
+    ApplyBot could not resolve, including an adapter refusing to submit —
+    has none of that. There is no control shape, no option list, and **no
+    answer to give**: what ApplyBot got stuck on is the form's *shape*, not
+    one of its fields, so "the question text exactly as the user would
+    read it on the form" cannot apply. It renders as a sentence describing
+    what stopped ApplyBot, with a present-but-empty option list for
+    display (`STRUCTURAL_PAUSE_OPTIONS`) and deliberately no input —
+    an earlier version of this notice phrased it as a yes/no question the
+    dashboard had no way to accept an answer to, caught in `b1f1a40`'s own
+    review and fixed there. **Resuming does not help**: `plan` re-reads the
+    same page, hits the same refusal, and pauses again, appending a
+    near-duplicate notice at the next ordinal rather than changing the
+    row's state — the history grows, the user's situation does not. The
+    row stays structurally resumable in the §5.3 sense the whole time;
+    that sense is about what the schema permits, not about whether doing
+    it helps. The user's actual way out of a structural pause is the
+    abandon route (ticket `5774682`), **in flight as of this writing and
+    referenced here as the exit once it exists — this section does not
+    assert it exists yet.** Until it lands, a structural pause's only
+    other exit is finishing the application outside ApplyBot, on the apply
+    link the plan recorded.
+
+  `error` stays the one-line summary `applybot_jobs_error_explains_status`
+  requires; the questions — of either kind — live in their own table
+  (`applybot_job_questions`, one row per question, FK to the job), which is
+  also the shape a later answer bank can read (§4.3).
 - The fill plan is recorded alongside, so the user sees what ApplyBot *did*
   decide, not only what it got stuck on. That is the reviewable artifact
   `prep_only` needs (§7.2) and it is also the best possible debugging
-  record for an adapter bug.
+  record for an adapter bug. **Confirmed as shipped, 2026-12-28:** this was
+  unmet when `b1f1a40` was first submitted — the plan was fetched and only
+  its apply URL rendered — and the ticket's own review caught the gap
+  before merge; the dashboard now renders the plan's fill and skip entries
+  alongside the questions, of either kind, so this bullet reads correctly
+  against what is on `main` and needs no further change.
 
 ---
 
