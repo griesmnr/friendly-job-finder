@@ -954,12 +954,8 @@ describe("fill, against a real page", () => {
     // sibling -- which does not exist, so BOTH radios read unchecked --
     // not "auth_yes" ticked. Checking both the chosen and the NOT-chosen
     // member is what makes a label/value swap visible either way.
-    expect(await page.locator('input[name="work_auth"][value="auth_yes"]').isChecked()).toBe(
-      true,
-    );
-    expect(await page.locator('input[name="work_auth"][value="auth_no"]').isChecked()).toBe(
-      false,
-    );
+    expect(await page.locator('input[name="work_auth"][value="auth_yes"]').isChecked()).toBe(true);
+    expect(await page.locator('input[name="work_auth"][value="auth_no"]').isChecked()).toBe(false);
   });
 
   it("attaches the resume as an in-memory Buffer: the page receives the bytes, nothing touches the disk", async () => {
