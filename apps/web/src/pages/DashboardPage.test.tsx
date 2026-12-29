@@ -5856,6 +5856,24 @@ describe("DashboardPage", () => {
       return fetchMock;
     }
 
+    /*
+      Ticket 78a59aa note on this describe's expected strings. The queue
+      line gained a THIRD element, "N waiting on you", because a
+      `needs_human` job is counted as neither queued nor running and the
+      line therefore read "empty" while a card for that job sat on screen.
+      Every assertion below reads ", 0 waiting on you." for the same
+      reason: `mockFetchWithQueue` does not script GET
+      /applybot/jobs/needs-input at all, so that read falls through to the
+      applications body, has no `jobs` array, and is decoded as a FAILURE
+      -- which ApplyBotNeedsInputSection folds into "nothing paused" and
+      so reports as 0. That is the documented failure posture (see
+      LoadState and `onPausedCountChange`), not an accident of this
+      helper: a failed read renders no cards, so it must also count no
+      cards, or the line and the cards would disagree again on the one
+      path where comparing them is hardest. The running/queued numbers
+      these tests are actually about are unchanged.
+    */
+
     const oneApplicationBody: ListApplicationsResponse = {
       applications: [
         makeApplication({ id: "1", company: "Acme", role: "Engineer", currentStatus: "backlog" }),
@@ -5923,7 +5941,7 @@ describe("DashboardPage", () => {
 
       await waitFor(() => {
         expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-          "ApplyBot: 1 running, 2 queued.",
+          "ApplyBot: 1 running, 2 queued, 0 waiting on you.",
         );
       });
       // Neither row's OWN application has anything to do with this queue
@@ -5960,7 +5978,7 @@ describe("DashboardPage", () => {
 
       await waitFor(() => {
         expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-          "ApplyBot: 0 running, 1 queued.",
+          "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
         );
       });
 
@@ -5997,7 +6015,7 @@ describe("DashboardPage", () => {
 
       await waitFor(() => {
         expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-          "ApplyBot: 0 running, 1 queued.",
+          "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
         );
       });
       expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
@@ -6017,7 +6035,7 @@ describe("DashboardPage", () => {
 
         await waitFor(() => {
           expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot: 0 running, 1 queued.",
+            "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
           );
         });
         const queueCalls = () =>
@@ -6056,7 +6074,7 @@ describe("DashboardPage", () => {
 
         await waitFor(() => {
           expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot: 0 running, 1 queued.",
+            "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
           );
         });
         const timersBeforeUnmount = vi.getTimerCount();
@@ -6088,7 +6106,7 @@ describe("DashboardPage", () => {
 
       await waitFor(() => {
         expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-          "ApplyBot: 0 running, 1 queued.",
+          "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
         );
       });
 
@@ -6098,7 +6116,18 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
     });
 
-    it("is right-aligned and sits after the application list in the DOM -- under the search results, per Nicole's placement (ticket c7b29e1)", async () => {
+    /**
+     * SUPERSEDES c7b29e1's "sits after the application list" assertion
+     * (ticket 78a59aa). That placement is why Nicole could not find the
+     * queue at all: below the whole application list, it was several
+     * screens down on any real dashboard. Her c7b29e1 words were "I want
+     * it right aligned, like, with the rest of the stuff, like, with the
+     * search. You can put it under the search results, the apply bot
+     * queue, or whatever" -- the alignment is the firm half and the "or
+     * whatever" marks the rest permissive, so `text-right` is kept and
+     * only the position moves.
+     */
+    it("is right-aligned, bordered, and sits ABOVE the application list -- findable without scrolling (ticket 78a59aa, superseding c7b29e1's placement)", async () => {
       mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 1, runningCount: 0 }]);
 
       render(<DashboardPage />);
@@ -6109,14 +6138,25 @@ describe("DashboardPage", () => {
       const queueStatus = screen.getByTestId("applybot-queue-status");
       expect(queueStatus.className.split(/\s+/)).toContain("text-right");
 
-      // "Under the search results" -- the application list (the search
-      // results themselves) must come BEFORE this line in document order,
-      // not after. This was previously the other way around: the queue
-      // line rendered above the header's status/search block entirely.
+      // A BOUNDARY, not a bare paragraph. The old line had nothing to
+      // recognise as "the queue display" even once you reached it.
+      const panelClasses = screen.getByTestId("applybot-queue").className.split(/\s+/);
+      expect(panelClasses).toContain("border");
+      expect(panelClasses).toContain("rounded-lg");
+
+      // Above the application list in document order -- the fix for
+      // findability. Pinned as a position, not a pixel count, because
+      // that is the property that was wrong.
       const applicationList = screen.getByTestId("application-list");
       expect(
-        applicationList.compareDocumentPosition(queueStatus) & Node.DOCUMENT_POSITION_FOLLOWING,
+        queueStatus.compareDocumentPosition(applicationList) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
+
+      // And immediately above "Needs your input" when that is on screen
+      // too -- the two surfaces that used to contradict each other now sit
+      // together. (Nothing is paused in this test, so only the ordering
+      // against the list is checked here; the paired case is pinned in
+      // the paused-job describe below.)
     });
   });
 
@@ -6226,7 +6266,7 @@ describe("DashboardPage", () => {
 
         await waitFor(() => {
           expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot: 1 running, 0 queued.",
+            "ApplyBot: 1 running, 0 queued, 0 waiting on you.",
           );
         });
         // Nothing paused yet, and the paused list has been read exactly
@@ -6268,7 +6308,7 @@ describe("DashboardPage", () => {
         // timer does not exist until it resolves.
         await waitFor(() => {
           expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot: 1 running, 0 queued.",
+            "ApplyBot: 1 running, 0 queued, 0 waiting on you.",
           );
         });
         await act(async () => {
@@ -6396,6 +6436,283 @@ describe("DashboardPage", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  /**
+   * Ticket 78a59aa. Nicole, dogfooding on 2026-12-29: "now I don't see the
+   * apply bot queue anywhere ... if that feature flag is on, shouldn't I
+   * always have a good concept of the apply bot queue visually?"
+   *
+   * TWO defects behind that, and these tests cover the second one. The
+   * first was placement and weight (see the placement test in the queue
+   * display describe above). The second is that
+   * `getApplyBotQueueStatusForUser` is `status IN ('queued', 'running')`
+   * and a `needs_human` job is NEITHER -- so while a job sat waiting for
+   * her answer the line read "ApplyBot queue is empty." with the card for
+   * that exact job a few pixels below it.
+   *
+   * MEASURED ON `main` BEFORE BUILDING, not inferred: rendering with one
+   * paused job on the wire and the queue reporting 0/0 produced the
+   * paused-job card AND "ApplyBot queue is empty." at the same time.
+   *
+   * These drive both endpoints through the server mock, the same way
+   * c348eaa's tests do, because the number the line shows has to come from
+   * what the section actually fetched -- deriving it any other way is how
+   * the two could disagree again.
+   */
+  describe("a job waiting on the user is part of the queue (ticket 78a59aa)", () => {
+    const oneApplicationBody: ListApplicationsResponse = {
+      applications: [
+        makeApplication({
+          id: "app-1",
+          company: "Acme",
+          role: "Engineer",
+          currentStatus: "backlog",
+        }),
+      ],
+      pagination: { limit: 20, offset: 0, total: 1 },
+    };
+
+    function makePausedJob(jobId: string): unknown {
+      return {
+        jobId,
+        applicationId: "app-1",
+        summary: "ApplyBot needs one answer before it can fill this application in.",
+        pausedAt: "2026-12-29T12:00:00.000Z",
+        questions: [
+          {
+            id: `q-${jobId}`,
+            ordinal: 1,
+            questionText: "How many years of Kubernetes experience do you have?",
+            controlKind: "text",
+            options: null,
+            structural: false,
+            answer: null,
+            answeredAt: null,
+          },
+        ],
+        plan: null,
+      };
+    }
+
+    /** Both ApplyBot reads, scripted per call and then sticking on the last entry. */
+    function mockFetchWithPausedJobs(
+      queueResponses: readonly { queuedCount: number; runningCount: number }[],
+      needsInputResponses: readonly { jobs: unknown[] }[],
+    ): ReturnType<typeof vi.fn> {
+      let queueCall = 0;
+      let needsInputCall = 0;
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          const response = queueResponses[Math.min(queueCall, queueResponses.length - 1)];
+          queueCall += 1;
+          return Promise.resolve(jsonResponse({ applicationIds: [], ...response }));
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          const response =
+            needsInputResponses[Math.min(needsInputCall, needsInputResponses.length - 1)];
+          needsInputCall += 1;
+          return Promise.resolve(jsonResponse(response));
+        }
+        if (url.includes("/applybot/jobs/") && url.includes("/resume")) {
+          return Promise.resolve(jsonResponse({ status: "resumed" }));
+        }
+        return Promise.resolve(jsonResponse(oneApplicationBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    it("does not say the queue is empty while a job is waiting on the user -- THE defect this ticket turns on", async () => {
+      // Exactly the state measured on `main`: nothing queued, nothing
+      // running, one job paused on a question. `main` rendered the card
+      // and "ApplyBot queue is empty." simultaneously.
+      mockFetchWithPausedJobs(
+        [{ queuedCount: 0, runningCount: 0 }],
+        [{ jobs: [makePausedJob("job-1")] }],
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+      });
+      const queueStatus = screen.getByTestId("applybot-queue-status");
+      expect(queueStatus).toHaveTextContent("ApplyBot: 0 running, 0 queued, 1 waiting on you.");
+      // The sentence that was false. Asserted as an absence as well as a
+      // presence, because "empty" is the specific word that lied.
+      expect(queueStatus).not.toHaveTextContent("empty");
+
+      // And the two surfaces that contradicted each other now sit
+      // together: the queue immediately above the cards it describes.
+      const needsInput = screen.getByTestId("applybot-needs-input");
+      expect(
+        screen.getByTestId("applybot-queue").compareDocumentPosition(needsInput) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    });
+
+    it("counts running, queued and waiting-on-you as three separate things in one line", async () => {
+      mockFetchWithPausedJobs(
+        [{ queuedCount: 2, runningCount: 1 }],
+        [{ jobs: [makePausedJob("job-1"), makePausedJob("job-2")] }],
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 1 running, 2 queued, 2 waiting on you.",
+        );
+      });
+      // queuedCount/runningCount are NOT redefined (c348eaa deliberately
+      // did not redefine them either) -- the paused jobs are a third
+      // number, and "busy" still means the bot is moving. Both rows'
+      // buttons read busy here because 1 running + 2 queued is genuinely
+      // busy, which is the pre-existing global rule, unchanged.
+      for (const button of screen.getAllByTestId("apply-for-me-button")) {
+        expect(button).toHaveTextContent(/^Add to ApplyBot queue$/);
+      }
+    });
+
+    it("a paused job alone does not make the bot read as busy -- the third element is a count, not a redefinition", async () => {
+      mockFetchWithPausedJobs(
+        [{ queuedCount: 0, runningCount: 0 }],
+        [{ jobs: [makePausedJob("job-1")] }],
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent("waiting on you");
+      });
+      // `isApplyBotBusy` answers "is the bot moving right now", and a job
+      // stalled on a question means it is NOT. If the paused count had
+      // been folded into queuedCount/runningCount instead of added
+      // alongside them, this button would read busy.
+      expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(/^Apply with ApplyBot$/);
+    });
+
+    it("still says a genuinely empty queue is empty, in words, rather than disappearing", async () => {
+      mockFetchWithPausedJobs([{ queuedCount: 0, runningCount: 0 }], [{ jobs: [] }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot queue is empty.",
+        );
+      });
+      // 633c31a's "distinguish nothing-ran from nothing-happened": the
+      // panel is STILL THERE with nothing in the queue. A queue that only
+      // existed while it was busy would be a notification wearing a
+      // queue's clothes, and it is also how she lost it in the first
+      // place.
+      expect(screen.getByTestId("applybot-queue")).toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+    });
+
+    it("renders nothing at all until the paused count is known too -- no flash of a false 'empty'", async () => {
+      // The queue answers immediately; the paused list never resolves.
+      // Showing "ApplyBot queue is empty." in that window would flash the
+      // exact sentence this ticket exists to delete, on every load.
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(
+            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+          );
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(jsonResponse(oneApplicationBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      await act(async () => {});
+      expect(screen.queryByTestId("applybot-queue")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
+    });
+
+    it("a job that pauses while the page is open enters the line too, with no reload", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        // c348eaa's own transition, read through the queue line this time:
+        // the poll's LAST tick is the one that observes the pause, because
+        // a needs_human job is what drains the counts to zero. Before this
+        // ticket that tick is exactly where the line went silent.
+        mockFetchWithPausedJobs(
+          [
+            { queuedCount: 0, runningCount: 1 },
+            { queuedCount: 0, runningCount: 0 },
+          ],
+          [{ jobs: [] }, { jobs: [makePausedJob("job-1")] }],
+        );
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 1 running, 0 queued, 0 waiting on you.",
+          );
+        });
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 0 running, 0 queued, 1 waiting on you.",
+          );
+        });
+        expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("takes a resumed job back out of the line -- the count follows the cards in both directions", async () => {
+      mockFetchWithPausedJobs(
+        [{ queuedCount: 0, runningCount: 0 }],
+        [{ jobs: [makePausedJob("job-1")] }],
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 0 queued, 1 waiting on you.",
+        );
+      });
+
+      fireEvent.click(screen.getByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      // A resume removes the card locally, with no refetch -- so the line
+      // has to follow that local removal, not a fresh server read. If it
+      // were sourced from the queue endpoint it would still be reading
+      // "1 waiting on you" with no card under it.
+      await waitFor(() => {
+        expect(screen.queryByTestId("applybot-paused-job-job-1")).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+        "ApplyBot queue is empty.",
+      );
     });
   });
 
@@ -10186,17 +10503,48 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("application-preferences-link")).not.toBeInTheDocument();
       // 6. the calm queue display (ticket b3235ef)
       expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
+      // 7. and its surrounding panel (ticket 78a59aa) -- a SEPARATE
+      //    element from the status line it wraps, and the one that now
+      //    carries the border, the background and the page position. The
+      //    status line vanishing does not prove the panel did.
+      //
+      //    MEASURED LIMIT OF THIS ASSERTION, found by mutating the panel's
+      //    own `APPLYBOT_UI_ENABLED &&` guard away: this test still
+      //    passes. It is the same defence in depth the mid-session
+      //    flip test above was written for -- with the flag off the queue
+      //    effect never fetches, so `applyBotQueue` stays null and the
+      //    panel cannot render whatever its JSX guard says. That test,
+      //    which flips the flag AFTER the state is populated, is what
+      //    actually kills that mutant (confirmed: it is the only failure).
+      //    Keep this line anyway -- it pins the surface list, which is
+      //    what this test is for -- but do not read it as covering the
+      //    guard.
+      expect(screen.queryByTestId("applybot-queue")).not.toBeInTheDocument();
+      // 8. the paused-jobs section (ticket b1f1a40). Gated by the same
+      //    flag, and from ticket 78a59aa it is also what feeds the queue
+      //    panel its paused count -- so with the flag off that wire must
+      //    not exist either, in both directions.
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
       // And by accessible name, not just test id.
       expect(screen.queryByRole("button", { name: /apply with applybot/i })).toBeNull();
       expect(screen.queryByRole("link", { name: /applybot preferences/i })).toBeNull();
+      // Nothing anywhere on the page mentions ApplyBot by name -- the
+      // catch-all for a surface nobody thought to list above (ticket
+      // 78a59aa: "no ApplyBot affordance of ANY kind"). Scoped to the
+      // rendered text, so it cannot be satisfied by an element that is
+      // merely hidden.
+      expect(document.body.textContent ?? "").not.toMatch(/applybot/i);
       // Non-ApplyBot neighbours are untouched.
       expect(screen.getByTestId("settings-link")).toBeInTheDocument();
       expect(screen.getByTestId("preferences-link")).toBeInTheDocument();
       // With the flag off there is nothing to feed the queue display, so
-      // it must never even fetch -- not just hide once loaded.
-      expect(
-        fetchMock.mock.calls.some((call) => String(call[0]).includes("/applybot/jobs/queue")),
-      ).toBe(false);
+      // it must never even fetch -- not just hide once loaded. Both
+      // ApplyBot reads an open dashboard makes, not only the queue one:
+      // ticket 78a59aa made the needs-input read feed the queue panel, so
+      // a leak of EITHER would put a number on screen.
+      for (const endpoint of ["/applybot/jobs/queue", "/applybot/jobs/needs-input"]) {
+        expect(fetchMock.mock.calls.some((call) => String(call[0]).includes(endpoint))).toBe(false);
+      }
     });
 
     it("hides the confirmation line even if the toast state had been set", async () => {

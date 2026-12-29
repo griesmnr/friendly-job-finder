@@ -1088,4 +1088,145 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
     });
   });
+  /**
+   * Ticket 78a59aa. The queue display on the dashboard said "ApplyBot
+   * queue is empty." while a card from this very section sat under it,
+   * because GET /applybot/jobs/queue counts `queued` and `running` only
+   * and a `needs_human` job is neither. The fix sources the third number
+   * from HERE rather than widening that endpoint -- see the prop's own
+   * comment for why (the endpoint's predicate is not this section's, so a
+   * bare `status = 'needs_human'` count would report jobs this list
+   * deliberately excludes and has no resolution path for).
+   *
+   * These pin the component's half of that contract. The wiring into the
+   * dashboard is pinned by DashboardPage's own tests.
+   */
+  describe("reporting the paused count upward (ticket 78a59aa)", () => {
+    it("reports null before the first fetch resolves, then the count -- never a premature 0", async () => {
+      // `null` is what stops the dashboard from rendering "empty" during
+      // the window before this section knows anything. A 0 here would
+      // flash the exact false sentence the ticket exists to delete.
+      let resolveList:
+        | ((value: { ok: true; data: { jobs: ReturnType<typeof makeJob>[] } }) => void)
+        | undefined;
+      mockList.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveList = resolve as typeof resolveList;
+          }) as ReturnType<typeof listApplyBotJobsNeedingInput>,
+      );
+      const onPausedCountChange = vi.fn();
+
+      render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication()]}
+          onPausedCountChange={onPausedCountChange}
+        />,
+      );
+
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenCalledWith(null));
+      expect(onPausedCountChange).not.toHaveBeenCalledWith(0);
+
+      await act(async () => {
+        resolveList?.({ ok: true, data: { jobs: [makeJob()] } });
+      });
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenLastCalledWith(1));
+    });
+
+    it("reports the count even though it renders nothing when the count is 0", async () => {
+      // The two early returns render nothing, and 0 is precisely the
+      // answer the queue display needs in order to say "empty" truthfully.
+      // It has to reach the parent from a component that is visually
+      // absent.
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [] } });
+      const onPausedCountChange = vi.fn();
+
+      render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication()]}
+          onPausedCountChange={onPausedCountChange}
+        />,
+      );
+
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenLastCalledWith(0));
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+    });
+
+    it("reports 0 on a failed fetch, matching what it renders", async () => {
+      // This section's documented posture is that a failure renders
+      // exactly like "nothing paused" (see LoadState). So it must COUNT as
+      // nothing paused too -- otherwise the line and the cards go back
+      // into disagreement on the one path where comparing them is hardest.
+      mockList.mockResolvedValue({ ok: false, status: 500 });
+      const onPausedCountChange = vi.fn();
+
+      render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication()]}
+          onPausedCountChange={onPausedCountChange}
+        />,
+      );
+
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenLastCalledWith(0));
+    });
+
+    it("reports again when a job leaves the list -- the count follows the cards in both directions", async () => {
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      const onPausedCountChange = vi.fn();
+
+      render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication()]}
+          onPausedCountChange={onPausedCountChange}
+        />,
+      );
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenLastCalledWith(1));
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      // A resume removes the card locally with no refetch, so this is the
+      // local removal reaching the parent -- not a fresh server read.
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenLastCalledWith(0));
+    });
+
+    it("does not re-report on a parent re-render that changes nothing -- the count is the trigger, not the callback's identity", async () => {
+      // DashboardPage passes an inline arrow, so a fresh function identity
+      // arrives on every one of its renders. If identity were the
+      // dependency this would fire on each of them.
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+      const onPausedCountChange = vi.fn();
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication()]}
+          onPausedCountChange={onPausedCountChange}
+        />,
+      );
+      await waitFor(() => expect(onPausedCountChange).toHaveBeenLastCalledWith(1));
+      const callsAfterLoad = onPausedCountChange.mock.calls.length;
+
+      for (let i = 0; i < 3; i += 1) {
+        rerender(
+          <ApplyBotNeedsInputSection
+            applications={[makeApplication()]}
+            onPausedCountChange={() => onPausedCountChange(-1)}
+          />,
+        );
+      }
+      await act(async () => {});
+
+      expect(onPausedCountChange.mock.calls.length).toBe(callsAfterLoad);
+      expect(onPausedCountChange).not.toHaveBeenCalledWith(-1);
+    });
+
+    it("works with no callback at all -- the prop is optional", async () => {
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      expect(await screen.findByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+    });
+  });
 });

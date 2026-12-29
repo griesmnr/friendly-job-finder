@@ -242,6 +242,7 @@ function withoutJobIds<T>(map: Record<string, T>, jobIds: ReadonlySet<string>): 
 export function ApplyBotNeedsInputSection({
   applications,
   refreshToken = 0,
+  onPausedCountChange,
 }: {
   applications: readonly Pick<ApplicationResponse, "id" | "company" | "role">[];
   /**
@@ -269,6 +270,46 @@ export function ApplyBotNeedsInputSection({
    * not by this default.
    */
   refreshToken?: number;
+  /**
+   * How many jobs are waiting on the user right now -- reported UPWARD to
+   * DashboardPage so its queue display can include them (ticket 78a59aa),
+   * and `null` while this section has not resolved its first fetch.
+   *
+   * THE RETURN PATH ON c348eaa's OWN WIRE. That ticket gave the dashboard
+   * a way to tell this section when to look; this is the answer coming
+   * back. The division of labour is unchanged and deliberate -- the
+   * dashboard says WHEN, this section still owns the fetch, the decode and
+   * the failure posture, and hands back only a count derived from what it
+   * actually decided to render.
+   *
+   * WHY THE COUNT COMES FROM HERE AND NOT FROM THE QUEUE ENDPOINT. The
+   * defect this fixes is that the queue line and the cards below it
+   * CONTRADICTED each other: the line said "empty" while a card sat right
+   * next to it. Adding a `needs_human` count to GET /applybot/jobs/queue
+   * would have fixed the number and left the contradiction reachable in
+   * the other direction, because the two predicates are not the same one.
+   * This section's list is `status = 'needs_human' AND phase =
+   * ANY(PRE_SUBMIT_PHASES)`; a bare `status = 'needs_human'` count also
+   * counts a job at or past the submit boundary, which
+   * listApplyJobsNeedingInputForUser deliberately excludes because there
+   * is nothing to answer and no resolution path for it at all (see
+   * EnqueueOutcome's `needs-human` comment in apps/api's jobs.ts, and
+   * abandonApplyJob's predicate, which refuses that case on purpose).
+   * That would report "1 waiting on you" with no card anywhere and nothing
+   * the user could do about it -- a new silence of exactly the shape this
+   * ticket exists to remove. Derived from the rendered list instead, the
+   * line and the cards cannot disagree, because there is only one answer.
+   *
+   * A FAILED FETCH REPORTS 0, NOT null. That is this section's documented
+   * posture folded through unchanged (see LoadState): a failure renders
+   * exactly like "nothing paused", so it must also COUNT as nothing
+   * paused. Anything else would put the line and the cards back into
+   * disagreement on the one path where comparing them is hardest.
+   *
+   * OPTIONAL, like `refreshToken`: this section still works rendered on
+   * its own, and the real wiring is pinned by DashboardPage's own tests.
+   */
+  onPausedCountChange?: (pausedCount: number | null) => void;
 }) {
   const [state, setState] = useState<LoadState>({ phase: "loading" });
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -508,6 +549,36 @@ export function ApplyBotNeedsInputSection({
     }
     removeJob(jobId);
   }
+
+  /**
+   * Reports `pausedCount` upward whenever it changes (ticket 78a59aa) --
+   * see the prop's own comment for why this section is the source of that
+   * number rather than the queue endpoint.
+   *
+   * THE CALLBACK LIVES IN A REF ON PURPOSE. DashboardPage passes an inline
+   * arrow, so a fresh function identity arrives on every one of its
+   * renders; depending on it directly would fire this effect on renders
+   * where the count had not moved at all. The COUNT is the honest
+   * dependency -- this effect's whole job is "tell the parent when this
+   * number changes" -- and the ref keeps the call current without making
+   * identity a trigger. The ref-sync effect is declared FIRST so it has
+   * already run by the time the reporting effect fires in the same commit.
+   *
+   * IT RUNS EVEN THOUGH BOTH RETURNS BELOW RENDER NOTHING, which is the
+   * point: zero is the answer the queue display most needs ("nothing is
+   * waiting on you" is what lets the line say "empty" truthfully), and
+   * `null` ("not resolved yet") is what stops the line from saying
+   * anything at all. Both have to reach the parent from a component that
+   * is, visually, absent.
+   */
+  const onPausedCountChangeRef = useRef(onPausedCountChange);
+  useEffect(() => {
+    onPausedCountChangeRef.current = onPausedCountChange;
+  });
+  const pausedCount = state.phase === "loaded" ? state.jobs.length : null;
+  useEffect(() => {
+    onPausedCountChangeRef.current?.(pausedCount);
+  }, [pausedCount]);
 
   if (state.phase === "loading") return null;
 
