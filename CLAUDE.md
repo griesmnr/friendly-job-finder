@@ -627,6 +627,35 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
   a completion notification that is really a stranding -- is still the only
   thing carrying the load. Eighteen strandings, zero prevented by wording.
 
+- **A SCRATCHPAD DIRECTORY INSIDE A WORKTREE GETS COMMITTED BY `git add -A`.**
+  Found twice on 2026-12-29, in two different shapes, on two different
+  tickets. Agents have started putting mutation harnesses at
+  `<worktree>/scratchpad/<ticket>-mut/` -- which is NOT the session scratchpad
+  under `/tmp`, but a real untracked directory inside the repository working
+  tree.
+
+  **Shape one (nuisance):** `git worktree remove` refuses while it is there,
+  so the PM has to clear it or force the removal.
+
+  **Shape two (nearly shipped 688KB to `main`):** the `c5a5100` comment-fix
+  agent ran a blanket add and swept in **18 files belonging to a DIFFERENT
+  agent** -- the reviewer's `m1.py`-`m6.py`, `mutate.sh`, and sixteen vitest
+  and build logs -- alongside its one legitimate 16-line source change. It had
+  been told explicitly to leave that directory alone.
+
+  **Why its own verification missed it, which is the transferable part:** it
+  checked `git diff HEAD -- apps/web/src/pages/DashboardPage.tsx`, scoped to
+  the one file it had edited, and got a clean result -- correctly, for that
+  file. **The scope it passed is exactly what hid the other seventeen.** A
+  diff check scoped to the path you already trust cannot tell you what else
+  you staged.
+
+  So: **stage by explicit path, never `git add -A` or `git add .`**, and
+  verify a commit's contents with `git show HEAD --name-only --format=""`
+  rather than a path-scoped diff. Prefer the session scratchpad at
+  `/tmp/claude-.../scratchpad/<ticket>-.../` over anywhere inside a worktree;
+  if a harness must live in the worktree, it still must never be staged.
+
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.
