@@ -4,6 +4,7 @@ import { buildApp } from "../src/app.js";
 import {
   type ApplyJobQuestionDraft,
   STRUCTURAL_PAUSE_OPTIONS,
+  abandonApplyJob,
   answerApplyJobQuestions,
   beginApplyJobSubmit,
   claimNextApplyJob,
@@ -725,6 +726,137 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     });
     expect(response.statusCode).toBe(404);
 
+    const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(after.answer).toBeNull();
+  });
+
+  // ------------------------------------------------------------------------
+  // Ticket b26ada9: the job moved on while the user's answer form was still
+  // open. Pre-existing for `succeeded`/`failed`/already-`resumed` jobs, and
+  // newly ordinary (not newly broken) now that 5774682's abandon route puts
+  // "End this application" on the same card as the answer form -- a user can
+  // press End and then submit the still-open form, and used to be told it
+  // worked.
+  //
+  // Each status below is reached by a DIFFERENT real sequence of calls, not
+  // by poking the row directly: a single representative wouldn't prove the
+  // write's `status`/`phase` predicate actually covers every one of these,
+  // since each is a different combination of the predicate's two columns at
+  // the moment of the write (resumed: status flips, phase doesn't; failed/
+  // succeeded: both flip, by two different paths; cancelled: status flips to
+  // a value neither resume nor the original pause predicate ever produces).
+  // Every one re-reads the question row afterward -- the caution in this
+  // ticket about trusting a status code alone, same as the ownership test
+  // above already does.
+  // ------------------------------------------------------------------------
+
+  it("404s for a job that was resumed (now queued) and writes nothing, for a stale answer form still open", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, fieldQuestion());
+    const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+
+    const resumed = await resumeApplyJob(fixture.userId, fixture.jobId);
+    expect(resumed.kind).toBe("resumed");
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+      answers: [{ questionId: question.id, answer: "too late" }],
+    });
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("queued");
+    const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(after.answer).toBeNull();
+  });
+
+  it("404s for a job that succeeded after the pause was resumed and re-run, and writes nothing", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, fieldQuestion());
+    const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+
+    const resumed = await resumeApplyJob(fixture.userId, fixture.jobId);
+    expect(resumed.kind).toBe("resumed");
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== fixture.jobId) {
+      throw new Error(`expected to reclaim ${fixture.jobId}`);
+    }
+    const succeeded = await markApplyJobSucceeded(fixture.jobId, claimed.leaseId, {
+      finalUrl: "https://example.com/",
+      pageTitle: "",
+      httpStatus: 200,
+    });
+    expect(succeeded).toBe(true);
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+      answers: [{ questionId: question.id, answer: "too late" }],
+    });
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("succeeded");
+    const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(after.answer).toBeNull();
+  });
+
+  it("404s for a job that failed after the pause was resumed and re-run, and writes nothing", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, fieldQuestion());
+    const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+
+    const resumed = await resumeApplyJob(fixture.userId, fixture.jobId);
+    expect(resumed.kind).toBe("resumed");
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== fixture.jobId) {
+      throw new Error(`expected to reclaim ${fixture.jobId}`);
+    }
+    // Still pre-submit (phase 'navigating', fresh off the claim), so this
+    // lands 'failed', not 'needs_human' -- see recordApplyJobError's own
+    // doc comment on the phase-decides-the-status CASE.
+    const outcome = await recordApplyJobError(fixture.jobId, claimed.leaseId, "the click timed out");
+    expect(outcome).toBe("failed");
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+      answers: [{ questionId: question.id, answer: "too late" }],
+    });
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("failed");
+    const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+    expect(after.answer).toBeNull();
+  });
+
+  it("404s for a job abandoned (cancelled) while its answer form was still open, and writes nothing", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(
+      fixture,
+      leaseId,
+      structuralQuestion("A multi-page form ApplyBot cannot complete."),
+    );
+    const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+
+    const abandoned = await abandonApplyJob(fixture.userId, fixture.jobId);
+    expect(abandoned.kind).toBe("abandoned");
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+      answers: [{ questionId: question.id, answer: "too late" }],
+    });
+    expect(response.statusCode).toBe(404);
+
+    const job = await findApplyJob(fixture.jobId);
+    expect(job?.status).toBe("cancelled");
     const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
     expect(after.answer).toBeNull();
   });
