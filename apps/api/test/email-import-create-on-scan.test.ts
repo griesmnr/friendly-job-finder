@@ -1,3 +1,4 @@
+import type { ApplicationStatus } from "@friendly-job-finder/shared";
 import type { FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
@@ -5,7 +6,9 @@ import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
+  addStatusEvent,
   createAnonymousResumeUpload,
+  createApplication,
   createSession,
   createUser,
   getCurrentApplicationStatus,
@@ -1292,6 +1295,507 @@ describe("scenario 5: a status email arrives after its application was deleted",
       [h.userId],
     );
     expect(rows.rows).toHaveLength(1);
+  });
+});
+
+// ===========================================================================
+// SCENARIO 6 (ticket 7a803c7): A CONFIRMATION AND A REJECTION FOR ONE
+// EMPLOYER IN ONE SCAN, WHERE ONLY THE REJECTION CARRIES A ROLE
+// ===========================================================================
+//
+// SCENARIO 3 ABOVE IS THIS SHAPE WITH THE ROLES EQUAL, and equality is the
+// whole of why it passed. ed55128's in-transaction dedupe is EXACT (company
+// AND role), so with both titles known the second create is refused from
+// inside approveEmailImportCandidate's own transaction and the status pass
+// picks the message up afterwards. Take the title off ONE side and
+// `sameApplication` refuses the pair by construction (a4a782c: a null role
+// never equals a known one, not even another null), the thread guard sees two
+// conversations, and both messages create.
+//
+// MEASURED ON NICOLE'S LIVE DATA, 2026-12-29, read-only. Two Andesite rows,
+// created by one scan 41 ms apart:
+//
+//   row A  Andesite / NULL                           / applied    <- confirmation
+//   row B  Andesite / Software Engineer - Full Stack / rejected    <- rejection
+//
+// The classifier was flawless (verdict `application`, category
+// `application_rejection`, confidence 99, employer read out of the body, full
+// title extracted) and the widened status path was not broken -- the SAME scan
+// used it successfully twice. It simply ran once, in the classification pass,
+// before row A existed; and `isStatusEligibleMessage` then retires a message
+// for good the moment it carries an `application_id`, so there is no later
+// chance. 43 of her 167 applications carry no role at all and six company keys
+// already hold a role-less row beside a titled one, so this is a shape her
+// mailbox keeps producing rather than one unlucky employer.
+//
+// --------------------------------------------------------------------
+// THE WRONG GENERALISATION, NAMED SO NOBODY REACHES FOR IT
+// --------------------------------------------------------------------
+//
+// Nicole raised it herself: whether a rejection SHOULD update or create
+// depends on when she applied, and only one of the three cases is broken.
+//
+//   applied OUTSIDE the 90-day window, confirmation never fetched
+//        -> CREATE a row at `rejected`. The only way it is recorded at all.
+//   applied inside the window, confirmation caught by an EARLIER scan
+//        -> UPDATE through the widened path. Already correct.
+//   confirmation and rejection in the SAME scan
+//        -> UPDATE. The broken one.
+//
+// "A rejection never creates an application" would answer the third case by
+// silently dropping the first, which is the case where creating is the only
+// honest outcome. All three are tested below, the first two as the guard
+// against exactly that over-reach.
+
+/** A row the tracker ALREADY held when the scan started -- an application
+ * created by an earlier scan, or by a live search, or by hand. Scenario 6's
+ * "an earlier scan caught the confirmation" case is built from these, and so
+ * are the two widened updates that must keep working. */
+async function existingApplication(
+  userId: string,
+  company: string,
+  role: string | null,
+  status: ApplicationStatus,
+): Promise<string> {
+  const application = await createApplication({ userId, company, role, origin: "email" });
+  await addStatusEvent({ applicationId: application.id, status, source: "email" });
+  return application.id;
+}
+
+/** GET /email-import/pending-count -- the number behind the button, which is
+ * `rows + statusChoices + dismissedCount` across EVERY scan this user has run
+ * (countPendingEmailImportDecisions). Scenario 6's last test needs it: it is
+ * the one population a candidate stranded by the deferral still shows up in. */
+async function pendingCount(h: Harness): Promise<number> {
+  const response = await h.app.inject({
+    method: "GET",
+    url: "/email-import/pending-count",
+    headers: { cookie: h.cookie },
+  });
+  expect(response.statusCode).toBe(200);
+  return (response.json() as { pendingCount: number }).pendingCount;
+}
+
+/** The email_import_messages row id for a fixture's Gmail id. `messageId` on
+ * the wire is the ROW id, not Gmail's, so correlating a created application or
+ * a status update back to the message it came from needs this. */
+async function messageRowId(gmailMessageId: string): Promise<string> {
+  const result = await pool.query<{ id: string }>(
+    "SELECT id::text AS id FROM email_import_messages WHERE gmail_message_id = $1",
+    [gmailMessageId],
+  );
+  expect(result.rows, `no stored message for ${gmailMessageId}`).toHaveLength(1);
+  return result.rows[0].id;
+}
+
+describe("scenario 6: one employer, one scan, a role-less confirmation and a titled rejection", () => {
+  const ANDESITE_ROLE = "Software Engineer - Full Stack";
+
+  it("ends as ONE application at rejected, and the rejection is a STATUS CHANGE not an addition", async () => {
+    // Nicole's exact shape: two Gmail conversations, so grouping is powerless;
+    // only the rejection carries a title, so the exact dedupe is powerless too.
+    const h = await harness([
+      msg("m-conf", "thread-greenhouse", "Andesite", null, "application_confirmation", 50),
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    // ONE application, where before this ticket there were two.
+    const rows = await pool.query<{ n: string }>(
+      "SELECT count(*)::text AS n FROM applications WHERE user_id = $1",
+      [h.userId],
+    );
+    expect(rows.rows[0].n).toBe("1");
+    expect(await tracker(h.userId)).toEqual([
+      // Still role-less: retitling the row from a titled sibling is ticket
+      // 20429b6's call, not this one's. The STATUS is what was wrong.
+      { company: "Andesite", role: null, status: "rejected" },
+    ]);
+
+    // THE CONFIRMATION IS THE ONE THAT CREATED IT, and that is asserted rather
+    // than assumed -- the fix depends on the confirmation being ATTEMPTED
+    // first, which follows from `classified.rows` being built in
+    // `received_at ASC, id ASC` order. See the reverse-order test below for
+    // what happens when that premise is removed.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({
+      messageId: await messageRowId("m-conf"),
+      company: "Andesite",
+      role: null,
+      status: "applied",
+    });
+    const applicationId = body.createdApplications[0].applicationId;
+
+    // AND THE REJECTION LANDED WHERE A REJECTION BELONGS: the statuses-changed
+    // line, naming this same application -- not the "added" line, which is
+    // where her real scan put it ("Added as Rejected").
+    expect(body.statusUpdates).toHaveLength(1);
+    expect(body.statusUpdates[0]).toMatchObject({
+      messageId: await messageRowId("m-rej"),
+      applicationId,
+      company: "Andesite",
+      status: "rejected",
+    });
+    expect(body.statusChoices).toEqual([]);
+
+    // Both events, in the order the mail says they happened.
+    expect(await timelineOf(applicationId)).toEqual([
+      { status: "applied" },
+      { status: "rejected" },
+    ]);
+  });
+
+  it("keeps the two widened updates that ALREADY worked in that same scan working", async () => {
+    // THE REGRESSION GUARD THE TICKET ASKS FOR BY NAME. Her real scan applied
+    // two widened status updates successfully and produced this one duplicate,
+    // all in the same press of the button -- so the fix has to be measured in
+    // that company, not in isolation. Brightline and Cobalt are rows an
+    // EARLIER scan created from role-less confirmations; their titled
+    // rejections arrive now and must UPDATE, through the path that was always
+    // correct. Andesite is the broken case, in the same scan.
+    const h = await harness([
+      msg("m-conf", "thread-greenhouse", "Andesite", null, "application_confirmation", 50),
+      msg("m-rej-b", "thread-b", "Brightline", "Backend Engineer", "application_rejection", 40),
+      msg("m-rej-c", "thread-c", "Cobalt", "Data Engineer", "application_rejection", 30),
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 5),
+    ]);
+    const brightline = await existingApplication(h.userId, "Brightline", null, "applied");
+    const cobalt = await existingApplication(h.userId, "Cobalt", null, "applied");
+
+    const body = await runScan(h);
+
+    // Three applications, not five: one per employer.
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+      { company: "Brightline", role: null, status: "rejected" },
+      { company: "Cobalt", role: null, status: "rejected" },
+    ]);
+    // Only Andesite's confirmation created anything.
+    expect(body.createdApplications).toHaveLength(1);
+    expect(body.createdApplications[0]).toMatchObject({ company: "Andesite", status: "applied" });
+
+    // All three rejections are status changes. The two widened ones ran in the
+    // FIRST status pass (their rows already existed); Andesite's ran in the
+    // second, after the create loop declined to pre-empt it.
+    expect(
+      [...body.statusUpdates].sort((a, b) => a.company.localeCompare(b.company)),
+    ).toMatchObject([
+      { applicationId: body.createdApplications[0].applicationId, company: "Andesite" },
+      { applicationId: brightline, company: "Brightline" },
+      { applicationId: cobalt, company: "Cobalt" },
+    ]);
+    expect(body.statusUpdates.map((u) => u.status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(body.statusChoices).toEqual([]);
+    // Nothing was reported as already tracked: a titled rejection against a
+    // role-less row matches nothing under the exact key, which is precisely
+    // why the widened path exists.
+    expect(body.alreadyTrackedCount).toBe(0);
+  });
+
+  it("STILL CREATES a rejection with no matching application and no confirmation in the scan", async () => {
+    // CASE ONE, AND THE GUARD AGAINST THE WRONG GENERALISATION. She applied
+    // before the 90-day window opened, so the confirmation was never fetched
+    // and never will be; the rejection is the only evidence the application
+    // ever existed. "A rejection never creates an application" would drop it
+    // silently.
+    //
+    // A second employer's confirmation rides along deliberately: it creates
+    // FIRST (it is older), so the re-derivation that this ticket added is
+    // genuinely exercised against a non-empty list of this loop's own writes
+    // and still has to answer "create".
+    const h = await harness([
+      msg(
+        "m-other",
+        "thread-other",
+        "Brightline",
+        "Backend Engineer",
+        "application_confirmation",
+        50,
+      ),
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: ANDESITE_ROLE, status: "rejected" },
+      { company: "Brightline", role: "Backend Engineer", status: "applied" },
+    ]);
+    expect(body.createdApplications).toHaveLength(2);
+    const andesite = body.createdApplications.find((c) => c.company === "Andesite");
+    expect(andesite).toMatchObject({ role: ANDESITE_ROLE, status: "rejected" });
+    // One honest event -- scenario 1's decision, unchanged.
+    expect(await timelineOf((andesite as { applicationId: string }).applicationId)).toEqual([
+      { status: "rejected" },
+    ]);
+    expect(body.statusUpdates).toEqual([]);
+  });
+
+  it("UPDATES when an EARLIER scan caught the confirmation -- case two, unchanged", async () => {
+    // The case that already worked, kept honest: the role-less row exists
+    // before the scan that brings the rejection, so the widened path runs in
+    // the FIRST status pass and the create loop never sees the message at all.
+    // Asserted here, in this file, because this ticket's change sits between
+    // the two and "I did not touch that path" is not a measurement.
+    const h = await dripHarness([
+      msg("m-conf", "thread-greenhouse", "Andesite", null, "application_confirmation", 50),
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 5),
+    ]);
+
+    h.reveal("m-conf");
+    const first = await runFreshScan(h);
+    expect(first.createdApplications).toHaveLength(1);
+    const applicationId = first.createdApplications[0].applicationId;
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "applied" },
+    ]);
+
+    h.reveal("m-rej");
+    const second = await runFreshScan(h);
+
+    expect(second.createdApplications).toEqual([]);
+    expect(second.statusUpdates).toHaveLength(1);
+    expect(second.statusUpdates[0]).toMatchObject({ applicationId, status: "rejected" });
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+    ]);
+    expect(await timelineOf(applicationId)).toEqual([
+      { status: "applied" },
+      { status: "rejected" },
+    ]);
+  });
+
+  it("attempts the scan's candidates OLDEST FIRST -- the premise the fix rests on", async () => {
+    // ASSERTED, NOT ASSUMED. `createApplicationsFromScan` defers a candidate
+    // only when a row it could be about ALREADY EXISTS, so everything above
+    // depends on the confirmation being attempted before the rejection. That
+    // follows from `listEmailImportMessagesForScan`'s `received_at ASC, id
+    // ASC` plus `groupCandidatesByThread` preserving first-appearance order --
+    // neither of which is visible at the call site, and both of which a future
+    // change could quietly reverse.
+    //
+    // Two employers whose candidates BOTH create, so the order of
+    // `createdApplications` is the order the loop attempted them in. Flipped,
+    // to prove the assertion tracks the received order rather than the fixture
+    // order.
+    for (const older of ["Brightline", "Cobalt"] as const) {
+      const h = await harness([
+        msg(
+          "m-b",
+          "thread-b",
+          "Brightline",
+          "Backend Engineer",
+          "application_confirmation",
+          older === "Brightline" ? 50 : 5,
+        ),
+        msg(
+          "m-c",
+          "thread-c",
+          "Cobalt",
+          "Data Engineer",
+          "application_confirmation",
+          older === "Cobalt" ? 50 : 5,
+        ),
+      ]);
+
+      const body = await runScan(h);
+
+      expect(
+        body.createdApplications.map((c) => c.company),
+        `${older} is older`,
+      ).toEqual(older === "Brightline" ? ["Brightline", "Cobalt"] : ["Cobalt", "Brightline"]);
+    }
+  });
+
+  it("ASKS instead of creating when this loop's own writes make the match ambiguous", async () => {
+    // THE SECOND REASON THE PREDICATE IS NOT JUST "DID IT BECOME `apply`".
+    //
+    // Two role-less confirmations at one employer in two conversations are two
+    // applications (a4a782c), so the loop creates both. The titled rejection
+    // that follows now matches BOTH of them through the widened path and
+    // matches neither exactly -- which is Nicole's auto-versus-ask rule
+    // landing on "ask": exactly one match applies automatically, zero or more
+    // than one does not. Deferring is what lets the response carry the choice;
+    // creating a third row instead would answer a question she is the only one
+    // who can answer, and would do it by inventing an application.
+    //
+    // Measured rather than reasoned: this is the outcome she would get if the
+    // two confirmations had arrived in an EARLIER scan, which is the whole
+    // point -- the create loop must not reach a different answer than the
+    // status pass would.
+    const h = await harness([
+      msg("m-conf-1", "thread-one", "Andesite", null, "application_confirmation", 50),
+      msg("m-conf-2", "thread-two", "Andesite", null, "application_confirmation", 40),
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    // The two confirmations, and nothing from the rejection.
+    expect(body.createdApplications).toHaveLength(2);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "applied" },
+      { company: "Andesite", role: null, status: "applied" },
+    ]);
+    // Nothing was applied, and she is asked which row the rejection is about.
+    expect(body.statusUpdates).toEqual([]);
+    expect(body.statusChoices).toHaveLength(1);
+    expect(body.statusChoices[0]).toMatchObject({
+      messageId: await messageRowId("m-rej"),
+      company: "Andesite",
+      role: ANDESITE_ROLE,
+    });
+  });
+
+  it("still creates a SECOND untitled rejection's row at the same employer -- not a merge", async () => {
+    // THE OVER-REACH THIS FIX MUST NOT COMMIT, and the reason the predicate is
+    // not simply `kind !== "not_a_status_email"`.
+    //
+    // Two untitled rejections, one employer, two conversations. The first
+    // creates a role-less row at `rejected`. Re-asked against that row, the
+    // second one's decision is `no_legal_change` through the WIDENED path --
+    // the employer matches, the role is unknown on both sides, and a terminal
+    // status cannot move. `classifyEmailImportMessages` deliberately lets that
+    // outcome fall THROUGH to its create branch (904e7bc's review fix, case 3)
+    // because all that was established is that the EMPLOYER matches, and this
+    // loop must read the rule the same way: two untitled emails from one
+    // employer are two applications until proven otherwise (a4a782c).
+    //
+    // A fix that deferred on every non-`not_a_status_email` outcome turns this
+    // into one row and no second status change -- a silent merge of an
+    // application she really made, which is the one failure this subsystem
+    // refuses in every other layer. The duplicate is hers to delete; the merge
+    // would be an application that never existed.
+    const h = await harness([
+      msg("m-rej-1", "thread-one", "Andesite", null, "application_rejection", 50),
+      msg("m-rej-2", "thread-two", "Andesite", null, "application_rejection", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    expect(body.createdApplications).toHaveLength(2);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+      { company: "Andesite", role: null, status: "rejected" },
+    ]);
+    expect(body.statusUpdates).toEqual([]);
+  });
+
+  it("creates two rows if the rejection is OLDER than the confirmation -- the limit of this fix, measured", async () => {
+    // THE PREMISE REMOVED, SO THE DEPENDENCE IS VISIBLE RATHER THAN IMPLIED.
+    // With the titled rejection older, it is attempted first and creates a
+    // titled row at `rejected`; the role-less confirmation then finds no
+    // candidate -- `sameApplication` refuses null against a title, and a
+    // CONFIRMATION may not reach the company-level set at all (section 1 of
+    // status-updates.ts: letting it would silently merge two applications she
+    // really made) -- so it creates its own row.
+    //
+    // NOT A DEFECT THIS TICKET LEAVES OPEN: a rejection is never older than
+    // its own confirmation in real mail, and `received_at` is the email's own
+    // timestamp, so this arrangement does not occur. It is here so that a
+    // reader who wonders whether the fix is order-dependent gets a measured
+    // answer instead of an argument, and so that anyone who ever makes the
+    // create loop order-insensitive sees this expectation change.
+    const h = await harness([
+      msg("m-rej", "thread-rejection", "Andesite", ANDESITE_ROLE, "application_rejection", 50),
+      msg("m-conf", "thread-greenhouse", "Andesite", null, "application_confirmation", 5),
+    ]);
+
+    const body = await runScan(h);
+
+    expect(body.createdApplications).toHaveLength(2);
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "applied" },
+      { company: "Andesite", role: ANDESITE_ROLE, status: "rejected" },
+    ]);
+  });
+
+  it("strands a SECOND differently-titled rejection outside this scan's rendered report -- the reporting hole, measured", async () => {
+    // THE ONE PLACE THIS FIX'S OWN PRINCIPLE DOES NOT HOLD, written down here
+    // rather than left to be rediscovered. `shouldDeferToStatusPath` exists so
+    // "the create loop must not reach a different answer than the status pass
+    // would" -- and for this shape it does reach a different answer, for one
+    // scan.
+    //
+    // THE SHAPE: a role-less confirmation and TWO rejections with DIFFERENT
+    // titles, one employer, three conversations. Both rejections defer (each
+    // sees the role-less row the loop just created and a legal
+    // `applied -> rejected`). The second status pass applies the first and is
+    // refused the second, because by then the row is terminal. The leftover is
+    // not created, not applied, not a choice and not counted unchanged -- it
+    // lands ONLY in `rows`, which apps/web's EmailToolsSection says is
+    // "NORMALLY EMPTY now and is deliberately not rendered". So within this
+    // scan's report it is in NO rendered population, which is the
+    // numbers-do-not-add-up failure this subsystem refuses everywhere else.
+    //
+    // WHY IT IS NOT A BLOCKER, and all three are asserted below rather than
+    // argued: it self-corrects on the next scan with ZERO extra Anthropic
+    // calls and zero extra fetches; it IS counted meanwhile, by
+    // countPendingEmailImportDecisions, which is the number on the button; and
+    // the branch converges to the BETTER end state -- two rows, where creating
+    // eagerly converges to three, the third being a role-less `applied` row
+    // that no rejection will ever move because both rejections have been
+    // consumed.
+    //
+    // AND IT IS GENUINELY AN ORDERING ARTEFACT, not a rule: present the same
+    // three emails as case two -- confirmation in an earlier scan, both
+    // rejections in this one -- and the first status pass applies one, the
+    // other falls to create, and she has her two rows immediately.
+    const OTHER_ROLE = "Platform Engineer";
+    const h = await harness([
+      msg("m-conf", "thread-greenhouse", "Andesite", null, "application_confirmation", 50),
+      msg("m-rej-1", "thread-rej-one", "Andesite", ANDESITE_ROLE, "application_rejection", 20),
+      msg("m-rej-2", "thread-rej-two", "Andesite", OTHER_ROLE, "application_rejection", 5),
+    ]);
+
+    const first = await runScan(h);
+
+    // SCAN 1: one row, one of the two rejections applied, and the other one
+    // sitting in `rows` where nothing renders it.
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+    ]);
+    expect(first.createdApplications).toHaveLength(1);
+    expect(first.createdApplications[0]).toMatchObject({ role: null, status: "applied" });
+    expect(first.statusUpdates).toHaveLength(1);
+    expect(first.statusUpdates[0]).toMatchObject({
+      messageId: await messageRowId("m-rej-1"),
+      status: "rejected",
+    });
+    // THE HOLE ITSELF: the leftover is in `rows` and in nothing else.
+    expect(first.rows.map((r) => r.role)).toEqual([OTHER_ROLE]);
+    expect(first.statusChoices).toEqual([]);
+    expect(first.statusUnchangedCount).toBe(0);
+    expect(first.alreadyTrackedCount).toBe(0);
+    // ...and the button's number is honest about it the whole time.
+    expect(await pendingCount(h)).toBe(1);
+
+    const classifiedAfterFirst = h.classified.length;
+    const fetchedAfterFirst = h.fetched.length;
+    expect(classifiedAfterFirst).toBe(3);
+
+    // SCAN 2: she presses the button again. The leftover now decides
+    // `no_legal_change` through the WIDENED path -- the employer matches and
+    // the one row is terminal -- which this loop deliberately lets through to
+    // create, so it becomes the row it should have been.
+    const second = await runFreshScan(h);
+
+    expect(second.createdApplications).toHaveLength(1);
+    expect(second.createdApplications[0]).toMatchObject({
+      role: OTHER_ROLE,
+      status: "rejected",
+    });
+    expect(await tracker(h.userId)).toEqual([
+      { company: "Andesite", role: null, status: "rejected" },
+      { company: "Andesite", role: OTHER_ROLE, status: "rejected" },
+    ]);
+    expect(second.rows).toEqual([]);
+    expect(await pendingCount(h)).toBe(0);
+    // NOT RE-CLASSIFIED AND NOT RE-FETCHED. The self-correction is free: no
+    // Anthropic call and no Gmail message read is repeated to get it.
+    expect(h.classified).toHaveLength(classifiedAfterFirst);
+    expect(h.fetched).toHaveLength(fetchedAfterFirst);
   });
 });
 

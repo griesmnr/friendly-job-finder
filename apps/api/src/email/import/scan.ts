@@ -1273,6 +1273,44 @@ export async function applyEmailImportStatusUpdates(scan: EmailImportScan): Prom
  * the transaction, and the status pass that follows lets it act instead.
  *
  * --------------------------------------------------------------------
+ * THE PARAGRAPH ABOVE WAS TRUE ONLY WHERE THE TWO ROLES ARE EQUAL
+ * (ticket 7a803c7, measured on Nicole's live data 2026-12-29)
+ * --------------------------------------------------------------------
+ *
+ * "A stale entry can therefore only be REFUSED, never over-created" is a claim
+ * about ed55128's dedupe, and ed55128's dedupe is EXACT (company AND role).
+ * Scenario 3 above names a confirmation and a rejection "for the same company
+ * AND ROLE", and equality is exactly what makes the in-transaction re-derivation
+ * refuse. Take the role off ONE side and the guarantee is gone:
+ *
+ *   row A  Andesite / NULL                            / applied   <- confirmation
+ *   row B  Andesite / Software Engineer - Full Stack  / rejected  <- rejection
+ *
+ * Two rows, 41 ms apart, from one scan. `sameApplication` refuses a null role
+ * against a known one by construction (a4a782c), so the dedupe saw two
+ * different applications and created both; the thread guard saw two different
+ * threads. The rejection should have UPDATED row A through the widened status
+ * path -- which is not broken and which the same scan used successfully twice
+ * -- but that path had been asked once, in the classification pass, BEFORE row
+ * A existed, and `isStatusEligibleMessage` then retires the message for good
+ * the moment it carries an `application_id`.
+ *
+ * So the honest statement of the invariant is narrower than the one this header
+ * used to make: THE IN-TRANSACTION RE-DERIVATION COVERS THE EXACT-MATCH PATH
+ * AND NOTHING RE-DERIVES THE WIDENED STATUS PATH. `shouldDeferToStatusPath`
+ * below is what re-derives it, per candidate, against the rows this loop has
+ * already created. Not a one-off: 43 of her 167 applications carry no role at
+ * all, and six company keys already hold a role-less row and a titled one.
+ *
+ * IT STAYS SCOPED TO ROWS CREATED EARLIER IN THE SAME LOOP, deliberately, and
+ * the wrong generalisation is written down here so nobody reaches for it: "a
+ * rejection never creates an application" would silently drop every rejection
+ * for a job applied to BEFORE the 90-day lookback window, whose confirmation
+ * was never fetched and never will be. Creating a row already at `rejected` is
+ * the only way such an application is recorded at all -- scenario 1's decision,
+ * unchanged by this ticket.
+ *
+ * --------------------------------------------------------------------
  * THE UNCERTAIN POPULATION, AND WHERE THE FLIP LIVES
  * --------------------------------------------------------------------
  *
@@ -1335,8 +1373,47 @@ export async function createApplicationsFromScan(
   const classified = classifyEmailImportMessages(messages, applications, threadApplications);
   if (classified.rows.length === 0) return [];
 
+  /**
+   * THE SNAPSHOT THE STATUS RE-DERIVATION DECIDES AGAINST, EXTENDED AS THIS
+   * LOOP CREATES (ticket 7a803c7).
+   *
+   * Starts as the same array `classifyEmailImportMessages` was given and gains
+   * one entry per committed create, so iteration N sees everything iterations
+   * 1..N-1 actually wrote. In memory rather than a re-read per candidate, for
+   * the reason `matchingApplications` is in memory: the re-read would be an
+   * N+1 over the user's whole application table, and the rows it would find
+   * that this array does not are rows written by OTHER connections -- which
+   * `approveEmailImportCandidate`'s own in-transaction dedupe already catches
+   * under its locks, and which is where a genuinely concurrent write has to be
+   * caught anyway.
+   *
+   * `currentStatus` comes from the create's own result rather than from a
+   * query: approveEmailImportCandidate writes exactly one status event with
+   * the application, so the status it reports IS the current one.
+   *
+   * ORDER MATTERS AND IT IS NOT ASSUMED. `classified.rows` is in the order
+   * `listEmailImportMessagesForScan` returned the messages -- `received_at
+   * ASC, id ASC` -- because the classification loop pushes candidates in that
+   * order and `groupCandidatesByThread` preserves first-appearance order. So
+   * an employer's confirmation, which in real mail is always OLDER than its
+   * own rejection, is attempted BEFORE that rejection and the rejection is the
+   * one that finds a row to defer to. Asserted, not assumed, by
+   * test/email-import-create-on-scan.test.ts scenario 6 -- which pins the
+   * attempt order directly and also measures what the reverse order does.
+   */
+  const applicationsIncludingThisLoop: ApplicationWithCurrentStatus[] = [...applications];
+
   const created: EmailImportCreatedApplication[] = [];
   for (const row of classified.rows) {
+    // ---- RE-ASK THE STATUS RULE AGAINST THIS LOOP'S OWN WRITES (7a803c7) ----
+    //
+    // The classification pass asked before the first insert. By here, earlier
+    // iterations may have created exactly the application this candidate is
+    // about -- and in that case creating would be a second row for one
+    // application, permanently, because `isStatusEligibleMessage` retires a
+    // message the moment it carries an `application_id` and the second status
+    // pass can therefore never reconsider it. See shouldDeferToStatusPath.
+    if (shouldDeferToStatusPath(row, applicationsIncludingThisLoop)) continue;
     const result = await approveEmailImportCandidate({
       userId: scan.userId,
       messageRowId: row.id,
@@ -1367,6 +1444,10 @@ export async function createApplicationsFromScan(
       // dropped.
       continue;
     }
+    applicationsIncludingThisLoop.push({
+      application: result.application,
+      currentStatus: result.status,
+    });
     created.push({
       messageId: row.id,
       applicationId: result.application.id,
@@ -1376,6 +1457,99 @@ export async function createApplicationsFromScan(
     });
   }
   return created;
+}
+
+/**
+ * WOULD CREATING THIS CANDIDATE PRE-EMPT A STATUS UPDATE THAT IS NOW
+ * AVAILABLE? (ticket 7a803c7)
+ *
+ * Asked once per candidate, immediately before its create, against an
+ * applications snapshot that INCLUDES the rows earlier iterations of the same
+ * loop have already committed. `true` means: do not create -- leave the
+ * message unconsumed so the second `applyEmailImportStatusUpdates` can act on
+ * it, which is what settleEmailImportScan's second pass exists for and which
+ * puts a rejection in the "statuses changed" line where it belongs rather than
+ * under "added".
+ *
+ * -----------------------------------------------------------------------
+ * IT RE-ASKS `decideEmailStatus`, IT DOES NOT RE-IMPLEMENT IT
+ * -----------------------------------------------------------------------
+ *
+ * The same function the classification pass asked and the same function the
+ * second status pass will ask. The only thing that changed between the three
+ * calls is the APPLICATIONS argument, which is the entire bug: the
+ * classification pass asked before this loop's first insert. `statusCandidatesFor`
+ * and the widening rule are untouched by this ticket -- both were correct, and
+ * the same scan that produced the duplicate used the widened path successfully
+ * twice.
+ *
+ * -----------------------------------------------------------------------
+ * WHY IT IS NOT SIMPLY `kind !== "not_a_status_email"`
+ * -----------------------------------------------------------------------
+ *
+ * Because that would quietly reverse a decision this feature already took and
+ * wrote tests for. `classifyEmailImportMessages` deliberately lets a
+ * `no_legal_change` reached through the WIDENED path FALL THROUGH to its create
+ * branch (904e7bc's review fix, case 3): all that was established there is that
+ * the EMPLOYER matches with an unknown role on one side, and "this employer's
+ * one row cannot move" is no reason to discard an email that may be about a
+ * different application entirely. Deferring on it here would re-create exactly
+ * the loss that fix closed -- a second untitled rejection at an employer whose
+ * only row this same loop just created at `rejected` would become no row and no
+ * status change, which is the silent merge a4a782c forbids ("a duplicate is a
+ * row she can see; a merge is an application that never existed").
+ *
+ * So the predicate mirrors the classification pass's own rule exactly: defer on
+ * every outcome that pass would have ENDED the message on, create on the two it
+ * would have passed through to its create branch. Reading the rule off the pass
+ * that already owns it, rather than inventing a second one, is the whole point
+ * -- a second, divergent copy is how the approve route and the grouping pass
+ * once disagreed in the one direction that loses a real application (7e57bb7's
+ * review).
+ *
+ *  - `apply`      -> DEFER. The bug: a row created earlier in this loop is now
+ *                    exactly the one this email is about, and the transition is
+ *                    legal. The second status pass applies it.
+ *  - `choose`     -> DEFER. Two or more candidates now match, so this is a
+ *                    question for Nicole (auto-versus-ask), not a row to
+ *                    invent. The response's re-classification offers the
+ *                    choice; nothing is written either way.
+ *  - `no_legal_change` via "exact"   -> DEFER. `sameApplication` names THIS
+ *                    application and it cannot move. The ordinary no-op, and
+ *                    the one the exact dedupe would have refused anyway.
+ *  - `no_legal_change` via "widened" -> CREATE, per the review fix above.
+ *  - `not_a_status_email`            -> CREATE. The tracker still has nothing
+ *                    this email could be about -- case one of the ticket's
+ *                    three, a rejection for a job applied to outside the
+ *                    lookback window, and the case where creating is the only
+ *                    honest outcome.
+ *
+ * WHICH OF THOSE CLAUSES ACTUALLY CHANGE AN OUTCOME, measured by mutation
+ * rather than asserted, because this subsystem has already shipped one guard
+ * whose header claimed a protection it did not provide:
+ *
+ *  - `apply` and `choose` are LOAD-BEARING. Deleting either changes what the
+ *    tracker ends up holding, and test/email-import-create-on-scan.test.ts
+ *    scenario 6 fails -- one test per clause, found by mutating this function
+ *    to `decision.kind === "apply"` and watching the whole file stay green
+ *    until the ambiguity test was written.
+ *  - `no_legal_change` via "exact" is REDUNDANT with ed55128's dedupe and is
+ *    kept anyway. An exact match means `approveEmailImportCandidate` would
+ *    refuse the create as a `duplicate` from inside its own transaction, so
+ *    removing this clause changes no observable outcome -- it only spends a
+ *    transaction to be told what this function already knew. It is here so the
+ *    predicate reads the classification pass's rule WHOLE rather than in the
+ *    two places it happens to bite; a clause that is currently redundant with
+ *    a guard one layer down is the kind that stops being redundant quietly.
+ */
+function shouldDeferToStatusPath(
+  candidate: Pick<EmailImportCandidate, "company" | "role" | "category">,
+  applications: readonly ApplicationWithCurrentStatus[],
+): boolean {
+  const decision = decideEmailStatus(candidate, applications);
+  if (decision.kind === "not_a_status_email") return false;
+  if (decision.kind === "no_legal_change" && decision.via === "widened") return false;
+  return true;
 }
 
 /**
