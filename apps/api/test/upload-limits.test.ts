@@ -387,10 +387,24 @@ interface RawResponse {
   body: string;
 }
 
+/**
+ * ticket b4c254d. `timeoutMs` used to default to 10,000ms, which is a trap
+ * with a safe appearance: vitest's own per-test budget in this package is
+ * 5,000ms (`vitest.config.ts` sets no `testTimeout`), so any call that
+ * omitted the argument inside a test on that default budget produced a
+ * guard that could NEVER fire -- the outer budget always wins first, and
+ * the failure arrives as vitest's generic "Test timed out in 5000ms"
+ * instead of this guard's own "timed out waiting for an HTTP response",
+ * which is strictly worse than having no guard at all. This has happened
+ * three times in this file's history (see ticket 340ed9b). Making the
+ * parameter required makes the omission unrepresentable: every call site
+ * must state a number, which puts the budget question in front of its
+ * author instead of silently defaulting past it.
+ */
 function readOneResponse(
   socket: net.Socket,
   buffered: { data: Buffer },
-  timeoutMs = 10_000,
+  timeoutMs: number,
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     function tryParse(): boolean {
@@ -842,10 +856,13 @@ describe("a request that never finishes arriving (real socket)", () => {
    * number this repo already uses for genuinely real-time socket tests
    * (resume-upload.test.ts's `REAL_SOCKET_TEST_TIMEOUT_MS`), giving roughly
    * 6x headroom over the measured quiet total instead of under 2x. The
-   * second `readOneResponse` call below still uses its default 10,000ms
-   * guard, unchanged -- that default was already incoherent against the old
-   * 5,000ms budget too, and is now comfortably under the new 15,000ms one,
-   * so there was nothing left to fix there once the outer budget moved.
+   * second `readOneResponse` call below passes 10,000ms explicitly
+   * (ticket b4c254d made the parameter required and removed the default
+   * that number used to come from) -- unchanged in value, and still
+   * coherent for the same reason as before: that guard was already
+   * incoherent against the old 5,000ms budget too, and is comfortably
+   * under the new 15,000ms one, so there was nothing left to fix there
+   * once the outer budget moved.
    */
   it(
     "releases the suspended part iteration, and keeps serving other connections",
@@ -868,7 +885,10 @@ describe("a request that never finishes arriving (real socket)", () => {
       const fresh = await connect(app);
       const buffered = { data: Buffer.alloc(0) };
       try {
-        const responsePromise = readOneResponse(fresh, buffered);
+        // 10,000ms, explicit: see the test-level comment above for why
+        // this value (what used to be readOneResponse's own default) is
+        // coherent against this test's 15,000ms budget.
+        const responsePromise = readOneResponse(fresh, buffered, 10_000);
         const body = multipartBody([RESUME_PART]);
         await writeChunk(
           fresh,
