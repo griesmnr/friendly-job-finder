@@ -94,8 +94,8 @@ describe("applybot_jobs 'cancelled' status migration (ticket 5774682)", () => {
       // BEFORE: 'cancelled' is not a legal status yet.
       await expect(
         pool.query(
-          `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, finished_at)
-           VALUES ($1, $2, 'cancelled', now())`,
+          `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, started_at, finished_at)
+           VALUES ($1, $2, 'cancelled', now(), now())`,
           [userId, applicationId],
         ),
       ).rejects.toMatchObject({ code: "23514" });
@@ -116,8 +116,8 @@ describe("applybot_jobs 'cancelled' status migration (ticket 5774682)", () => {
       // 'failed'/'needs_human' in applybot_jobs_error_explains_status. A
       // NULL error on a cancelled row is accepted.
       const cancelled = await pool.query<{ id: string }>(
-        `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, finished_at)
-         VALUES ($1, $2, 'cancelled', now()) RETURNING id`,
+        `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, started_at, finished_at)
+         VALUES ($1, $2, 'cancelled', now(), now()) RETURNING id`,
         [userId, applicationId],
       );
       const cancelledId = cancelled.rows[0].id;
@@ -131,16 +131,16 @@ describe("applybot_jobs 'cancelled' status migration (ticket 5774682)", () => {
       await migrate("down", { count: 1 });
       await expect(
         pool.query(
-          `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, finished_at)
-           VALUES ($1, $2, 'cancelled', now())`,
+          `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, started_at, finished_at)
+           VALUES ($1, $2, 'cancelled', now(), now())`,
           [userId, applicationId],
         ),
       ).rejects.toMatchObject({ code: "23514" });
 
       await migrate("up", { count: 1 });
       await pool.query(
-        `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, finished_at)
-         VALUES ($1, $2, 'cancelled', now())`,
+        `INSERT INTO ${s}.applybot_jobs (user_id, application_id, status, started_at, finished_at)
+         VALUES ($1, $2, 'cancelled', now(), now())`,
         [userId, applicationId],
       );
     },
