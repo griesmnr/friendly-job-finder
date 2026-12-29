@@ -773,12 +773,16 @@ export default function DashboardPage() {
   // `titlePhrases.length > 0 && dataSources.length > 0`: either empty list
   // means POST /search/run creates a run row, skips the entire pipeline,
   // and closes it with newApplicationCount 0 and no error -- a response
-  // that is byte-for-byte what a genuine, successful, empty-result search
-  // also returns. There is no reliable signal in that response to tell the
-  // two apart after the fact, so this reads the two lengths GET
-  // /preferences already returns (titleInclude, dataSources) BEFORE any
-  // click, and the render sites below use it to keep the dead click from
-  // ever happening rather than explaining it afterward -- see
+  // that is success-shaped and ambiguous in the UI as currently rendered
+  // (newApplicationCount: 0, error: null). However, the skip response
+  // returns sources === {} (the skip path initializes sourceResults as an
+  // empty object and never writes to it), while any genuine search always
+  // has at least one key in sources (each source writes sourceResults[id]
+  // unconditionally). So the two ARE distinguishable on record. We prevent
+  // the click anyway because the misconfiguration is knowable BEFORE any
+  // click, via the titleInclude and dataSources lengths GET /preferences
+  // already returns, so we can keep the dead click from ever happening
+  // rather than requiring the UI to interpret the response afterward -- see
   // searchWouldBeSkipped's own comment for why PREVENTING was chosen over
   // REPORTING.
   //
