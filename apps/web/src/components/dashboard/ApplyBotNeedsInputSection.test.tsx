@@ -799,6 +799,26 @@ describe("ApplyBotNeedsInputSection", () => {
   });
 
   /**
+   * Ticket 4bd36ed: a 404 from resume means the same thing a 404 from
+   * answers (b26ada9) means -- the job is already gone from needs_human,
+   * so "Try again" can never succeed. Drops the card instead, same as a
+   * successful resume.
+   */
+  it("drops the job from the list (no 'try again' line) when resuming 404s because the job is no longer resumable", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    mockResume.mockResolvedValue({ ok: false, status: 404 });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    fireEvent.click(await screen.findByTestId("applybot-resume-job-1"));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
+  });
+
+  /**
    * Ticket 5774682: the only bound on a STRUCTURAL pause, which Resume
    * alone can never actually resolve -- re-planning the same multi-page
    * form reaches the same pause again. Same calm, no-confirmation
@@ -828,6 +848,24 @@ describe("ApplyBotNeedsInputSection", () => {
 
     expect(await screen.findByTestId("applybot-action-error-job-1")).toBeInTheDocument();
     expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+  });
+
+  /**
+   * Ticket 4bd36ed: same reasoning as resume's 404 test above -- the job
+   * is already gone from needs_human, so "Try again" can never succeed.
+   */
+  it("drops the job from the list (no 'try again' line) when abandoning 404s because the job is no longer abandonable", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    mockAbandon.mockResolvedValue({ ok: false, status: 404 });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    fireEvent.click(await screen.findByTestId("applybot-abandon-job-1"));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
   });
 
   it("lists more than one paused job", async () => {

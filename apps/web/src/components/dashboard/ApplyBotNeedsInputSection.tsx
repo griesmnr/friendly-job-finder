@@ -308,6 +308,20 @@ export function ApplyBotNeedsInputSection({
     const result = await resumeApplyBotJob(jobId);
     setResuming((prev) => ({ ...prev, [jobId]: false }));
     if (!result.ok) {
+      // Ticket 4bd36ed: a 404 here means the same thing it means on the
+      // answers path (b26ada9) -- the job moved on in another tab or on
+      // another device, there is nothing left to resume, and "Try again"
+      // would just 404 again. Drop the card instead, same as a successful
+      // resume. Any OTHER failure (network, 500, ...) keeps the existing
+      // calm error line -- those really might succeed on retry.
+      if (result.status === 404) {
+        setState((prev) =>
+          prev.phase === "loaded"
+            ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+            : prev,
+        );
+        return;
+      }
       setActionError((prev) => ({
         ...prev,
         [jobId]: "Couldn't resume this application just now. Try again.",
@@ -336,6 +350,18 @@ export function ApplyBotNeedsInputSection({
     const result = await abandonApplyBotJob(jobId);
     setAbandoning((prev) => ({ ...prev, [jobId]: false }));
     if (!result.ok) {
+      // Ticket 4bd36ed: same reasoning as handleResume's 404 branch above
+      // -- the job is already gone from needs_human, so there is nothing
+      // left to abandon and "Try again" can never succeed. Any OTHER
+      // failure keeps the existing calm error line.
+      if (result.status === 404) {
+        setState((prev) =>
+          prev.phase === "loaded"
+            ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+            : prev,
+        );
+        return;
+      }
       setActionError((prev) => ({
         ...prev,
         [jobId]: "Couldn't end this application just now. Try again.",
