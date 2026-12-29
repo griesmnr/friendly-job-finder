@@ -1158,6 +1158,17 @@ export interface ApplyJobQuestionAnswerInput {
  * uuid DOES throw (a Postgres 22P02), since that is a malformed request
  * rather than a stale one.
  *
+ * TICKET b26ada9: the route used to discard this return value entirely
+ * and always answer 200, so a user whose job had already moved on --
+ * cancelled, succeeded, failed, or resumed, all of which fail the
+ * `j.status`/`j.phase` join above -- was told their answer saved when
+ * nothing was written. routes.ts now reads this count: **a result of 0 is
+ * the route's only signal that the job is no longer answerable**, so
+ * anything that makes this function return a non-zero count on a no-op
+ * write (or anything that makes the route stop checking it) reintroduces
+ * that bug. Do not change this into a function that swallows its own
+ * zero.
+ *
  * NOT RESTRICTED TO UNANSWERED QUESTIONS: a user may update an earlier
  * answer before resuming (deliberately useful if they just mis-typed
  * something) -- see applybot_job_questions_answer_is_stamped's

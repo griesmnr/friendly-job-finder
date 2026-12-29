@@ -263,6 +263,27 @@ export function ApplyBotNeedsInputSection({
     const result = await answerApplyBotJobQuestions(jobId, answers);
     setSaving((prev) => ({ ...prev, [jobId]: false }));
     if (!result.ok) {
+      // Ticket b26ada9: a 404 here means the job moved on -- resumed,
+      // succeeded, failed, or abandoned -- while this form was still open
+      // on screen (abandon's "End this application" sits on the same card,
+      // so pressing it and then submitting a stale form is now ordinary,
+      // not a corner case). Retrying would just 404 again: there is
+      // nothing left to save answers ONTO. So this drops the card instead
+      // of showing a "Try again" that can never succeed -- same posture as
+      // a successful resume/abandon, which also just removes the card with
+      // no further message, and the calm, no-announcement style this
+      // section already commits to (see its own header comment).
+      //
+      // Any OTHER failure (network, 500, ...) keeps the existing calm error
+      // line -- those really might succeed on retry.
+      if (result.status === 404) {
+        setState((prev) =>
+          prev.phase === "loaded"
+            ? { phase: "loaded", jobs: prev.jobs.filter((job) => job.jobId !== jobId) }
+            : prev,
+        );
+        return;
+      }
       setActionError((prev) => ({
         ...prev,
         [jobId]: "Couldn't save your answers just now. Try again.",
