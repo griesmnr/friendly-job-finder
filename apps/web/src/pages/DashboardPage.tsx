@@ -1531,6 +1531,32 @@ export default function DashboardPage() {
   const applyBotQueueFirstReadRef = useRef(true);
 
   /**
+   * How many of this user's ApplyBot jobs are waiting on THEM right now,
+   * reported back by ApplyBotNeedsInputSection (ticket 78a59aa). `null`
+   * until that section has resolved its own first fetch.
+   *
+   * WHY THIS NUMBER EXISTS AT ALL. `GET /applybot/jobs/queue` counts
+   * `queued` and `running` only, and a paused job is neither -- so the
+   * queue display read "ApplyBot queue is empty." while a card for that
+   * exact job sat a few pixels away in "Needs your input". Nicole went
+   * looking for the queue during her own dogfooding and found a sentence
+   * that was, at that moment, false.
+   *
+   * NOT read from the queue endpoint, and the endpoint is deliberately
+   * unchanged: `queuedCount`, `runningCount` and `applicationIds` all mean
+   * exactly what they meant before, to every caller (the per-row button
+   * labels and `isApplyBotBusy` among them -- "busy" still answers "is the
+   * bot moving right now", which a paused job must not make true). The
+   * paused count is an ADDITIONAL, third thing the display knows, sourced
+   * from the one component that already knows it. See
+   * ApplyBotNeedsInputSection's `onPausedCountChange` comment for why
+   * deriving it from the rendered list, rather than adding a count to the
+   * endpoint, is what makes the line and the cards structurally unable to
+   * contradict each other.
+   */
+  const [applyBotPausedCount, setApplyBotPausedCount] = useState<number | null>(null);
+
+  /**
    * ApplyBot's own queue (ticket b3235ef, child #7): fetches
    * GET /applybot/jobs/queue, applies the result, and reschedules ITSELF
    * on a fixed timer ONLY WHILE NON-EMPTY -- the acceptance criterion's
@@ -3057,6 +3083,104 @@ export default function DashboardPage() {
         </motion.div>
 
         {/*
+          THE APPLYBOT QUEUE (ticket b3235ef child #7; given a place of its
+          own, and taught about paused jobs, by ticket 78a59aa).
+
+          WHAT CHANGED AND WHY. This was one line of muted grey text at the
+          very BOTTOM of the page, below the entire application list.
+          Nicole, dogfooding on 2026-12-29: "now I don't see the apply bot
+          queue anywhere ... if that feature flag is on, shouldn't I always
+          have a good concept of the apply bot queue visually?" She went
+          looking for the queue and did not find it, which is the whole
+          report -- on a dashboard with any real number of applications the
+          line was several screens down, and nothing marked it as the place
+          the queue lives.
+
+          THE SHAPE: a bordered strip, immediately under the header and
+          directly above "Needs your input", present on EVERY load the flag
+          is on for. Three properties do the work:
+
+            - PLACEMENT. Above the application list rather than below it,
+              so the queue is visible without scrolling and sits with the
+              paused-job cards it describes rather than screens away from
+              them. The two now read as one block, which matters because
+              they were the two surfaces that CONTRADICTED each other.
+            - A BORDER. The bare `<p>` had no boundary of any kind, so
+              there was nothing to recognise as "the queue display" even
+              once you reached it. The strip matches the Card primitive
+              that "Needs your input" below it uses, so the two read as one
+              system rather than two unrelated things about the same bot.
+            - PERMANENCE. It is here whether or not anything is happening,
+              which is exactly what makes it a CONTROL and not an
+              ANNOUNCEMENT (faa49d9's constraint; 633c31a's and b26ada9's
+              rejection of toasts, banners and pulsing badges). Nothing
+              appears, nothing pops, nothing moves. A queue that only
+              existed when it was busy would be a notification wearing a
+              queue's clothes.
+
+          NICOLE'S EARLIER PLACEMENT, AND WHY MOVING IT IS NOT A REVERSAL
+          OF IT. Ticket c7b29e1 recorded: "I want it right aligned, like,
+          with the rest of the stuff, like, with the search. You can put it
+          under the search results, the apply bot queue, or whatever." The
+          firm half of that is the alignment -- "with the search", meaning
+          the header's own right column -- and the "or whatever" marks the
+          rest as permissive. What shipped put it so far under the search
+          results that it was no longer with anything at all. So the text
+          KEEPS `text-right`, which is the part she asked for, and moves up
+          to where the right-aligned header controls it was meant to match
+          actually are. If she wants it back below the list, that is a
+          one-line move and the wording is untouched either way.
+
+          EVERY DELIBERATE PROPERTY OF THE OLD LINE SURVIVES. Plain muted
+          text, identical in both states, with no count badge, no toast and
+          no auto-expanding panel. A job queued an hour ago reads exactly
+          the same as one queued a minute ago -- no relative time, no "NEW"
+          marker, nothing that ages or decays. An empty queue SAYS SO IN
+          WORDS rather than disappearing (633c31a's "distinguish
+          nothing-ran from nothing-happened"), and that sentence is
+          unchanged to the byte.
+
+          THE THIRD ELEMENT is ticket 78a59aa's real fix: "N waiting on
+          you". `getApplyBotQueueStatusForUser` counts `queued` and
+          `running` only, and a `needs_human` job is NEITHER -- so while a
+          job sat waiting for Nicole's answer this line read "ApplyBot
+          queue is empty." with the card for that exact job a few pixels
+          below it. Measured on `main` before building: with one paused job
+          on the wire and the queue reporting 0/0, the card rendered and
+          the line still said "empty".
+
+          The count comes from ApplyBotNeedsInputSection, not from the
+          queue endpoint, which is unchanged for every other caller -- see
+          `applyBotPausedCount`'s own comment above for why that is what
+          makes the line and the cards structurally unable to disagree.
+          `queuedCount`/`runningCount` are NOT redefined (c348eaa
+          deliberately did not redefine them either): "waiting on you" is a
+          third, separate number, and `isApplyBotBusy` still means "the bot
+          is moving", which a paused job must not make true.
+
+          RENDERS NOTHING UNTIL BOTH NUMBERS ARE KNOWN -- the same "don't
+          flash a wrong state" posture as every other tri-state value on
+          this page, now covering the paused count too. Showing "empty"
+          while the paused list is still in flight would flash the exact
+          false sentence this ticket exists to delete.
+        */}
+        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && applyBotPausedCount !== null && (
+          <div
+            data-testid="applybot-queue"
+            className="mb-4 rounded-lg border border-border bg-card px-4 py-3"
+          >
+            <p
+              data-testid="applybot-queue-status"
+              className="text-right text-sm text-muted-foreground"
+            >
+              {applyBotQueue.queuedCount + applyBotQueue.runningCount + applyBotPausedCount === 0
+                ? "ApplyBot queue is empty."
+                : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued, ${applyBotPausedCount} waiting on you.`}
+            </p>
+          </div>
+        )}
+
+        {/*
           "Needs your input" (ticket b1f1a40, ApplyBot child #6): every
           ApplyBot job of this user's currently waiting on them. Unlike the
           nudge just below, this is not conditioned on
@@ -3071,6 +3195,12 @@ export default function DashboardPage() {
           <ApplyBotNeedsInputSection
             applications={applications}
             refreshToken={applyBotPausedRefreshToken}
+            // Ticket 78a59aa: the count that makes a paused job part of
+            // the queue panel directly above this section. It is reported
+            // upward from here because this section is the only thing that
+            // fetches the paused list -- see `applyBotPausedCount`'s own
+            // comment for why the queue endpoint was left alone.
+            onPausedCountChange={setApplyBotPausedCount}
           />
         )}
 
@@ -3342,38 +3472,6 @@ export default function DashboardPage() {
               </motion.div>
             )}
           </>
-        )}
-
-        {/*
-          The calm queue display (ticket b3235ef, child #7; moved here and
-          right-aligned by ticket c7b29e1 per Nicole's own placement --
-          "right aligned, like... the search. You can put it under the
-          search results, the apply bot queue, or whatever"): plain muted
-          text, no count badge that pulses, no toast, no auto-expanding
-          panel (633c31a's "pretty unsettling" verdict on a prototype
-          banner governs this exactly the way it governs
-          ApplyBotNeedsInputSection above). A job queued an hour ago reads
-          exactly the same as one queued a minute ago -- no relative time,
-          no "NEW" marker, nothing that ages or decays visually, and an
-          empty queue says so in words rather than disappearing (633c31a's
-          own "distinguish nothing-ran from nothing-happened" lesson,
-          applied here even though this is counts, not a scan report).
-          Renders nothing only while `applyBotQueue` hasn't loaded yet --
-          same "don't flash a wrong state" posture as every other
-          tri-state value on this page. `text-right` matches the
-          right-aligned controls in the header's own right column
-          (Settings/preferences links, "Run search now" and its status
-          lines) rather than introducing a new alignment convention.
-        */}
-        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && (
-          <p
-            data-testid="applybot-queue-status"
-            className="mt-4 text-right text-sm text-muted-foreground"
-          >
-            {applyBotQueue.queuedCount + applyBotQueue.runningCount === 0
-              ? "ApplyBot queue is empty."
-              : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued.`}
-          </p>
         )}
       </div>
       {/*
