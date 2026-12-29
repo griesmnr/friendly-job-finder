@@ -319,10 +319,19 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured,
-              titleInclude: [],
+              // Ticket c5a5100: non-empty when genuinely configured, so
+              // this helper models a REAL configured user (one run.ts's
+              // gate would actually search for), not the empty-list
+              // misconfiguration that ticket is about -- that gets its
+              // own dedicated describe/helper further down. `configured:
+              // false` leaves these empty too, same as a user who never
+              // saved anything; it doesn't matter either way since every
+              // render site here hides "Run search now" whenever
+              // `configured !== true`.
+              titleInclude: configured === true ? ["Engineer"] : [],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: configured === true ? ["greenhouse"] : [],
             }),
           );
         }
@@ -405,6 +414,174 @@ describe("DashboardPage", () => {
     });
   });
 
+  describe("empty-preference 'Run search now' is distinguishable from a genuine zero-result search (ticket c5a5100)", () => {
+    const EMPTY_APPLICATIONS: ListApplicationsResponse = {
+      applications: [],
+      pagination: { limit: 20, offset: 0, total: 0 },
+    };
+
+    // A saved preferences row (configured: true) with whichever
+    // title/source lists the test asks for -- unlike
+    // mockFetchWithSearchPreferencesConfigured above, this lets each test
+    // choose both lists independently, which is the whole point of this
+    // describe: apps/api/src/search/run.ts's gate
+    // (`titlePhrases.length > 0 && dataSources.length > 0`) fails
+    // independently for either one, and the ticket is explicit that fixing
+    // only one is fixing it "by halves".
+    function mockFetchWithPreferenceLists(
+      applicationsBody: ListApplicationsResponse,
+      lists: { titleInclude: string[]; dataSources: string[] },
+      extra: { lastRun?: SearchRunSummaryResponse } = {},
+    ) {
+      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: lists.titleInclude,
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: lists.dataSources,
+            }),
+          );
+        }
+        if (url.includes("/search/status")) {
+          return Promise.resolve(jsonResponse({ running: false, lastRun: extra.lastRun ?? null }));
+        }
+        return Promise.resolve(jsonResponse(applicationsBody));
+      });
+    }
+
+    it("disables 'Run search now' and names the job title as the reason when titleInclude is empty but dataSources is not", async () => {
+      const fetchMock = mockFetchWithPreferenceLists(EMPTY_APPLICATIONS, {
+        titleInclude: [],
+        dataSources: ["greenhouse"],
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+      const reason = screen.getByTestId("search-preferences-empty-reason");
+      expect(reason).toHaveTextContent(/job title/i);
+      expect(reason).not.toHaveTextContent(/source/i);
+      // The user must be able to reach the fix from here (ticket's
+      // explicit requirement), not just be told something is wrong.
+      expect(within(reason).getByRole("link")).toHaveAttribute("href", "/preferences");
+
+      // Prevention, not just a disabled-looking button: an attempted click
+      // must never reach POST /search/run. fireEvent on a genuinely
+      // disabled <button> does not fire React's onClick (jsdom honors the
+      // disabled attribute, same as a real browser), so this also proves
+      // the `disabled` prop is doing real work, not just a visual class.
+      fireEvent.click(screen.getByTestId("run-search-now-button"));
+      await Promise.resolve();
+      expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/search/run"))).toBe(
+        false,
+      );
+    });
+
+    it("disables 'Run search now' and names the source as the reason when dataSources is empty but titleInclude is not", async () => {
+      vi.stubGlobal(
+        "fetch",
+        mockFetchWithPreferenceLists(EMPTY_APPLICATIONS, {
+          titleInclude: ["Engineer"],
+          dataSources: [],
+        }),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+      const reason = screen.getByTestId("search-preferences-empty-reason");
+      expect(reason).toHaveTextContent(/source/i);
+      expect(reason).not.toHaveTextContent(/job title/i);
+      expect(within(reason).getByRole("link")).toHaveAttribute("href", "/preferences");
+    });
+
+    it("names BOTH as missing when titleInclude and dataSources are both empty -- covering the two cases together, not by halves", async () => {
+      vi.stubGlobal(
+        "fetch",
+        mockFetchWithPreferenceLists(EMPTY_APPLICATIONS, {
+          titleInclude: [],
+          dataSources: [],
+        }),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).toBeDisabled();
+      const reason = screen.getByTestId("search-preferences-empty-reason");
+      expect(reason).toHaveTextContent(/job title/i);
+      expect(reason).toHaveTextContent(/source/i);
+    });
+
+    it("shows neither the disabled state nor the reason when both lists are populated -- the ordinary configured path", async () => {
+      vi.stubGlobal(
+        "fetch",
+        mockFetchWithPreferenceLists(EMPTY_APPLICATIONS, {
+          titleInclude: ["Engineer"],
+          dataSources: ["greenhouse"],
+        }),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("run-search-now-button")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("search-preferences-empty-reason")).not.toBeInTheDocument();
+    });
+
+    it("still reads as an ordinary successful search -- 'Found 0 new', no misconfiguration reason -- when both lists are populated and the last completed run genuinely found nothing (acceptance criterion: a real zero-result search must not look like the bug)", async () => {
+      const lastRun: SearchRunSummaryResponse = {
+        id: "11111111-1111-1111-1111-111111111111",
+        triggeredBy: "manual",
+        startedAt: new Date("2026-12-01T10:00:00Z").toISOString(),
+        completedAt: new Date("2026-12-01T10:00:05Z").toISOString(),
+        sources: {
+          greenhouse: {
+            foundCount: 4,
+            matchedCount: 0,
+            newCount: 0,
+            failedCount: 0,
+            postingErrors: [],
+            error: null,
+          },
+        },
+        newApplicationCount: 0,
+        error: null,
+      };
+      vi.stubGlobal(
+        "fetch",
+        mockFetchWithPreferenceLists(
+          EMPTY_APPLICATIONS,
+          { titleInclude: ["Engineer"], dataSources: ["greenhouse"] },
+          { lastRun },
+        ),
+      );
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("search-status-last-run")).toHaveTextContent(/found 0 new/i);
+      });
+      expect(screen.getByTestId("run-search-now-button")).not.toBeDisabled();
+      expect(screen.queryByTestId("search-preferences-empty-reason")).not.toBeInTheDocument();
+    });
+  });
+
   describe("'Run search now' prominence + one-time highlight (ticket 772ab97)", () => {
     const EMPTY_APPLICATIONS: ListApplicationsResponse = {
       applications: [],
@@ -418,10 +595,13 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              // Ticket c5a5100: non-empty -- a genuinely configured user,
+              // not the empty-list misconfiguration this file's dedicated
+              // describe further down covers.
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6581,10 +6761,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6652,10 +6832,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -6698,10 +6878,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -6751,10 +6931,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -6807,10 +6987,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6869,10 +7049,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6920,10 +7100,10 @@ describe("DashboardPage", () => {
           return Promise.resolve(
             jsonResponse({
               configured: true,
-              titleInclude: [],
+              titleInclude: ["Engineer"],
               nearLocations: [],
               remoteOk: false,
-              dataSources: [],
+              dataSources: ["greenhouse"],
             }),
           );
         }
@@ -6969,10 +7149,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7032,10 +7212,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7071,10 +7251,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7146,10 +7326,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7204,10 +7384,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7264,10 +7444,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7390,10 +7570,10 @@ describe("DashboardPage", () => {
             return Promise.resolve(
               jsonResponse({
                 configured: true,
-                titleInclude: [],
+                titleInclude: ["Engineer"],
                 nearLocations: [],
                 remoteOk: false,
-                dataSources: [],
+                dataSources: ["greenhouse"],
               }),
             );
           }
@@ -7499,10 +7679,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7589,10 +7769,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7656,10 +7836,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7732,10 +7912,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7816,10 +7996,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -7874,10 +8054,10 @@ describe("DashboardPage", () => {
       function preferencesResponse() {
         return jsonResponse({
           configured: true,
-          titleInclude: [],
+          titleInclude: ["Engineer"],
           nearLocations: [],
           remoteOk: false,
-          dataSources: [],
+          dataSources: ["greenhouse"],
         });
       }
 
@@ -8908,10 +9088,10 @@ describe("DashboardPage", () => {
       function preferencesResponse() {
         return jsonResponse({
           configured: true,
-          titleInclude: [],
+          titleInclude: ["Engineer"],
           nearLocations: [],
           remoteOk: false,
-          dataSources: [],
+          dataSources: ["greenhouse"],
         });
       }
 
@@ -9769,10 +9949,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }
@@ -9836,10 +10016,10 @@ describe("DashboardPage", () => {
               return Promise.resolve(
                 jsonResponse({
                   configured: true,
-                  titleInclude: [],
+                  titleInclude: ["Engineer"],
                   nearLocations: [],
                   remoteOk: false,
-                  dataSources: [],
+                  dataSources: ["greenhouse"],
                 }),
               );
             }

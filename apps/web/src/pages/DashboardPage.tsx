@@ -277,6 +277,26 @@ function hasAnyRealScore(apps: readonly ApplicationResponse[]): boolean {
 }
 
 /**
+ * Ticket c5a5100. The specific reason "Run search now" is disabled --
+ * names whichever list (or both) is empty, rather than a single generic
+ * "preferences incomplete" line, per the ticket's explicit "must not be
+ * fixed by halves" requirement covering titleInclude and dataSources as
+ * two independent cases. Exported for tests.
+ */
+export function searchPreferencesMissingReason(missing: {
+  titles: boolean;
+  sources: boolean;
+}): string {
+  if (missing.titles && missing.sources) {
+    return "Add a job title and a source to search.";
+  }
+  if (missing.titles) {
+    return "Add a job title to search.";
+  }
+  return "Add a source to search.";
+}
+
+/**
  * Cadence for `pollOutstandingScores` below (ticket 8535a56) -- the
  * second, independent refetch loop this ticket adds alongside the
  * existing `pollSearchStatus` one (APPLICATIONS_REFETCH_EVERY_N_POLLS's
@@ -743,6 +763,41 @@ export default function DashboardPage() {
   const [searchPreferencesConfigured, setSearchPreferencesConfigured] = useState<boolean | null>(
     null,
   );
+
+  // Ticket c5a5100: whether the saved preferences row (only meaningful once
+  // searchPreferencesConfigured === true) actually has anything in it to
+  // search with. `configured` above means "a row exists", nothing more --
+  // apps/api/src/preferences/routes.ts sets it as soon as a row is saved,
+  // even one with an empty titleInclude or an empty dataSources. But
+  // apps/api/src/search/run.ts's own gate is
+  // `titlePhrases.length > 0 && dataSources.length > 0`: either empty list
+  // means POST /search/run creates a run row, skips the entire pipeline,
+  // and closes it with newApplicationCount 0 and no error -- a response
+  // that is success-shaped and ambiguous in the UI as currently rendered
+  // (newApplicationCount: 0, error: null). However, the skip response
+  // returns sources === {} (the skip path initializes sourceResults as an
+  // empty object and never writes to it), while any genuine search always
+  // has at least one key in sources (each source writes sourceResults[id]
+  // unconditionally). So the two ARE distinguishable on record. We prevent
+  // the click anyway because the misconfiguration is knowable BEFORE any
+  // click, via the titleInclude and dataSources lengths GET /preferences
+  // already returns, so we can keep the dead click from ever happening
+  // rather than requiring the UI to interpret the response afterward -- see
+  // searchWouldBeSkipped's own comment for why PREVENTING was chosen over
+  // REPORTING.
+  //
+  // null until GET /preferences answers, same tri-state discipline as
+  // searchPreferencesConfigured just above (and for the same reason: a
+  // confirmed `{ titles: false, sources: false }` must never be assumed
+  // before the real answer arrives). A failed/errored fetch also leaves
+  // this null -- harmless, because every render site below only reads it
+  // when searchPreferencesConfigured is confirmed `true`, and a failed
+  // fetch sets that to `false` (see the effect below), which already hides
+  // "Run search now" entirely.
+  const [searchPreferencesMissingLists, setSearchPreferencesMissingLists] = useState<{
+    titles: boolean;
+    sources: boolean;
+  } | null>(null);
 
   // Ticket 772ab97: a one-time, non-looping highlight on "Run search now"
   // the moment a user lands here right after saving search preferences
@@ -1601,6 +1656,13 @@ export default function DashboardPage() {
         if (cancelled) return;
         if (result.ok) {
           setSearchPreferencesConfigured(result.data.configured);
+          // Ticket c5a5100: captured alongside `configured`, from the same
+          // response, so the two can never disagree about which GET they
+          // came from -- see searchPreferencesMissingLists' own comment.
+          setSearchPreferencesMissingLists({
+            titles: result.data.titleInclude.length === 0,
+            sources: result.data.dataSources.length === 0,
+          });
         } else {
           setSearchPreferencesConfigured(false);
         }
@@ -2124,7 +2186,12 @@ export default function DashboardPage() {
    * explicit "handle the response correctly regardless" note.
    */
   async function handleRunSearchNow() {
-    if (searchTriggering || searchPolling) return;
+    // Ticket c5a5100: the button is disabled whenever `searchWouldBeSkipped`
+    // is true (see its own comment above), so this is belt-and-suspenders
+    // against any path that could still reach this handler -- it keeps the
+    // handler's own contract ("never starts a run that run.ts's gate would
+    // just skip") true independently of the DOM `disabled` attribute.
+    if (searchTriggering || searchPolling || searchWouldBeSkipped) return;
 
     const generation = generationRef.current;
     setSearchTriggering(true);
@@ -2510,6 +2577,35 @@ export default function DashboardPage() {
     !hasAnyRealScore(applications);
 
   /**
+   * Ticket c5a5100. `null` (not yet confirmed either way) and a confirmed
+   * `{ titles: false, sources: false }` (genuinely nothing missing) both
+   * read as "not skipped" here -- only a CONFIRMED empty list disables the
+   * button, same "never treat not-yet-known as a confirmed negative"
+   * discipline as searchPreferencesConfigured's own tri-state.
+   *
+   * PREVENT, not report (the ticket's own two options): both lengths are
+   * already sitting in state from the GET this page already makes on
+   * mount, before the user ever reaches for the button, so there is
+   * nothing to learn by letting the click go through -- POST /search/run
+   * would skip the pipeline and return a response indistinguishable from a
+   * genuine zero-result run (empty `sources`, `newApplicationCount: 0`, no
+   * `error`; see run.ts's gate), which is the exact ambiguity this ticket
+   * exists to remove. Disabling the control on a fact already known is
+   * simpler than firing a request only to reinterpret its answer, and it
+   * can never contradict run.ts's own gate (not touched by this ticket) or
+   * the `configured` field's existing meaning (also not touched -- this
+   * reads titleInclude/dataSources directly instead of relying on or
+   * redefining that flag).
+   */
+  const searchPreferencesMissing =
+    searchPreferencesConfigured === true && searchPreferencesMissingLists !== null
+      ? searchPreferencesMissingLists
+      : null;
+  const searchWouldBeSkipped =
+    searchPreferencesMissing !== null &&
+    (searchPreferencesMissing.titles || searchPreferencesMissing.sources);
+
+  /**
    * "Busy" (ticket b3235ef, child #7) -- GLOBAL across every row's button
    * on this page, not per-application. This is the deliberate half of the
    * asymmetry the ticket calls out: Nicole's label rule is "if the
@@ -2814,7 +2910,7 @@ export default function DashboardPage() {
                       data-testid="run-search-now-button"
                       data-highlighted={highlightRunSearchNow ? "true" : undefined}
                       onClick={handleRunSearchNow}
-                      disabled={searchTriggering || searchPolling}
+                      disabled={searchTriggering || searchPolling || searchWouldBeSkipped}
                       className={cn(
                         "h-11 sm:h-9",
                         highlightRunSearchNow &&
@@ -2831,6 +2927,33 @@ export default function DashboardPage() {
                       {searchTriggering || searchPolling ? "Searching..." : "Run search now"}
                     </Button>
                   </motion.div>
+                )}
+                {/*
+                  Ticket c5a5100: disabling the button above (rather than
+                  hiding it, like the `searchPreferencesConfigured !== true`
+                  case does) is only half of "prevent" -- the ticket's own
+                  "Note that a disabled button with no explanation is its
+                  own silent failure" means this line has to do the other
+                  half, and it must point at the specific setting that
+                  fixes it (ticket's "Notes" requirement), not just name
+                  the problem. `searchPreferencesMissing` is non-null only
+                  when `searchWouldBeSkipped` is -- see its own comment
+                  above -- so the `!== null` check here is what TypeScript
+                  needs to narrow it, not an independent condition.
+                */}
+                {searchWouldBeSkipped && searchPreferencesMissing !== null && (
+                  <p
+                    data-testid="search-preferences-empty-reason"
+                    className="max-w-[12rem] text-right text-xs text-muted-foreground"
+                  >
+                    {searchPreferencesMissingReason(searchPreferencesMissing)}{" "}
+                    <Link
+                      to="/preferences"
+                      className="underline underline-offset-4 hover:text-foreground"
+                    >
+                      Update preferences
+                    </Link>
+                  </p>
                 )}
                 {/*
                   Compact by design (Nicole's explicit caveat, ticket
