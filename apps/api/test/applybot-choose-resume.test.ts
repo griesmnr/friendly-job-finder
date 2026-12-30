@@ -130,7 +130,7 @@ function optionsOf(choice: Awaited<ReturnType<typeof chooseResume>>) {
   return (choice.question.options ?? []).map((option) => option.label);
 }
 
-describe("chooseResume with no tailored resume -- PINNED, this is the common case", () => {
+describe("chooseResume with no tailored resume -- PINNED (recommendation added by f895ad5)", () => {
   it("still uses the only base resume without asking", async () => {
     const user = await createUser("one-base-no-tailored@example.com");
     const only = await linkedResume(user.id, "Only Resume");
@@ -146,7 +146,7 @@ describe("chooseResume with no tailored resume -- PINNED, this is the common cas
     expect(choice.kind === "chosen" && choice.resume.fileName).toBe("Only Resume.pdf");
   });
 
-  it("asks with EXACTLY the options, labels and order it shipped with before 0c08b43 -- no recommendation marked", async () => {
+  it("asks with the options, labels and order it shipped with before 0c08b43 -- SUPERSEDED BY f895ad5: the highest-scoring option is now marked here too, on Nicole's instruction for consistency across every resume question", async () => {
     const user = await createUser("two-base-no-tailored@example.com");
     // Newest upload first is `listResumesForUser`'s order, so "Second" leads.
     const first = await linkedResume(user.id, "First Upload");
@@ -162,15 +162,17 @@ describe("chooseResume with no tailored resume -- PINNED, this is the common cas
 
     const choice = await chooseResume(user.id, application.id);
     expect(choice.kind).toBe("ask");
-    // The whole option list, value and label, in order: the strongest form
-    // of "unchanged" available. The highest-scoring resume here is NOT the
-    // first one listed, and nothing marks it -- a recommendation appears
-    // only once a projection joins the list.
+    // Before f895ad5 this pinned the OPPOSITE: the whole option list with
+    // NOTHING marked, because a recommendation appeared only once a
+    // projection joined the list. Nicole's instruction ("mark the best one
+    // there too") widened `0c08b43`'s decision -- every resume question now
+    // gets a recommendation, tailored or not. Options, labels and order are
+    // otherwise exactly what shipped before: still no "Tailored" option,
+    // still newest-upload-first.
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       { value: second.id, label: "Second Upload (match 35)" },
-      { value: first.id, label: "First Upload (match 71)" },
+      { value: first.id, label: "First Upload (match 71) -- highest score, recommended" },
     ]);
-    expect(JSON.stringify(choice)).not.toContain("recommended");
     expect(JSON.stringify(choice)).not.toContain("Tailored");
   });
 
@@ -182,6 +184,32 @@ describe("chooseResume with no tailored resume -- PINNED, this is the common cas
       role: "Engineer",
     });
     expect(await chooseResume(user.id, application.id)).toEqual({ kind: "none" });
+  });
+
+  it("f895ad5: marks nothing when neither base resume carries a score -- a null is still never a candidate, with no tailored option in the mix to compare against", async () => {
+    // This combination -- no tailored attempt AND no measured score on
+    // either base resume -- could not happen through this branch before
+    // f895ad5: the old code returned `askWith(baseOptions, null)` directly,
+    // never calling `recommendedOptionValue` at all when there was no
+    // tailored option. Now that it does, this path needs its own pin.
+    const user = await createUser("two-base-no-tailored-no-scores@example.com");
+    const first = await linkedResume(user.id, "First Upload");
+    const second = await linkedResume(user.id, "Second Upload");
+    // Nothing checked for scoring, so neither has a measured score.
+    expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Invented Co",
+      role: "Engineer",
+    });
+
+    const choice = await chooseResume(user.id, application.id);
+    expect(choice.kind).toBe("ask");
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: second.id, label: "Second Upload" },
+      { value: first.id, label: "First Upload" },
+    ]);
+    expect(JSON.stringify(choice)).not.toContain("recommended");
   });
 });
 
@@ -497,5 +525,129 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
       value: "tailored:t1",
       label: "Tailored for this job (projected match 42) -- highest score, recommended",
     });
+  });
+
+  it("f895ad5: recommends the highest-scoring base resume even with no tailored attempt in the mix", () => {
+    // This is the two-line flip the ticket makes: before f895ad5 this exact
+    // input returned the same options with NOTHING marked, because the
+    // `tailored === null` branch never called `recommendedOptionValue` at
+    // all. Nicole's reason is consistency across every resume question,
+    // tailored or not.
+    const choice = resumeChoiceFor({
+      resumes: [base("newer", "Newer"), base("older", "Older")],
+      scores: [
+        { resumeId: "newer", matchScore: 35 },
+        { resumeId: "older", matchScore: 71 },
+      ],
+      tailored: null,
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: "newer", label: "Newer (match 35)" },
+      { value: "older", label: "Older (match 71) -- highest score, recommended" },
+    ]);
+  });
+
+  it("f895ad5: a base-vs-base tie with no tailored attempt still breaks to list order (newest upload first)", () => {
+    const choice = resumeChoiceFor({
+      resumes: [base("newer", "Newer"), base("older", "Older")],
+      scores: [
+        { resumeId: "newer", matchScore: 60 },
+        { resumeId: "older", matchScore: 60 },
+      ],
+      tailored: null,
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: "newer", label: "Newer (match 60) -- highest score, recommended" },
+      { value: "older", label: "Older (match 60)" },
+    ]);
+  });
+
+  // ----------------------------------------------------------------------
+  // STRENGTHENED, ticket f895ad5: "nothing marked when no option carries a
+  // score at all" used to be pinned by exactly ONE test
+  // ("recommends NOTHING when no option carries a score at all", above),
+  // which only ever exercised the branch WITH a tailored attempt present
+  // (ceiling null) alongside two unscored bases. That single shape leaves
+  // real mutants uncaught: every score in that fixture is null, so the loop
+  // in `recommendedOptionValue` takes its `continue` branch on every
+  // iteration and the `best === null || score > best.score` comparison
+  // line is never reached at all -- a mutant swapping that `continue` for a
+  // `break`, for instance, produces the identical `null` result on that one
+  // fixture and would survive. These add: the newly-reachable path with NO
+  // tailored attempt at all (impossible to hit this branch before f895ad5),
+  // a case with three options instead of two (measured, f895ad5 review: no
+  // positional mutant needs it -- every positional mutant is already killed
+  // by a two-option fixture elsewhere in this file; this one is killed here
+  // only by the null-coercion and display-order mutants, which those same
+  // two-option fixtures also kill. Kept for the shape, not for a unique
+  // kill), and a case where `scores` explicitly lists a `null` `matchScore`
+  // (as opposed to the resume being absent from `scores` entirely) so both
+  // ways of producing "no measured score" are covered.
+  // ----------------------------------------------------------------------
+
+  it("f895ad5: recommends nothing when every base resume is unscored and there is no tailored attempt either", () => {
+    const choice = resumeChoiceFor({
+      resumes: [base("a", "A"), base("b", "B"), base("c", "C")],
+      scores: [],
+      tailored: null,
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: "a", label: "A" },
+      { value: "b", label: "B" },
+      { value: "c", label: "C" },
+    ]);
+  });
+
+  it("f895ad5: recommends nothing when every option is unscored, tailored included, across three base resumes", () => {
+    const choice = resumeChoiceFor({
+      resumes: [base("a", "A"), base("b", "B"), base("c", "C")],
+      scores: [],
+      tailored: { id: "t1", resumeId: "b", offeredEditsCeilingScore: null },
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      {
+        value: "tailored:t1",
+        label: 'Tailored for this job, from "B" (projected match not recorded)',
+      },
+      { value: "a", label: "A" },
+      { value: "b", label: "B" },
+      { value: "c", label: "C" },
+    ]);
+  });
+
+  it("f895ad5: an explicit null matchScore is treated exactly like an absent one -- no coercion to 0 or Infinity, no candidate either way", () => {
+    const choice = resumeChoiceFor({
+      resumes: [base("a", "A"), base("b", "B")],
+      scores: [
+        { resumeId: "a", matchScore: null },
+        { resumeId: "b", matchScore: null },
+      ],
+      tailored: null,
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: "a", label: "A" },
+      { value: "b", label: "B" },
+    ]);
+  });
+
+  it("f895ad5: a null-scored option FIRST in ranking order does not suppress a later, real score -- the loop must skip it, not stop at it", () => {
+    // This is the mutant the thinness note above is really about, made
+    // concrete and independent of any other test: `recommendedOptionValue`
+    // must SKIP a null and keep scanning, not stop scanning the moment it
+    // meets one. Every other no-score fixture in this file puts its null(s)
+    // last or leaves every option null, so a loop that stops at the first
+    // null (break) rather than skipping it (continue) would still produce
+    // the right answer there by accident. Here the null comes first and a
+    // real score follows, so stopping early would wrongly recommend
+    // nothing instead of "B".
+    const choice = resumeChoiceFor({
+      resumes: [base("a", "A"), base("b", "B")],
+      scores: [{ resumeId: "b", matchScore: 50 }],
+      tailored: null,
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: "a", label: "A" },
+      { value: "b", label: "B (match 50) -- highest score, recommended" },
+    ]);
   });
 });
