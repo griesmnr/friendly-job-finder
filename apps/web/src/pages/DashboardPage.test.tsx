@@ -14559,8 +14559,13 @@ describe("DashboardPage", () => {
       // was found by mutation rather than reasoned: React warns ONCE per owner
       // component per process (`ownerHasKeyUseWarning`), and this is the first
       // test in this file that ever mounts the two together. With the spy
-      // installed in the later test instead, reverting a key prefix left the
-      // suite fully GREEN -- the warning had already been spent here.
+      // installed in the later test instead, reverting both key prefixes left
+      // the suite fully GREEN -- the warning had already been spent here.
+      //
+      // WHAT THIS PINS IS DISTINCTNESS, not either prefix on its own, and that
+      // is also a mutation result rather than a reading: reverting ONE prefix
+      // leaves the two keys different anyway ("1" against "tailoring-1") and
+      // correctly stays green. Only reverting BOTH reproduces the collision.
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
       render(<DashboardPage />);
