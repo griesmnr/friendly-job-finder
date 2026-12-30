@@ -244,6 +244,107 @@ and that assumption is expensive to unwind later if built single-user-first.
   "measured on different days" and "should not be read as internally
   consistent," which was wrong on both counts.
 
+  **Corrected 2026-12-29 (ticket `455fa00`): the paragraph above never
+  actually says how to turn `vitest list`'s raw output into a test count,
+  and two of three agents reconciling `apps/api` counts the same night got
+  that arithmetic wrong in the same way because of the gap.** `vitest list`
+  prints the `per-run-database.ts` setup banner into the same stream as the
+  test names, so counting raw lines overcounts by however many banner lines
+  there are -- and an agent who grepped for the bare substring `test-db` to
+  find and strip that banner got **eleven**, not one, because the same
+  substring also matches all ten test names inside
+  `test/helpers/test-db-guard.test.ts` (a file ABOUT the test-db guard, so
+  its own test names contain the string). Verified today, this worktree,
+  against
+
+      ALLOW_TEST_DB_TRUNCATE=1 POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
+      POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
+      pnpm --filter @friendly-job-finder/api exec vitest list
+
+  Against that command's output: `grep -c "test-db"` (unanchored) returns **11**;
+  `grep -c '^\[test-db\]'` (anchored on the real banner's literal prefix)
+  returns **1**; and of those 11, exactly **10** are
+  `test-db-guard.test.ts`'s own test names, not banner noise at all.
+  Subtracting all 11 as "banner lines" throws away those same 10 real tests
+  along with the one real banner line -- which is exactly the shape of a
+  second finding recorded the same night, that `test-db-guard.test.ts`'s
+  tests were "omitted by `vitest list` ... and nothing explains why."
+  **They are not omitted.** Measured directly: the file is present and
+  accounted for on both sides, 10 tests in the static list (confirmed by
+  name, not just count) and 10 passed in a full run. There is no third
+  population here; there is one unanchored grep matching its own test
+  file -- the same instrument trap this file's RTK section already names
+  ("Anchor a comparison on a string that occurs ONCE"), caught here against
+  this file's own undocumented method, the way the RTK section's own anchor
+  rule was once caught against this file's own text (see the top of this
+  file).
+
+  **One alternative explanation was raised and ruled out, same day: that
+  extra banner lines land on stderr and only show up when a shell combines
+  stdout and stderr.** Tested directly: `vitest list 2>/dev/null` (stdout
+  only) still contains all 11 unanchored matches and the same single
+  anchored banner; `vitest list >/dev/null` (stderr only) is **empty** --
+  zero bytes. `per-run-database.ts` backs this up structurally: every
+  banner it can print goes through `console.log`, which Node always routes
+  to stdout, and there is no `console.error`/`console.warn` call anywhere
+  in that file. So in this environment the count does not depend on which
+  stream is captured; it depends only on anchoring the grep.
+
+  **The method, stated plainly because it never was before. Prefer
+  `vitest list --json=<path>` over counting raw lines at all** -- it writes
+  a plain JSON array, one object per test, with no banner mixed into it
+  (the banner still prints to stdout, just not into the file), which
+  sidesteps the whole anchored-vs-unanchored grep question. Verified today:
+  `vitest list --json=<path>` against the same invocation produced a
+  3,640-element array -- identical to the raw-line method below, and with
+  `test-db-guard.test.ts`'s 10 entries present in it by name, confirmed
+  the same way. Use the line-counting form only when `--json` is not
+  convenient:
+
+      static count  =  (total lines of `vitest list`'s output)
+                         − (lines matching the ANCHORED banner prefix
+                            `^\[test-db\]` -- never the bare substring
+                            `test-db`)
+                      = (length of the `vitest list --json=<path>` array)
+
+      run total      =  static count
+                         + (tests gated with `it.skipIf(...)` /
+                            `describe.skipIf(...)` that evaluated true at
+                            COLLECTION time -- these are absent from
+                            `vitest list` entirely, and present in a full
+                            run as "skipped")
+
+  A test using a runtime `ctx.skip(...)` inside its own body --
+  `dev-env.test.ts`'s "no .env present" case is the one example in this
+  suite -- is NOT a third term in that sum: it IS collected and IS listed statically,
+  exactly like a passing test, and only its run-time status differs. That
+  part of the mechanism, described two paragraphs up, needed no correction.
+
+  Demonstrated today, this worktree, with no leftover discrepancy:
+
+  - `vitest list`: **3,641** raw lines − **1** banner = **3,640** static
+    tests (command above).
+  - Full run, JSON reporter (`pnpm --filter @friendly-job-finder/api exec
+    vitest run --reporter=json --outputFile=<path>`), 467.6s by the
+    reporter's own `startTime`/`endTime`: **3,639 passed + 31 skipped =
+    3,670 total**.
+  - The skipIf gap is **30**, every one of them in a `test/migrate*.test.ts`
+    file: **20** files are entirely `skipIf`'d (1 test each), **8** more mix
+    passed and `skipIf`'d tests (10 more skipped among them, two of those
+    eight files contributing 2 each). That accounts for 28 of the 29
+    `migrate*.test.ts` files; the 29th,
+    `migrate-tailored-resume-offered-edits-ceiling.test.ts`, is presently
+    the newest migration, so `!areTheseTheNewestMigrations()` is false
+    there and its own rollback test runs (and is listed) instead of being
+    skipped.
+  - Reconciliation: **3,640 + 30 = 3,670** -- exact, zero residue, with
+    `test-db-guard.test.ts` needing no separate line in the sum at all.
+
+  These are today's (2026-12-29) numbers, from this ticket's own worktree,
+  and will go stale exactly the way every earlier snapshot in this section
+  did. The method above is what is meant to survive; the figures under it
+  are not -- measure them again rather than citing these.
+
   **A worktree always reports one test differently from /workspace.**
   `apps/api/test/dev-env.test.ts` has a case conditional on `.env` being
   present, and `.env` exists only at the repo root, never in a worktree. So
