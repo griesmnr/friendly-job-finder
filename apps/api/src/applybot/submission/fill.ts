@@ -11,7 +11,7 @@ import type { InventoryControl } from "../fields/types.js";
 import type { ClaimedApplyJob } from "../jobs.js";
 import {
   challengePauseQuestion,
-  challengePauseSummary,
+  midFillChallengePauseSummary,
   readRenderedChallenge,
 } from "./bot-check.js";
 import { installSubmissionObserver } from "./observer.js";
@@ -147,11 +147,19 @@ export function createFillStep(
     // lesser of the two: the alternative is clicking submit underneath a
     // challenge nobody solved, which is both a likely silent failure and
     // the never-list's "prove you're human" item.
+    //
+    // AND THEREFORE ITS OWN SENTENCE. `plan`'s summary says ApplyBot
+    // "stopped without typing anything into it", which is true there and
+    // false here -- `filled` has been written to the page by step 7 above.
+    // `midFillChallengePauseSummary` takes the count so the sentence the
+    // user reads in their job's `error` column describes what actually
+    // happened to their application. Importing `challengePauseSummary`
+    // here instead is the regression; it has a test.
     const challenge = await readRenderedChallenge(page);
     if (challenge.kind === "rendered") {
       return {
         kind: "pause",
-        summary: challengePauseSummary(challenge),
+        summary: midFillChallengePauseSummary(challenge, filled.length),
         questions: [challengePauseQuestion()],
       };
     }

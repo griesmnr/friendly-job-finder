@@ -37,6 +37,52 @@ import type { SubmissionPage } from "./types.js";
  */
 
 /**
+ * WHAT THIS PROBE ACTUALLY REACHES, AND WHERE IT FAILS OPEN. Written down
+ * by the `fable` review of 98c9697 rather than discovered again later: the
+ * detection is a selector-and-host list read twice at two fixed moments,
+ * and the honest description of its reach is "the shapes we have measured,
+ * drawn at the moments we look".
+ *
+ * IT DOES NOT SEE:
+ *
+ *   - a vendor not on ../ats/dom-probe.ts's marker or host lists at all;
+ *   - a known vendor served from a custom or proxied iframe host, which
+ *     the registrable-suffix match is specifically built not to guess at;
+ *   - a widget inside a shadow root (the probe uses `querySelectorAll`,
+ *     which does not pierce one);
+ *   - a widget drawn after the read -- the probe is a snapshot, so a
+ *     challenge painted ~400ms into page load lands between `plan`'s read
+ *     and nothing at all;
+ *   - a widget drawn BETWEEN `fill`'s end-of-phase check and the click,
+ *     which is caught by NEITHER read. Design §2.1's Lever
+ *     `hcaptchaSubmitBtn`-on-submit pattern is exactly that shape.
+ *
+ * WHY NONE OF THAT CAN PRODUCE A FALSE SUCCESS, which is the property that
+ * matters and the reason this is documentation and not a ticket: the click
+ * lands under an unsolved challenge, so either the vendor's own script
+ * refuses to let the form post, or the server rejects a submission with no
+ * solved token. ../ats/dom-probe.ts's post-submit read then finds no
+ * confirmation, ./submit.ts returns `unknown`, and the job stops past the
+ * submit boundary as `needs_human` with its observation record written.
+ * THERE IS NEVER A SECOND ATTEMPT -- `submit_attempted_at` is write-once
+ * (migration 1798700000000) and the crash-retry sweep refuses to re-run a
+ * job past the boundary.
+ *
+ * SO THE REAL COST OF A MISS IS A STUCK JOB, not a bad submission: a job
+ * sitting past the boundary for an application that almost certainly never
+ * reached the employer, which the user has to finish by hand. That is the
+ * failure shape to expect, and the one to look for first when a job ends
+ * `needs_human` past the boundary with an observation record showing a
+ * POST that got no confirmation.
+ *
+ * AN UNREADABLE PAGE IS THE OTHER DIRECTION, and it is the right one:
+ * `readRenderedChallenge` awaits `page.evaluate`, so a page that cannot be
+ * read at all THROWS out of `plan` or out of `fill`, and the job fails
+ * pre-submit having filled nothing. A probe that cannot answer stops the
+ * job rather than waving it through.
+ */
+
+/**
  * Below this, a widget is not on screen. Zero would be the literal reading
  * of §6.3's "non-zero size", and it is the wrong threshold: every measured
  * vendor ships its challenge container collapsed to a 1x1 or 2x0 box
@@ -88,11 +134,56 @@ export async function readRenderedChallenge(page: SubmissionPage): Promise<Chall
  * carries any page CONTENT -- a marker is a selector this file wrote, not
  * text the page supplied.
  */
+function markersIn(decision: { challenges: readonly RenderedChallenge[] }): string {
+  return [...new Set(decision.challenges.map((challenge) => challenge.marker))].join(", ");
+}
+
+/**
+ * THE PRE-FILL SENTENCE, and it may only ever be used by ./plan.ts.
+ *
+ * "Stopped without typing anything into it" is a claim about this job's
+ * history, not about the rule: it is true of a pause from `plan`, which
+ * runs before step 7 writes anything, and FALSE of the identical rule
+ * asked at the end of `fill`, where every write has already happened. The
+ * two paths shared this one sentence until the `fable` review of 98c9697
+ * measured the mid-fill pause returning it while the first-name box held
+ * `Testy Fixture` -- a sentence that lands in the job's `error` column and
+ * on the dashboard, telling the user something about their own application
+ * that is not true. See `midFillChallengePauseSummary` below, and
+ * test/applybot-submit.test.ts's "mid-fill pause does not claim nothing
+ * was typed", which fails if the two paths are ever merged back together.
+ */
 export function challengePauseSummary(decision: {
   challenges: readonly RenderedChallenge[];
 }): string {
-  const markers = [...new Set(decision.challenges.map((challenge) => challenge.marker))].join(", ");
-  return `This application is showing a "prove you're human" check (${markers}), so ApplyBot stopped without typing anything into it.`;
+  return `This application is showing a "prove you're human" check (${markersIn(decision)}), so ApplyBot stopped without typing anything into it.`;
+}
+
+/**
+ * THE MID-FILL SENTENCE (./fill.ts's end-of-phase re-check only).
+ *
+ * The same §6.3 rule, a different true sentence. A vendor that draws its
+ * challenge in response to the form being touched has already received
+ * every value the plan contained by the time this check runs, so the one
+ * thing the user needs to know is exactly the thing the pre-fill sentence
+ * denies: their answers ARE in that page, and nothing was sent.
+ *
+ * `filledCount` IS A COUNT AND NOT A BOOLEAN because the zero case is
+ * reachable -- a plan whose every entry is `skip` reaches this check
+ * having written nothing -- and "it had already typed 0 answers" would be
+ * the same class of false sentence, one revision later.
+ */
+export function midFillChallengePauseSummary(
+  decision: { challenges: readonly RenderedChallenge[] },
+  filledCount: number,
+): string {
+  const typed =
+    filledCount === 0
+      ? "and it had not typed anything into the page yet"
+      : filledCount === 1
+        ? "though it had already typed one answer into the page"
+        : `though it had already typed ${filledCount} answers into the page`;
+  return `This application showed a "prove you're human" check (${markersIn(decision)}) while the form was being filled in, so ApplyBot stopped without submitting it -- ${typed}.`;
 }
 
 export function challengePauseQuestion(): ApplyJobQuestionDraft {

@@ -143,13 +143,21 @@ export function createPlanStep(
     const { inventory, handles } = await readFieldInventory(page, adapter);
 
     // ---- §6.3's UNCONDITIONAL ROW, checked here and again at the end of
-    // `fill`: a VISIBLE, RENDERED challenge always pauses. Read before the
-    // submit control and before the plan is built, because a form a human
-    // is being asked to prove themselves on is one ApplyBot should stop on
-    // before paying for a layer-4 reading of it -- and, more importantly,
-    // long before anything is typed into it. See ./bot-check.ts for why
-    // neither the destination policy nor the inventory's own bot-check
-    // refusal covers this case.
+    // `fill`: a VISIBLE, RENDERED challenge always pauses.
+    //
+    // READ HERE, ACTED ON AT `:218`, AND THE GAP IS DELIBERATE -- a
+    // previous version of this comment claimed the read saved the cost of
+    // a layer-4 reading, and it does not: `deps.fieldMapper.map` is called
+    // below and the pause returns after it. The ordering that matters is
+    // the other one -- the read happens before the submit control, before
+    // the plan is built and long before anything is typed, so the page is
+    // measured as the user would first see it rather than after ApplyBot
+    // has touched it. The pause itself waits until the plan has been
+    // RECORDED, because §6.8's last bullet wants the plan recorded
+    // alongside every pause: a form that stopped ApplyBot is one whose
+    // reviewable artifact is worth the most, not the least. See
+    // ./bot-check.ts for why neither the destination policy nor the
+    // inventory's own bot-check refusal covers this case.
     const challenge = await readRenderedChallenge(page);
 
     // ---- Step 5, run BEFORE the plan is built on purpose: locating the

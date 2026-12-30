@@ -686,6 +686,42 @@ const CHALLENGE_FRAME_HOST_SUFFIXES: readonly string[] = [
 ];
 
 /**
+ * reCAPTCHA'S INVISIBLE BADGE IS NOT A CHALLENGE (ticket 98c9697's review
+ * fix, design §6.3's split).
+ *
+ * The standard invisible-reCAPTCHA integration appends a floating
+ * `div.grecaptcha-badge` to the page -- 256x60, containing an
+ * `api2/anchor?...&size=invisible` iframe and the response textarea -- on
+ * EVERY page load, whether or not this session will ever be challenged.
+ * The frame-host rule below matched it on `google.com` + `/recaptcha`,
+ * cleared the 8px threshold on both dimensions, and so reported a
+ * "rendered challenge" for a page carrying nothing but the badge.
+ *
+ * That contradicts §6.3's own split (an invisible check present is the
+ * DESTINATION POLICY's call, not the unconditional pause) and it is the one
+ * thing in this ticket that changed behaviour TODAY: `plan`'s challenge
+ * pause runs before the fill-permission decision, so a `prep_only` job on
+ * such a page paused `needs_human` instead of succeeding `prepared-only`,
+ * and every destination is `prep_only` today. §7's table does make a
+ * prep_only pause correct on a REAL widget; a badge is not a widget.
+ *
+ * WHY THIS CANNOT HIDE A REAL reCAPTCHA CHALLENGE. The thing a human is
+ * asked to solve is a SEPARATE `api2/bframe` iframe, which reCAPTCHA
+ * appends to its own top-level overlay div -- not inside `.grecaptcha-badge`
+ * -- and whose src carries no `size=invisible`. Neither skip below touches
+ * it. The visible checkbox widget is likewise untouched: its anchor frame
+ * declares `size=normal` and lives inside `.g-recaptcha`.
+ *
+ * IF THAT EVER CHANGES -- a reCAPTCHA release that draws the solve overlay
+ * inside the badge element, or an anchor frame that is challengeable while
+ * declaring `size=invisible` -- these two skips become false negatives.
+ * They are deliberately narrow (one vendor, one container class, one query
+ * parameter, anchor frames only) so that the blast radius of being wrong is
+ * this paragraph rather than the whole rule.
+ */
+const RECAPTCHA_BADGE_CONTAINER = ".grecaptcha-badge";
+
+/**
  * Script 6: every bot-check challenge currently RENDERED, with its size.
  *
  * Document-wide and not form-scoped, for the same reason the submit probe
@@ -698,15 +734,29 @@ const CHALLENGE_FRAME_HOST_SUFFIXES: readonly string[] = [
  * `google.com` is on the host list because `www.google.com/recaptcha/api2`
  * is where reCAPTCHA's frame actually lives, and treating every Google
  * iframe (Maps, a font preview, an embedded doc) as a captcha would pause
- * applications that have none.
+ * applications that have none. And a reCAPTCHA frame is only a challenge
+ * when it is not the invisible BADGE -- see RECAPTCHA_BADGE_CONTAINER
+ * above, which is the whole of the exception and the reason for it.
  */
 export function buildChallengeProbeScript(): string {
   return `(() => {
   ${PAGE_HELPERS}
   const WIDGET_SELECTORS = ${jsonLiteral(CHALLENGE_WIDGET_SELECTORS)};
   const FRAME_HOSTS = ${jsonLiteral(CHALLENGE_FRAME_HOST_SUFFIXES)};
+  const BADGE = ${jsonLiteral(RECAPTCHA_BADGE_CONTAINER)};
   const found = [];
   const seen = new Set();
+
+  // The invisible-reCAPTCHA badge, and only it. See
+  // RECAPTCHA_BADGE_CONTAINER above for why neither test can hide a real
+  // challenge: the solve overlay is a /bframe frame outside this container.
+  function inBadge(el) {
+    return typeof el.closest === 'function' && el.closest(BADGE) !== null;
+  }
+  function isInvisibleAnchorFrame(url, pathname) {
+    return pathname.lastIndexOf('/anchor') === pathname.length - '/anchor'.length
+      && url.searchParams.get('size') === 'invisible';
+  }
 
   function record(el, marker) {
     const selector = uniquePath(el);
@@ -728,21 +778,24 @@ export function buildChallengeProbeScript(): string {
 
   for (const selector of WIDGET_SELECTORS) {
     for (const el of document.querySelectorAll(selector)) {
-      if (isAriaHidden(el) || isStyleHidden(el)) continue;
+      if (isAriaHidden(el) || isStyleHidden(el) || inBadge(el)) continue;
       record(el, selector);
     }
   }
 
   for (const frame of document.querySelectorAll('iframe[src]')) {
-    if (isAriaHidden(frame) || isStyleHidden(frame)) continue;
+    if (isAriaHidden(frame) || isStyleHidden(frame) || inBadge(frame)) continue;
     let host = null;
     let pathname = '';
+    let invisibleAnchor = false;
     try {
       const url = new URL(frame.getAttribute('src'), document.baseURI);
       host = url.hostname.toLowerCase();
       pathname = url.pathname.toLowerCase();
+      invisibleAnchor = isInvisibleAnchorFrame(url, pathname);
     } catch (err) { continue; }
     if (host === null) continue;
+    if (invisibleAnchor) continue;
     for (const suffix of FRAME_HOSTS) {
       if (host !== suffix && !host.endsWith('.' + suffix)) continue;
       if (suffix === 'google.com' && pathname.indexOf('/recaptcha') !== 0) continue;

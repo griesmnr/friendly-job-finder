@@ -15,7 +15,9 @@ import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import { ApplySubmitBoundaryError, type ClaimedApplyJob } from "../src/applybot/jobs.js";
 import {
   RENDERED_CHALLENGE_MIN_PX,
+  challengePauseSummary,
   decideRenderedChallenge,
+  midFillChallengePauseSummary,
   readRenderedChallenge,
 } from "../src/applybot/submission/bot-check.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
@@ -352,6 +354,58 @@ describe("a visible, rendered challenge (design §6.3)", () => {
   it("is `none` for a form with no challenge at all", () => {
     expect(decideRenderedChallenge([]).kind).toBe("none");
   });
+
+  // ------------------------------------------------------------------
+  // The two SENTENCES, which are user-facing and were one sentence until
+  // the `fable` review of this ticket measured the mid-fill pause
+  // claiming "stopped without typing anything into it" while the
+  // first-name box held `Testy Fixture`.
+  // ------------------------------------------------------------------
+
+  const decision = {
+    challenges: [{ selector: "html > body", marker: ".h-captcha", width: 304, height: 78 }],
+  };
+
+  it("says ApplyBot typed nothing ONLY on the pre-fill path", () => {
+    expect(challengePauseSummary(decision)).toMatch(/without typing anything into it/);
+    // The mid-fill sentence must never make that claim, in any wording:
+    // by the time it is reached, step 7 has written every `fill` entry.
+    for (const count of [0, 1, 2, 12]) {
+      expect(midFillChallengePauseSummary(decision, count)).not.toMatch(/typing anything into it/);
+      expect(midFillChallengePauseSummary(decision, count)).not.toMatch(/without typing/);
+    }
+  });
+
+  it("tells the user their answers are in the page, and how many", () => {
+    expect(midFillChallengePauseSummary(decision, 12)).toBe(
+      'This application showed a "prove you\'re human" check (.h-captcha) while the form ' +
+        "was being filled in, so ApplyBot stopped without submitting it -- though it had " +
+        "already typed 12 answers into the page.",
+    );
+    expect(midFillChallengePauseSummary(decision, 1)).toMatch(/already typed one answer into/);
+    // The zero case is REACHABLE -- a plan whose every entry is `skip`
+    // reaches the end-of-fill check having written nothing -- so it gets
+    // its own true clause rather than "0 answers".
+    expect(midFillChallengePauseSummary(decision, 0)).toMatch(
+      /had not typed anything into the page yet/,
+    );
+    expect(midFillChallengePauseSummary(decision, 0)).not.toMatch(/\b0 answers\b/);
+  });
+
+  it("keeps both sentences on the markers-not-content rule", () => {
+    // Both carry the selector this repo wrote and nothing the page said.
+    const two = {
+      challenges: [
+        { selector: "a", marker: ".h-captcha", width: 304, height: 78 },
+        { selector: "b", marker: "iframe hcaptcha.com", width: 400, height: 580 },
+        { selector: "c", marker: ".h-captcha", width: 9, height: 9 },
+      ],
+    };
+    for (const summary of [challengePauseSummary(two), midFillChallengePauseSummary(two, 3)]) {
+      expect(summary).toContain(".h-captcha, iframe hcaptcha.com");
+      expect(summary).toMatch(/prove you're human/);
+    }
+  });
 });
 
 // ==========================================================================
@@ -416,8 +470,74 @@ const CHALLENGE_ON_INPUT_FORM = formPosting("/submit/clean").replace(
 </script>`,
 );
 
+/**
+ * THE STANDARD INVISIBLE-reCAPTCHA BADGE, and nothing else: the floating
+ * `div.grecaptcha-badge` every invisible integration appends on EVERY page
+ * load, 256x60, holding an `api2/anchor?...&size=invisible` frame and the
+ * response textarea. No challenge is being shown to anybody here.
+ *
+ * NOT A COMMITTED FIXTURE, deliberately: the markup has to name
+ * `www.google.com` for the frame-host rule to see it at all, and a
+ * committed edge-case page carrying a live third-party URL is one any
+ * future test could load and quietly fetch. Served from the local
+ * recording server instead, and every test that opens it aborts
+ * google.com at the browser (see `openBadgePage`) and asserts the abort
+ * fired -- the positive control that proves the request never left.
+ *
+ * The `.g-recaptcha` div is included at its real collapsed size because
+ * that is what the page actually carries; `RENDERED_CHALLENGE_MIN_PX`
+ * already handles it and that is not what this page is testing.
+ */
+const RECAPTCHA_BADGE_MARKUP = `
+<div class="g-recaptcha" data-sitekey="not-a-real-sitekey" data-size="invisible" style="width:0;height:0"></div>
+<div class="grecaptcha-badge" data-style="bottomright"
+     style="width:256px;height:60px;position:fixed;visibility:visible;display:block;right:14px;bottom:14px">
+  <div class="grecaptcha-logo">
+    <iframe title="reCAPTCHA" width="256" height="60" role="presentation" frameborder="0" scrolling="no"
+            src="https://www.google.com/recaptcha/api2/anchor?ar=1&amp;k=not-a-real-sitekey&amp;co=bG9jYWw&amp;hl=en&amp;v=not-a-real-version&amp;size=invisible&amp;cb=notarealcb"></iframe>
+  </div>
+  <div class="grecaptcha-error"></div>
+  <textarea id="g-recaptcha-response" name="g-recaptcha-response" class="g-recaptcha-response"
+            style="width:250px;height:40px;display:none"></textarea>
+</div>`;
+
+/**
+ * The SAME page once reCAPTCHA has actually decided to challenge this
+ * visitor: the `api2/bframe` overlay, which reCAPTCHA appends to its own
+ * top-level div OUTSIDE the badge. This is the control for the badge skip
+ * -- the skip must not reach the thing a human is being asked to solve.
+ */
+const RECAPTCHA_BFRAME_MARKUP = `
+<div style="position:fixed;z-index:2000000000;left:0;top:0;visibility:visible;display:block">
+  <iframe title="recaptcha challenge expires in two minutes"
+          src="https://www.google.com/recaptcha/api2/bframe?hl=en&amp;v=not-a-real-version&amp;k=not-a-real-sitekey"
+          style="width:400px;height:580px;visibility:visible;display:block"></iframe>
+</div>`;
+
+/**
+ * And the VISIBLE reCAPTCHA v2 checkbox: the widget §6.3's unconditional
+ * row is actually about. Its anchor frame declares `size=normal`, which is
+ * the single character of difference the badge skip turns on.
+ */
+const RECAPTCHA_CHECKBOX_MARKUP = `
+<div class="g-recaptcha" data-sitekey="not-a-real-sitekey" style="width:304px;height:78px;display:block">
+  <div><div>
+    <iframe title="reCAPTCHA" width="304" height="78" frameborder="0" scrolling="no"
+            src="https://www.google.com/recaptcha/api2/anchor?ar=1&amp;k=not-a-real-sitekey&amp;co=bG9jYWw&amp;hl=en&amp;v=not-a-real-version&amp;size=normal&amp;cb=notarealcb"></iframe>
+  </div></div>
+</div>`;
+
+function formWithMarkupBeforeBody(markup: string): string {
+  return formPosting("/submit/clean").replace("</body>", `${markup}</body>`);
+}
+
 const SUBMIT_PAGES: Record<string, string> = {
   "/challenge-on-input": CHALLENGE_ON_INPUT_FORM,
+  "/invisible-badge": formWithMarkupBeforeBody(RECAPTCHA_BADGE_MARKUP),
+  "/invisible-badge-challenged": formWithMarkupBeforeBody(
+    RECAPTCHA_BADGE_MARKUP + RECAPTCHA_BFRAME_MARKUP,
+  ),
+  "/recaptcha-checkbox": formWithMarkupBeforeBody(RECAPTCHA_CHECKBOX_MARKUP),
   "/clean": formPosting("/submit/clean"),
   "/rejected": formPosting("/submit/rejected"),
   "/hangs": formPosting("/submit/hangs"),
@@ -794,6 +914,26 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
       if (outcome.kind !== "pause") return;
       expect(outcome.summary).toMatch(/prove you're human/i);
       expect(outcome.questions[0].kind).toBe("structural");
+
+      // ---- THE SENTENCE, PINNED AGAINST THE PATHS CONVERGING AGAIN.
+      // `plan`'s summary is true of `plan` and false here: the form has
+      // been filled. THE PAGE IS THE WITNESS -- read the boxes first, so
+      // this assertion is anchored on what the employer's page actually
+      // holds rather than on which helper happened to be imported.
+      const typed = (await page.evaluate(() =>
+        Array.prototype.map.call(document.querySelectorAll("input"), (input) => input.value),
+      )) as string[];
+      expect(typed).toContain("Testy");
+      expect(outcome.summary).not.toMatch(/without typing anything into it/);
+      expect(outcome.summary).toMatch(
+        /already typed 3 answers into the page|already typed one answer into the page/,
+      );
+      // And the count in the sentence is the number of boxes that really
+      // have something in them -- the whole point of taking a count.
+      expect(outcome.summary).toContain(
+        `already typed ${typed.filter((value) => value !== "").length} answers into the page`,
+      );
+
       // The pause is PRE-SUBMIT and the observer was never attached, so
       // `submit` could not have been called even if the worker tried.
       expect(observerFor(page)).toBeUndefined();
@@ -913,6 +1053,139 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
         "status",
         "url",
       ]);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  // ----------------------------------------------------------------------
+  // §6.3's OTHER half: the INVISIBLE-reCAPTCHA BADGE IS NOT A CHALLENGE.
+  //
+  // Found by the `fable` review of this ticket, and the only thing in it
+  // that changed behaviour TODAY: the frame-host rule classified the
+  // standard 256x60 `api2/anchor?...size=invisible` badge as a rendered
+  // challenge, so `plan` paused before ever reaching the fill-permission
+  // decision -- and because that decision is the ONLY thing that makes a
+  // `prep_only` job different from a `submit_on_behalf` one, a prep_only
+  // job on an invisible-reCAPTCHA page came back `needs_human` instead of
+  // succeeding `prepared-only`. Every destination is prep_only today, so
+  // that was the live path. §7's table does make a prep_only pause right
+  // on a real WIDGET; a badge is not a widget.
+  //
+  // THE TWO CONTROLS ARE AS IMPORTANT AS THE FIX: the challenge overlay
+  // the same vendor draws (`api2/bframe`) and the visible v2 checkbox
+  // (`api2/anchor?...size=normal`) must both still pause, or this fix
+  // traded a false pause for a silent one.
+  // ----------------------------------------------------------------------
+
+  /**
+   * Opens one of the three reCAPTCHA pages with google.com aborted AT THE
+   * BROWSER. The probe reads the frame's `src` ATTRIBUTE and never needs
+   * it to load, so aborting costs the test nothing -- and asserting that
+   * the abort list is NON-EMPTY is the positive control: without it, a
+   * route that silently failed to match would look exactly like a test
+   * that passed, while the request went to Google.
+   */
+  async function openRecaptchaPage(path: string): Promise<{ page: Page; aborted: string[] }> {
+    const page = await browser.newPage();
+    const aborted: string[] = [];
+    await page.route(/^https:\/\/www\.google\.com\//, async (route) => {
+      aborted.push(route.request().url());
+      await route.abort();
+    });
+    await page.goto(`${server.origin}${path}`, { waitUntil: "load" });
+    return { page, aborted };
+  }
+
+  it("does NOT read the invisible-reCAPTCHA badge as a rendered challenge", async () => {
+    const { page, aborted } = await openRecaptchaPage("/invisible-badge");
+    try {
+      // The control first: the frame really was requested and really was
+      // stopped here, so the rule below was measured without a third-party
+      // call and the badge markup is genuinely in the page.
+      expect(aborted.length).toBeGreaterThan(0);
+      expect(aborted[0]).toContain("size=invisible");
+      const badge = await page.locator(".grecaptcha-badge").boundingBox();
+      expect(badge?.width).toBeGreaterThanOrEqual(250);
+      expect(badge?.height).toBeGreaterThanOrEqual(50);
+
+      // ...and it is still not a challenge. §6.3 hands an invisible check
+      // to the destination policy, which is the next test.
+      expect((await readRenderedChallenge(page)).kind).toBe("none");
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("lets a prep_only job SUCCEED on a badge page instead of pausing it", async () => {
+    // THE BEHAVIOUR CHANGE, through the real `plan` with the REAL SHIPPED
+    // POLICY -- no `destinationPolicy` override, because the point is what
+    // production does on the only path production has. Before the badge
+    // skip this returned `{ kind: "pause" }` and the worker wrote
+    // `needs_human`.
+    const deps = testDeps({ observations: [] });
+    const { page } = await openRecaptchaPage("/invisible-badge");
+    try {
+      const outcome = await createPlanStep({
+        deps,
+        submissionMode: "prep_only",
+        fillCapability: "absent",
+        userPresence: "absent",
+      })(page, fakeJob({ jobUrl: page.url() }));
+
+      expect(outcome.kind).toBe("prepared-only");
+      if (outcome.kind !== "prepared-only") return;
+      // And it is the user's own SETTING that is recorded as the reason,
+      // not a captcha and not the site -- which is what the dashboard
+      // shows them.
+      expect(outcome.reason).toMatch(/prepare applications and let you submit them yourself/);
+
+      // A prep_only pass types nothing, which is the other half of the
+      // promise and is unaffected by any of this.
+      const values = await page.evaluate(() =>
+        Array.prototype.map.call(document.querySelectorAll("input"), (input) => input.value),
+      );
+      expect((values as string[]).every((value) => value === "")).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("STILL pauses on the challenge overlay the same vendor draws (api2/bframe)", async () => {
+    // The badge skip is scoped to the badge container and to anchor frames
+    // declaring `size=invisible`. reCAPTCHA's solve overlay is a `bframe`
+    // frame in its own top-level div, and it must still be seen -- this is
+    // the assertion that stops the fix becoming a silent false negative.
+    const { page } = await openRecaptchaPage("/invisible-badge-challenged");
+    try {
+      const decision = await readRenderedChallenge(page);
+      expect(decision.kind).toBe("rendered");
+      if (decision.kind !== "rendered") return;
+      expect(decision.challenges.map((challenge) => challenge.marker)).toContain(
+        "iframe google.com",
+      );
+      // Exactly ONE thing on this page is a challenge: the overlay. The
+      // badge sitting right next to it is not in the result.
+      expect(decision.challenges).toHaveLength(1);
+      expect(decision.challenges[0].height).toBeGreaterThanOrEqual(500);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("STILL pauses on the visible reCAPTCHA checkbox, whose anchor says size=normal", async () => {
+    // One query parameter apart from the badge, and on the other side of
+    // §6.3's split: this is a widget a human is looking at.
+    const { page } = await openRecaptchaPage("/recaptcha-checkbox");
+    try {
+      const decision = await readRenderedChallenge(page);
+      expect(decision.kind).toBe("rendered");
+      if (decision.kind !== "rendered") return;
+      const markers = decision.challenges.map((challenge) => challenge.marker);
+      // Caught twice over -- by the container class and by the frame host
+      // -- and the frame half is the one the badge skip could have broken.
+      expect(markers).toContain(".g-recaptcha");
+      expect(markers).toContain("iframe google.com");
     } finally {
       await page.close();
     }
