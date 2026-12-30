@@ -796,6 +796,7 @@ Every ticket gets its own worktree and branch. Agents never work in /workspace d
 - **Every agent's description names its model**, like `[sonnet] implement config loader` or `[opus] adversarial review auth`. The model parameter must match the description and the ticket's `model:` label.
 - Each agent prompt states the bug ID, worktree path and branch, acceptance criteria, and to commit on that branch only.
 - Agents do not merge, do not create tickets, and report back.
+- **Added 2026-12-30: Agents do not write git-bug comments.** Report findings to the PM; the PM writes to git-bug and owns the durable record.
 
 ## Adversarial Review Gate
 
@@ -822,8 +823,11 @@ verdict, the findings that drove it, and anything left unfixed. **Write that
 comment with `-m`, never `-F <file>`** -- `-F` strips every markdown heading,
 which is usually where the verdict line sits; see the Known Traps subsection
 on it, and verify the write with `--format json` (added 2026-12-29, ticket
-`a742d3c`, after it deleted a live verdict). Until that
-comment exists the reviewer's reasoning lives only in the PM's session
+`a742d3c`, after it deleted a live verdict). **Added 2026-12-30: git-bug takes
+a repository-wide lock and concurrent writes fail rather than queue; that
+verification catches write failures too.** The collision is more likely the
+better the PM behaves — multiple agents in flight, verdicts recorded promptly.
+Until that comment exists the reviewer's reasoning lives only in the PM's session
 context, and that context does not survive a container recreate.
 
 Ticket 16bc82a now persists the transcript across a rebuild, which weakens
