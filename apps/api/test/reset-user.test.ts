@@ -717,7 +717,17 @@ describe("resetUser safety checks", () => {
     await seedUser(TARGET, 1);
     const result = await resetUser(pool, TARGET, { confirm: false });
     expect(result.mode).toBe("dry-run");
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(27);
+    // 29, not 27, as of ticket 6809999: `tailored_resume_score_ceilings`
+    // (migration 1799400000000) reaches the user through TWO parents, like
+    // `tailored_resumes` and `application_resume_scores`, so both of its
+    // keys have to be declared or assertExpectedForeignKeys refuses to run.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(29);
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "tailored_resume_score_ceilings.application_id -> applications",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "tailored_resume_score_ceilings.resume_id -> resumes",
+    );
     // Tickets 945e806, 904e7bc and 579a412: the three foreign keys into user
     // data that deliberately do NOT cascade. The first two are both on
     // email_import_messages, and both for the same reason -- deleting an

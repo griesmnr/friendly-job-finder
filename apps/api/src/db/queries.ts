@@ -4747,6 +4747,131 @@ export async function findScoreProjectionInputsForUser(
   };
 }
 
+// --------------------------------------------------------------------------
+// The offered-edits ceiling carrier (`tailored_resume_score_ceilings`,
+// migration 1799400000000, ticket 6809999).
+//
+// WHY A TABLE AT ALL: the number is measured by the score-projection
+// request and needed by the NEXT request (generate), which is the one that
+// creates the row it belongs on. See the migration's header -- it also
+// records why the client is not trusted to carry the number back, and why
+// the fingerprints are stored alongside it.
+//
+// SAME OWNERSHIP POSTURE AS THE REST OF THIS SECTION: neither function
+// trusts its caller to have checked anything. `userId` is filtered on in
+// SQL, through BOTH parents, so a write cannot create a row for someone
+// else's application and a read cannot return one.
+// --------------------------------------------------------------------------
+
+/**
+ * One offered-edit, as stored in `offered_suggestions`: an opaque
+ * fingerprint, never the edit itself. Produced by `suggestionFingerprint`
+ * in src/resumes/tailored-routes.ts, which owns its definition -- this
+ * layer only moves the strings.
+ */
+export type OfferedSuggestionFingerprint = string;
+
+export interface SaveTailoredScoreCeilingInput {
+  userId: string;
+  applicationId: string;
+  resumeId: string;
+  /** 0-100, as the scorer returned it. Never null: no number, no row. */
+  ceilingScore: number;
+  /** One per edit the scored document was built from. */
+  offeredSuggestions: readonly OfferedSuggestionFingerprint[];
+}
+
+/**
+ * Records the ceiling the score-projection request just measured, so the
+ * generate request that follows can copy it onto the row it creates.
+ *
+ * OVERWRITES IN PLACE for a pair that already has one -- an older ceiling
+ * for the same (application, resume) is strictly staler, and the generate
+ * path's fingerprint check (not recency) is what decides whether the stored
+ * one actually describes the file being written.
+ *
+ * `INSERT ... SELECT` RATHER THAN `INSERT ... VALUES`, so ownership of BOTH
+ * parents is a condition of the write itself: the row materialises only if
+ * `applications` and `resumes` each have a row with that id AND this
+ * user's. A mismatched pair writes nothing and returns false, which the
+ * caller treats the way every other not-found in this section is treated.
+ * Nothing here can be made to point at another user's application.
+ *
+ * Returns whether a row was written. The caller logs rather than fails on
+ * false: a missing ceiling costs a label, and the projection the user asked
+ * for is already in hand.
+ */
+export async function saveTailoredScoreCeiling(
+  input: SaveTailoredScoreCeilingInput,
+): Promise<boolean> {
+  const result = await getPool().query(
+    `INSERT INTO tailored_resume_score_ceilings
+       (application_id, resume_id, ceiling_score, offered_suggestions, measured_at)
+     SELECT a.id, r.id, $4, $5::jsonb, now()
+       FROM applications a, resumes r
+      WHERE a.id = $2 AND a.user_id = $1
+        AND r.id = $3 AND r.user_id = $1
+     ON CONFLICT (application_id, resume_id) DO UPDATE
+        SET ceiling_score = EXCLUDED.ceiling_score,
+            offered_suggestions = EXCLUDED.offered_suggestions,
+            measured_at = EXCLUDED.measured_at`,
+    [
+      input.userId,
+      input.applicationId,
+      input.resumeId,
+      input.ceilingScore,
+      JSON.stringify([...input.offeredSuggestions]),
+    ],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+export interface TailoredScoreCeiling {
+  /** 0-100. */
+  ceilingScore: number;
+  /**
+   * The fingerprints of every edit the scored document was built from.
+   * Typed as the strings this app writes; the column asserts no shape, so
+   * a non-string entry from some other writer is filtered out on read
+   * rather than trusted -- an unrecognisable fingerprint can only ever fail
+   * to match, which is the safe direction.
+   */
+  offeredSuggestions: OfferedSuggestionFingerprint[];
+}
+
+/**
+ * The ceiling last measured for one of `userId`'s own (application, resume)
+ * pairs, or null when there is none.
+ *
+ * Null is the ordinary case, not an error: the user may have generated
+ * without ever opening the projection dialog.
+ */
+export async function findTailoredScoreCeiling(
+  userId: string,
+  applicationId: string,
+  resumeId: string,
+): Promise<TailoredScoreCeiling | null> {
+  const result = await getPool().query<{
+    ceiling_score: number;
+    offered_suggestions: unknown;
+  }>(
+    `SELECT c.ceiling_score, c.offered_suggestions
+       FROM tailored_resume_score_ceilings c
+       JOIN applications a ON a.id = c.application_id
+       JOIN resumes r ON r.id = c.resume_id
+      WHERE c.application_id = $2 AND c.resume_id = $3
+        AND a.user_id = $1 AND r.user_id = $1`,
+    [userId, applicationId, resumeId],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  const offered = Array.isArray(row.offered_suggestions) ? row.offered_suggestions : [];
+  return {
+    ceilingScore: row.ceiling_score,
+    offeredSuggestions: offered.filter((entry): entry is string => typeof entry === "string"),
+  };
+}
+
 /** Every column of the row shape below, in order. Listed once: the insert
  * selects them bare, the ownership-joined read prefixes each with the
  * table alias, and neither can drift from the other. `file_bytes` is
@@ -4760,6 +4885,9 @@ const TAILORED_RESUME_COLUMNS = [
   "content_type",
   "file_size",
   "match_score",
+  // NOT a second spelling of match_score -- see TailoredResume's doc
+  // comment and migration 1799400000000's header (ticket 6809999).
+  "offered_edits_ceiling_score",
   "is_current",
   "created_at",
   "approved_changes",
@@ -4775,6 +4903,7 @@ interface TailoredResumeRow {
   content_type: string;
   file_size: number;
   match_score: number | null;
+  offered_edits_ceiling_score: number | null;
   is_current: boolean;
   created_at: Date;
   approved_changes: unknown;
@@ -4790,6 +4919,7 @@ function mapTailoredResumeRow(row: TailoredResumeRow): TailoredResume {
     contentType: row.content_type,
     fileSize: row.file_size,
     matchScore: row.match_score,
+    offeredEditsCeilingScore: row.offered_edits_ceiling_score,
     isCurrent: row.is_current,
     createdAt: row.created_at,
     approvedChanges: row.approved_changes,
@@ -4806,6 +4936,19 @@ export interface InsertTailoredResumeInput {
   fileBytes: Buffer;
   /** Written to the shape-free jsonb column. See TailoredResume.approvedChanges. */
   approvedChanges: unknown;
+  /**
+   * The offered-edits CEILING to freeze onto this row, or null when there
+   * is none to freeze (ticket 6809999). REQUIRED, not optional-with-a-null-
+   * default: `match_score` is the column this could be mistaken for, and a
+   * caller that forgets this one must be told by the compiler rather than
+   * silently writing the honest-looking NULL that makes a missing projection
+   * indistinguishable from a refused one.
+   *
+   * NEVER `match_score`. That column means "this file, scored", has never
+   * been written, and this ticket pins that it stays unwritten -- see
+   * TailoredResume.offeredEditsCeilingScore and migration 1799400000000.
+   */
+  offeredEditsCeilingScore: number | null;
 }
 
 /**
@@ -4855,10 +4998,15 @@ export async function insertCurrentTailoredResume(
     );
 
     const inserted = await client.query<TailoredResumeRow>(
+      // `match_score` IS ABSENT FROM THIS COLUMN LIST ON PURPOSE and is the
+      // only write path this table has: that is what "match_score is never
+      // written" means operationally (ticket e974eb6's gap, pinned by
+      // 6809999). `offered_edits_ceiling_score` is a DIFFERENT column with
+      // a different meaning -- see InsertTailoredResumeInput's field.
       `INSERT INTO tailored_resumes
          (application_id, resume_id, origin, approved_changes, file_name, content_type,
-          file_size, file_bytes, is_current)
-       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, true)
+          file_size, file_bytes, offered_edits_ceiling_score, is_current)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, true)
        RETURNING ${TAILORED_RESUME_SELECT}`,
       [
         input.applicationId,
@@ -4869,6 +5017,7 @@ export async function insertCurrentTailoredResume(
         input.contentType,
         input.fileBytes.length,
         input.fileBytes,
+        input.offeredEditsCeilingScore,
       ],
     );
     await client.query("COMMIT");

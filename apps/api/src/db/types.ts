@@ -418,6 +418,29 @@ export interface TailoredResume {
   fileSize: number;
   /** 0-100, or null when the tailored file has not been re-scored yet. */
   matchScore: number | null;
+  /**
+   * 0-100, or null -- and NOT a measurement of this row's file (ticket
+   * 6809999). It is the score the scorer gave a document built from EVERY
+   * edit this app offered for this (application, resume) pair, measured by
+   * the score-projection request that preceded the generate and copied onto
+   * this row at generate time. A CEILING: the user usually accepts a subset
+   * of what was offered, so the file this row points at generally scores
+   * lower than this.
+   *
+   * `matchScore` above is the field that would mean "this file, scored".
+   * This is not it, they are not interchangeable, and a consumer that ranks
+   * resumes by this is ranking a best case against other resumes' actuals
+   * -- Nicole's knowing trade, on cost (the exact-document score needs an
+   * extra scoring call per generate and the scorer has real run-to-run
+   * variance). See the 1799400000000 migration's header for her words and
+   * the arithmetic.
+   *
+   * NULL IS ROUTINE, not an error: her four pre-existing rows are not
+   * backfilled, a user can generate without ever opening the projection,
+   * and a ceiling measured over a different suggestion set is refused
+   * rather than copied.
+   */
+  offeredEditsCeilingScore: number | null;
   isCurrent: boolean;
   createdAt: Date;
   /** Whatever was stored. Shape-free at the database level -- see above. */
