@@ -3475,7 +3475,15 @@ export default function DashboardPage() {
       */}
       {tailoringApplication ? (
         <TailoredResumeDialog
-          key={tailoringApplication.id}
+          /* PREFIXED, not the bare application id (ticket b42b56b,
+             2026-12-30). This dialog and JobDescriptionDialog below are
+             siblings in the same children list, and since this ticket they
+             can be open AT THE SAME TIME on the SAME application -- so two
+             bare `key={application.id}` values collide, and React warns that
+             children "may be duplicated and/or omitted". The prefix keeps the
+             keys distinct while preserving what the key is for: a remount
+             when the application changes. */
+          key={`tailoring-${tailoringApplication.id}`}
           application={tailoringApplication}
           /* Ticket b42b56b, DECIDED 2026-12-30 (`b14223b`): the edit path for a
              row that ALREADY has a description. The card's own button is gone
@@ -3511,7 +3519,9 @@ export default function DashboardPage() {
           until something else happened to reload the page. */}
       {jobDescriptionApplication ? (
         <JobDescriptionDialog
-          key={jobDescriptionApplication.id}
+          /* Prefixed for the same reason as TailoredResumeDialog's key just
+             above -- see that comment. */
+          key={`job-description-${jobDescriptionApplication.id}`}
           application={jobDescriptionApplication}
           onClose={() => setJobDescriptionApplication(null)}
           onSaved={() => {
