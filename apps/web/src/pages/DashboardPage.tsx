@@ -3820,18 +3820,13 @@ export function ApplicationRow({
    * inverse of `showTailorResume` just above."* It is not, deliberately -- see
    * the last paragraph but one.
    *
-   * WHAT SHE REMOVED. b42b56b paired `!hasPosting` with an edit path INSIDE
-   * the tailoring dialog. She never asked for that half: a reviewer proposed
-   * it, and it reached her bundled with the half she did want (fewer controls
-   * on the card). Her words on finding it: *"i dont see a need to have an edit
-   * job desc in the tailoring flow. so a lot of this is unnecessary."*
-   *
-   * THE HOLE THAT SHAPE LEFT, which is why this predicate changed and not just
-   * the dialog: `hasPosting` means "has a posting row", and **the save creates
-   * one** (PUT /applications/:id/job-description answers `hasPosting: true`).
-   * So under `!hasPosting` the button disappeared the moment it was used, and
-   * b42b56b's own acceptance criterion -- "a user who pastes the wrong thing
-   * can fix it" -- was met only by the in-dialog placement she has removed.
+   * WHAT SHE REMOVED, and the hole it left: b42b56b paired `!hasPosting` with
+   * an edit path inside the tailoring dialog (see that component's own header
+   * for her words on it). But `hasPosting` means "has a posting row", and
+   * **the save creates one** -- PUT /applications/:id/job-description answers
+   * `hasPosting: true` -- so under `!hasPosting` this button disappeared the
+   * moment it was used, and b42b56b's own criterion, "a user who pastes the
+   * wrong thing can fix it", was met only by the placement she removed.
    *
    * WHAT SHE CHOSE INSTEAD: *"show the button on rows with no posting AND on
    * rows she described by hand."* `|| jobUrl == null` is that second half, and
@@ -3854,18 +3849,18 @@ export function ApplicationRow({
    *
    * The fourth row is the one Nicole asked to stay clean, and the second is
    * why this is not simply `jobUrl == null`: that one-condition form would
-   * drop the button from a URL-carrying row with no posting, which is a row
-   * `main` offers it on today and a row with no other way to become scorable.
+   * drop the button from a URL-carrying row with no posting -- a row `main`
+   * offers it on today, with no other way to become scorable.
    *
    * WHAT THE PROXY MISSES, stated rather than hidden: a hand-described row
    * that a LATER live search matches has `job_url` written onto it by
-   * ed55128's upgrade-in-place (see createApplicationFromSearch), which keeps
-   * the typed description and from then on reads exactly like a search-sourced
+   * ed55128's upgrade-in-place (createApplicationFromSearch), which keeps the
+   * typed description and from then on reads exactly like a search-sourced
    * row -- so its edit path is gone. The email half of the same worry does NOT
-   * apply: the importer cannot produce a row with a URL at all. Closing the
-   * remaining gap needs a real signal in the list response (an explicit
-   * `descriptionSource`, or "the posting exists and has no job_url"), which is
-   * an API change this ticket deliberately did not make.
+   * apply: the importer cannot write a URL at all. Closing the rest needs a
+   * real signal in the list response (an explicit `descriptionSource`, or "the
+   * posting exists and has no job_url") -- an API change this ticket
+   * deliberately did not make.
    *
    * NOT THE COMPLEMENT OF `showTailorResume` ANY MORE, and that is the one
    * property b42b56b bought with the shape above. A hand-described row
@@ -4453,23 +4448,19 @@ export function ApplicationRow({
             2026-12-30). WITHDRAWN, kept visible because it was argued hard
             for: "IT RENDERS IN `Tailor resume`'s SLOT, NEVER BESIDE IT ... the
             two gates are exact complements ... neither ever gets both." That
-            held only while this button's gate was `!hasPosting`. On a
-            hand-described row (a posting, no URL) both now render, because
-            both actions are really available there -- see
-            `showJobDescription`'s own doc comment for the four shapes and for
-            why the save made the old gate self-erasing.
+            held only while this button's gate was `!hasPosting`; on a
+            hand-described row both now render, because both actions are really
+            available there -- see `showJobDescription`'s own doc comment.
 
-            THE LABEL SAYS WHICH OF THE TWO THIS IS. b42b56b replaced a
-            state-neutral "Job description" with "Add job description" on the
-            reasoning that the button "renders in exactly one state ... so the
-            label can say what pressing it does". The first half is false again
-            and the second half is the part worth keeping: it renders in two
-            states, so it says what pressing it does in each, rather than
-            telling someone they are ADDING a description the row already has.
-            The width now varies by row, which the original state-neutral label
-            existed to prevent -- but that defence was already refuted for
-            `showTailorResume` (which has always toggled on `hasPosting`), and
-            the child count varies by row regardless now.
+            THE LABEL SAYS WHICH OF THE TWO THIS IS, which is b42b56b's own
+            reasoning ("the label can say what pressing it does") minus its
+            premise ("it renders in exactly one state"). Two states, two
+            labels, rather than telling someone they are ADDING a description
+            the row already has. The width varies by row again, which the
+            pre-b42b56b neutral label existed to prevent -- but that defence
+            was already refuted for `showTailorResume` (which has always
+            toggled on `hasPosting`), and the cluster's child count varies by
+            row regardless now.
 
             `h-11 sm:h-9` like every other button here -- ticket d2449cf's
             44px touch target below `sm`, the pre-ticket height at 1280.

@@ -14188,7 +14188,7 @@ describe("DashboardPage", () => {
    * in JobDescriptionDialog.test.tsx and is not duplicated here.
    */
   describe("job-description entry point (ticket b42b56b)", () => {
-    it("offers the button on all three of the shapes Nicole chose and on NEITHER of the search-sourced one's -- and says ADD or EDIT to match (DECIDED 2026-12-30, ticket `c0e33b2`)", () => {
+    it("offers the button on all three of the shapes Nicole chose, on NEITHER of the search-sourced one's, and says ADD or EDIT to match (DECIDED 2026-12-30, ticket `c0e33b2`)", () => {
       // HER DECISION, in her words: "show the button on rows with no posting
       // AND on rows she described by hand." The second half has no clean
       // signal, so the predicate uses `jobUrl == null` as a proxy -- see
@@ -14199,9 +14199,18 @@ describe("DashboardPage", () => {
       // state, so there is no second width to vary against." It renders in
       // three of the four shapes now, which is why the label is asserted in
       // both of its forms below rather than as one string.
-      const shapes = [
-        // hasPosting, jobUrl, the label expected, whether "Tailor resume" is
-        // offered alongside it.
+      //
+      // `label: null` means the button is absent. The fourth shape is the one
+      // she asked to stay clean: a posting AND a URL, which is what live
+      // search writes (both in one transaction) and what her 14 search-origin
+      // rows are. Zero new controls there -- the half of b42b56b's decision
+      // this ticket leaves untouched.
+      const shapes: {
+        hasPosting: boolean;
+        jobUrl: string | null | undefined;
+        label: string | null;
+        tailor: boolean;
+      }[] = [
         { hasPosting: false, jobUrl: null, label: "Add job description", tailor: false },
         {
           hasPosting: false,
@@ -14210,17 +14219,31 @@ describe("DashboardPage", () => {
           tailor: false,
         },
         { hasPosting: true, jobUrl: null, label: "Edit job description", tailor: true },
-      ] as const;
+        {
+          hasPosting: true,
+          jobUrl: "https://example.com/job",
+          label: null,
+          tailor: true,
+        },
+        // A stale or malformed cached response, which should read as "no URL"
+        // rather than as "present": `== null` (loose) in the predicate, for
+        // the same reason `showApplyManually` uses `!= null`. Keeping the
+        // edit path is the only honest direction for a field that should be
+        // `string | null` and arrived as neither.
+        { hasPosting: true, jobUrl: undefined, label: "Edit job description", tailor: true },
+      ];
       for (const shape of shapes) {
         const { unmount } = render(
           <ApplicationRow
-            application={makeApplication({
-              id: "1",
-              company: "Widgetworks",
-              currentStatus: "applied",
-              hasPosting: shape.hasPosting,
-              jobUrl: shape.jobUrl,
-            })}
+            application={{
+              ...makeApplication({
+                id: "1",
+                company: "Widgetworks",
+                currentStatus: "applied",
+                hasPosting: shape.hasPosting,
+              }),
+              jobUrl: shape.jobUrl as string | null,
+            }}
             applicationPreferencesConfigured={true}
             onMarkedNotInterested={() => {}}
             onStatusConflict={async () => {}}
@@ -14231,52 +14254,15 @@ describe("DashboardPage", () => {
         // with nothing stored, "Edit" on the row that already has what it
         // typed. A single fixed label would tell someone they are adding a
         // description to a row that has one.
-        expect(screen.getByTestId("job-description-button").textContent, label).toBe(shape.label);
+        expect(screen.queryByTestId("job-description-button")?.textContent ?? null, label).toBe(
+          shape.label,
+        );
         // AND, on the hand-described row, it sits BESIDE "Tailor resume"
         // rather than in its slot -- both actions are genuinely available
         // there, which is the property b42b56b's complement gate traded away.
         expect(screen.queryByTestId("tailor-resume-button") !== null, label).toBe(shape.tailor);
         unmount();
       }
-
-      // THE ONE SHAPE SHE ASKED TO STAY CLEAN: a posting AND a URL, which is
-      // what live search writes (it writes both in one transaction) and what
-      // her 14 search-origin rows are. Zero new controls there -- the half of
-      // b42b56b's decision that survives this ticket untouched.
-      render(
-        <ApplicationRow
-          application={makeApplication({
-            id: "2",
-            company: "Widgetworks",
-            currentStatus: "applied",
-            hasPosting: true,
-            jobUrl: "https://example.com/job",
-          })}
-          applicationPreferencesConfigured={true}
-          onMarkedNotInterested={() => {}}
-          onStatusConflict={async () => {}}
-        />,
-      );
-      expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
-      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
-    });
-
-    it("treats an UNDEFINED jobUrl -- a stale or malformed cached response -- as 'no URL', keeping the edit path rather than hiding it", () => {
-      // `== null` (loose) in the predicate, for the same reason
-      // `showApplyManually` uses `!= null`: the only honest direction for a
-      // field that should be `string | null` and arrived as neither.
-      render(
-        <ApplicationRow
-          application={{
-            ...makeApplication({ id: "1", currentStatus: "applied", hasPosting: true }),
-            jobUrl: undefined as unknown as string | null,
-          }}
-          applicationPreferencesConfigured={true}
-          onMarkedNotInterested={() => {}}
-          onStatusConflict={async () => {}}
-        />,
-      );
-      expect(screen.getByTestId("job-description-button").textContent).toBe("Edit job description");
     });
 
     it("hides it on a TERMINAL row, where there is nothing left to score for", () => {
@@ -14736,14 +14722,13 @@ describe("DashboardPage", () => {
 
     it("offers NO way to reach the editor from inside the tailoring dialog -- established by pressing EVERY control in it, not by asserting one testid is missing", async () => {
       // "Prove the stacking is gone rather than asserting it", per the
-      // ticket. A `queryByTestId("edit-job-description-button")` assertion
-      // would pass just as happily if the control were renamed, so this
+      // ticket: a `queryByTestId("edit-job-description-button")` assertion
+      // would pass just as happily if the control were renamed. So this
       // renders the page fresh for each button the tailoring dialog
-      // contains, presses it, and asserts the editor never mounts. The row
-      // is the hand-described shape, which is the ONLY shape that can offer
-      // both the tailoring dialog and a description button at once -- so if
-      // any path from inside that dialog into the editor survived, this is
-      // the row it would survive on.
+      // contains, presses it, and asserts the editor never mounts -- on the
+      // hand-described row, the only shape that offers the tailoring dialog
+      // and a description button at once, so the row any surviving path
+      // would survive on.
       const open = async () => {
         const { fetchMock } = mockFetchForHandDescribedRow({
           alreadyDescribed: "We are hiring a widget calibrator.",
@@ -14793,24 +14778,18 @@ describe("DashboardPage", () => {
     });
 
     it("keeps the two dialogs' React keys distinct on the one path that can still mount both at once", async () => {
-      // THE KEY PREFIXES ARE KEPT, and this is the measurement behind that --
-      // the ticket asked for them to be confirmed unnecessary, not assumed,
-      // and they are not. `c0e33b2` removed the path that OFFERED both
-      // dialogs at once; it did not make both-at-once unreachable:
-      //
-      //   - this page has no focus trap (ticket `045b797`, finding 1), so
-      //     focus can leave an open dialog and reach the list behind it, and
-      //   - a hand-described row now carries BOTH "Tailor resume" and "Edit
-      //     job description", so the thing focus reaches is a control that
-      //     opens the second dialog on the SAME application id.
-      //
-      // Bare keys on both then collide, React warns that children "may be
-      // duplicated and/or omitted", and nothing visible breaks -- which is
-      // why this needs an assertion. jsdom cannot drive the real Tab
-      // sequence (no sequential focus navigation), so `.focus()` plus a
-      // click stands in for "a keyboard user got here", exactly as a5ad779's
-      // own tests do. The prefixes become genuinely dead the day `045b797`
-      // lands a trap.
+      // THE KEY PREFIXES ARE KEPT, and this is the measurement behind that:
+      // the ticket asked for them to be confirmed unnecessary rather than
+      // assumed, and they are not. `c0e33b2` removed the path that OFFERED
+      // both dialogs at once, not the possibility -- this page has no focus
+      // trap (`045b797`, finding 1), and a hand-described row now carries
+      // both buttons, so a keyboard user can leave the open dialog and
+      // activate the editor on the SAME application id. Bare keys then
+      // collide, React warns that children "may be duplicated and/or
+      // omitted", and nothing visible breaks, which is why this needs an
+      // assertion. jsdom cannot drive a real Tab sequence, so `.focus()` plus
+      // a click stands in for "a keyboard user got here", as a5ad779's own
+      // tests do. The prefixes die the day `045b797` lands a trap.
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       const { fetchMock } = mockFetchForHandDescribedRow({
         alreadyDescribed: "We are hiring a widget calibrator.",
