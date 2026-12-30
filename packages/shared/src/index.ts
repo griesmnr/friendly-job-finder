@@ -997,6 +997,40 @@ export function isSalaryAsk(value: unknown): value is SalaryAsk {
  */
 export const MAX_ANNUAL_SALARY_USD = 10_000_000;
 
+/**
+ * Plausible upper bound on years of professional experience. Unlike
+ * `MAX_ANNUAL_SALARY_USD`, this is not protecting a Postgres column from
+ * overflow (even `Number.MAX_SAFE_INTEGER` years would fit a 4-byte
+ * `integer`) -- it exists only to reject garbage input the same way the
+ * salary cap does.
+ *
+ * Consolidated here by ticket 115414f, following 5284798's precedent for
+ * the identical shape of duplication: `apps/api/src/application-
+ * preferences/routes.ts` (`yearsOfExperience` on /application-preferences,
+ * the real enforcement) and `apps/web/src/lib/applicationPreferencesForm.ts`
+ * (`INTEGER_FIELDS.yearsOfExperience.max`, a client-side pre-flight courtesy
+ * only -- a drift there would surface as a stale client threshold, never a
+ * wrong stored value).
+ */
+export const MAX_YEARS_OF_EXPERIENCE = 80;
+
+/**
+ * Upper bound on `maxTravelPercent`, a 0-100 percentage field. Unlike the
+ * two constants above, this number is not an independent business
+ * decision -- it is the mathematical maximum of "percent" itself, so there
+ * is no realistic scenario where the two copies could drift to different
+ * but still-defensible values the way a salary or experience cap might.
+ * Consolidated anyway by ticket 115414f for consistency with them (so
+ * `INTEGER_FIELDS` below is either all shared-imported bounds or none, not
+ * a mix) and so a future decision to cap travel below 100 -- which WOULD be
+ * an arbitrary business choice -- has one place to make it. Previously two
+ * independent copies that happened to agree on 100:
+ * `apps/api/src/application-preferences/routes.ts` (the real enforcement)
+ * and `apps/web/src/lib/applicationPreferencesForm.ts`
+ * (`INTEGER_FIELDS.maxTravelPercent.max`, a pre-flight courtesy only).
+ */
+export const MAX_TRAVEL_PERCENT = 100;
+
 /** Skill ratings are whole numbers in this inclusive range (e.g. Python 7/10). */
 export const SKILL_RATING_MIN = 0;
 export const SKILL_RATING_MAX = 10;
