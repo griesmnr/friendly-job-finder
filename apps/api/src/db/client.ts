@@ -108,9 +108,13 @@ export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
  * residual `e48ef3d`'s own fable review named and its implementer got
  * wrong. Neither constant above touches this path: `query_timeout` arms its
  * timer when a QUERY is dispatched on an already-open connection (pg/lib/
- * client.js), and `pool.connect()` -- the nine call sites in this codebase
- * that check a client out to run a transaction, plus every `pool.query()`
- * call internally -- can hang long before any query exists to time. Left
+ * client.js), and `pool.connect()` -- the 11 call sites in this codebase
+ * that check a client out to run a transaction (10 direct
+ * `getPool().connect()` calls plus `readUsageGroupsReadOnly`'s
+ * `pool.connect()` in src/integrations/anthropic/usage-report.ts, which
+ * takes the pool as a parameter but is always called with `getPool()`),
+ * plus every `pool.query()` call internally -- can hang long before any
+ * query exists to time. Left
  * unset, that hang is bounded by nothing this codebase chooses: a `connect()`
  * to an address that silently drops the SYN (the exact dark-socket shape
  * `e48ef3d` is about, just one hop earlier) waits out the OS's own TCP
@@ -143,42 +147,84 @@ export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
  * analogy to `POSTGRES_QUERY_TIMEOUT_MS`:
  *
  *   - Case 1 (connecting). Docker-compose puts this process and Postgres on
- *     one bridge network today, and Railway's managed Postgres (the
- *     production target, see docker-compose.yml's `dev` service comments)
- *     is the same-region private network case, not a cross-continent one --
- *     a real TCP+TLS+auth handshake in either topology is a sub-second
- *     operation, not a multi-second one. 40s is generous for that case by
- *     roughly two orders of magnitude, which is fine: the acceptance bar is
- *     "does not ride the ~127s OS default", not "fails fast", and 40s
- *     clears that by better than 3x.
- *   - Case 2 (queued behind a full pool). This is the binding constraint,
- *     and it is NOT the "no legitimately slow statement" case
- *     `POSTGRES_QUERY_TIMEOUT_MS`'s own comment establishes for a single
- *     query -- that argument is about one statement's own work, not about
- *     how long a checked-out client can legitimately occupy its slot before
- *     the slot frees up. The longest that can be, by this file's own other
- *     bounds, is `POSTGRES_STATEMENT_TIMEOUT_MS` (35s): that is the point at
- *     which the SERVER gives up on a connection this process's own
- *     `query_timeout` failed to reach (the dark-socket-but-reachable-server
- *     case `POSTGRES_STATEMENT_TIMEOUT_MS` exists for), so no legitimately
- *     busy client can hold a slot past it. A tighter connect-side number --
- *     5s or 10s would be amply generous for case 1 alone -- would start
- *     failing an 11th caller's checkout under exactly the kind of
- *     contention this file already treats as expected (the account-reset
- *     and test-suite `TRUNCATE ... CASCADE` lock waits named above), well
- *     before the slow occupants holding the pool's 10 slots would
- *     themselves be torn down. 40s gives 5s of margin over that 35s ceiling
- *     for the losing client's ROLLBACK and release to actually complete --
- *     the same shape of margin `POSTGRES_STATEMENT_TIMEOUT_MS` already
- *     keeps over `POSTGRES_QUERY_TIMEOUT_MS`, reused here rather than
- *     invented fresh.
+ *     one bridge network today, and this app's production target is the
+ *     same kind of same-region private network, not a cross-continent one
+ *     -- see migrations/1797000000000_create-applybot-jobs.ts ("a
+ *     friends-scale app on a cheap Railway deploy") and
+ *     src/applybot/worker.ts ("a one-worker deployment (which is what
+ *     friends-scale on Railway is)"); `grep -i railway docker-compose.yml`
+ *     itself returns nothing, so cite the code that actually says this, not
+ *     that file. A real TCP+TLS+auth handshake in either topology is a
+ *     sub-second operation, not a multi-second one. 40s is generous for
+ *     that case by roughly two orders of magnitude, which is fine: the
+ *     acceptance bar is "does not ride the ~127s OS default", not "fails
+ *     fast", and 40s clears that by better than 3x.
+ *   - Case 2 (queued behind a full pool). This is the binding constraint.
+ *
+ *     CORRECTED (opus review, ticket 6d90e79): an earlier version of this
+ *     paragraph argued that no legitimately busy client can hold a slot
+ *     past `POSTGRES_STATEMENT_TIMEOUT_MS` (35s), on the theory that 35s
+ *     is the point at which the SERVER gives up on any one statement. That
+ *     bounds a STATEMENT, not a CHECKOUT, and this file already said so
+ *     320 lines below without this paragraph noticing it: the
+ *     `isConnectionFailure` doc below states that call sites in this
+ *     codebase hold a checked-out client across a `BEGIN` -- a checkout
+ *     spanning a `BEGIN` is a multi-statement TRANSACTION, and
+ *     `POSTGRES_STATEMENT_TIMEOUT_MS` re-arms fresh on EACH statement
+ *     inside it (`src/applications/delete.ts` and
+ *     `src/email/import/store.ts`'s `approveEmailImportCandidate` path run
+ *     roughly 5 and 11+ statements per checkout, respectively). So the
+ *     real ceiling on how long a slot can be LEGITIMATELY occupied is
+ *     (statements in the transaction) x ~30s -- on the order of 150s for a
+ *     five-statement transaction -- not 35s.
+ *
+ *     Concretely: ten concurrent `deleteApplication` /
+ *     `approveEmailImportCandidate` calls, each waiting ~25s on
+ *     `SELECT ... FOR UPDATE` behind scripts/reset-user.ts's whole-account
+ *     transaction (ticket 0539b7f) and ~10s more across the remaining
+ *     UPDATE/DELETE/COMMIT statements, stay inside every per-statement
+ *     bound in this file, time out nothing, and leave no client unhealthy
+ *     -- while legitimately occupying all 10 pool slots for well past 40s.
+ *     The 11th caller is rejected with "timeout exceeded when trying to
+ *     connect" even though nothing is actually wrong. **40s does not
+ *     guarantee a legitimately busy pool is never failed.**
+ *
+ *     The argument that survives is narrower, and is the real one: bounded
+ *     versus unbounded. Unset (as on `main` today), pg-pool pushes the
+ *     11th waiter onto its internal `_pendingQueue` with NO timer at all
+ *     (pg-pool/index.js) -- an unbounded wait, because the OS's ~127s SYN
+ *     retry ceiling only applies to case 1 (opening a fresh socket), not
+ *     to a waiter already queued behind an open pool. 40s trades "can wait
+ *     forever behind genuine ten-way saturation, indistinguishable from a
+ *     hang" for "fails clearly, with a typed error, after 40s of it" --
+ *     which this codebase can detect and alert on. A tighter number (5s or
+ *     10s, amply generous for case 1 alone) would not eliminate that false
+ *     positive; it would only lower the contention level it takes to
+ *     trigger one, under exactly the kind of contention this file already
+ *     treats as expected (the account-reset and test-suite
+ *     `TRUNCATE ... CASCADE` lock waits named above).
+ *
+ *     The 5s added on top of `POSTGRES_STATEMENT_TIMEOUT_MS` is reused from
+ *     that constant's own 5s margin over `POSTGRES_QUERY_TIMEOUT_MS` -- a
+ *     round number kept in the same family, not a margin proven sufficient
+ *     for any specific release path. In particular, it is NOT because
+ *     "the losing client's ROLLBACK has time to complete": ROLLBACK is
+ *     itself a query, armed with its own fresh `POSTGRES_QUERY_TIMEOUT_MS`
+ *     timer, so this margin does not bound it. In the one path where that
+ *     would matter -- a client whose own `query_timeout` just fired --
+ *     ROLLBACK is skipped outright, because `isConnectionFailure` treats
+ *     "Query read timeout" as a connection failure and the client is
+ *     destroyed rather than rolled back; that is a different reason than
+ *     "ROLLBACK had time to run", and this margin should not be read as
+ *     proving either one.
  *
  * The trade this makes explicit: a genuinely dead connect (case 1) now
- * waits up to 40s instead of up to 127s, and a legitimately saturated pool
- * (case 2) is not failed until 10 slots have ALL been occupied for longer
- * than the server-side backstop would itself tolerate -- at which point
- * failing the 11th caller with a clear, typed error is the right outcome,
- * not a false negative.
+ * waits up to 40s instead of up to 127s. A genuinely saturated pool
+ * (case 2) is NOT guaranteed to avoid failing a legitimately busy 11th
+ * caller -- real ten-way contention that stays inside every other bound in
+ * this file can still do it -- but when it does, it fails with a typed,
+ * visible error at a known bound instead of hanging indefinitely, which is
+ * what `main` does today. That is the trade actually being accepted.
  */
 export const POSTGRES_CONNECT_TIMEOUT_MS = POSTGRES_STATEMENT_TIMEOUT_MS + 5_000;
 

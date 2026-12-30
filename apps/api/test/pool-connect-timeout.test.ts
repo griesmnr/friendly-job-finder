@@ -68,6 +68,24 @@ describe("the application pool carries a connect bound (ticket 6d90e79)", () => 
     expect(liveStatementTimeout).toBe(POSTGRES_STATEMENT_TIMEOUT_MS);
     expect(POSTGRES_CONNECT_TIMEOUT_MS).toBeGreaterThan(POSTGRES_STATEMENT_TIMEOUT_MS);
   });
+
+  it("stays well under the ~127s OS SYN-retry ceiling it exists to avoid (ticket 6d90e79, review fix)", () => {
+    // The relationship test above (CONNECT = STATEMENT + 5_000, where
+    // STATEMENT = QUERY + 5_000) is satisfied by construction for ANY QUERY
+    // value, including ones that make CONNECT absurd -- it pins the SHAPE
+    // of the formula, not its magnitude. Without an upper bound, a
+    // one-hour `POSTGRES_CONNECT_TIMEOUT_MS` (28x worse than the ~127s
+    // defect this ticket exists to fix) ships green. 127_000 is the OS
+    // ceiling this constant's own doc comment derives from
+    // `net.ipv4.tcp_syn_retries` (6 retries, 1+2+4+8+16+32+64 = 127s) --
+    // verified on this machine:
+    //   cat /proc/sys/net/ipv4/tcp_syn_retries  -> 6
+    // The whole point of bounding pool.connect() at all is to beat that
+    // ceiling, not merely to be "looser than the statement timeout" --
+    // this assertion is the acceptance criterion the relationship test
+    // above cannot express.
+    expect(POSTGRES_CONNECT_TIMEOUT_MS).toBeLessThan(127_000);
+  });
 });
 
 describe("readPostgresConfig() stays unbounded for node-pg-migrate (ticket 6d90e79)", () => {
@@ -182,13 +200,39 @@ describe("connectionTimeoutMillis actually bounds a stuck pool.connect() (ticket
     await pool.end().catch(() => {});
   }, 10_000);
 
-  it("bounds a brand-new connect specifically -- not merely 'the pool eventually gives up somewhere'", () => {
+  it("bounds a brand-new connect specifically, on the SAME pool the two tests above actually used -- not merely 'the pool eventually gives up somewhere'", () => {
     // Guards against a fix that bounds pool exhaustion (the second describe
     // block below) but not a fresh connect, which would still satisfy a
-    // vaguer test. max defaults to pg's own 10, well above the one client
-    // this test opens, so any rejection observed above cannot be explained
-    // by pool exhaustion -- it has to be the connect path itself.
-    expect(getPool().options.max ?? 10).toBeGreaterThan(1);
+    // vaguer test.
+    //
+    // CORRECTED (opus review, ticket 6d90e79): the original version of
+    // this test asserted `getPool().options.max ?? 10`, which is dead on
+    // both sides -- pg-pool's constructor sets `this.options.max =
+    // this.options.max || 10` unconditionally, so the value is always the
+    // literal `10` and the assertion reduced to `10 > 1`, true no matter
+    // what runs. Worse, it asserted something about `getPool()`'s pool
+    // while the two tests it was meant to back up (above, in this same
+    // describe block) each construct their own throwaway `new Pool(...)`
+    // and never touch `getPool()` at all -- the conclusion ("not pool
+    // exhaustion") was right, the evidence was about the wrong object.
+    //
+    // Assert the real thing instead, against the pools those tests
+    // actually opened: both are constructed with no `max`, so pg's
+    // documented default (10) applies, well above the single client each
+    // test opens -- which is what makes "the rejection was the connect
+    // path, not exhaustion" true for THEM, not for `getPool()`.
+    const poolWithNoMaxConfigured = new Pool({
+      host: "127.0.0.1",
+      port: 1,
+      user: "irrelevant",
+      password: "irrelevant",
+      database: "irrelevant",
+    });
+    try {
+      expect(poolWithNoMaxConfigured.options.max).toBe(10);
+    } finally {
+      poolWithNoMaxConfigured.end().catch(() => {});
+    }
   });
 });
 
@@ -219,11 +263,25 @@ describe("connectionTimeoutMillis also bounds waiting for a free client (ticket 
     // (not exhausted-forever) pool must not spuriously fail. Release the
     // held client well before connectionTimeoutMillis elapses and confirm
     // the queued caller succeeds instead of timing out.
+    //
+    // CORRECTED (opus review, ticket 6d90e79): this test previously had no
+    // `expect` at all. It could not pass vacuously -- a timeout would
+    // reject the `await` and fail the test -- but it asserted nothing
+    // about WHEN the second connect() resolved, so it would pass
+    // identically whether the queued caller succeeded at 100ms (because it
+    // waited for the release, as intended) or at 1,900ms of the 2,000ms
+    // bound (i.e. it got lucky against the timeout rather than actually
+    // being unblocked by the release). Assert the elapsed time is close to
+    // the 100ms release delay and nowhere near the 2,000ms bound, the same
+    // way the two tests in the describe block above already do.
     const base = readPostgresConfig();
     const pool = new Pool({ ...base, max: 1, connectionTimeoutMillis: 2_000 });
     const held = await pool.connect();
     setTimeout(() => held.release(), 100);
+    const start = Date.now();
     const second = await pool.connect();
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(1_000);
     second.release();
     await pool.end().catch(() => {});
   }, 10_000);
