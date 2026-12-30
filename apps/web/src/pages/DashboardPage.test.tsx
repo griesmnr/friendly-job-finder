@@ -14670,9 +14670,9 @@ describe("DashboardPage", () => {
       // and which is filed as a follow-up -- when it lands, THIS line is the
       // one that should fail first and send its reader back here.
       expect(document.activeElement).toBe(editButton);
-      expect(
-        screen.getByTestId("job-description-dialog").contains(document.activeElement),
-      ).toBe(false);
+      expect(screen.getByTestId("job-description-dialog").contains(document.activeElement)).toBe(
+        false,
+      );
 
       fireEvent.keyDown(editButton, { key: "Escape" });
 
