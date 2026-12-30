@@ -3975,7 +3975,7 @@ describe("DashboardPage", () => {
         currentStatus: "backlog",
         jobUrl: "https://example.com/job",
       });
-      render(
+      const { rerender } = render(
         <ApplicationRow
           application={application}
           applicationPreferencesConfigured={true}
@@ -3992,25 +3992,57 @@ describe("DashboardPage", () => {
         // this same cluster -- included here so this guard covers it too,
         // not just the three buttons that predate it.
         "tailor-resume-button",
-        // Ticket b42b56b added a fifth button (job-description-button) to
-        // this same cluster -- included here for the same reason da7ec2e's
-        // was, so this guard covers it rather than silently stopping at the
-        // buttons that predate it.
-        "job-description-button",
+        // Ticket b42b56b added a fifth button (job-description-button) --
+        // which, since that ticket's 2026-12-30 reopened scope, is NOT in
+        // this fixture's state: `makeApplication` defaults to
+        // `hasPosting: true`, and that button now renders only where
+        // `hasPosting` is false. It is covered by the second render below
+        // instead, so this guard still reaches it; see that block's own
+        // comment for why the count is the same number in both states.
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
       }
+      expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
       // between a button and the actions cluster div.
       //
-      // 7, not 5: this fixture's five buttons (APPLYBOT_UI_ENABLED is
-      // mocked true above), PLUS the restored `actions-badge-break` span
-      // and the restored NARROW badge (`status-badge-narrow`) -- both
-      // real, flat, direct children now, not nested in anything either.
-      // No icon: `tailoredResume` is null here (this test is synchronous
-      // and does not mock fetch), so neither icon copy renders.
-      expect(actionsDiv.children.length).toBe(7);
+      // 6 -- RE-DERIVED, not decremented, for ticket b42b56b's reopened
+      // scope (DECIDED 2026-12-30, git-bug `b14223b`). Enumerated from the
+      // cluster's own JSX rather than from a previous number:
+      //
+      //   actionError span                 absent  (no failed action)
+      //   apply-for-me-toast span          absent  (no ApplyBot message)
+      //   apply-manually-button            PRESENT (backlog + a jobUrl)
+      //   apply-for-me-button              PRESENT (backlog, flag mocked on)
+      //   not-interested-button            PRESENT (backlog is dismissible)
+      //   tailor-resume-button             PRESENT (hasPosting: true)
+      //   job-description-button           absent  (hasPosting: true)
+      //   actions-badge-break span         PRESENT (any button trips it)
+      //   tailored-resume-indicator-narrow absent  (tailoredResume null --
+      //                                             this test is synchronous
+      //                                             and mocks no fetch)
+      //   status-badge-narrow              PRESENT (unconditional)
+      //
+      // = 6. It was 7 while `job-description-button` rendered on every
+      // non-terminal row regardless of `hasPosting`; it now renders only
+      // where `hasPosting` is FALSE, which is the exact complement of
+      // `showTailorResume`'s own gate.
+      //
+      // WHY A FIXED NUMBER STILL DESCRIBES THIS CLUSTER, which was the open
+      // question: it never described "the cluster" in the abstract -- six of
+      // the ten children above are conditional, so the number has always
+      // been a statement about ONE row state. What changed is that the one
+      // field this ticket touches, `hasPosting`, no longer moves it: the two
+      // gates are complements, so a non-terminal row renders exactly one of
+      // the pair. The second render below asserts that directly, and it is
+      // the honest form of the claim -- the number 6 is only meaningful
+      // beside the proof that `hasPosting` cannot change it.
+      expect(actionsDiv.children.length).toBe(6);
+      // Captured now, BEFORE the rerender below. React reconciles this same
+      // DOM node across the rerender, so reading `actionsDiv.children.length`
+      // afterwards would read the NEW count and compare it to itself.
+      const withPostingChildCount = actionsDiv.children.length;
       expect(screen.getByTestId("actions-badge-break").parentElement).toBe(actionsDiv);
       expect(screen.getByTestId("status-badge-narrow").parentElement).toBe(actionsDiv);
       // The CANONICAL badge is on the title row, never here.
@@ -4023,6 +4055,48 @@ describe("DashboardPage", () => {
       // the no-résumé outcome.
       expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
       expect(screen.queryByTestId("tailored-resume-indicator-narrow")).not.toBeInTheDocument();
+
+      // ---- the SAME row with no posting (ticket b42b56b, 2026-12-30) ----
+      //
+      // This half is what makes the 6 above an invariant rather than one
+      // fixture's arithmetic. `showTailorResume` and `showJobDescription` are
+      // exact complements on `hasPosting`, so flipping that field SWAPS one
+      // direct child for another and changes nothing else: same count, same
+      // flatness, same break span, same narrow badge.
+      //
+      // It is also what keeps `job-description-button` inside this guard at
+      // all. Dropping it from the loop above (it no longer renders in that
+      // state) without re-asserting it here would have silently returned the
+      // cluster to the pre-43d44d0 gap for the one button this ticket owns --
+      // a wrapper div around it would pass every assertion above.
+      rerender(
+        <ApplicationRow
+          application={{ ...application, hasPosting: false }}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const withoutPostingActions = headerDivs(screen.getByTestId("application-row")).actionsDiv;
+      expect(screen.queryByTestId("tailor-resume-button")).not.toBeInTheDocument();
+      expect(screen.getByTestId("job-description-button").parentElement).toBe(
+        withoutPostingActions,
+      );
+      for (const testId of [
+        "apply-manually-button",
+        "apply-for-me-button",
+        "not-interested-button",
+        "job-description-button",
+        "actions-badge-break",
+        "status-badge-narrow",
+      ]) {
+        expect(screen.getByTestId(testId).parentElement, testId).toBe(withoutPostingActions);
+      }
+      // THE INVARIANT: identical to the has-a-posting count, captured above
+      // before this rerender -- not a second hand-written literal, so the two
+      // halves cannot drift apart silently.
+      expect(withoutPostingActions.children.length).toBe(withPostingChildCount);
+      expect(withoutPostingActions.children.length).toBe(6);
     });
 
     it("places the tailored-resume download icon as a FLAT sibling in the title-row meta cluster (>=720px), immediately before the status badge, and not in its own trailing container at the bottom of the card -- with a matching flat narrow copy restored in the actions cluster for <720px (ticket cardlayout/c811d4a, Nicole's own words: 'I don't want it just sitting by itself in the left-hand bottom corner')", async () => {
@@ -4075,10 +4149,26 @@ describe("DashboardPage", () => {
       expect(Array.from(titleMeta.children).length).toBe(2);
       // Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): below 720px the
       // icon and badge are back in the actions cluster too, under their
-      // own `-narrow` testids -- 7 (the previous test's count) plus the
-      // narrow icon's own single-element wrapper = 8, still flat, still
-      // nothing nested between any of them and this div.
-      expect(actionsDiv.children.length).toBe(8);
+      // own `-narrow` testids -- jsdom evaluates no media query at all, so
+      // both the canonical (>=720px) copies and these narrow ones are
+      // always present in the test DOM, which is why this count includes
+      // children a real browser would be hiding.
+      //
+      // 7 -- RE-DERIVED for ticket b42b56b's reopened scope (2026-12-30),
+      // not decremented from the 8 that stood here. This is the previous
+      // test's enumerated 6 (see its own comment for the full child-by-child
+      // derivation: three status-independent buttons, exactly ONE of
+      // tailor-resume/job-description, the break span, the narrow badge)
+      // plus the one thing this fixture adds that it lacks -- the narrow
+      // icon's own single-element wrapper, which renders here because this
+      // test mocks a tailored-résumé fetch and awaits it.
+      //
+      // `makeApplication` defaults to `hasPosting: true`, so the ONE of the
+      // pair present here is `tailor-resume-button`; `job-description-button`
+      // is absent, asserted below rather than left implicit.
+      expect(actionsDiv.children.length).toBe(7);
+      expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
+      expect(screen.getByTestId("tailor-resume-button").parentElement).toBe(actionsDiv);
       const narrowIndicator = screen.getByTestId("tailored-resume-indicator-narrow");
       const narrowBadge = screen.getByTestId("status-badge-narrow");
       expect(narrowIndicator.parentElement).toBe(actionsDiv);
@@ -14073,7 +14163,7 @@ describe("DashboardPage", () => {
    * in JobDescriptionDialog.test.tsx and is not duplicated here.
    */
   describe("job-description entry point (ticket b42b56b)", () => {
-    it("offers the button on a row WITH NO POSTING -- the ~9-in-10 case this ticket exists for -- and names it the same either way", () => {
+    it("offers the button ONLY on a row WITH NO POSTING -- the ~9-in-10 case this ticket exists for -- and takes 'Tailor resume''s slot rather than sitting beside it (DECIDED 2026-12-30, `b14223b`)", () => {
       const withoutPosting = makeApplication({
         id: "1",
         company: "Widgetworks",
@@ -14089,8 +14179,14 @@ describe("DashboardPage", () => {
           onStatusConflict={async () => {}}
         />,
       );
-      const labelWithout = screen.getByTestId("job-description-button").textContent;
-      expect(labelWithout).toBe("Job description");
+      // The label now says what pressing it DOES. It was deliberately
+      // state-neutral ("Job description") while the button rendered in both
+      // states and a width varying with `hasPosting` would have moved the
+      // cluster's wrap point; it renders in exactly one state now, so there is
+      // no second width to vary against.
+      expect(screen.getByTestId("job-description-button").textContent).toBe("Add job description");
+      // And it is in the slot "Tailor resume" would use, not beside it.
+      expect(screen.queryByTestId("tailor-resume-button")).not.toBeInTheDocument();
 
       rerender(
         <ApplicationRow
@@ -14100,11 +14196,13 @@ describe("DashboardPage", () => {
           onStatusConflict={async () => {}}
         />,
       );
-      // SAME LABEL for both states, on purpose: a label whose width depended
-      // on `hasPosting` would make the button cluster's wrap point depend on a
-      // per-row data field, which is exactly what tickets e270207 and ad1d910
-      // measured and removed from this row.
-      expect(screen.getByTestId("job-description-button").textContent).toBe(labelWithout);
+      // THE WHOLE OF THE 2026-12-30 DECISION, in two assertions: the row that
+      // has a posting gets NO new control -- zero added to the 14
+      // search-origin rows -- and gets "Tailor resume" back in that slot. Its
+      // edit path is inside that dialog (TailoredResumeDialog's
+      // `edit-job-description-button`), tested in the block further below.
+      expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
+      expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument();
     });
 
     it("hides it on a TERMINAL row, where there is nothing left to score for", () => {
@@ -14129,7 +14227,10 @@ describe("DashboardPage", () => {
             id: "1",
             company: "Widgetworks",
             currentStatus: "applied",
-            hasPosting: true,
+            // `hasPosting: false` since the 2026-12-30 reopened scope -- this
+            // test asserts the BUTTON is in the flat cluster and no text is on
+            // the card, and the button only exists in that state now.
+            hasPosting: false,
           })}
           applicationPreferencesConfigured={true}
           onMarkedNotInterested={() => {}}
@@ -14388,6 +14489,201 @@ describe("DashboardPage", () => {
       expect(putSeen).toBe(true);
       // The dialog closed itself on the way out.
       expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
+    });
+
+    // ---- the EDIT path, for a row that already has a description ----
+    //
+    // DECIDED 2026-12-30 (Nicole, git-bug `b14223b`): a row WITH a posting
+    // gets no card button at all, so this is the whole of its edit path.
+    // "Next to the only thing that reads the description" -- the tailoring
+    // dialog. TailoredResumeDialog.test.tsx covers the control itself (every
+    // phase, and its absence when no handler is passed); this covers only
+    // that the page actually hands it one and what pressing it opens.
+
+    function mockFetchForRowWithPosting() {
+      const listBody = () => ({
+        applications: [
+          makeApplication({
+            id: "1",
+            company: "Widgetworks",
+            currentStatus: "backlog",
+            origin: "app",
+            hasPosting: true,
+          }),
+        ],
+        pagination: { total: 1, limit: 1000, offset: 0 },
+      });
+      return vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/job-description")) {
+          return Promise.resolve(
+            jsonResponse({
+              applicationId: "1",
+              hasPosting: true,
+              // Invented, as this ticket's PRIVACY note requires -- never a
+              // real captured posting.
+              description: "We are hiring a widget calibrator.",
+            }),
+          );
+        }
+        if (url.includes("/resumes") && !url.includes("selected-for-scoring")) {
+          return Promise.resolve(jsonResponse({ resumes: [] }));
+        }
+        if (url.includes("/preferences") && !url.includes("/application-preferences")) {
+          return Promise.resolve(
+            jsonResponse({
+              configured: true,
+              titleInclude: [],
+              nearLocations: [],
+              remoteOk: false,
+              dataSources: [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(listBody()));
+      });
+    }
+
+    it("reaches the editor from INSIDE the tailoring dialog on a row that has a posting -- the only way in, since that row has no card button, with no duplicate-key collision between the two stacked dialogs", async () => {
+      vi.stubGlobal("fetch", mockFetchForRowWithPosting());
+      // THE DUPLICATE-KEY GUARD, and it is not hypothetical -- it fired the
+      // first time these two dialogs were open together. Both are siblings in
+      // the page's children list and both key off the SAME application id, so
+      // a bare `key={application.id}` on each collides the moment stacking
+      // became possible, and React warns that children "may be duplicated
+      // and/or omitted". Nothing visible broke, which is exactly why it needs
+      // an assertion rather than an eyeball: the keys are prefixed
+      // (`tailoring-` / `job-description-`) in DashboardPage.tsx.
+      //
+      // WHAT THIS PINS IS DISTINCTNESS, not either prefix on its own, and that
+      // is a mutation result rather than a reading: reverting ONE prefix
+      // leaves the two keys different anyway ("1" against "tailoring-1") and
+      // correctly stays green. Only reverting BOTH reproduces the collision.
+      //
+      // THIS COMMENT USED TO JUSTIFY LIVING IN *THIS* TEST RATHER THAN THE
+      // STACKING TEST BELOW, AND THAT JUSTIFICATION WAS WRONG -- corrected
+      // 2026-12-30 by the `fable` review, which measured it. It claimed React
+      // warns "ONCE per owner component per process (`ownerHasKeyUseWarning`)"
+      // so a spy in the later test could never see a warning this test had
+      // already spent. Both halves are false:
+      //
+      //   - There is no once-guard on this warning. React 18.3.1 raises it
+      //     from `warnOnInvalidKey` (react-dom.development.js:13529) against a
+      //     `knownKeys` set built fresh per reconciliation, and `printWarning`
+      //     reaches `console[level]` dynamically on every call.
+      //     `ownerHasKeyUseWarning` (:13024) guards `warnForMissingKey` -- the
+      //     MISSING-key warning, a different thing.
+      //   - The stated mutation result does not reproduce. With this spy and
+      //     assertion in the second stacking test exactly as they stood at
+      //     504e6db6, running this whole file: both keys bare is **RED** (that
+      //     test catches the warning itself), either key bare alone is green,
+      //     pristine is green.
+      //
+      // So the placement is not what makes the guard bite -- EITHER placement
+      // bites, and this one is kept only because it is where the two dialogs
+      // are first mounted together. The green that prompted the move was a
+      // SINGLE-prefix revert, which is the one mutation that is green with
+      // either placement and is green for the correct reason (the keys stay
+      // distinct), as the paragraph above records; the move's own commit
+      // message says so in the singular -- "reverting *a* key prefix left the
+      // suite GREEN". What remains unestablished is only whether that was
+      // misread at the time as a both-prefix revert; the measurements above
+      // are not inference.
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
+      // The card offers nothing of its own on this row. That is the decision.
+      expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("tailor-resume-button"));
+      expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("edit-job-description-button"));
+
+      // The editor opens ON TOP, for THIS row's own application.
+      expect(await screen.findByTestId("job-description-dialog")).toBeInTheDocument();
+      expect(screen.getByText("Job description for Widgetworks")).toBeInTheDocument();
+      // And it opened on what is STORED, which is the whole of what makes a
+      // wrong paste fixable -- an empty box here would be a new description,
+      // not an edit of the existing one.
+      await waitFor(() =>
+        expect(screen.getByTestId("job-description-textarea")).toHaveValue(
+          "We are hiring a widget calibrator.",
+        ),
+      );
+      expect(
+        consoleError.mock.calls
+          .map((args) => String(args[0]))
+          .filter((m) => m.includes("same key")),
+      ).toEqual([]);
+      consoleError.mockRestore();
+    });
+
+    it("leaves the tailoring dialog MOUNTED underneath, and closing the editor returns to it rather than to the list", async () => {
+      // Stacked, not swapped. Someone who presses this mid-review has
+      // already paid for a suggestion set; replacing the dialog would throw
+      // it away, which is the opposite of what pressing "Edit job
+      // description" asks for.
+      vi.stubGlobal("fetch", mockFetchForRowWithPosting());
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("tailor-resume-button"));
+      fireEvent.click(screen.getByTestId("edit-job-description-button"));
+      await screen.findByTestId("job-description-dialog");
+
+      expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("close-job-description-dialog"));
+
+      expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
+      expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+    });
+
+    it("does not destroy the suggestion set when Escape is pressed with focus still on the header button that opened the editor", async () => {
+      // SCENARIO A of the `fable` review's Escape probe, and it was a real
+      // defect before this test existed: `JobDescriptionDialog` moves no focus
+      // on mount, so after pressing "Edit job description" the focused element
+      // is still that button -- which lives inside TAILORING dialog's subtree.
+      // Escape therefore bubbles to the TAILORING backdrop's `onKeyDown` and
+      // fired ITS `onClose`, destroying the suggestion set the stacking exists
+      // to preserve while leaving the editor on screen. The page's `onClose`
+      // for the tailoring dialog is now a no-op while the editor is open.
+      //
+      // `.focus()` is explicit because jsdom does not focus a button on click
+      // the way Chrome and Firefox do; a keyboard user has this focus by
+      // definition, with no click involved at all.
+      vi.stubGlobal("fetch", mockFetchForRowWithPosting());
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("tailor-resume-button"));
+      const editButton = screen.getByTestId("edit-job-description-button");
+      editButton.focus();
+      fireEvent.click(editButton);
+      await screen.findByTestId("job-description-dialog");
+
+      // The PRECONDITION the defect rests on, asserted rather than assumed:
+      // focus never moved into the editor. The proper fix is focus-on-open
+      // inside `JobDescriptionDialog`, which this ticket declares untouched
+      // and which is filed as a follow-up -- when it lands, THIS line is the
+      // one that should fail first and send its reader back here.
+      expect(document.activeElement).toBe(editButton);
+      expect(screen.getByTestId("job-description-dialog").contains(document.activeElement)).toBe(
+        false,
+      );
+
+      fireEvent.keyDown(editButton, { key: "Escape" });
+
+      // The point of the whole fix: the Opus-funded suggestion set survives.
+      expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+      // And the editor stays up, because its own handler never saw this event.
+      // That is a CONSEQUENCE of swallowing the key, not a goal -- nothing
+      // closes on this press, and the editor's own Close button, backdrop and
+      // in-editor Escape (the test above and scenarios B/C of the probe) all
+      // still work.
+      expect(screen.getByTestId("job-description-dialog")).toBeInTheDocument();
     });
   });
 
