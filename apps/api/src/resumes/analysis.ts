@@ -234,10 +234,24 @@ const MIN_CURRENT_FIELD_TITLES = 6;
  * inventing titles from nothing (the scanned-blank-page / wrong-file
  * case), which maps to nulls, same as any other failure.
  *
- * Array sizes are stated in the prompt and enforced in code, because
- * structured outputs do not support array-length constraints.
+ * Array sizes are stated in the prompt and enforced in code rather than
+ * with `minItems`/`maxItems` on the schema itself.
+ *
+ * **Corrected 2026-12-29 (ec5de2a review-fix pass): this used to say
+ * "because structured outputs do not support array-length constraints" --
+ * that is false and was never measured.** `minItems: 1` on an array schema
+ * is accepted -- 200 -- by both `count_tokens` and `messages`, on both
+ * claude-sonnet-5-5 and claude-opus-5-5 (probed the same day the test file
+ * at test/structured-output-schemas.test.ts was given the harness to check
+ * this). So the real reason array sizes are enforced in code is simply
+ * that nothing here has added a `minItems`/`maxItems` bound to the schema,
+ * not that the API would refuse one.
+ *
+ * Exported only so test/structured-output-schemas.test.ts can hold it to
+ * the same shape rules the API enforces (ticket ec5de2a) -- nothing else
+ * reads it from outside this module.
  */
-const RESPONSE_SCHEMA = {
+export const RESPONSE_SCHEMA = {
   type: "object",
   properties: {
     readable: { type: "boolean" },
