@@ -632,3 +632,192 @@ export function buildSelectedOptionsScript(selector: string): string {
   return Array.prototype.map.call(el.selectedOptions, function (option) { return option.value; });
 })()`;
 }
+
+/**
+ * A rendered bot-check challenge, as the page reported it (design §6.3's
+ * last detection bullet: "a visible challenge widget (the above, rendered
+ * with non-zero size)").
+ *
+ * WHY A SEPARATE PROBE FROM THE RESPONSE FIELD. The inventory already
+ * keeps every captcha RESPONSE control -- `BOT_CHECK_NAME_TOKENS`, a
+ * hidden input on Lever and a `display:none` textarea on Greenhouse and
+ * Ashby -- and ../fields/plan.ts refuses to answer it. That covers the
+ * INVISIBLE case §6.3 hands to the destination policy. It cannot cover the
+ * visible one, for a measured reason: the response field of a rendered
+ * hCaptcha is still a zero-size hidden input, so "is a challenge on
+ * screen" is not a question the field inventory can answer at all. The
+ * widget CONTAINER is the only thing with a size, and it is not a form
+ * control.
+ */
+export interface RenderedChallenge {
+  /** A `:nth-child` path from <html>, verified unique IN THE PAGE. */
+  selector: string;
+  /** The vendor-ish marker that matched -- a class, an attribute, a host. */
+  marker: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Markers that identify a challenge WIDGET (not its response field).
+ * §6.3's list, plus the two container classes each vendor's own script
+ * renders into, which is what a captured fixture shows.
+ */
+const CHALLENGE_WIDGET_SELECTORS: readonly string[] = [
+  ".h-captcha",
+  ".g-recaptcha",
+  ".cf-turnstile",
+  ".application--turnstile",
+  "[data-sitekey]",
+  "[data-hcaptcha-widget-id]",
+];
+
+/**
+ * §6.3's "any cross-origin `iframe` whose src host is a known challenge
+ * host". Suffix-matched on the registrable name so a subdomain
+ * (`newassets.hcaptcha.com`, `www.google.com/recaptcha`) is covered and a
+ * lookalike (`hcaptcha.com.evil.test`) is not.
+ */
+const CHALLENGE_FRAME_HOST_SUFFIXES: readonly string[] = [
+  "hcaptcha.com",
+  "recaptcha.net",
+  "google.com",
+  "challenges.cloudflare.com",
+];
+
+/**
+ * Script 6: every bot-check challenge currently RENDERED, with its size.
+ *
+ * Document-wide and not form-scoped, for the same reason the submit probe
+ * is: a challenge is drawn by a third-party script into wherever it likes,
+ * including an overlay outside the form root. The caller (design §6.3,
+ * ../submission/bot-check.ts) decides what a non-zero size means; this
+ * returns measurements, not a verdict.
+ *
+ * A google.com iframe is only a challenge when its PATH names reCAPTCHA --
+ * `google.com` is on the host list because `www.google.com/recaptcha/api2`
+ * is where reCAPTCHA's frame actually lives, and treating every Google
+ * iframe (Maps, a font preview, an embedded doc) as a captcha would pause
+ * applications that have none.
+ */
+export function buildChallengeProbeScript(): string {
+  return `(() => {
+  ${PAGE_HELPERS}
+  const WIDGET_SELECTORS = ${jsonLiteral(CHALLENGE_WIDGET_SELECTORS)};
+  const FRAME_HOSTS = ${jsonLiteral(CHALLENGE_FRAME_HOST_SUFFIXES)};
+  const found = [];
+  const seen = new Set();
+
+  function record(el, marker) {
+    const selector = uniquePath(el);
+    // An unaddressable widget is still a widget, and this probe's answer is
+    // "is a human being asked to prove something", not "can ApplyBot reach
+    // it". The path is reported for the record where there is one; the
+    // marker is what the decision reads.
+    const key = (selector || marker) + '#' + marker;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const rect = el.getBoundingClientRect();
+    found.push({
+      selector: selector === null ? '' : selector,
+      marker: marker,
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    });
+  }
+
+  for (const selector of WIDGET_SELECTORS) {
+    for (const el of document.querySelectorAll(selector)) {
+      if (isAriaHidden(el) || isStyleHidden(el)) continue;
+      record(el, selector);
+    }
+  }
+
+  for (const frame of document.querySelectorAll('iframe[src]')) {
+    if (isAriaHidden(frame) || isStyleHidden(frame)) continue;
+    let host = null;
+    let pathname = '';
+    try {
+      const url = new URL(frame.getAttribute('src'), document.baseURI);
+      host = url.hostname.toLowerCase();
+      pathname = url.pathname.toLowerCase();
+    } catch (err) { continue; }
+    if (host === null) continue;
+    for (const suffix of FRAME_HOSTS) {
+      if (host !== suffix && !host.endsWith('.' + suffix)) continue;
+      if (suffix === 'google.com' && pathname.indexOf('/recaptcha') !== 0) continue;
+      record(frame, 'iframe ' + suffix);
+      break;
+    }
+  }
+
+  return found;
+})()`;
+}
+
+/**
+ * What the page looks like AFTER the one click (design §5.4 condition 3).
+ *
+ * THREE FACTS, NO VERDICT, and the split matters: condition 3 is
+ * "the adapter's confirmation assertion passes -- or, where the adapter
+ * has none, the form is gone *and* nothing on the page reads as an error".
+ * Both halves of that are decided in Node (../submission/submit.ts), from
+ * these three readings, so the rule is unit-testable without a browser.
+ *
+ * `errorPhrase` is §5.4's own vocabulary, verbatim: *error, failed, could
+ * not, unable, try again, something went wrong, please resubmit*. It is
+ * searched in the rendered text only -- a `display:none` error template
+ * that every vendor ships would otherwise report an error on a perfectly
+ * clean confirmation page.
+ */
+export interface PostSubmitProbeResult {
+  /** Did any of the adapter's form-root selectors still match? */
+  formPresent: boolean;
+  /** The first §5.4 error-vocabulary phrase found in rendered text, or null. */
+  errorPhrase: string | null;
+  /**
+   * Whether the adapter's declared confirmation selector matched. `null`
+   * when the adapter declared none -- which is NOT the same as `false`, and
+   * conflating them is how "this vendor has no positive assertion" turns
+   * into "this vendor's assertion failed".
+   */
+  confirmationFound: boolean | null;
+}
+
+/**
+ * Script 7: the post-click page state.
+ *
+ * Note it re-resolves the FORM ROOT rather than the submit button: §5.4
+ * condition 3's fallback is "the form is gone", and a vendor that disables
+ * its button while leaving the form on screen has not confirmed anything.
+ */
+export function buildPostSubmitProbeScript(
+  adapter: AtsAdapter,
+  confirmationSelector: string | undefined,
+): string {
+  const rules = adapter.domRules;
+  return `(() => {
+  ${PAGE_HELPERS}
+  const ERROR_PHRASES = ${jsonLiteral([
+    "error",
+    "failed",
+    "could not",
+    "unable",
+    "try again",
+    "something went wrong",
+    "please resubmit",
+  ])};
+  const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
+  const text = visibleText(document.body).toLowerCase();
+  let errorPhrase = null;
+  for (const phrase of ERROR_PHRASES) {
+    if (text.indexOf(phrase) !== -1) { errorPhrase = phrase; break; }
+  }
+  const confirmation = ${jsonLiteral(confirmationSelector ?? null)};
+  return {
+    formPresent: root !== null,
+    errorPhrase: errorPhrase,
+    confirmationFound: confirmation === null ? null : document.querySelector(confirmation) !== null,
+  };
+})()`;
+}

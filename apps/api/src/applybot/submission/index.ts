@@ -14,11 +14,13 @@ import {
 import type { FieldMapper } from "../fields/mapper.js";
 import type { ClaimedApplyJob } from "../jobs.js";
 import { createFillStep } from "./fill.js";
-import { createPlanStep } from "./plan.js";
-import { recordApplyJobPlan } from "./store.js";
+import { type PlanStepOptions, createPlanStep } from "./plan.js";
+import { recordApplyJobPlan, recordApplyJobSubmitObservation } from "./store.js";
+import { createSubmitStep } from "./submit.js";
 import type {
   ApplyBotFillOutcome,
   ApplyBotSubmission,
+  ApplyBotUserPresence,
   PreparedApplication,
   ResumeChoice,
   StoredAnswers,
@@ -43,12 +45,21 @@ import type {
  *   prep-only user's application. Neither function is present to be
  *   called."
  *
- * And `submit` IS NOT IMPLEMENTED HERE. Child #8 owns it (design §5.2,
- * §5.4), so it arrives as a required argument: without one, this factory
- * cannot build the second shape at all, whatever a user's setting says.
- * Production passes none today, which is the strongest possible statement
- * of "ApplyBot cannot submit an application yet" -- stronger than the
- * destination policy, which only says it will not.
+ * `submit` ARRIVES AS AN ARGUMENT, and until ticket 98c9697 (child #8)
+ * production passed none -- which was the strongest possible statement of
+ * "ApplyBot cannot submit an application yet", stronger than the
+ * destination policy, which only says it will not. **Child #8 implemented
+ * it and production now passes one** (./submit.ts, scripts/applybot-
+ * worker.ts), so that structural statement is gone on purpose and what
+ * keeps ApplyBot from sending anything to anyone is the thing that was
+ * always meant to: `AUTOMATE_ALLOWLIST` is empty, every destination is
+ * `prepare_only`, and a test pins it that way (../ats/policy.ts).
+ *
+ * The argument stays optional rather than becoming a hardcoded import, and
+ * that is not vestigial: it is what lets a test build a `{ plan }`
+ * capability for a `submit_on_behalf` user and assert the union's shape
+ * directly, and what keeps "which code can submit" answerable by reading
+ * one construction site instead of a module graph.
  */
 
 /** The step child #8 fills in. Typed here so the union has a shape to hold. */
@@ -63,12 +74,16 @@ export interface ApplyBotSubmissionFactoryOptions {
   /** The user's stored `submission_mode`, read per job. */
   loadSubmissionMode(userId: string): Promise<SubmissionMode>;
   /**
-   * Child #8's irreversible step. ABSENT IN PRODUCTION TODAY, and while it
-   * is absent no capability this factory builds has a `submit` -- or a
-   * `fill`, since filling a form nothing can submit is the exposure §5.0
-   * exists to prevent.
+   * The irreversible step (./submit.ts). While it is ABSENT no capability
+   * this factory builds has a `submit` -- or a `fill`, since filling a form
+   * nothing can submit is the exposure §5.0 exists to prevent.
    */
   submit?: SubmitStep;
+  /**
+   * TEST-ONLY. Passed through to `plan`; production passes none. See
+   * ../ats/read.ts's `DestinationPolicyFn`.
+   */
+  destinationPolicy?: PlanStepOptions["destinationPolicy"];
 }
 
 /**
@@ -87,10 +102,20 @@ export function createApplyBotSubmissionFor(
   ): Promise<ApplyBotSubmission<PreparedApplication>> {
     const submissionMode = await loadSubmissionMode(job.userId);
     const canFill = submissionMode === "submit_on_behalf" && submit !== undefined;
+    // READ PER JOB, like the mode, and for the same reason: whether the
+    // user is watching is a fact about this run (Nicole, 2026-12-29 --
+    // "Only when you're there"), not about the worker. It decides a
+    // PERMISSION inside `plan` and deliberately not the capability's shape:
+    // the shape is §5.5's union and belongs to the user's own setting, and
+    // folding a per-run fact into it would make `Object.keys(capability)`
+    // mean two different things. See `userPresence` in ./types.ts.
+    const userPresence: ApplyBotUserPresence = await deps.userPresence(job);
     const plan = createPlanStep({
       deps,
       submissionMode,
       fillCapability: canFill ? "present" : "absent",
+      userPresence,
+      destinationPolicy: options.destinationPolicy,
     });
 
     if (!canFill || submit === undefined) {
@@ -166,6 +191,29 @@ export function buildSubmissionDependencies(options: {
     // nothing about a stored range is re-interpreted here.
     postedSalaryRange: findPostedSalaryRangeForApplication,
     recordPlan: recordApplyJobPlan,
+    recordSubmitObservation: recordApplyJobSubmitObservation,
+    /**
+     * NICOLE, 2026-12-29: "Only when you're there." A CONSTANT, AND SAID
+     * OUT LOUD RATHER THAN OMITTED.
+     *
+     * There is no presence signal in this system yet -- `claimNextApplyJob`
+     * returns a job's id, user, application, lease, attempt and URL, and
+     * nothing about whether anyone is looking at a screen -- so the honest
+     * value for a job drained from the unattended queue is `"absent"`, and
+     * the honest consequence is that the fill phase never starts there.
+     * That is her decision implemented rather than merely recorded, and it
+     * is the fail-closed direction: a future ticket that adds a real signal
+     * replaces this line, and until then nothing types.
+     *
+     * The natural future source is the RESUME path -- a user answering a
+     * paused job's questions is, by construction, present -- but resuming
+     * puts the row back on the queue (`resumeApplyJob`), where it is
+     * claimed by a worker with no idea who asked for it. Carrying presence
+     * across that hand-off needs a column and is a ticket, not a line.
+     */
+    async userPresence() {
+      return "absent";
+    },
   };
 }
 
@@ -223,8 +271,11 @@ export async function chooseResume(userId: string, applicationId: string): Promi
   };
 }
 
+export * from "./bot-check.js";
 export * from "./fill.js";
+export * from "./observer.js";
 export * from "./plan.js";
 export * from "./store.js";
+export * from "./submit.js";
 export * from "./submit-control.js";
 export * from "./types.js";

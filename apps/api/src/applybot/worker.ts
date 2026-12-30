@@ -9,7 +9,9 @@ import {
 } from "./browser-job.js";
 import {
   type ApplyJobQuestionDraft,
+  ApplySubmitBoundaryError,
   type ClaimedApplyJob,
+  UNKNOWN_SUBMIT_REASON,
   beginApplyJobSubmit,
   claimNextApplyJob,
   heartbeatApplyJobs,
@@ -89,8 +91,14 @@ export interface WorkerLogger {
  * ORDERING and holds no user data. src/applybot/submission/ supplies the
  * real implementations and the only `P` production ever uses.
  *
- * Nothing passes a `submit` in production today -- child #8 owns it -- so
- * ApplyBot still physically cannot submit anything to an employer.
+ * Production DOES pass a `submit` as of ticket 98c9697 (child #8), so the
+ * third function exists and this file's ordering is live rather than
+ * hypothetical. What keeps ApplyBot from sending anything to an employer
+ * is now the destination policy alone: `AUTOMATE_ALLOWLIST` is empty,
+ * every vendor is `prepare_only`, `plan` therefore returns
+ * `prepared-only`, and the branch below never reaches `fill` -- let alone
+ * the boundary. That is deliberate sequencing: the capability lands first,
+ * and enabling it is a separate, deliberate decision of Nicole's.
  */
 export interface ApplyBotPlanOnly<P> {
   plan(page: Page, job: ClaimedApplyJob): Promise<ApplyBotPlanOutcome<P>>;
@@ -538,9 +546,20 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // WHICH QUESTION A POST-BOUNDARY STOP ASKS (design §5.4's "Reasons,
+      // so the three needs_human cases ask different questions"; ticket
+      // 98c9697). `recordApplyJobError` has always taken this sentence and
+      // always decided the STATUS itself, in SQL, from the phase -- so
+      // this line changes what the user is TOLD and can never change
+      // whether the job is `failed` or `needs_human`. Anything that is not
+      // an ApplySubmitBoundaryError keeps the default "I do not know",
+      // which is the only honest thing to say about an exception that may
+      // or may not have been thrown after the employer received the form.
+      const boundaryReason =
+        err instanceof ApplySubmitBoundaryError ? err.boundaryReason : UNKNOWN_SUBMIT_REASON;
       let outcome: string;
       try {
-        outcome = await recordApplyJobError(job.id, job.leaseId, message);
+        outcome = await recordApplyJobError(job.id, job.leaseId, message, boundaryReason);
       } catch (markErr) {
         outcome = "unrecorded";
         logger.error({ ...logContext, err: markErr }, "applybot could not record job failure");

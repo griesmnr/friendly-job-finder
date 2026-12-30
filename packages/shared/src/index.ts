@@ -1752,7 +1752,17 @@ export type ApplyBotFillPermission =
   | { permitted: true }
   | {
       permitted: false;
-      source: "submission_mode" | "destination_policy";
+      /**
+       * WHICH `prepare_only` applied (design §6.3's table).
+       *
+       * `user_not_present` was added by ticket 98c9697 for Nicole's
+       * 2026-12-29 decision -- "ApplyBot types ONLY when the user is
+       * there" -- and is deliberately its own value rather than folded
+       * into `submission_mode`: the user's mode is a setting they chose
+       * and can change, while this one says "come back and watch", which
+       * is a different sentence and a different action.
+       */
+      source: "submission_mode" | "destination_policy" | "user_not_present";
       /** A sentence the dashboard can show verbatim. */
       reason: string;
     };
@@ -1784,6 +1794,53 @@ export interface ApplyBotPlanRecord {
    */
   submitControlLabel: string | null;
   plan: ApplyBotFillPlan;
+}
+
+/**
+ * DESIGN §5.4'S OBSERVATION RECORD (ticket 98c9697, child #8).
+ *
+ * What the submission observer saw, stored on the job whenever `submit`
+ * did NOT reach a clean positive verdict. Its whole purpose is
+ * calibration: a submit endpoint cannot be learned without a real
+ * submission, Greenhouse's and Ashby's submits go out from JavaScript, and
+ * the committed fixtures are sanitised of scripts -- so for those two
+ * vendors there is no honest way to know the matcher in advance. Without
+ * this record the un-studied-vendor default is permanent and every real
+ * application ends `needs_human` forever; with it, one real application
+ * per vendor turns "can never reach the positive verdict" into a matcher.
+ *
+ * METHOD, URL AND STATUS ONLY -- NEVER BODIES, which may contain the
+ * user's answers and must not be stored a second time (§5.4, and this
+ * project's own history of putting a value back into the object database
+ * by quoting it in a write-up). `matchedSubmitEndpoint` is the boolean a
+ * body predicate was reduced to at observation time, which is how a
+ * matcher can have a `bodyPattern` without a body ever being retained.
+ */
+export interface ApplyBotObservedRequest {
+  method: string;
+  url: string;
+  /** Null when the request never completed -- §5.4's "never completed" unknown. */
+  status: number | null;
+  /** Null when the vendor's adapter declared no matcher to compare against. */
+  matchedSubmitEndpoint: boolean | null;
+}
+
+export interface ApplyBotSubmitObservation {
+  /** The envelope's own version. One stored shape per number. */
+  version: 1;
+  vendor: "greenhouse" | "lever" | "ashby" | null;
+  applyFormUrl: string;
+  /**
+   * What the adapter DECLARED about its submit endpoint, in its own words.
+   * Recorded alongside what was seen because the two together are the
+   * calibration: "this is what we expected, this is what happened".
+   */
+  endpoint: { kind: "declared"; derivedFrom: string } | { kind: "uncalibrated"; reason: string };
+  requests: ApplyBotObservedRequest[];
+  /** Was the application form still on screen after the click? (§5.4 condition 3.) */
+  formStillPresent: boolean;
+  /** The verdict sentence, as `submit` phrased it. Never a page value. */
+  verdict: string;
 }
 
 // --------------------------------------------------------------------------

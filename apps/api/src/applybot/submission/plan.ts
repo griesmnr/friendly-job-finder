@@ -4,7 +4,7 @@ import type {
   ApplyBotPlanRecord,
   SubmissionMode,
 } from "@friendly-job-finder/shared";
-import { readAtsContext } from "../ats/read.js";
+import { type DestinationPolicyFn, readAtsContext } from "../ats/read.js";
 import { assertNavigableUrl } from "../browser-job.js";
 import { readFieldInventory } from "../fields/inventory.js";
 import { buildFillPlan } from "../fields/plan.js";
@@ -14,9 +14,15 @@ import {
   type ClaimedApplyJob,
   STRUCTURAL_PAUSE_OPTIONS,
 } from "../jobs.js";
+import {
+  challengePauseQuestion,
+  challengePauseSummary,
+  readRenderedChallenge,
+} from "./bot-check.js";
 import { locateSubmitControl } from "./submit-control.js";
 import {
   type ApplyBotPlanOutcome,
+  type ApplyBotUserPresence,
   ApplyFormUnreachableError,
   DestinationNotAutomatableError,
   type PreparedApplication,
@@ -62,6 +68,20 @@ export interface PlanStepOptions {
    * `fill` outcome against a capability that cannot fill.
    */
   fillCapability: "present" | "absent";
+  /**
+   * TEST-ONLY, and never passed in production -- see
+   * ../ats/read.ts's `DestinationPolicyFn` for why it exists at all and
+   * why loosening `AUTOMATE_ALLOWLIST` instead would have been worse.
+   */
+  destinationPolicy?: DestinationPolicyFn;
+  /**
+   * Whether the user is watching this run (Nicole, 2026-12-29: "Only when
+   * you're there"). Resolved per job by the factory from
+   * `deps.userPresence`; see that field's comment in ./types.ts for the
+   * decision this ticket made about an absent user, and `permissionFor`
+   * below for where it lands.
+   */
+  userPresence: ApplyBotUserPresence;
 }
 
 /**
@@ -79,7 +99,7 @@ export function createPlanStep(
   page: SubmissionPage,
   job: ClaimedApplyJob,
 ) => Promise<ApplyBotPlanOutcome<PreparedApplication>> {
-  const { deps, submissionMode, fillCapability } = options;
+  const { deps, submissionMode, fillCapability, userPresence } = options;
 
   return async function plan(
     page: SubmissionPage,
@@ -88,7 +108,7 @@ export function createPlanStep(
     // ---- Steps 1 and 2: which vendor, where the form is, what the
     // destination policy says. readAtsContext does all three from
     // `page.url()` -- the URL we actually landed on, not the stored one.
-    let context = await readAtsContext(page);
+    let context = await readAtsContext(page, { destinationPolicy: options.destinationPolicy });
     for (let hop = 0; ; hop++) {
       // THE POLICY IS CONSULTED BEFORE THE FORM IS READ IN DETAIL, and
       // again after every hop: §5.1 step 1 says resolution "may change
@@ -110,7 +130,7 @@ export function createPlanStep(
       // `javascript:` apply link should die at resolution.
       const target = assertNavigableUrl(context.applyForm.url);
       await page.goto(target.href, { waitUntil: "load" });
-      context = await readAtsContext(page);
+      context = await readAtsContext(page, { destinationPolicy: options.destinationPolicy });
     }
 
     const applyFormUrl = page.url();
@@ -121,6 +141,16 @@ export function createPlanStep(
     // inventory that is not provably one-to-one must not be planned
     // against.
     const { inventory, handles } = await readFieldInventory(page, adapter);
+
+    // ---- §6.3's UNCONDITIONAL ROW, checked here and again at the end of
+    // `fill`: a VISIBLE, RENDERED challenge always pauses. Read before the
+    // submit control and before the plan is built, because a form a human
+    // is being asked to prove themselves on is one ApplyBot should stop on
+    // before paying for a layer-4 reading of it -- and, more importantly,
+    // long before anything is typed into it. See ./bot-check.ts for why
+    // neither the destination policy nor the inventory's own bot-check
+    // refusal covers this case.
+    const challenge = await readRenderedChallenge(page);
 
     // ---- Step 5, run BEFORE the plan is built on purpose: locating the
     // submit control costs one page read and no money, and a form ApplyBot
@@ -160,7 +190,7 @@ export function createPlanStep(
     });
 
     const fillPermission = permissionFor(
-      { submissionMode, fillCapability },
+      { submissionMode, fillCapability, userPresence },
       context.policy,
       submit.kind === "resolved",
     );
@@ -180,6 +210,18 @@ export function createPlanStep(
     // `prep_only` needs, and the best debugging record an adapter bug can
     // have.
     await deps.recordPlan(job, record);
+
+    // ---- §6.3's pause, FIRST among the pauses: a challenge on screen is
+    // true of the whole form, while a submit-control refusal is a fact
+    // about one control, and the challenge is the more useful thing to
+    // tell someone who is going to finish this application by hand.
+    if (challenge.kind === "rendered") {
+      return {
+        kind: "pause",
+        summary: challengePauseSummary(challenge),
+        questions: [challengePauseQuestion()],
+      };
+    }
 
     // ---- Step 5's refusal, which is a pause and not a failure: the user
     // can still apply in their own browser, and a multi-page form is a
@@ -237,7 +279,11 @@ export function createPlanStep(
  * apply. "That's your setting" is the answer the user can act on.
  */
 export function permissionFor(
-  capability: { submissionMode: SubmissionMode; fillCapability: "present" | "absent" },
+  capability: {
+    submissionMode: SubmissionMode;
+    fillCapability: "present" | "absent";
+    userPresence: ApplyBotUserPresence;
+  },
   policy: { policy: string; reason: string },
   submitControlResolved: boolean,
 ): ApplyBotFillPermission {
@@ -264,6 +310,25 @@ export function permissionFor(
   }
   if (policy.policy !== "automate") {
     return { permitted: false, source: "destination_policy", reason: policy.reason };
+  }
+  if (capability.userPresence !== "present") {
+    // NICOLE, 2026-12-29: "Only when you're there." See `userPresence` in
+    // ./types.ts for the full decision and for why an absent user means
+    // "do not start the fill phase" rather than "pause and wait".
+    //
+    // ORDERED AFTER THE DESTINATION POLICY, which is the whole of why this
+    // ticket changes nothing a user can see: every destination is
+    // `prepare_only` today, so the policy declines first and the recorded
+    // reason is the same sentence it has always been. This branch becomes
+    // the operative one on the day a destination is allowlisted -- which
+    // is the day it matters, and the day it would otherwise have been
+    // forgotten.
+    return {
+      permitted: false,
+      source: "user_not_present",
+      reason:
+        "ApplyBot only types into an application while you're there to see it happen, so this first pass read the form and wrote down what it would answer without touching it.",
+    };
   }
   if (!submitControlResolved) {
     // Unreachable in practice -- a refused submit control pauses before
