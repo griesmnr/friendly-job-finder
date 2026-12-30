@@ -76,6 +76,7 @@ beforeEach(async () => {
     "application_resume_scores",
     "application_postings",
     "tailored_resumes",
+    "tailored_resume_score_ceilings",
     "applybot_jobs",
     "application_posting_clicks",
     "email_import_scans",
@@ -166,6 +167,15 @@ async function applicationWithEveryChildRow(
        (application_id, resume_id, origin, file_name, content_type, file_size, file_bytes)
      VALUES ($1, $2, 'uploaded', 'tailored.pdf', 'application/pdf', 7, $3)`,
     [application.id, resumeId, Buffer.from("tailored")],
+  );
+  // Ticket 6809999's ceiling cache, raw for the same reason as the two
+  // above: its only writer is the score-projection route, which would mean
+  // standing up a scoring client here to populate one row.
+  await pool.query(
+    `INSERT INTO tailored_resume_score_ceilings
+       (application_id, resume_id, ceiling_score, offered_suggestions)
+     VALUES ($1, $2, 78, '["an-invented-fingerprint"]'::jsonb)`,
+    [application.id, resumeId],
   );
   await pool.query(
     `INSERT INTO applybot_jobs (user_id, application_id, status) VALUES ($1, $2, 'queued')`,
@@ -259,6 +269,14 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
       { fk: "email_import_messages.application_id", on_delete: "n" },
       { fk: "email_import_messages.status_application_id", on_delete: "n" },
       { fk: "status_events.application_id", on_delete: "c" },
+      // Ticket 6809999 (migration 1799400000000): the offered-edits ceiling
+      // cache. CASCADE, and the easy call of the two -- it holds one
+      // measured integer plus a hash per offered edit, all of it
+      // re-derivable by re-opening the tailoring dialog, so there is no
+      // unrecoverable evidence here of the kind that earned the three 'n's
+      // above. (It sorts BEFORE `tailored_resumes` because `_` precedes `s`
+      // in this ORDER BY.)
+      { fk: "tailored_resume_score_ceilings.application_id", on_delete: "c" },
       { fk: "tailored_resumes.application_id", on_delete: "c" },
     ]);
   });
@@ -381,6 +399,7 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     expect(await count("application_resume_scores", applicationId)).toBe(1);
     expect(await count("application_postings", applicationId)).toBe(1);
     expect(await count("tailored_resumes", applicationId)).toBe(1);
+    expect(await count("tailored_resume_score_ceilings", applicationId)).toBe(1);
     expect(await count("applybot_jobs", applicationId)).toBe(1);
     expect(await count("application_posting_clicks", applicationId)).toBe(1);
 
@@ -402,6 +421,7 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
     expect(await count("application_resume_scores", applicationId)).toBe(0);
     expect(await count("application_postings", applicationId)).toBe(0);
     expect(await count("tailored_resumes", applicationId)).toBe(0);
+    expect(await count("tailored_resume_score_ceilings", applicationId)).toBe(0);
     expect(await count("applybot_jobs", applicationId)).toBe(0);
     // `count` filters on `application_id = $1`, which is correctly 0 now --
     // the FK's SET NULL cleared exactly that column. That is NOT the same

@@ -59,6 +59,9 @@
 //   tailored_resumes.application_id          -> applications CASCADE
 //                                       (..._create-tailored-resumes.ts)
 //   tailored_resumes.resume_id               -> resumes CASCADE (same migration)
+//   tailored_resume_score_ceilings.application_id -> applications CASCADE
+//                            (..._tailored-resume-offered-edits-ceiling.ts)
+//   tailored_resume_score_ceilings.resume_id -> resumes CASCADE (same migration)
 //   email_import_scans.user_id               -> users CASCADE
 //                                       (..._create-email-import-scans.ts)
 //   email_import_messages.user_id            -> users CASCADE (same migration)
@@ -361,6 +364,14 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "status_events.application_id -> applications",
   "tailored_resumes.application_id -> applications",
   "tailored_resumes.resume_id -> resumes",
+  // Ticket 6809999's offered-edits ceiling cache (migration
+  // 1799400000000). Same two-parent shape as tailored_resumes and
+  // application_resume_scores, so both halves are declared. It is NOT in
+  // USER_DATA_TABLES below and does not need to be: that list names the
+  // PARENT tables this check scans for inbound keys, and nothing references
+  // this one. Its rows go when either parent does.
+  "tailored_resume_score_ceilings.application_id -> applications",
+  "tailored_resume_score_ceilings.resume_id -> resumes",
   "voluntary_disclosures.user_id -> users",
 ];
 

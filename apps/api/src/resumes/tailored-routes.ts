@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import type { MatchScoreComponents } from "@friendly-job-finder/shared";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyBaseLogger, FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
   findCurrentTailoredResumeFileForUser,
   findCurrentTailoredResumeForUser,
   findResumeFileForUser,
   findScoreProjectionInputsForUser,
+  findTailoredScoreCeiling,
   findTailoringJobDescriptionForUser,
   insertCurrentTailoredResume,
+  saveTailoredScoreCeiling,
 } from "../db/queries.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import { createClaudeScoreJob } from "../matching/scoring.js";
@@ -79,6 +81,17 @@ import {
  * schema was built for -- the approved changes, on the generated row, with
  * BOTH anchors and `placement`, so a client can show the user that a change
  * was relocated rather than placed where asked (Nicole, 2026-12-17).
+ *
+ * AMENDED 2026-12-29 (ticket 6809999), and narrowly: the review round trip
+ * is still stateless in every respect above -- no pending suggestion set,
+ * no replacement text, nothing that could reconstruct a document, is
+ * persisted between the two POSTs. One thing now is: the single integer the
+ * score-projection call measured, in `tailored_resume_score_ceilings`
+ * (migration 1799400000000, which is the "new table" this paragraph said
+ * such state would require), so the generate request can freeze it onto the
+ * row it creates. It is a cache of a number plus one hash per offered edit,
+ * not the persisted review session this paragraph contemplates, and the
+ * consequence below is unaffected by it.
  *
  * The consequence to be honest about: because the server kept no copy, it
  * cannot prove a `replacementText` that comes back is the one the model
@@ -645,6 +658,27 @@ export interface TailoredResumeResponse {
   /** 0-100, or null -- re-scoring the tailored file is a separate ticket. */
   matchScore: number | null;
   /**
+   * 0-100, or null. NOT A SCORE OF THIS FILE, and a client must never
+   * render it as one (ticket 6809999).
+   *
+   * It is the score measured for a document built from EVERY edit this app
+   * offered for this (application, resume) pair -- the ceiling the user
+   * would have reached by accepting all of them. They usually accept a
+   * subset, so THIS file generally scores lower. A client showing it must
+   * label it as a best case ("if you'd accepted every suggestion"), exactly
+   * as `TailoredScoreProjectionResponse.projectedScore` must be labelled,
+   * and must never put it beside a base resume's measured score as a
+   * like-for-like comparison without saying which is which.
+   *
+   * `matchScore` above is the field that would mean "this file, scored".
+   * It is still never written by anything.
+   *
+   * NULL IS ROUTINE, never an error: no projection was requested for this
+   * generate, the stored ceiling covered a different suggestion set, or the
+   * row predates this field. Render the file with no number.
+   */
+  offeredEditsCeilingScore: number | null;
+  /**
    * Every change that went into the file, both anchors and `placement`
    * included. A `relocated` entry is the "this moved" flag Nicole's
    * 2026-12-17 decision requires on the generated file: the same approval
@@ -1100,6 +1134,171 @@ function toWriterChange(change: ApprovedSuggestionInput): ApprovedTailoringChang
 }
 
 /**
+ * An opaque, stable identifier for ONE edit -- what the offered-edits
+ * ceiling's `offered_suggestions` column stores, one per edit the scored
+ * document was built from (ticket 6809999, migration 1799400000000).
+ *
+ * WHAT IT COVERS IS EXACTLY WHAT DETERMINES THE DOCUMENT, and nothing else:
+ * the operation, the actual anchor (part, paragraph index, and the text
+ * that paragraph was expected to hold), and the new text. That is precisely
+ * the set `toWriterChange` above keeps -- so two changes with equal
+ * fingerprints produce byte-identical edits, and the generate path can ask
+ * "was this edit one of the ones the ceiling was measured over?" and get a
+ * real answer.
+ *
+ * `suggestionId`, `placement` and `reason` are DELIBERATELY NOT IN IT.
+ * `toWriterChange` drops all three because none of them is an input to what
+ * gets written; including them here would void a perfectly good ceiling
+ * whenever a client sent, say, a differently-worded `reason` to the two
+ * endpoints. (`suggestionId` is additionally redundant: parseApproved
+ * re-derives it from `actualAnchor` and refuses a mismatch, so it carries
+ * no information the anchor does not.)
+ *
+ * HASHED, NOT STORED PLAIN, and that is a privacy requirement rather than a
+ * size one: the tuple below contains the user's own resume wording and the
+ * model's replacement for it. The ceiling table is a cache of ONE NUMBER
+ * and must not become a second copy of anyone's resume (see the migration's
+ * header). A hash answers "same edit?" and nothing else; it cannot be read
+ * back into text.
+ *
+ * NUL-SEPARATED because the fields are user- and model-supplied strings and
+ * a separator that can occur inside one of them is a collision waiting to
+ * happen -- `part` is a .docx part name, but `expectedText` and the
+ * replacement are free text. NUL cannot appear in either: the email-import
+ * path (ticket fdeb402) had to sanitise NUL out precisely because Postgres
+ * `text` rejects it, so a value that reached this function through the
+ * database cannot contain one, and a request body carrying one would fail
+ * on the way in.
+ */
+export function suggestionFingerprint(change: ApprovedSuggestionInput): string {
+  const text = change.operation === "insert_after" ? change.insertedText : change.replacementText;
+  const tuple = [
+    change.operation,
+    change.actualAnchor.part,
+    String(change.actualAnchor.paragraphIndex),
+    change.actualAnchor.expectedText,
+    text,
+  ].join("\u0000");
+  return createHash("sha256").update(tuple, "utf8").digest("hex");
+}
+
+/**
+ * ==========================================================================
+ * WHICH SUGGESTION SET THE STORED NUMBER DESCRIBES -- THE DECISION, INLINE
+ * ==========================================================================
+ *
+ * Ticket 6809999. An earlier version of this made the choice a separate
+ * exported switch (`STORED_PROJECTION_BASIS`) with its own guarding test.
+ * Removed in this ticket's review-fix pass: the switch had no runtime
+ * reader anywhere in this codebase -- this function never branched on it,
+ * and the "approved_edits_only" union member was unreachable -- so flipping
+ * it changed zero behaviour. A decision belongs in a comment read at the
+ * point it is applied, not in a constant nothing consults. The real cost
+ * tripwire already exists and is better: `expect(calls).toHaveLength(2)` in
+ * the behavioural tests, which fires on an actual third scoring call.
+ *
+ * TODAY'S ANSWER: "all_offered_edits". The number this function returns is
+ * the ceiling the score-projection request already measured over EVERY
+ * offered edit -- a LOOKUP, not a measurement, so this function makes no AI
+ * call, spends nothing, and adds no latency beyond one indexed primary-key
+ * read. The number can overstate the file actually produced, because the
+ * user usually accepts a subset -- `offeredEditsCeilingScore` is named and
+ * commented to say exactly that, everywhere it appears.
+ *
+ * THE ALTERNATIVE, DECLINED: score the document the user actually approved,
+ * which is a different document from the one above and therefore costs one
+ * additional SCORING_MODEL call per generate (~$0.0172 measured, see
+ * TailoredScoreProjectionResponse's header) on a path that currently spends
+ * nothing. Nicole declined it on cost, 2026-12-29: "I didn't want to spend
+ * another tailoring call ... on figuring out what the new resume actually
+ * scores against the job description. It's just these tailoring calls are
+ * already expensive. That's why I said good enough also." And it would buy
+ * a noisy number, not a true one: 35868e6 measured this scorer fifteen
+ * times over byte-identical bytes and 32% of pairings show a DROP on a
+ * document that did not change (SCORE_NOISE_FLOOR, packages/shared).
+ *
+ * WHOEVER FLIPS THIS: it is not only a code change to this function's body
+ * -- it is a decision to start spending a third scoring call on every
+ * generate, and the column's name, comment and every doc comment pointing
+ * at it stop being accurate the moment it is flipped. Rename the column
+ * (`offered_edits_ceiling_score`, migration 1799400000000) in the same
+ * change; a "ceiling" that is really a measurement is the silent-wrongness
+ * class this project has ruled out repeatedly.
+ *
+ * THREE WAYS THIS FUNCTION HONESTLY RETURNS NULL, none of them an error:
+ *  1. No ceiling for the pair -- the user generated without ever opening
+ *     the projection, which the dialog does not require.
+ *  2. The stored ceiling does not cover every change in this file. The
+ *     carrier is keyed by (application, resume), which is the only key both
+ *     requests can compute, so a ceiling CAN be left over from a projection
+ *     of an entirely different suggestion set -- re-requested suggestions
+ *     after editing the resume, say. Copying it then would put a number
+ *     measured over other edits onto this file, which is exactly the
+ *     silent wrongness the column's name exists to prevent. The approved
+ *     set must be a SUBSET of the offered set (the user un-approves cards;
+ *     they cannot invent new ones), so "every approved change is one the
+ *     ceiling covers" is the right check -- not set equality, which would
+ *     throw the ceiling away in the normal case of accepting a subset.
+ *  3. The read failed. A missing label is a smaller harm than a 500 on a
+ *     file the user has already waited for, and the file itself is complete
+ *     without it.
+ *
+ * It must never return a number for a file whose edits it cannot account
+ * for. Everything above is in service of that one property.
+ */
+async function ceilingScoreToStore(args: {
+  userId: string;
+  applicationId: string;
+  resumeId: string;
+  approved: ApprovedSuggestionInput[];
+  log: FastifyBaseLogger;
+}): Promise<number | null> {
+  // TO SWITCH THE BASIS: this lookup is replaced by a createClaudeScoreJob
+  // call over the bytes the generate route is holding -- which is ONE MORE
+  // SCORING_MODEL CALL ON EVERY GENERATE, on a path that currently spends
+  // nothing. Read this function's doc comment above before doing it; it is
+  // a spending decision, not a refactor.
+  try {
+    const ceiling = await findTailoredScoreCeiling(args.userId, args.applicationId, args.resumeId);
+    if (ceiling === null) return null;
+    const covered = new Set(ceiling.offeredSuggestions);
+    const uncovered = args.approved.filter((change) => !covered.has(suggestionFingerprint(change)));
+    if (uncovered.length > 0) {
+      args.log.warn(
+        {
+          applicationId: args.applicationId,
+          resumeId: args.resumeId,
+          // COUNTS ONLY, never the changes: this path handles the user's
+          // resume wording and a posting's text, and a log line is the
+          // easiest place for either to leak.
+          approvedCount: args.approved.length,
+          uncoveredCount: uncovered.length,
+          offeredCount: ceiling.offeredSuggestions.length,
+        },
+        "stored offered-edits ceiling does not cover every approved change; storing no projection for this file",
+      );
+      return null;
+    }
+    return ceiling.ceilingScore;
+  } catch (err: unknown) {
+    args.log.warn(
+      {
+        applicationId: args.applicationId,
+        resumeId: args.resumeId,
+        errorName: err instanceof Error ? err.name : "unknown",
+        // A pg DatabaseError's `.name` is literally "error" -- see the
+        // email-import trap (ticket fdeb402). The SQLSTATE is the only
+        // thing that distinguishes a deadlock from a constraint violation.
+        code: (err as { code?: unknown } | null)?.code,
+        constraint: (err as { constraint?: unknown } | null)?.constraint,
+      },
+      "offered-edits ceiling could not be read; generating without a projection",
+    );
+    return null;
+  }
+}
+
+/**
  * Turn the writer's layout report (`DocxEditOutcome.textBoxFit`) into
  * something a client can act on (ticket a59f5e9): drop every verdict but
  * `overflows` -- which is how "does not fire on a box that was already
@@ -1244,6 +1443,22 @@ export function registerTailoredResumeRoutes(
    * a file that actually exists, and writing this there would make a
    * number about a document the user may never generate look like a
    * property of one they did.
+   *
+   * AMENDED 2026-12-29 (ticket 6809999): "STORES NOTHING" is no longer
+   * literally true, and the REASON above is exactly why what it now stores
+   * is stored where it is. The document is still built in memory and
+   * dropped; `tailored_resumes.match_score` is still never written by
+   * anything. What is kept is the NUMBER, alone, in
+   * `tailored_resume_score_ceilings` (migration 1799400000000), so the
+   * generate request that may follow can freeze it onto the row it creates
+   * as `offered_edits_ceiling_score` -- a differently-named column whose
+   * name and comment say it is a CEILING over the offered edits and not a
+   * measurement of any file. Nicole asked for this ("we should save that
+   * ... and then when we're in ApplyBot, it'll know a close enough score")
+   * and declined the alternative, scoring the file actually produced, on
+   * cost: it would need a third SCORING_MODEL call on a path that spends
+   * nothing. See `ceilingScoreToStore`'s doc comment for that decision and
+   * the one place to change it.
    */
   app.post<{ Params: { id: string }; Body: unknown }>(
     "/applications/:id/tailored-resume/score-projection",
@@ -1421,6 +1636,68 @@ export function registerTailoredResumeRoutes(
       const before = unwrap(baseline, "baseline");
       const after = unwrap(projected, "projected");
 
+      // ==================================================================
+      // THE ONE THING THIS REQUEST NOW REMEMBERS (ticket 6809999)
+      // ==================================================================
+      //
+      // This route's header used to say "STORES NOTHING", and the REASON it
+      // gave is untouched: a number about a document the user may never
+      // generate must not be written where a measurement of a real file
+      // belongs. `tailored_resumes.match_score` is still never written by
+      // anything, here or in the generate route.
+      //
+      // What is remembered is the number ALONE, in its own table, keyed by
+      // the pair, so the generate request that may follow can freeze it
+      // onto the row it creates. Nothing about the DOCUMENT is stored: the
+      // bytes scored above are still dropped, and `offered_suggestions`
+      // holds one hash per edit, never the edits (see
+      // `suggestionFingerprint`). A ceiling nobody generates against is a
+      // stale integer and a list of hashes.
+      //
+      // ONLY ON A REAL NUMBER. A disabled or failed scoring call writes
+      // nothing, so "no row" means "no ceiling" with no null case to
+      // interpret -- application_resume_scores' discipline, which this
+      // table can afford because its rows are driven by having a SCORE
+      // rather than by having a file.
+      //
+      // DEGRADES, NEVER GATES, the same way the scoring calls above do. The
+      // user asked for a projection and it is in hand; failing their
+      // request because a cache write failed would trade the thing they
+      // asked for against a label on a file they have not generated yet.
+      // Logged with the error's CLASS only -- never its message, which can
+      // carry query text, and never any document content.
+      if (after.score !== null) {
+        try {
+          const saved = await saveTailoredScoreCeiling({
+            userId: user.id,
+            applicationId: inputs.applicationId,
+            resumeId: resume.id,
+            ceilingScore: after.score,
+            offeredSuggestions: parsed.approved.map(suggestionFingerprint),
+          });
+          if (!saved) {
+            request.log.warn(
+              { applicationId: inputs.applicationId, resumeId: resume.id },
+              "offered-edits ceiling not recorded: the application/resume pair is no longer this user's",
+            );
+          }
+        } catch (err: unknown) {
+          request.log.warn(
+            {
+              applicationId: inputs.applicationId,
+              resumeId: resume.id,
+              errorName: err instanceof Error ? err.name : "unknown",
+              // See the "a Postgres error reaches the logs as the word
+              // 'error'" trap: errorName alone cannot tell a deadlock from
+              // a constraint violation.
+              code: (err as { code?: unknown } | null)?.code,
+              constraint: (err as { constraint?: unknown } | null)?.constraint,
+            },
+            "offered-edits ceiling could not be recorded; the projection is unaffected",
+          );
+        }
+      }
+
       return {
         applicationId: inputs.applicationId,
         resumeId: resume.id,
@@ -1513,6 +1790,17 @@ export function registerTailoredResumeRoutes(
       // Already carries its own operation, derived from the text field that
       // arrived rather than from anything the client asserted.
       const approvedChanges: StoredApprovedChange[] = parsed.approved;
+      // THE ONE NUMBER THIS ROUTE FREEZES ONTO THE ROW (ticket 6809999).
+      // A lookup, not a measurement -- this route still makes no AI call of
+      // any kind, which is the cost constraint the whole design turns on.
+      // Null is routine; see ceilingScoreToStore for all three ways.
+      const offeredEditsCeilingScore = await ceilingScoreToStore({
+        userId: user.id,
+        applicationId: application.applicationId,
+        resumeId: resume.id,
+        approved: parsed.approved,
+        log: request.log,
+      });
       const stored = await insertCurrentTailoredResume({
         userId: user.id,
         applicationId: application.applicationId,
@@ -1522,6 +1810,7 @@ export function registerTailoredResumeRoutes(
         contentType: DOCX_CONTENT_TYPE,
         fileBytes: written.bytes,
         approvedChanges,
+        offeredEditsCeilingScore,
       });
       if (stored === null) return applicationNotFound(reply);
 
@@ -1534,6 +1823,9 @@ export function registerTailoredResumeRoutes(
         fileSize: stored.fileSize,
         createdAt: stored.createdAt.toISOString(),
         matchScore: stored.matchScore,
+        // Read back off the INSERTed row rather than echoed from the local
+        // above: what a client is told is what the database actually holds.
+        offeredEditsCeilingScore: stored.offeredEditsCeilingScore,
         approvedChanges,
       };
     },
@@ -1564,6 +1856,7 @@ export function registerTailoredResumeRoutes(
         fileSize: stored.fileSize,
         createdAt: stored.createdAt.toISOString(),
         matchScore: stored.matchScore,
+        offeredEditsCeilingScore: stored.offeredEditsCeilingScore,
         // The column is shape-free jsonb by design, so this is a cast of
         // what OUR write path put there -- see TailoredResume's comment.
         approvedChanges: (stored.approvedChanges ?? []) as StoredApprovedChange[],
