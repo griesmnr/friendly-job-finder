@@ -581,6 +581,41 @@ export function employerServerAnsweredReason(httpStatus: number): string {
   return `The employer's server answered ${httpStatus}. ApplyBot did not retry, and does not know whether your application went through -- check before you try again.`;
 }
 
+/**
+ * AN ERROR THROWN AT OR PAST THE SUBMIT BOUNDARY THAT KNOWS WHICH QUESTION
+ * TO ASK (ticket 98c9697, child #8; design §5.4's "Reasons, so the three
+ * needs_human cases ask different questions").
+ *
+ * `recordApplyJobError` already decides failed-vs-needs_human in SQL from
+ * the phase, and takes the boundary sentence as an argument -- but until
+ * this ticket nothing could choose that argument, so every post-boundary
+ * stop said UNKNOWN_SUBMIT_REASON even when the employer's server had
+ * answered and we knew what it said. This is how `submit` names the
+ * sentence without the worker having to inspect the submission module:
+ * ../applybot/worker.ts reads `boundaryReason` off the caught error and
+ * passes it straight through.
+ *
+ * DECLARED HERE, with the three reason strings, and not in
+ * submission/submit.ts: the worker must be able to recognise it, and the
+ * worker deliberately knows nothing about the submission module (it owns
+ * the ORDERING and holds no user data). jobs.ts is the module both already
+ * depend on.
+ *
+ * It is still only a REASON. The status is decided by the phase, in SQL, as
+ * it was before -- this cannot turn a post-boundary stop into a `failed`,
+ * which is the thing §5.4 forbids outright ("when a design needs a new way
+ * to write a status, that is the signal to re-read the design").
+ */
+export class ApplySubmitBoundaryError extends Error {
+  constructor(
+    message: string,
+    readonly boundaryReason: string,
+  ) {
+    super(message);
+    this.name = "ApplySubmitBoundaryError";
+  }
+}
+
 export type ApplyJobErrorOutcome = "failed" | "needs_human" | "not-owned";
 
 /**

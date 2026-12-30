@@ -4,6 +4,7 @@ import type {
   ApplyBotPlanRecord,
   ApplyBotPlannedResumeChoice,
   ApplyBotQuestion,
+  ApplyBotSubmitObservation,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import type { AtsAdapter, AtsVendor } from "../ats/types.js";
@@ -199,7 +200,58 @@ export interface SubmissionDependencies {
   postedSalaryRange(applicationId: string): Promise<PostedSalaryRange | null>;
   /** Writes applybot_job_plans. See ./store.ts. */
   recordPlan(job: ClaimedApplyJob, record: ApplyBotPlanRecord): Promise<void>;
+  /**
+   * Writes design §5.4's observation record (ticket 98c9697). Called by
+   * `submit` on every outcome other than a clean positive, and by nothing
+   * else -- it is the only durable evidence of which request WAS the
+   * submit, and so the only route out of the uncalibrated-vendor default.
+   */
+  recordSubmitObservation(
+    job: ClaimedApplyJob,
+    observation: ApplyBotSubmitObservation,
+  ): Promise<void>;
+  /**
+   * NICOLE, 2026-12-29: "Only when you're there."
+   *
+   *   "The first pass is read-only -- it opens the posting, reads the
+   *   form, and records what it cannot answer. The typing happens when the
+   *   user comes back."
+   *
+   * Her reasoning, which is architectural and not only cautious: only one
+   * visit ever types, so the bot-detection exposure that was the original
+   * reason for the prepare-only posture is not doubled; and the §6.7
+   * attestation problem solves itself, because if the user is present when
+   * the box needs ticking there is no "ApplyBot ticked it on your behalf
+   * after you said yes" path at all.
+   *
+   * SHE LEFT ONE QUESTION FOR THIS TICKET, verbatim: "Whoever builds #8
+   * must decide what the worker does when it reaches the typing step with
+   * nobody present -- pause and wait, or not start the fill phase at all
+   * -- and say which." **This ticket's answer is: NOT START THE FILL PHASE
+   * AT ALL.** A pause is §6.8's shape for a question the user can answer,
+   * and "come back and watch this" is not a question: it would occupy the
+   * one-active-per-application slot, read on the dashboard as though
+   * ApplyBot were stuck on the form, and blur the one distinction the
+   * pause vocabulary exists to keep (`needs_human` pre-submit = waiting on
+   * an answer). Not filling is what `prep_only` already produces -- a
+   * recorded plan, a `succeeded` job, and the user applying from what it
+   * found -- so the behaviour already exists, is already rendered, and
+   * needs no new state.
+   *
+   * THERE IS NO PRESENCE SIGNAL IN THIS SYSTEM YET, so production passes a
+   * documented constant `"absent"` (./index.ts) and the fill phase
+   * therefore never starts in the unattended queue. That is the fail-closed
+   * direction and it changes nothing today -- every destination is
+   * `prepare_only`, so the destination policy declines first anyway (see
+   * `permissionFor`'s ordering in ./plan.ts). It becomes load-bearing the
+   * moment a destination is allowlisted, which is exactly the ticket where
+   * forgetting it would have mattered.
+   */
+  userPresence(job: ClaimedApplyJob): Promise<ApplyBotUserPresence>;
 }
+
+/** Is the user watching this run happen? (Nicole, 2026-12-29.) */
+export type ApplyBotUserPresence = "present" | "absent";
 
 /**
  * Design §6.7's "Posting gone / closed / no form" row: `failed`, NOT

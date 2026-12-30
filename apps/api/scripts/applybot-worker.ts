@@ -27,6 +27,7 @@ import { launchFilteredChromium } from "../src/applybot/browser-job.js";
 import {
   buildSubmissionDependencies,
   createApplyBotSubmissionFor,
+  createSubmitStep,
 } from "../src/applybot/submission/index.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
@@ -69,14 +70,26 @@ async function main(): Promise<void> {
   log("info")({ chromiumSandbox }, "applybot chromium preflight passed");
 
   // ----------------------------------------------------------------
-  // THE FORM-FILLING CAPABILITY (ticket af70329, child #5).
+  // THE FORM-FILLING CAPABILITY (ticket af70329, child #5) AND THE
+  // IRREVERSIBLE STEP (ticket 98c9697, child #8).
   //
-  // `submit` IS NOT PASSED. Child #8 owns the irreversible step, so
-  // createApplyBotSubmissionFor cannot build the `{ plan, fill, submit }`
-  // half of design §5.5's union at all -- whatever a user sets their
-  // submission mode to, every job this process runs is handed `{ plan }`
-  // and ApplyBot physically cannot type anything into an employer's page
-  // or send anything to one.
+  // `submit` IS PASSED AS OF 98c9697, so a `submit_on_behalf` user's job is
+  // handed the full `{ plan, fill, submit }` half of design §5.5's union.
+  // What stops ApplyBot sending anything to an employer is no longer the
+  // ABSENCE of the function -- it is the destination policy, which is where
+  // the decision was always meant to live:
+  //
+  //   - `AUTOMATE_ALLOWLIST` is empty and a test pins it empty, so every
+  //     destination resolves to `prepare_only` (src/applybot/ats/policy.ts)
+  //     and `plan` returns `prepared-only` before `fill` is reached.
+  //   - `deps.userPresence` is the constant "absent" here, because no
+  //     presence signal exists yet, and Nicole's 2026-12-29 decision is
+  //     that ApplyBot types only while the user is watching.
+  //
+  // Either one alone is enough. Flipping the first is a separate,
+  // deliberate ticket of Nicole's (`fbf4c11`), and it is the ticket that
+  // also rewrites the preferences-page disclosure -- which is true today
+  // and must stay true until the behaviour changes.
   //
   // The layer-4 mapper's feature label is decided in
   // src/integrations/anthropic/wiring.ts (`applybot_field_mapping`), which
@@ -89,8 +102,10 @@ async function main(): Promise<void> {
     recorder: createDbUsageRecorder({ log: () => ({ warn: log("warn") }) }),
   });
   const { fieldMapper } = buildApplyBotAiDependencies(anthropicProvider);
+  const submissionDeps = buildSubmissionDependencies({ fieldMapper });
   const submissionFor = createApplyBotSubmissionFor({
-    deps: buildSubmissionDependencies({ fieldMapper }),
+    deps: submissionDeps,
+    submit: createSubmitStep({ deps: submissionDeps }),
     async loadSubmissionMode(userId) {
       const preferences = await findApplicationPreferences(userId);
       // The cautious mode for a user who has never saved preferences --

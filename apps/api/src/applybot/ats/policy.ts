@@ -80,6 +80,27 @@ const NEVER_HOST_SUFFIXES: readonly { suffix: string; reason: string }[] = [
  * The shape (a list, not a boolean or a missing concept) is still the
  * point: a future destination Nicole decides to allow is one entry here,
  * and nothing else in the pipeline has to change shape to carry it.
+ *
+ * READ THIS BEFORE ADDING AN ENTRY -- ADDING ONE, ON ITS OWN, CHANGES
+ * NOTHING. Recorded by the `fable` review of 98c9697 (child #8), because
+ * the next person here will reasonably expect otherwise. There are TWO
+ * independent gates in front of the fill phase and this table is only the
+ * first of them:
+ *
+ *   1. this allowlist, consulted by `destinationPolicy` below; and
+ *   2. `userPresence`, which Nicole's 2026-12-29 decision ("Only when
+ *      you're there") made a precondition of typing at all -- and whose
+ *      production value is the hard-coded constant `"absent"`
+ *      (../submission/index.ts's `buildSubmissionDependencies`), because
+ *      no presence signal exists in this system yet.
+ *
+ * `permissionFor` (../submission/plan.ts) checks them in that order, so
+ * allowlisting a host flips the recorded reason from `destination_policy`
+ * to `user_not_present` and ApplyBot still types nothing. Making a
+ * destination actually submittable means both: an entry here AND a real
+ * presence signal carried across `resumeApplyJob`, which needs a column.
+ * `fbf4c11` is the ticket that owns the flip, and this is the second half
+ * of what it has to do.
  */
 export const AUTOMATE_ALLOWLIST: readonly string[] = [];
 

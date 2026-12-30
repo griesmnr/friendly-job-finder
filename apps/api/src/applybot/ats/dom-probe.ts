@@ -632,3 +632,282 @@ export function buildSelectedOptionsScript(selector: string): string {
   return Array.prototype.map.call(el.selectedOptions, function (option) { return option.value; });
 })()`;
 }
+
+/**
+ * A rendered bot-check challenge, as the page reported it (design §6.3's
+ * last detection bullet: "a visible challenge widget (the above, rendered
+ * with non-zero size)").
+ *
+ * WHY A SEPARATE PROBE FROM THE RESPONSE FIELD. The inventory already
+ * keeps every captcha RESPONSE control -- `BOT_CHECK_NAME_TOKENS`, a
+ * hidden input on Lever and a `display:none` textarea on Greenhouse and
+ * Ashby -- and ../fields/plan.ts refuses to answer it. That covers the
+ * INVISIBLE case §6.3 hands to the destination policy. It cannot cover the
+ * visible one, for a measured reason: the response field of a rendered
+ * hCaptcha is still a zero-size hidden input, so "is a challenge on
+ * screen" is not a question the field inventory can answer at all. The
+ * widget CONTAINER is the only thing with a size, and it is not a form
+ * control.
+ */
+export interface RenderedChallenge {
+  /** A `:nth-child` path from <html>, verified unique IN THE PAGE. */
+  selector: string;
+  /** The vendor-ish marker that matched -- a class, an attribute, a host. */
+  marker: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Markers that identify a challenge WIDGET (not its response field).
+ * §6.3's list, plus the two container classes each vendor's own script
+ * renders into, which is what a captured fixture shows.
+ */
+const CHALLENGE_WIDGET_SELECTORS: readonly string[] = [
+  ".h-captcha",
+  ".g-recaptcha",
+  ".cf-turnstile",
+  ".application--turnstile",
+  "[data-sitekey]",
+  "[data-hcaptcha-widget-id]",
+];
+
+/**
+ * §6.3's "any cross-origin `iframe` whose src host is a known challenge
+ * host". Suffix-matched on the registrable name so a subdomain
+ * (`newassets.hcaptcha.com`, `www.google.com/recaptcha`) is covered and a
+ * lookalike (`hcaptcha.com.evil.test`) is not.
+ */
+const CHALLENGE_FRAME_HOST_SUFFIXES: readonly string[] = [
+  "hcaptcha.com",
+  "recaptcha.net",
+  "google.com",
+  "challenges.cloudflare.com",
+];
+
+/**
+ * reCAPTCHA'S INVISIBLE BADGE IS NOT A CHALLENGE (ticket 98c9697's review
+ * fix, design §6.3's split).
+ *
+ * The standard invisible-reCAPTCHA integration appends a floating
+ * `div.grecaptcha-badge` to the page -- 256x60, containing an
+ * `api2/anchor?...&size=invisible` iframe and the response textarea -- on
+ * EVERY page load, whether or not this session will ever be challenged.
+ * The frame-host rule below matched that iframe on `google.com` +
+ * `/recaptcha`, cleared the 8px threshold on both dimensions, and so
+ * reported a "rendered challenge" for a page carrying nothing but the
+ * badge.
+ *
+ * That contradicts §6.3's own split (an invisible check present is the
+ * DESTINATION POLICY's call, not the unconditional pause) and it is the one
+ * thing in this ticket that changed behaviour TODAY: `plan`'s challenge
+ * pause runs before the fill-permission decision, so a `prep_only` job on
+ * such a page paused `needs_human` instead of succeeding `prepared-only`,
+ * and every destination is `prep_only` today. §7's table does make a
+ * prep_only pause correct on a REAL widget; a badge is not a widget.
+ *
+ * NO COMMITTED FIXTURE COULD EVER HAVE SEEN THIS, which the `fable`
+ * re-review established and is worth keeping: the Greenhouse and Ashby
+ * captures do carry the badge div, but the capture STRIPPED its anchor
+ * iframe -- zero hits for `api2/anchor` in either file. The false pause
+ * was real on the live pages and structurally invisible to the fixtures.
+ *
+ * THE SKIP IS THE ANCHOR FRAME, AND ONLY ON reCAPTCHA'S OWN HOSTS. An
+ * iframe is skipped when its host matches one of the suffixes below, its
+ * path starts `/recaptcha`, its path ends `/anchor`, and its query says
+ * `size=invisible`. The host binding is not decoration: written as an
+ * unconditional `continue` ahead of the host loop, which is how this fix
+ * was first made, it skipped ANY iframe on ANY host whose path ended
+ * `/anchor` with that parameter -- measured, a visible 304x78
+ * `newassets.hcaptcha.com/foo/anchor?size=invisible` frame went from
+ * `rendered` to `none`. That was not reachable today (hCaptcha's
+ * parameters ride the fragment, Turnstile's path does not end `/anchor`),
+ * but a safety control whose comment overstates how narrow it is cannot be
+ * reasoned about by the next reader.
+ *
+ * WHY THIS CANNOT HIDE A REAL reCAPTCHA CHALLENGE. The thing a human is
+ * asked to solve is a SEPARATE `api2/bframe` iframe, which reCAPTCHA
+ * appends to its own top-level overlay div -- not inside
+ * `.grecaptcha-badge` -- and whose src carries no `size=invisible`. This
+ * skip does not reach it. The visible checkbox widget is likewise
+ * untouched: its anchor frame declares `size=normal` and lives inside
+ * `.g-recaptcha`.
+ *
+ * THERE WAS A SECOND SKIP AND IT IS GONE: anything inside
+ * `.grecaptcha-badge`. On Google's real markup it did NOTHING. The badge
+ * holds `.grecaptcha-logo`, the anchor iframe, `.grecaptcha-error` and the
+ * `g-recaptcha-response` textarea; none of those but the iframe matches
+ * any marker in the two lists above (`g-recaptcha-response` is not the
+ * class `.g-recaptcha`), and the iframe is already skipped by the anchor
+ * rule. The re-review proved neither mechanism was individually pinned --
+ * removing either one ALONE left the suite green -- and that the container
+ * test was the sole reason two constructed pages escaped: a `bframe`
+ * overlay inside a `.grecaptcha-badge` wrapper, and a visible
+ * `size=normal` checkbox inside one. Both need an employer to put Google's
+ * own class on their own wrapper, so neither is the threat model, but both
+ * are closed at zero cost on genuine markup by not having the skip at all.
+ *
+ * IF THAT EVER CHANGES -- an anchor frame that is challengeable while
+ * still declaring `size=invisible` -- this skip becomes a false negative.
+ * It is deliberately narrow (these two hosts, one path prefix, one path
+ * suffix, one query parameter) so the blast radius of being wrong is this
+ * paragraph rather than the whole rule.
+ */
+const RECAPTCHA_ANCHOR_FRAME_HOST_SUFFIXES: readonly string[] = ["google.com", "recaptcha.net"];
+
+/**
+ * Script 6: every bot-check challenge currently RENDERED, with its size.
+ *
+ * Document-wide and not form-scoped, for the same reason the submit probe
+ * is: a challenge is drawn by a third-party script into wherever it likes,
+ * including an overlay outside the form root. The caller (design §6.3,
+ * ../submission/bot-check.ts) decides what a non-zero size means; this
+ * returns measurements, not a verdict.
+ *
+ * A google.com iframe is only a challenge when its PATH names reCAPTCHA --
+ * `google.com` is on the host list because `www.google.com/recaptcha/api2`
+ * is where reCAPTCHA's frame actually lives, and treating every Google
+ * iframe (Maps, a font preview, an embedded doc) as a captcha would pause
+ * applications that have none. And a reCAPTCHA frame is only a challenge
+ * when it is not the invisible badge's ANCHOR frame -- see
+ * RECAPTCHA_ANCHOR_FRAME_HOST_SUFFIXES above, which is the whole of the
+ * exception and the reason for it.
+ */
+export function buildChallengeProbeScript(): string {
+  return `(() => {
+  ${PAGE_HELPERS}
+  const WIDGET_SELECTORS = ${jsonLiteral(CHALLENGE_WIDGET_SELECTORS)};
+  const FRAME_HOSTS = ${jsonLiteral(CHALLENGE_FRAME_HOST_SUFFIXES)};
+  const RECAPTCHA_HOSTS = ${jsonLiteral(RECAPTCHA_ANCHOR_FRAME_HOST_SUFFIXES)};
+  const found = [];
+  const seen = new Set();
+
+  // The invisible-reCAPTCHA badge's ANCHOR frame, and only it. See
+  // RECAPTCHA_ANCHOR_FRAME_HOST_SUFFIXES above for why this cannot hide a
+  // real challenge: the solve overlay is a /bframe frame, which carries
+  // neither this path nor this parameter.
+  function isInvisibleAnchorFrame(url, pathname) {
+    return pathname.indexOf('/recaptcha') === 0
+      && pathname.lastIndexOf('/anchor') === pathname.length - '/anchor'.length
+      && url.searchParams.get('size') === 'invisible';
+  }
+
+  function record(el, marker) {
+    const selector = uniquePath(el);
+    // An unaddressable widget is still a widget, and this probe's answer is
+    // "is a human being asked to prove something", not "can ApplyBot reach
+    // it". The path is reported for the record where there is one; the
+    // marker is what the decision reads.
+    const key = (selector || marker) + '#' + marker;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const rect = el.getBoundingClientRect();
+    found.push({
+      selector: selector === null ? '' : selector,
+      marker: marker,
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    });
+  }
+
+  for (const selector of WIDGET_SELECTORS) {
+    for (const el of document.querySelectorAll(selector)) {
+      if (isAriaHidden(el) || isStyleHidden(el)) continue;
+      record(el, selector);
+    }
+  }
+
+  for (const frame of document.querySelectorAll('iframe[src]')) {
+    if (isAriaHidden(frame) || isStyleHidden(frame)) continue;
+    let host = null;
+    let pathname = '';
+    let invisibleAnchor = false;
+    try {
+      const url = new URL(frame.getAttribute('src'), document.baseURI);
+      host = url.hostname.toLowerCase();
+      pathname = url.pathname.toLowerCase();
+      invisibleAnchor = isInvisibleAnchorFrame(url, pathname);
+    } catch (err) { continue; }
+    if (host === null) continue;
+    for (const suffix of FRAME_HOSTS) {
+      if (host !== suffix && !host.endsWith('.' + suffix)) continue;
+      if (suffix === 'google.com' && pathname.indexOf('/recaptcha') !== 0) continue;
+      // INSIDE the host loop on purpose: the anchor skip applies to
+      // reCAPTCHA's own hosts and to nothing else. Ahead of this loop it
+      // silently covered every host on the list.
+      if (invisibleAnchor && RECAPTCHA_HOSTS.indexOf(suffix) !== -1) break;
+      record(frame, 'iframe ' + suffix);
+      break;
+    }
+  }
+
+  return found;
+})()`;
+}
+
+/**
+ * What the page looks like AFTER the one click (design §5.4 condition 3).
+ *
+ * THREE FACTS, NO VERDICT, and the split matters: condition 3 is
+ * "the adapter's confirmation assertion passes -- or, where the adapter
+ * has none, the form is gone *and* nothing on the page reads as an error".
+ * Both halves of that are decided in Node (../submission/submit.ts), from
+ * these three readings, so the rule is unit-testable without a browser.
+ *
+ * `errorPhrase` is §5.4's own vocabulary, verbatim: *error, failed, could
+ * not, unable, try again, something went wrong, please resubmit*. It is
+ * searched in the rendered text only -- a `display:none` error template
+ * that every vendor ships would otherwise report an error on a perfectly
+ * clean confirmation page.
+ */
+export interface PostSubmitProbeResult {
+  /** Did any of the adapter's form-root selectors still match? */
+  formPresent: boolean;
+  /** The first §5.4 error-vocabulary phrase found in rendered text, or null. */
+  errorPhrase: string | null;
+  /**
+   * Whether the adapter's declared confirmation selector matched. `null`
+   * when the adapter declared none -- which is NOT the same as `false`, and
+   * conflating them is how "this vendor has no positive assertion" turns
+   * into "this vendor's assertion failed".
+   */
+  confirmationFound: boolean | null;
+}
+
+/**
+ * Script 7: the post-click page state.
+ *
+ * Note it re-resolves the FORM ROOT rather than the submit button: §5.4
+ * condition 3's fallback is "the form is gone", and a vendor that disables
+ * its button while leaving the form on screen has not confirmed anything.
+ */
+export function buildPostSubmitProbeScript(
+  adapter: AtsAdapter,
+  confirmationSelector: string | undefined,
+): string {
+  const rules = adapter.domRules;
+  return `(() => {
+  ${PAGE_HELPERS}
+  const ERROR_PHRASES = ${jsonLiteral([
+    "error",
+    "failed",
+    "could not",
+    "unable",
+    "try again",
+    "something went wrong",
+    "please resubmit",
+  ])};
+  const root = resolveScopeRoot(${jsonLiteral(rules.formRootSelectors)});
+  const text = visibleText(document.body).toLowerCase();
+  let errorPhrase = null;
+  for (const phrase of ERROR_PHRASES) {
+    if (text.indexOf(phrase) !== -1) { errorPhrase = phrase; break; }
+  }
+  const confirmation = ${jsonLiteral(confirmationSelector ?? null)};
+  return {
+    formPresent: root !== null,
+    errorPhrase: errorPhrase,
+    confirmationFound: confirmation === null ? null : document.querySelector(confirmation) !== null,
+  };
+})()`;
+}

@@ -3,6 +3,7 @@ import { type PageProbe, formPresent, probePage } from "../fields/inventory.js";
 import { genericAdapter } from "./adapters/generic.js";
 import { type ApplyFormResolution, resolveApplyForm } from "./apply-form.js";
 import { type DestinationDecision, destinationPolicy } from "./policy.js";
+import type { AtsVendor } from "./types.js";
 import { type AtsResolution, resolveAts } from "./vendor.js";
 
 /**
@@ -35,7 +36,32 @@ export interface AtsPageContext {
   applyForm: ApplyFormResolution;
 }
 
-export async function readAtsContext(page: Page): Promise<AtsPageContext> {
+/**
+ * How the destination policy is decided. ONE DEFAULT AND ONE OVERRIDE, and
+ * the override exists for exactly one reason, named here so it is not
+ * mistaken for a configuration seam:
+ *
+ * `AUTOMATE_ALLOWLIST` is deliberately EMPTY and a test pins it empty, so
+ * there is no destination in this repo that `plan` will permit filling --
+ * which is the product fact §7.3 states and not an unfinished seam. But
+ * ticket 98c9697 (child #8) has to prove that the worker DOES reach
+ * `submit` for a `submit_on_behalf` job whose policy permits it, and
+ * "prove reachability with a test-only policy override rather than by
+ * changing the shipped table" is that ticket's own acceptance criterion.
+ * An override is the narrow way to do that; loosening the table is the
+ * wide way, and the wide way ships.
+ *
+ * NOTHING IN PRODUCTION PASSES ONE. `buildSubmissionDependencies`
+ * (../submission/index.ts) is the single production construction site and
+ * it passes no policy at all, so the default below is the only policy a
+ * real job is ever decided by.
+ */
+export type DestinationPolicyFn = (rawUrl: string, vendor: AtsVendor | null) => DestinationDecision;
+
+export async function readAtsContext(
+  page: Page,
+  options: { destinationPolicy?: DestinationPolicyFn } = {},
+): Promise<AtsPageContext> {
   const url = page.url();
   const firstPass = await probePage(page, genericAdapter);
   const resolution = resolveAts(url, { matchedVendors: firstPass.matchedVendors });
@@ -46,7 +72,7 @@ export async function readAtsContext(page: Page): Promise<AtsPageContext> {
   return {
     resolution,
     probe,
-    policy: destinationPolicy(url, resolution.vendor),
+    policy: (options.destinationPolicy ?? destinationPolicy)(url, resolution.vendor),
     applyForm: resolveApplyForm({
       postingUrl: url,
       vendor: resolution.vendor,

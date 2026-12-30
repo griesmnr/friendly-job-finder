@@ -1,4 +1,4 @@
-import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
+import type { ApplyBotPlanRecord, ApplyBotSubmitObservation } from "@friendly-job-finder/shared";
 import { getPool } from "../../db/client.js";
 import type { ClaimedApplyJob } from "../jobs.js";
 
@@ -58,4 +58,48 @@ export async function findApplyJobPlan(jobId: string): Promise<ApplyBotPlanRecor
     [jobId],
   );
   return result.rows.length > 0 ? result.rows[0].plan : null;
+}
+
+/**
+ * DESIGN §5.4'S OBSERVATION RECORD (ticket 98c9697, child #8), written by
+ * `submit` on every outcome other than a clean positive.
+ *
+ * SCOPED TO THE LEASE, like every other write a worker makes to its own
+ * job's row. A worker whose job was recovered out from under it writes
+ * nothing -- the new owner is responsible for the row, and a diagnostic
+ * from a worker that no longer owns the job would be a second, contradictory
+ * account of the same attempt.
+ *
+ * NOT `ON CONFLICT`-shaped and not additive: a job crosses the submit
+ * boundary at most once, ever (the write-once `submit_attempted_at`
+ * trigger, migration 1798700000000), so there is exactly one submission to
+ * observe per row and nothing to append to.
+ *
+ * THE UPDATE DOES NOT MENTION `submit_attempted_at`, which matters more
+ * than it looks: the write-once trigger is `BEFORE UPDATE OF
+ * submit_attempted_at`, so a statement that does not name that column does
+ * not fire it at all. This write therefore cannot interact with the one
+ * guarantee the whole boundary rests on.
+ */
+export async function recordApplyJobSubmitObservation(
+  job: ClaimedApplyJob,
+  observation: ApplyBotSubmitObservation,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE applybot_jobs
+        SET submit_observation = $3::jsonb
+      WHERE id = $1 AND lease_id = $2`,
+    [job.id, job.leaseId, JSON.stringify(observation)],
+  );
+}
+
+/** This job's observation record, or null if its submit never produced one. */
+export async function findApplyJobSubmitObservation(
+  jobId: string,
+): Promise<ApplyBotSubmitObservation | null> {
+  const result = await getPool().query<{ submit_observation: ApplyBotSubmitObservation | null }>(
+    "SELECT submit_observation FROM applybot_jobs WHERE id = $1",
+    [jobId],
+  );
+  return result.rows.length > 0 ? result.rows[0].submit_observation : null;
 }

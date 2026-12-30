@@ -348,6 +348,18 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
     async recordPlan(_job, record) {
       recorded.push(record);
     },
+    async recordSubmitObservation() {
+      // Child #8's §5.4 record. Nothing in THIS file reaches `submit`, so a
+      // call here would itself be a finding.
+      throw new Error("recordSubmitObservation is not reachable from plan or fill");
+    },
+    // Design §6.3's user-presence gate (ticket 98c9697). "present" so that
+    // this file keeps testing what it was written to test -- the fill
+    // decision's OTHER inputs -- rather than every case collapsing into
+    // "nobody is watching". test/applybot-submit.test.ts owns the absent case.
+    async userPresence() {
+      return "present";
+    },
   };
 }
 
@@ -495,7 +507,7 @@ describe("which prepare_only applied (design §6.3's record)", () => {
 
   it("names the user's own setting first, even when the policy would also refuse", () => {
     const permission = permissionFor(
-      { submissionMode: "prep_only", fillCapability: "absent" },
+      { submissionMode: "prep_only", fillCapability: "absent", userPresence: "present" },
       prepareOnly,
       true,
     );
@@ -505,7 +517,7 @@ describe("which prepare_only applied (design §6.3's record)", () => {
 
   it("names the destination policy when the user asked for submission", () => {
     const permission = permissionFor(
-      { submissionMode: "submit_on_behalf", fillCapability: "present" },
+      { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
       prepareOnly,
       true,
     );
@@ -519,26 +531,29 @@ describe("which prepare_only applied (design §6.3's record)", () => {
   it("permits filling only when the mode, the capability, the policy and the submit control all allow it", () => {
     expect(
       permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "present" },
+        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
         automate,
         true,
       ),
     ).toEqual({ permitted: true });
     // Each of the other three, withheld on its own.
     expect(
-      permissionFor({ submissionMode: "prep_only", fillCapability: "present" }, automate, true)
-        .permitted,
-    ).toBe(false);
-    expect(
       permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "absent" },
+        { submissionMode: "prep_only", fillCapability: "present", userPresence: "present" },
         automate,
         true,
       ).permitted,
     ).toBe(false);
     expect(
       permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "present" },
+        { submissionMode: "submit_on_behalf", fillCapability: "absent", userPresence: "present" },
+        automate,
+        true,
+      ).permitted,
+    ).toBe(false);
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
         automate,
         false,
       ).permitted,
@@ -685,6 +700,7 @@ describe("plan, against a real page", () => {
       deps: testDeps({ recorded }),
       submissionMode: "prep_only",
       fillCapability: "absent",
+      userPresence: "present",
     });
 
     const outcome = await plan(page, fakeJob({ jobUrl: `${server.origin}/fillable` }));
@@ -755,6 +771,7 @@ describe("plan, against a real page", () => {
       deps: testDeps({ recorded }),
       submissionMode: "prep_only",
       fillCapability: "absent",
+      userPresence: "present",
     });
 
     await plan(page, fakeJob({ jobUrl: `${server.origin}/fillable` }));
@@ -788,6 +805,7 @@ describe("plan, against a real page", () => {
       deps: testDeps({ recorded }),
       submissionMode: "prep_only",
       fillCapability: "absent",
+      userPresence: "present",
     });
 
     const outcome = await plan(
@@ -820,6 +838,7 @@ describe("plan, against a real page", () => {
       deps: testDeps(),
       submissionMode: "prep_only",
       fillCapability: "absent",
+      userPresence: "present",
     })(page, fakeJob({ jobUrl: `${server.origin}/continue-only` }));
     expect(outcome.kind).toBe("pause");
     expect(outcome.kind === "pause" && outcome.summary).toMatch(/single-page/);
@@ -849,6 +868,7 @@ describe("plan, against a real page", () => {
       }),
       submissionMode: "prep_only",
       fillCapability: "absent",
+      userPresence: "present",
     })(page, fakeJob({ jobUrl: `${server.origin}/fillable` }));
 
     expect(outcome.kind).toBe("pause");
@@ -883,6 +903,7 @@ describe("plan, against a real page", () => {
         }),
         submissionMode: "prep_only",
         fillCapability: "absent",
+        userPresence: "present",
       })(page, fakeJob({ jobUrl: `${local.origin}/no-resume` }));
       expect(outcome.kind).toBe("prepared-only");
     } finally {
@@ -901,6 +922,7 @@ describe("plan, against a real page", () => {
           deps: testDeps(),
           submissionMode: "prep_only",
           fillCapability: "absent",
+          userPresence: "present",
         })(page, fakeJob({ jobUrl: `${local.origin}/posting` })),
       ).rejects.toThrow(/could not reach an application form/);
     } finally {
@@ -1345,6 +1367,7 @@ describe("plan, against the three captured vendor forms", () => {
         deps: testDeps({ recorded }),
         submissionMode: "prep_only",
         fillCapability: "absent",
+        userPresence: "present",
       })(page, fakeJob({ jobUrl: server.urlFor(CAPTURED_FORMS[vendor]) }));
 
       // Every one of these forms has questions ApplyBot will not answer
@@ -1649,6 +1672,7 @@ describe("the posted salary range reaches the plan (design §4.4)", () => {
       }),
       submissionMode: "prep_only",
       fillCapability: "absent",
+      userPresence: "present",
     })(page, fakeJob({ jobUrl: `${server.origin}/with-salary` }));
     return { record: recorded[0], askedFor };
   }

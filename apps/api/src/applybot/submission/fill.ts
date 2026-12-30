@@ -9,6 +9,12 @@ import {
 } from "../fields/inventory.js";
 import type { InventoryControl } from "../fields/types.js";
 import type { ClaimedApplyJob } from "../jobs.js";
+import {
+  challengePauseQuestion,
+  midFillChallengePauseSummary,
+  readRenderedChallenge,
+} from "./bot-check.js";
+import { installSubmissionObserver } from "./observer.js";
 import { resolveSubmitControl } from "./submit-control.js";
 import {
   type ApplyBotFillOutcome,
@@ -127,11 +133,63 @@ export function createFillStep(
     // the only kind worth having here.
     await assertNothingInvalid(page, prepared);
 
+    // ---- §6.3's unconditional row, asked a SECOND time (ticket 98c9697).
+    // `plan` already refused a form with a challenge on screen, and this
+    // is the case that one cannot catch: a vendor that renders its
+    // challenge in response to the form being touched -- a resume attach,
+    // the last required box -- has drawn it since. Asked after the writes
+    // and before the boundary, which is the last moment a pause is still
+    // free.
+    //
+    // THE FORM IS ALREADY FILLED BY THIS POINT, and pausing here therefore
+    // leaves the user's answers in a page that will be thrown away, which
+    // is exactly the §5.0 exposure this split exists to avoid. It is the
+    // lesser of the two: the alternative is clicking submit underneath a
+    // challenge nobody solved, which is both a likely silent failure and
+    // the never-list's "prove you're human" item.
+    //
+    // AND THEREFORE ITS OWN SENTENCE. `plan`'s summary says ApplyBot
+    // "stopped without typing anything into it", which is true there and
+    // false here -- `filled` has been written to the page by step 7 above.
+    // `midFillChallengePauseSummary` takes the count so the sentence the
+    // user reads in their job's `error` column describes what actually
+    // happened to their application. Importing `challengePauseSummary`
+    // here instead is the regression; it has a test.
+    const challenge = await readRenderedChallenge(page);
+    if (challenge.kind === "rendered") {
+      return {
+        kind: "pause",
+        summary: midFillChallengePauseSummary(challenge, filled.length),
+        questions: [challengePauseQuestion()],
+      };
+    }
+
     // The submit control was resolved in `plan`, before any of this ran.
     // Re-resolving it here, pre-submit, is what lets §5.2's `submit` be a
     // single click with no searching: if the page moved it while the form
     // was being filled, this job stops on THIS side of the boundary.
     await resolveSubmitControl(page, prepared.adapter, prepared.submitControl);
+
+    // ---- Step 10 (design §5.1), AND IT IS THE LAST THING `fill` DOES.
+    //
+    // "The response listener must be attached before the click, and
+    // attaching it is not an irreversible act, so it belongs on this side
+    // of the boundary" (§5.4's first ordering rule). `submit` refuses to
+    // click at all if it finds no observer attached to its page -- a
+    // refusal on the safe side -- so this line is load-bearing rather than
+    // preparatory, and removing it stops submission entirely instead of
+    // producing an unobserved click.
+    //
+    // Attached AFTER every write above, not before, for one measured
+    // reason: filling a form makes requests of its own on a React vendor
+    // (Ashby re-renders after a resume attach), and the observation record
+    // §5.4 wants is of the SUBMIT, not of the typing. The matcher would
+    // reject those requests anyway; keeping them out of the record keeps
+    // it readable by the operator who has to calibrate a vendor from it.
+    installSubmissionObserver(
+      page,
+      prepared.adapter.submit.kind === "declared" ? prepared.adapter.submit.matcher : null,
+    );
 
     return { kind: "filled" };
   };
