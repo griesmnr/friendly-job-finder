@@ -1708,56 +1708,61 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("recruiter outreach entry point (ticket faa49d9, epic 7cb2f02)", () => {
-    it("renders the entry point as a plain control in the real dashboard, and opens/closes the pane", async () => {
-      const body: ListApplicationsResponse = {
+  describe('recruiter outreach entry point (ticket faa49d9, epic 7cb2f02; moved beside "Update from email" by ticket 733aaa1)', () => {
+    // Full presence coverage (renders once, in the right row, opens/closes
+    // the pane, label byte-identical, wrapping classes, flag-irrelevance)
+    // now lives in "the recruiter-outreach entry, moved beside it (ticket
+    // 733aaa1)" inside the "Gmail email tools on the dashboard" describe
+    // below, because reaching the entry at all now requires the same
+    // lastSearchRun fixture that section's own tests already build with
+    // `makeGmailSectionSearchRun`/`mockFetchForGmailSection`. What stays
+    // here is the one thing that describe can't show: the NEW absence this
+    // move introduces for a user with zero applications.
+    it("no longer renders anywhere for a user with zero applications, even once a search has completed -- ticket 733aaa1's move put it inside EmailToolsSection, and this page never renders that section in the empty state", async () => {
+      const applicationsBody: ListApplicationsResponse = {
         applications: [],
         pagination: { limit: 20, offset: 0, total: 0 },
       };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
+      const lastRun: SearchRunSummaryResponse = {
+        id: "run-1",
+        triggeredBy: "manual",
+        startedAt: "2026-12-07T10:00:00.000Z",
+        completedAt: "2026-12-07T10:01:00.000Z",
+        newApplicationCount: 0,
+        sources: {},
+        error: null,
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/search/status")) {
+            return Promise.resolve(jsonResponse({ running: false, lastRun }));
+          }
+          return Promise.resolve(jsonResponse(applicationsBody));
+        }),
+      );
 
       render(<DashboardPage />);
 
-      // Reachable even for a user with zero applications -- same
-      // "header renders regardless of the empty state" shape as
-      // settings-link/preferences-link just above, and consistent with
-      // not gating this behind a feature flag (2dd48a2) or behind
-      // lastSearchRun the way EmailToolsSection is.
       await waitFor(() => {
         expect(screen.getByTestId("dashboard-empty-state")).toBeInTheDocument();
       });
-
-      const entry = screen.getByTestId("recruiter-outreach-entry");
-      expect(entry).toHaveTextContent("Find and email old recruiters");
-      // A plain button, not a badge/toast -- ticket faa49d9's "the entry
-      // point is a control, not an announcement" (built on ticket 633c31a's
-      // no-pulsing-badge/no-toast/no-auto-expand precedent).
-      expect(entry.tagName).toBe("BUTTON");
-
-      expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
-
-      fireEvent.click(entry);
-      expect(screen.getByTestId("recruiter-outreach-pane")).toBeInTheDocument();
-
-      fireEvent.click(screen.getByTestId("close-recruiter-outreach-pane"));
-      expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
-    });
-
-    it("renders in the real dashboard for a user with real applications too, not only the empty state", async () => {
-      const body: ListApplicationsResponse = {
-        applications: [makeApplication()],
-        pagination: { limit: 20, offset: 0, total: 1 },
-      };
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body)));
-
-      render(<DashboardPage />);
-
-      await waitFor(() => {
-        expect(screen.getByText("Acme Co")).toBeInTheDocument();
+      await act(async () => {
+        await Promise.resolve();
       });
 
-      fireEvent.click(screen.getByTestId("recruiter-outreach-entry"));
-      expect(screen.getByTestId("recruiter-outreach-pane")).toBeInTheDocument();
+      // Before this ticket this control was unconditional -- reachable even
+      // in the empty state (that was this test's own old behaviour). This
+      // is a real behaviour change the ticket's own "one consequence she
+      // has NOT been told" section does not name: moving the trigger inside
+      // EmailToolsSection also makes it depend on `applications.length > 0`,
+      // because that section only ever renders in the non-empty branch of
+      // `applications.length === 0 ? <EmptyState /> : (...)`. Report this
+      // to Nicole alongside the lastSearchRun consequence the ticket does
+      // name.
+      expect(screen.queryByTestId("recruiter-outreach-entry")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("email-tools-section")).not.toBeInTheDocument();
     });
   });
 
@@ -10817,6 +10822,14 @@ describe("DashboardPage", () => {
       // "Update from email" replaced both "Import applications from email"
       // and "Update job statuses from email".
       "gmail-email-update-button",
+      // Ticket 733aaa1 (epic 7cb2f02): the recruiter-outreach entry point
+      // moved from the header links column into this section's row, so it
+      // now shares this section's gate for the first time. Its presence
+      // is asserted in detail in the "recruiter-outreach entry, moved
+      // beside it (ticket 733aaa1)" tests below; its ABSENCE before a
+      // search has run is covered here, same as every other id in this
+      // list.
+      "recruiter-outreach-entry",
       // NOT "gmail-email-update-helper" (removed here, review fix,
       // ticket 9f87110): since that ticket moved the helper text into a
       // closed-by-default tooltip, its absence is already implied by the
@@ -11233,7 +11246,7 @@ describe("DashboardPage", () => {
       };
     }
 
-    it("renders neither button when the user has never completed a search run (ticket c8c57e9's gate -- the first thing a freshly nuked account will hit; the only gate left since ticket 2dd48a2 removed the flag)", async () => {
+    it("renders none of this section's buttons -- including the recruiter-outreach entry moved here by ticket 733aaa1 -- when the user has never completed a search run (ticket c8c57e9's gate -- the first thing a freshly nuked account will hit; the only gate left since ticket 2dd48a2 removed the flag)", async () => {
       vi.stubGlobal("fetch", mockFetchForGmailSection(null));
 
       render(<DashboardPage />);
@@ -11321,6 +11334,89 @@ describe("DashboardPage", () => {
       // whole scaffolding warning"): none of this narration is on screen
       // anywhere, inside the section or out.
       expectNoBannedNarration("initial");
+    });
+
+    /**
+     * THE RECRUITER-OUTREACH ENTRY, MOVED BESIDE IT (ticket 733aaa1, epic
+     * 7cb2f02). Nicole, having looked at the merged faa49d9 prototype on her
+     * own dashboard: "I intended for it to be a button, though, right to the
+     * right of the other one involving email updates." It used to be a text
+     * link in DashboardPage's header links column, rendered unconditionally;
+     * it is now a `<Button>` inside this section's one-(now-two-)button row,
+     * which means it shares this section's `lastSearchRun !== null` gate for
+     * the first time -- that absence is covered by the GMAIL_SECTION_TEST_IDS
+     * gate test above. These tests cover its presence once the gate is open.
+     */
+    describe("the recruiter-outreach entry, moved beside it (ticket 733aaa1)", () => {
+      it('renders as a Button immediately to the right of "Update from email", in the same row, exactly once in the whole document, with the byte-identical label', async () => {
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+
+        render(<DashboardPage />);
+
+        const updateButton = await screen.findByTestId("gmail-email-update-button");
+
+        // Exactly once -- not "present", a COUNT. getAllByTestId throws if
+        // there are zero matches and returns every match if there is more
+        // than one, so this fails loudly in both directions: it would catch
+        // the old header-column control still being rendered alongside the
+        // new one just as readily as it would catch the new one being
+        // missing entirely.
+        const entries = screen.getAllByTestId("recruiter-outreach-entry");
+        expect(entries).toHaveLength(1);
+        const entry = entries[0];
+
+        expect(entry.tagName).toBe("BUTTON");
+        // Byte-identical to the label she approved on faa49d9 -- she did not
+        // ask for new copy. Strict equality, not toHaveTextContent's
+        // whitespace-normalizing match, so a stray leading/trailing space
+        // would fail this.
+        expect(entry.textContent).toBe("Find and email old recruiters");
+
+        // It no longer renders in the header links column: it is inside
+        // this section now, not a sibling of it.
+        const section = screen.getByTestId("email-tools-section");
+        expect(within(section).getByTestId("recruiter-outreach-entry")).toBe(entry);
+        expect(screen.queryByTestId("application-preferences-link")).toBeInTheDocument();
+
+        // "Immediately to the right of" Update from email, in the same row:
+        // DOM order has it following the update button, and both buttons
+        // share the same parent element (the row container), so this is a
+        // sibling relationship, not merely "somewhere later in the section".
+        expect(updateButton.compareDocumentPosition(entry)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        expect(entry.parentElement).toBe(updateButton.parentElement);
+
+        // Same control as before: opens/closes the same pane.
+        expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
+        fireEvent.click(entry);
+        expect(screen.getByTestId("recruiter-outreach-pane")).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId("close-recruiter-outreach-pane"));
+        expect(screen.queryByTestId("recruiter-outreach-pane")).not.toBeInTheDocument();
+      });
+
+      it("puts both buttons in a row that wraps rather than overflowing at 320px -- asserts the wrapping classes only; jsdom evaluates no media query and measures no width, so this is not proof of the rendered width", async () => {
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+
+        render(<DashboardPage />);
+
+        const updateButton = await screen.findByTestId("gmail-email-update-button");
+        const row = updateButton.parentElement;
+        expect(row).not.toBeNull();
+        expect(row).toHaveClass("flex");
+        expect(row).toHaveClass("flex-wrap");
+      });
+
+      it("is irrelevant to APPLYBOT_UI_ENABLED -- renders the same with the flag off, which never gated this control", async () => {
+        featureFlags.applybotUiEnabled = false;
+        vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
+
+        render(<DashboardPage />);
+
+        await screen.findByTestId("gmail-email-update-button");
+        expect(screen.getAllByTestId("recruiter-outreach-entry")).toHaveLength(1);
+        // Confirms the flag really was off for this render, so the assertion
+        // above isn't vacuous.
+        expect(screen.queryByTestId("application-preferences-link")).not.toBeInTheDocument();
+      });
     });
 
     /**

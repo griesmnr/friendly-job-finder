@@ -35,6 +35,15 @@ import { cn } from "@/lib/utils";
  *   > We'll look through your recent email for job applications you've made
  *   > and any updates on ones you're already tracking.
  *
+ * "ONE BUTTON" above is about the email SCAN itself -- it replaced a
+ * two-button design (one button to import, a second to check statuses) with
+ * a single "Update from email" control. It is not, and was never meant as,
+ * a prohibition on any other control ever sharing this row. Ticket 733aaa1
+ * (epic 7cb2f02) puts the recruiter-outreach entry point immediately to this
+ * button's right, in this same row, at Nicole's own request -- that is a
+ * second, unrelated control riding alongside the one-button scan, not a
+ * reopening of the 904e7bc decision.
+ *
  * ==========================================================================
  * THE FLOW IS INVERTED (TICKET 216a3b6, EPIC 4ac17ee) -- THERE IS NO APPROVAL
  * ==========================================================================
@@ -513,6 +522,7 @@ export const LANDED_HIGHLIGHT_MS = 1800;
 
 export function EmailToolsSection({
   onApplicationsChanged,
+  onOpenRecruiterOutreach,
 }: {
   /**
    * Fired whenever this scan changed the set of applications the dashboard is
@@ -522,6 +532,15 @@ export function EmailToolsSection({
    * mistake into a compile error. See this file's header.
    */
   onApplicationsChanged: () => void;
+  /**
+   * Opens the recruiter-outreach pane (ticket 733aaa1, epic 7cb2f02). The
+   * `recruiterOutreachOpen` state and the pane's own render site stay in
+   * DashboardPage.tsx -- this component only renders the trigger and calls
+   * back up, the same shape `onApplicationsChanged` already uses. REQUIRED
+   * for the same reason that one is: a silently-missing handler here is
+   * exactly how f2cee54 happened.
+   */
+  onOpenRecruiterOutreach: () => void;
 }) {
   // ---- The scan: both halves, one button (ticket 904e7bc) ----
 
@@ -1198,14 +1217,27 @@ export function EmailToolsSection({
   return (
     <div data-testid="email-tools-section" className="flex flex-col gap-4">
       {/*
-        ONE BUTTON. The helper text Nicole approved verbatim (ticket 904e7bc)
-        used to render permanently underneath it; ticket 9f87110 moved it
-        into a hover/focus tooltip instead -- her own words: "i envisioned it
-        being a hover helper, instead of in the dashboard. just for
-        declutter". The copy itself is unchanged and still hers -- see this
-        file's header for the full decision on the button and its label.
+        ONE BUTTON -- about the SCAN, not the row (see this file's header
+        comment, extended by ticket 733aaa1). The helper text Nicole approved
+        verbatim (ticket 904e7bc) used to render permanently underneath it;
+        ticket 9f87110 moved it into a hover/focus tooltip instead -- her own
+        words: "i envisioned it being a hover helper, instead of in the
+        dashboard. just for declutter". The copy itself is unchanged and
+        still hers -- see this file's header for the full decision on the
+        button and its label.
+
+        Ticket 733aaa1 (epic 7cb2f02): this is now a two-button ROW, not a
+        one-button column -- `flex-col` became `flex flex-wrap`. Nicole's
+        own placement request ("right to the right of the other one
+        involving email updates") for the recruiter-outreach entry point,
+        which used to live as a text link in DashboardPage's header links
+        column (ticket faa49d9) and is now the second Button here. jsdom
+        evaluates no media query and measures nothing, so `flex-wrap` is
+        asserted by class name in the test, not by a measured width at
+        320px -- see DashboardPage.test.tsx's recruiter-outreach-entry
+        tests.
       */}
-      <div className="flex flex-col items-start gap-1">
+      <div className="flex flex-wrap items-start gap-2">
         <TooltipProvider>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -1241,6 +1273,22 @@ export function EmailToolsSection({
             </TooltipContent>
           </Tooltip>
         </TooltipProvider>
+        {/*
+          Ticket 733aaa1 (epic 7cb2f02), moved here from DashboardPage's
+          header links column at Nicole's request. Label is byte-identical
+          to the one she approved on faa49d9 -- she did not ask for new
+          copy. `recruiterOutreachOpen` and the pane's own render site stay
+          in DashboardPage.tsx; this only calls back up to open it.
+        */}
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          data-testid="recruiter-outreach-entry"
+          onClick={onOpenRecruiterOutreach}
+        >
+          Find and email old recruiters
+        </Button>
       </div>
 
       {/* The FIRST step is still in flight and nothing has arrived yet --
