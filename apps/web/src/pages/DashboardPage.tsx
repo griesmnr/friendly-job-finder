@@ -2848,31 +2848,6 @@ export default function DashboardPage() {
                     ApplyBot preferences
                   </Link>
                 ) : null}
-                {/*
-                  Ticket faa49d9 (epic 7cb2f02): entry point for the
-                  recruiter-outreach pane -- fixtures only, no Gmail call,
-                  no new scope. A plain control in the same links group as
-                  Settings/Search preferences/ApplyBot preferences, same
-                  size and weight as those, not a badge or banner -- this
-                  ticket's own hard constraint, "the entry point is a
-                  control, not an announcement," built on the no-pulsing-
-                  badge/no-toast/no-auto-expand precedent ticket 633c31a
-                  established elsewhere on this page. No feature flag (2dd48a2): always
-                  rendered, same as the two links above it that aren't
-                  gated by APPLYBOT_UI_ENABLED.
-
-                  A <button>, not a <Link>, because it opens an in-page
-                  pane rather than navigating -- styled identically to
-                  the Link controls above it so it reads as one group.
-                */}
-                <button
-                  type="button"
-                  data-testid="recruiter-outreach-entry"
-                  onClick={() => setRecruiterOutreachOpen(true)}
-                  className="flex min-h-11 items-center justify-end text-right text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline sm:min-h-0"
-                >
-                  Find and email old recruiters
-                </button>
               </div>
               {/*
                 "Run search now" (ticket 8d8d3d1, epic c8d2314's final
@@ -3262,6 +3237,18 @@ export default function DashboardPage() {
               is no longer "somewhere sensible" pending her judgment; it is
               her judgment. Do not move this back below the filter block
               without a new ticket recording why.
+
+              Ticket 733aaa1 (epic 7cb2f02): the recruiter-outreach entry
+              point now renders INSIDE this section (in its one-button row,
+              immediately right of "Update from email"), at Nicole's
+              explicit request -- she wanted it beside that button, not in
+              the header links column it used to live in. It was previously
+              rendered unconditionally; moving it here puts it behind this
+              same `lastSearchRun !== null` gate for the first time. That
+              was reported to her as this move's consequence rather than
+              decided here -- see ticket 733aaa1's own "one consequence she
+              has NOT been told" section. Do not render a second copy of the
+              entry point outside this gate to work around it.
             */}
             {lastSearchRun !== null && (
               <div className="mb-4" data-testid="dashboard-gmail-scaffold">
@@ -3288,7 +3275,10 @@ export default function DashboardPage() {
                   creation, a status change, or a removal -- without this page
                   having to model which of those happened.
                 */}
-                <EmailToolsSection onApplicationsChanged={refetchApplications} />
+                <EmailToolsSection
+                  onApplicationsChanged={refetchApplications}
+                  onOpenRecruiterOutreach={() => setRecruiterOutreachOpen(true)}
+                />
               </div>
             )}
 
