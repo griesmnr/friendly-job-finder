@@ -41,12 +41,21 @@ import { TAILORING_SCHEMA } from "../src/resumes/tailoring.js";
 //   REJECT  object without additionalProperties: false
 //   REJECT  object with additionalProperties: true
 //   REJECT  integer with minimum / maximum
+//   REJECT  `properties` present with no `type` at all (even with
+//           additionalProperties: false) -- "Schema type is missing"
 //   ACCEPT  anyOf [{type string, enum [...]}, {type null}]
 //   ACCEPT  enum ["a","b",null] with no `type` at all
 //   ACCEPT  type ["string","null"] with no enum
 //   ACCEPT  type ["string","null"] + const "a"   (so it is `enum`-specific)
 //   ACCEPT  a property omitted from `required`
 //   ACCEPT  string with maxLength
+//   ACCEPT  array with minItems (re-measured ec5de2a review-fix pass,
+//           2026-12-29 -- see the correction at analysis.ts's RESPONSE_SCHEMA
+//           comment, which had claimed the opposite)
+//   ACCEPT  type "number" + enum containing an INTEGER literal, e.g. [0.5, 1]
+//           -- JSON Schema's numeric hierarchy (every integer is a number)
+//           applies inside `enum` too, even though a bare literal `1` reads
+//           as the narrower "integer" on its own.
 //
 // The second line is the one that matters most: dropping the `null` out of
 // the enum -- the obvious reading of the error message -- does NOT fix it.
@@ -78,6 +87,25 @@ function jsonTypeOf(value: unknown): string {
 }
 
 /**
+ * Whether an enum member of `memberType` satisfies a declared scalar
+ * `declaredType`. Almost always exact equality, with one measured
+ * exception: an integer literal satisfies a declared "number" -- JSON
+ * Schema's numeric type hierarchy (every integer is a number) applies
+ * inside `enum` too, even though `jsonTypeOf` narrows a literal like `1` to
+ * "integer" on its own. Measured 2026-12-29 (ec5de2a review-fix pass):
+ * `{ type: "number", enum: [0.5, 1] }` is **200** via both
+ * `count_tokens` and `messages`, on claude-sonnet-5-5 and claude-opus-5-5.
+ * Without this, RULE 1 below reds a schema the API accepts, directly
+ * contradicting this file's own conservatism guarantee -- see the pinning
+ * test "tolerates an integer enum member under a declared number type".
+ */
+function enumMemberSatisfiesType(memberType: string, declaredType: string): boolean {
+  if (memberType === declaredType) return true;
+  if (declaredType === "number" && memberType === "integer") return true;
+  return false;
+}
+
+/**
  * Walks a schema and returns one string per violation, each naming the path
  * so a failure points at the property rather than at the whole schema.
  *
@@ -103,7 +131,7 @@ function structuredOutputSchemaViolations(schema: unknown, path = "$"): string[]
       );
     } else if (typeof type === "string") {
       for (const member of node.enum) {
-        if (jsonTypeOf(member) !== type) {
+        if (!enumMemberSatisfiesType(jsonTypeOf(member), type)) {
           problems.push(
             `${path}: enum member ${JSON.stringify(member)} is a ${jsonTypeOf(member)}, which ` +
               `contradicts the declared type "${type}". Use \`anyOf\` with one branch per type.`,
@@ -122,6 +150,21 @@ function structuredOutputSchemaViolations(schema: unknown, path = "$"): string[]
           `(found ${JSON.stringify(node.additionalProperties)}).`,
       );
     }
+  }
+
+  // RULE 2b -- a node carrying `properties` must declare a `type` that
+  // includes "object", even when additionalProperties: false is already
+  // set. Measured 2026-12-29 (ec5de2a review-fix pass):
+  // `{ properties: { q: {...} }, additionalProperties: false }` with no
+  // `type` at all is **400 "Schema type is missing"**, on both
+  // count_tokens and messages, on claude-sonnet-5-5 and claude-opus-5-5.
+  // This is a separate failure from RULE 2 -- a schema can satisfy RULE 2
+  // (additionalProperties: false is present) and still be rejected because
+  // `type` is absent, which is exactly the shape RULE 2 alone could not see.
+  if (node.properties && !(type === "object" || (Array.isArray(type) && type.includes("object")))) {
+    problems.push(
+      `${path}: a node with \`properties\` must declare \`type: "object"\` (or include "object" in a type array) -- the API rejects a missing \`type\` even when additionalProperties: false is set.`,
+    );
   }
 
   // RULE 3 -- numeric bounds are not supported on integer/number.
@@ -268,6 +311,121 @@ describe("the shape rules the API's schema validator enforces", () => {
       }),
     ).toEqual([]);
   });
+
+  it("tolerates an integer enum member under a declared number type -- pins the conservatism property", () => {
+    // Measured ACCEPT, 2026-12-29 (ec5de2a review-fix pass): the API returns
+    // 200 for this on both count_tokens and messages, on claude-sonnet-5-5
+    // and claude-opus-5-5. `jsonTypeOf(1)` is "integer", not "number", so
+    // without enumMemberSatisfiesType's hierarchy exception this would be
+    // flagged -- a schema the API accepts, reported as a violation. That is
+    // exactly the false positive this file's own header comment promises
+    // cannot happen; this test is what makes the promise checkable rather
+    // than asserted in prose.
+    expect(
+      structuredOutputSchemaViolations({
+        type: "object",
+        additionalProperties: false,
+        properties: { p: { type: "number", enum: [0.5, 1] } },
+        required: ["p"],
+      }),
+    ).toEqual([]);
+    // The reverse direction still red: a STRING member under "number" is a
+    // real contradiction, not a numeric-hierarchy exception.
+    expect(
+      structuredOutputSchemaViolations({
+        type: "object",
+        additionalProperties: false,
+        properties: { p: { type: "number", enum: [0.5, "oops"] } },
+        required: ["p"],
+      }),
+    ).toEqual([expect.stringContaining('contradicts the declared type "number"')]);
+  });
+
+  it("rejects `properties` with no declared `type`, even with additionalProperties: false set", () => {
+    // Measured REJECT, 2026-12-29 (ec5de2a review-fix pass): 400 "Schema
+    // type is missing", identically on count_tokens and messages, on
+    // claude-sonnet-5-5 and claude-opus-5-5. additionalProperties: false
+    // alone does not satisfy the API -- RULE 2 above is satisfied here and
+    // the schema is still invalid, which is exactly the gap RULE 2b closes.
+    expect(
+      structuredOutputSchemaViolations({
+        properties: { q: { type: "string" } },
+        additionalProperties: false,
+        required: ["q"],
+      }),
+    ).toEqual([expect.stringContaining('must declare `type: "object"`')]);
+    // A type ARRAY that includes "object" satisfies the rule -- measured
+    // ACCEPT (nullableObject in the probe harness).
+    expect(
+      structuredOutputSchemaViolations({
+        type: ["object", "null"],
+        properties: { q: { type: "string" } },
+        additionalProperties: false,
+        required: ["q"],
+      }),
+    ).toEqual([]);
+  });
+});
+
+/**
+ * Matches a `const FOO_SCHEMA = ...` declaration -- `export` or bare,
+ * `const` or `let`, and ANY right-hand side, not just a literal `= {`.
+ *
+ * Replaces a stricter pattern (`^(?:export )?const ([A-Za-z0-9_]*SCHEMA) =
+ * \{`) that a `fable` review (ec5de2a review-fix pass, 2026-12-29)
+ * constructed a concrete escape for: `export const SUBMIT_SCHEMA:
+ * JsonSchema = { type: ["string","null"], ... }` in `mapper.ts` was
+ * invisible to it -- the type annotation breaks the `= \{` anchor -- so the
+ * suite stayed green while the schema would 400 in production.
+ *
+ * Residual, stated rather than left for the next reader to find: a
+ * camelCase name (`submitSchema`) is still uncatchable BY NAME, same as
+ * before. Acceptable because every real schema in this codebase follows
+ * the `*_SCHEMA` convention; a camelCase one that still sends to the API
+ * is caught anyway by SCHEMA_CALL_SITE_RE below, which is the guarantee
+ * this sweep actually exists to provide (see "the sweep's own regexes").
+ */
+const SCHEMA_DECL_RE = /^\s*(?:export )?(?:const|let) ([A-Za-z0-9_]*SCHEMA)\b/gm;
+
+/**
+ * Matches a call site that sends a structured-output schema to the API.
+ *
+ * Replaces `/format: \{ type: "json_schema"/`, which required `format:`
+ * and the type literal on the SAME line and stopped matching the moment
+ * Biome wrapped a long `format:` line onto several lines -- the same
+ * review constructed that escape too. Anchoring on `type: "json_schema"`
+ * alone survives the wrap because that fragment is short enough Biome
+ * never splits it.
+ */
+const SCHEMA_CALL_SITE_RE = /type: "json_schema"/;
+
+describe("the sweep's own regexes -- ec5de2a review-fix pass", () => {
+  it("SCHEMA_DECL_RE catches a type-annotated declaration, the escape the old pattern missed", () => {
+    const line = 'export const SUBMIT_SCHEMA: JsonSchema = { type: ["string", "null"] };\n';
+    expect([...line.matchAll(SCHEMA_DECL_RE)].map((m) => m[1])).toEqual(["SUBMIT_SCHEMA"]);
+  });
+
+  it("SCHEMA_DECL_RE still catches the plain, untyped form every real schema here uses", () => {
+    const line = "export const FOO_SCHEMA = {\n";
+    expect([...line.matchAll(SCHEMA_DECL_RE)].map((m) => m[1])).toEqual(["FOO_SCHEMA"]);
+  });
+
+  it("SCHEMA_DECL_RE does not catch a camelCase name -- the stated, acceptable residual", () => {
+    const line = "export const submitSchema = {\n";
+    expect([...line.matchAll(SCHEMA_DECL_RE)]).toHaveLength(0);
+  });
+
+  it("SCHEMA_CALL_SITE_RE survives a Biome line-wrap, the escape the old pattern missed", () => {
+    const wrapped =
+      'output_config: {\n  format: {\n    type: "json_schema",\n    schema: FOO_SCHEMA,\n  },\n},\n';
+    expect(SCHEMA_CALL_SITE_RE.test(wrapped)).toBe(true);
+  });
+
+  it("SCHEMA_CALL_SITE_RE still catches the single-line form every real call site here uses", () => {
+    expect(SCHEMA_CALL_SITE_RE.test('format: { type: "json_schema", schema: FOO_SCHEMA }')).toBe(
+      true,
+    );
+  });
 });
 
 describe("every structured-output schema this app sends", () => {
@@ -294,10 +452,10 @@ describe("every structured-output schema this app sends", () => {
         }
         if (!entry.name.endsWith(".ts")) continue;
         const source = readFileSync(full, "utf8");
-        for (const match of source.matchAll(/^(?:export )?const ([A-Za-z0-9_]*SCHEMA) = \{/gm)) {
+        for (const match of source.matchAll(SCHEMA_DECL_RE)) {
           declared.push(match[1]);
         }
-        if (/format: \{ type: "json_schema"/.test(source)) {
+        if (SCHEMA_CALL_SITE_RE.test(source)) {
           callSiteFiles.push(full.slice(srcRoot.length));
         }
       }
@@ -309,6 +467,16 @@ describe("every structured-output schema this app sends", () => {
     // And every file that sends one is a file one of those came from, so a
     // schema built inline at a call site (rather than as a named constant)
     // cannot slip past the check above.
+    //
+    // scripts/eval-tailoring-insertion.ts is NOT in this list, and that is
+    // a precision worth stating rather than the sweep's original "the eval
+    // scripts define no enums" (ec5de2a comment #1): it derives two
+    // variants of TAILORING_SCHEMA by JSON.stringify-and-string-replace on
+    // the `reason` field's DESCRIPTION text, not by declaring a second
+    // schema -- same shape as TAILORING_SCHEMA, already covered by that
+    // entry above -- and it never itself calls the API with a
+    // `json_schema` format, so SCHEMA_CALL_SITE_RE correctly does not see
+    // it as a call site either.
     expect(callSiteFiles.sort()).toEqual([
       "applybot/fields/mapper.ts",
       "email/classifier.ts",
