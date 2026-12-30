@@ -1,4 +1,4 @@
-import { MAX_ANNUAL_SALARY_USD, type ApplyBotSubmitObservation } from "@friendly-job-finder/shared";
+import { type ApplyBotSubmitObservation, MAX_ANNUAL_SALARY_USD } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { AUTOMATE_ALLOWLIST, destinationPolicy } from "../src/applybot/ats/policy.js";
