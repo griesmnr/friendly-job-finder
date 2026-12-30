@@ -3497,15 +3497,22 @@ export default function DashboardPage() {
 
              ESCAPE IS NOT SO TIDY, and this comment used to claim it was
              ("each handles its own Escape, so the top one closes first and
-             alone"). That is FALSE while focus has not moved into the editor.
-             `JobDescriptionDialog` moves no focus on mount, so right after
-             this button is pressed the focused element is still the button --
-             which sits inside THIS dialog's subtree -- and Escape bubbles to
-             THIS backdrop's `onKeyDown`, not the editor's. The `onClose`
-             below is therefore a no-op while the editor is open; see its own
-             comment. The real fix is focus-on-open inside
-             JobDescriptionDialog, which this ticket declares untouched and
-             which is filed as a follow-up.
+             alone"). That was FALSE at the time it was written: focus had
+             not moved into the editor, `JobDescriptionDialog` moved no focus
+             on mount, so right after this button was pressed the focused
+             element was still the button -- which sits inside THIS dialog's
+             subtree -- and Escape bubbled to THIS backdrop's `onKeyDown`,
+             not the editor's. The `onClose` below was a no-op while the
+             editor was open for exactly that reason.
+
+             CORRECTED (ticket a5ad779, `opus` review 2026-12-30): this is no
+             longer the follow-up it was filed as -- it has landed.
+             `JobDescriptionDialog` now moves focus to its own heading on
+             mount, so Escape, pressed from inside the editor, bubbles to the
+             EDITOR's own backdrop and closes it directly, never reaching
+             this one. The `onClose` guard just below is KEPT anyway, for a
+             narrower, still-live reason -- see its own comment, corrected
+             alongside this one.
 
              Replacing this dialog instead of stacking would throw away a
              suggestion set that cost an Opus call, which is the opposite of
@@ -3516,16 +3523,44 @@ export default function DashboardPage() {
           onEditJobDescription={() => setJobDescriptionApplication(tailoringApplication)}
           onClose={() => {
             // A NO-OP WHILE THE EDITOR IS OPEN (ticket b42b56b, `fable`
-            // review 2026-12-30). Escape pressed with focus still on the
-            // "Edit job description" button bubbles to this dialog's own
-            // backdrop and would close THIS dialog -- destroying the
-            // suggestion set -- while the editor it opened stays on screen.
-            // Swallowing the close is the smallest correct answer here: the
-            // editor's full-viewport backdrop already intercepts every MOUSE
-            // path to this dialog, so no pointer gesture can reach this
-            // handler while the editor is up, and the only callers it
-            // disables are keyboard ones that are aiming at the editor
-            // anyway. Pinned by the scenario-A test in DashboardPage.test.tsx.
+            // review 2026-12-30). ORIGINALLY: Escape pressed with focus
+            // still on the "Edit job description" button bubbles to this
+            // dialog's own backdrop and would close THIS dialog --
+            // destroying the suggestion set -- while the editor it opened
+            // stays on screen. Swallowing the close was the smallest
+            // correct answer to THAT scenario.
+            //
+            // CORRECTED (ticket a5ad779, `opus` review 2026-12-30): that
+            // scenario is gone now that JobDescriptionDialog moves focus to
+            // its own heading on mount -- Escape fired from inside the
+            // editor closes the editor directly via its own backdrop and
+            // never reaches here. The guard is KEPT for a narrower, still
+            // real scenario the review named: neither dialog traps focus,
+            // this dialog renders first and the editor after it, so a
+            // single Shift+Tab from the editor's first focusable control
+            // lands back on THIS dialog's own buttons -- its "Close"
+            // included -- while the editor is still open on top. Escape
+            // fired from there must not destroy the suggestion set
+            // underneath, and that is the one job this guard still does.
+            //
+            // The editor's full-viewport backdrop still intercepts every
+            // MOUSE path to this dialog while it is open, so no pointer
+            // gesture can reach this handler either way. But the sentence
+            // that used to sit here -- "the only callers it disables are
+            // keyboard ones aiming at the editor anyway" -- is FALSE:
+            // someone who Shift+Tabs onto THIS dialog's own Close button
+            // (reachable, enabled, and a dead control while the editor
+            // covers it -- same clickable-but-does-nothing class as
+            // c5a5100) is aiming at THIS dialog, not the editor. A real
+            // fix needs a focus trap, which is out of scope here and filed
+            // separately as a PM follow-up.
+            //
+            // No longer pinned by the scenario-A test in
+            // DashboardPage.test.tsx -- that test now pins the fix above
+            // (Escape closing the editor directly) and explicitly
+            // disclaims pinning this guard. The sibling test right after
+            // it ("still swallows Escape on the tailoring dialog's OWN
+            // backdrop...") is what pins this guard now.
             if (jobDescriptionApplication) return;
             setTailoringApplication(null);
             // Ticket 900a49f: a close (whether or not it generated a file)
