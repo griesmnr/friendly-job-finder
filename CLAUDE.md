@@ -244,18 +244,36 @@ and that assumption is expensive to unwind later if built single-user-first.
   "measured on different days" and "should not be read as internally
   consistent," which was wrong on both counts.
 
+  **Superseded 2026-12-29 (ticket `455fa00`): the reconciliation above (22
+  excluded = 15 fully-`skipIf`'d files + 7 mixed) was done under an
+  incomplete method -- it never anchors the banner grep and never accounts
+  for `test-db-guard.test.ts`'s own test population, both of which the
+  correction below fixes.** It is kept as a dated snapshot, not deleted; read
+  the method below for the current approach.
+
   **Corrected 2026-12-29 (ticket `455fa00`): the paragraph above never
   actually says how to turn `vitest list`'s raw output into a test count,
   and two of three agents reconciling `apps/api` counts the same night got
-  that arithmetic wrong in the same way because of the gap.** `vitest list`
-  prints the `per-run-database.ts` setup banner into the same stream as the
-  test names, so counting raw lines overcounts by however many banner lines
-  there are -- and an agent who grepped for the bare substring `test-db` to
-  find and strip that banner got **eleven**, not one, because the same
-  substring also matches all ten test names inside
-  `test/helpers/test-db-guard.test.ts` (a file ABOUT the test-db guard, so
-  its own test names contain the string). Verified today, this worktree,
-  against
+  that arithmetic wrong -- in OPPOSITE directions, not the same way: one
+  subtracted zero banners and came out over by one; the other subtracted
+  eleven as banner noise and came out under by ten. Same gap, not same
+  error.** `vitest list` prints the `per-run-database.ts` setup banner into
+  the same stream as the test names, so counting raw lines overcounts by
+  however many banner lines there are -- and an agent who grepped for the
+  bare substring `test-db` to find and strip that banner got **eleven**, not
+  one, because the same substring also matches all ten LINES belonging to
+  `test/helpers/test-db-guard.test.ts`. **The mechanism is the file PATH,
+  not the test names: `vitest list` prefixes every test line with its file's
+  path (`<path> > <describe> > <test name>`), and that path contains the
+  string -- the test names themselves do not.** Stripped of their path
+  prefix and searched on their own, those ten test names contain zero
+  occurrences of `test-db`. The hazard generalises beyond this one file: **a
+  token in a FILENAME matches once per test in that file**, which is why the
+  unanchored count landed exactly on that file's test count (ten) rather
+  than some arbitrary number -- and it is also why `^\[test-db\]` is a
+  *sound* anchor rather than a merely lucky one: every test line begins with
+  a path, so nothing but the banner line can begin with `[`. Verified today,
+  this worktree, against
 
       ALLOW_TEST_DB_TRUNCATE=1 POSTGRES_HOST=postgres-test POSTGRES_PORT=5432 \
       POSTGRES_USER=jobsearch_test POSTGRES_PASSWORD=jobsearch_test POSTGRES_DB=jobsearch_test \
@@ -263,8 +281,14 @@ and that assumption is expensive to unwind later if built single-user-first.
 
   Against that command's output: `grep -c "test-db"` (unanchored) returns **11**;
   `grep -c '^\[test-db\]'` (anchored on the real banner's literal prefix)
-  returns **1**; and of those 11, exactly **10** are
-  `test-db-guard.test.ts`'s own test names, not banner noise at all.
+  returns **1** -- a count of today's run, not an invariant: `per-run-
+  database.ts` also has a sweep-line `console.log` and a KEEP-line
+  `console.log`, each printing its own `[test-db]`-prefixed line under
+  conditions this run didn't hit (abandoned databases to sweep;
+  `KEEP_PER_RUN_DATABASE_ENV=1`), so a run that hits either would show more
+  than one anchored banner line too. And of the unanchored 11, exactly
+  **10** are lines whose FILE PATH is `test-db-guard.test.ts`, not banner
+  noise at all and not matches against the test names themselves.
   Subtracting all 11 as "banner lines" throws away those same 10 real tests
   along with the one real banner line -- which is exactly the shape of a
   second finding recorded the same night, that `test-db-guard.test.ts`'s
@@ -314,11 +338,20 @@ and that assumption is expensive to unwind later if built single-user-first.
                             `vitest list` entirely, and present in a full
                             run as "skipped")
 
-  A test using a runtime `ctx.skip(...)` inside its own body --
-  `dev-env.test.ts`'s "no .env present" case is the one example in this
-  suite -- is NOT a third term in that sum: it IS collected and IS listed statically,
-  exactly like a passing test, and only its run-time status differs. That
-  part of the mechanism, described two paragraphs up, needed no correction.
+  A test using a runtime `ctx.skip(...)` inside its own body is NOT a third
+  term in that sum: it IS collected and IS listed statically, exactly like a
+  passing test, and only its run-time status differs. That part of the
+  mechanism, described two paragraphs up, needed no correction.
+  `dev-env.test.ts`'s "no .env present" case is the one example that FIRES
+  in this environment, not the one example in this suite:
+  `test/applybot-sandbox.test.ts` has three more runtime `ctx.skip()` sites
+  (lines 546, 600, 640), each gated `if (!isRoot()) { ctx.skip(); }`. They
+  didn't fire here only because this container runs as root (uid 0), so all
+  29 of that file's tests listed and passed. On a non-root machine the same
+  run would show 34 skipped, not 31, from this gap alone -- directly
+  analogous to the `/workspace`-versus-worktree one-test split documented a
+  couple of paragraphs below. Read "31 skipped" as this environment's
+  figure, not a property of the suite.
 
   Demonstrated today, this worktree, with no leftover discrepancy:
 
