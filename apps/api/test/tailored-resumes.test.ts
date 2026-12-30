@@ -10,7 +10,9 @@ import {
   createResumeForUser,
   createSession,
   createUser,
+  findTailoredScoreCeiling,
   saveJobScore,
+  saveTailoredScoreCeiling,
 } from "../src/db/queries.js";
 import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { SCORING_MODEL } from "../src/matching/scoring.js";
@@ -27,6 +29,7 @@ import type {
   TailoredScoreProjectionResponse,
   TailoringSuggestionsResponse,
 } from "../src/resumes/tailored-routes.js";
+import { STORED_PROJECTION_BASIS, suggestionFingerprint } from "../src/resumes/tailored-routes.js";
 import type {
   TailoringInput,
   TailoringOutcome,
@@ -81,6 +84,10 @@ beforeEach(async () => {
     "application_postings",
     "application_resume_scores",
     "tailored_resumes",
+    // Ticket 6809999's ceiling cache. TRUNCATE ... CASCADE already reaches
+    // it through either parent; named explicitly so a reader can see it is
+    // cleared between tests rather than having to work it out from the FKs.
+    "tailored_resume_score_ceilings",
     "sessions",
   ]);
 });
@@ -1084,11 +1091,37 @@ describe("the score projection", () => {
         expect(prompt).toContain("Senior Platform Engineer");
       }
 
-      // NOTHING IS STORED: the documents scored here only ever existed in
-      // memory, and the stale stored score is left exactly as it was --
+      // NO DOCUMENT IS STORED: the documents scored here only ever existed
+      // in memory, and the stale stored score is left exactly as it was --
       // read-free, but also untouched. The projection is not a backfill.
       const tailored = await pool.query("SELECT 1 FROM tailored_resumes");
       expect(tailored.rows).toHaveLength(0);
+      // ONE NUMBER IS (ticket 6809999), and nothing else: the measured
+      // ceiling, so the generate that may follow can freeze it onto the row
+      // it creates. 78 is what the scorer just said about the all-edits
+      // document -- the same number this response is returning as
+      // `projectedScore`, not a second opinion about it.
+      const ceilings = await pool.query<{
+        ceiling_score: number;
+        offered_suggestions: unknown;
+      }>("SELECT ceiling_score, offered_suggestions FROM tailored_resume_score_ceilings");
+      expect(ceilings.rows).toHaveLength(1);
+      expect(ceilings.rows[0].ceiling_score).toBe(78);
+      expect(ceilings.rows[0].ceiling_score).toBe(projection.projectedScore);
+      // One opaque fingerprint per offered edit, and NOT the edits
+      // themselves: this cache must never become a second copy of anyone's
+      // resume. Every entry is a sha256 hex digest, and none of them
+      // contains the wording it describes.
+      const fingerprints = ceilings.rows[0].offered_suggestions as string[];
+      expect(fingerprints).toHaveLength(PROJECTED_SET.length);
+      for (const fingerprint of fingerprints) {
+        expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      }
+      const asJson = JSON.stringify(ceilings.rows[0].offered_suggestions);
+      for (const index of [1, 3]) {
+        expect(asJson).not.toContain(APPROVED_TEXT.get(index) as string);
+        expect(asJson).not.toContain(RESUME_PARAGRAPHS[index]);
+      }
       const stored = await pool.query<{ match_score: number }>(
         "SELECT match_score FROM application_resume_scores",
       );
@@ -1331,6 +1364,383 @@ function insertion(index: number, insertedText: string): TailoringSuggestion {
 }
 
 const INSERTED_TEXT = "Ran the billing platform's on-call rotation for three years.";
+
+// --------------------------------------------------------------------------
+// THE OFFERED-EDITS CEILING (ticket 6809999): the one number this flow used
+// to measure and throw away.
+//
+// Nicole: "I think we should put the score that they would have gotten if
+// they accepted all of the edits that we offered. And we should save that.
+// And then when we're in ApplyBot, it'll know a close enough score."
+//
+// THE PROPERTY EVERY TEST BELOW IS ABOUT: the stored number must never be
+// readable as a measurement of the file it sits beside.
+// `tailored_resumes.match_score` is the field that would mean that, it has
+// never been written, and this ticket pins that it stays unwritten -- so the
+// ceiling lands in `offered_edits_ceiling_score`, a differently-named column
+// whose name and comment say it is a ceiling over the OFFERED edits.
+//
+// AND IT COSTS NOTHING. The generate route still makes no scoring call: the
+// number is the one the score-projection request already paid for. Several
+// tests below assert the call COUNT for exactly that reason -- a third call
+// is the cost Nicole declined, and it would not otherwise show up in any
+// assertion about the number itself.
+// --------------------------------------------------------------------------
+
+/** Every tailored_resumes row's two score columns, in insertion order. */
+async function storedScoreColumns(): Promise<
+  { match_score: number | null; offered_edits_ceiling_score: number | null }[]
+> {
+  const result = await pool.query<{
+    match_score: number | null;
+    offered_edits_ceiling_score: number | null;
+  }>("SELECT match_score, offered_edits_ceiling_score FROM tailored_resumes ORDER BY created_at");
+  return result.rows;
+}
+
+async function ceilingRowCount(): Promise<number> {
+  const result = await pool.query("SELECT 1 FROM tailored_resume_score_ceilings");
+  return result.rows.length;
+}
+
+async function project(
+  app: Awaited<ReturnType<typeof projectingApp>>,
+  fixture: Fixture,
+  approved: TailoringSuggestion[],
+): Promise<TailoredScoreProjectionResponse> {
+  const response = await app.inject({
+    method: "POST",
+    url: `/applications/${fixture.applicationId}/tailored-resume/score-projection`,
+    headers: { cookie: fixture.cookie },
+    payload: { resumeId: fixture.resumeId, approved },
+  });
+  expect(response.statusCode).toBe(200);
+  return response.json<TailoredScoreProjectionResponse>();
+}
+
+async function generate(
+  app: Awaited<ReturnType<typeof projectingApp>>,
+  fixture: Fixture,
+  approved: TailoringSuggestion[],
+): Promise<TailoredResumeResponse> {
+  const response = await app.inject({
+    method: "POST",
+    url: `/applications/${fixture.applicationId}/tailored-resume`,
+    headers: { cookie: fixture.cookie },
+    payload: { resumeId: fixture.resumeId, approved },
+  });
+  expect(response.statusCode).toBe(200);
+  return response.json<TailoredResumeResponse>();
+}
+
+describe("the offered-edits ceiling (ticket 6809999)", () => {
+  it("freezes the measured ceiling onto the generated row, and still never writes match_score", async () => {
+    const fixture = await seedUser("ceiling@example.test");
+    const { client, calls } = fakeTwoDocumentScoringClient(scoringReply(61), scoringReply(78));
+    const app = projectingApp(client);
+    try {
+      const projection = await project(app, fixture, PROJECTED_SET);
+      expect(projection.projectedScore).toBe(78);
+      expect(calls).toHaveLength(2);
+
+      const generated = await generate(app, fixture, PROJECTED_SET);
+
+      // THE NUMBER IS THE ONE THAT WAS MEASURED, not a re-derivation of it.
+      // 78 is what the scorer said about the all-edits document in the
+      // projection request above; 61 is what it said about the untouched
+      // resume. Asserting it is NOT 61 is what catches a wiring that stored
+      // the baseline half instead -- both are real numbers from this flow,
+      // so a shape-only assertion would pass on the wrong one.
+      expect(generated.offeredEditsCeilingScore).toBe(78);
+      expect(generated.offeredEditsCeilingScore).not.toBe(61);
+      expect(generated.offeredEditsCeilingScore).toBe(projection.projectedScore);
+
+      // ==================================================================
+      // THE HONESTY PROPERTY, PINNED: match_score IS STILL NEVER WRITTEN.
+      // ==================================================================
+      // It is the column that would mean "this file, scored", and nothing
+      // in this app has ever written it (ticket e974eb6's gap). A change
+      // that wrote the ceiling there -- the obvious, wrong way to satisfy
+      // Nicole's ask -- fails HERE, on the database row, not on a response
+      // field a route could still be shaping by hand.
+      expect(generated.matchScore).toBeNull();
+      expect(await storedScoreColumns()).toEqual([
+        { match_score: null, offered_edits_ceiling_score: 78 },
+      ]);
+
+      // NO THIRD SCORING CALL. Generating spent nothing: still the two
+      // calls the projection made, which is the entire reason this is a
+      // ceiling rather than a measurement of the produced file.
+      expect(calls).toHaveLength(2);
+
+      // And the GET route reports the same pair, so a consumer reading the
+      // stored attempt (0c08b43's path) sees what the generate returned.
+      const fetched = await app.inject({
+        method: "GET",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+      });
+      expect(fetched.statusCode).toBe(200);
+      const record = fetched.json<TailoredResumeResponse>();
+      expect(record.offeredEditsCeilingScore).toBe(78);
+      expect(record.matchScore).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps the ceiling when the user accepts only a SUBSET -- the case where it overstates the file", async () => {
+    const fixture = await seedUser("subset-ceiling@example.test");
+    const { client, calls } = fakeTwoDocumentScoringClient(scoringReply(61), scoringReply(78));
+    const app = projectingApp(client);
+    try {
+      // Projected over BOTH offered edits...
+      await project(app, fixture, PROJECTED_SET);
+      // ...generated from ONE of them. This is the ordinary case, not an
+      // edge: the review UI exists so a user can un-approve cards.
+      const generated = await generate(app, fixture, [PROJECTED_SET[0]]);
+
+      // THE DELIBERATE OVERSTATEMENT, which is the whole trade Nicole made
+      // on cost: this file contains one of the two edits the 78 was
+      // measured over, so 78 is a best case for it and not its score. The
+      // alternative -- measuring this document -- is one more SCORING_MODEL
+      // call per generate, which she declined. Still two calls:
+      expect(generated.offeredEditsCeilingScore).toBe(78);
+      expect(calls).toHaveLength(2);
+      expect(generated.matchScore).toBeNull();
+      expect(generated.approvedChanges).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("stores NO ceiling when an approved change is not one the ceiling was measured over", async () => {
+    const fixture = await seedUser("stale-ceiling@example.test");
+    const { client } = fakeTwoDocumentScoringClient(scoringReply(61), scoringReply(78));
+    const app = projectingApp(client);
+    try {
+      // Projected over paragraph 1 rewritten ONE way...
+      await project(app, fixture, [suggestion(1, APPROVED_TEXT.get(1) as string)]);
+      expect(await ceilingRowCount()).toBe(1);
+
+      // ...generated with paragraph 1 rewritten a DIFFERENT way. Note the
+      // suggestionId is IDENTICAL in both requests (`word/document.xml#1`,
+      // derived from the anchor), so an implementation that keyed the
+      // check on the id alone would happily copy the 78 onto a file built
+      // from text it never scored. The fingerprint covers the replacement
+      // text, which is what makes this a real check.
+      const generated = await generate(app, fixture, [
+        suggestion(1, "A completely different rewrite of the same paragraph, invented here."),
+      ]);
+
+      // The file is produced -- an absent ceiling costs a label, never the
+      // thing the user asked for.
+      expect(generated.id).toBeTruthy();
+      expect(generated.offeredEditsCeilingScore).toBeNull();
+      expect(await storedScoreColumns()).toEqual([
+        { match_score: null, offered_edits_ceiling_score: null },
+      ]);
+      // The measured ceiling is still on record for the pair; it was
+      // refused for THIS file, not deleted.
+      expect(await ceilingRowCount()).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("generating without ever asking for a projection stores no ceiling, and is not an error", async () => {
+    const fixture = await seedUser("no-projection@example.test");
+    // `neverCalled` throws if the suggester runs; there is no scoring
+    // client at all on this app, which is the point: generating has never
+    // needed one and still does not.
+    const app = signedInApp(neverCalled);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/applications/${fixture.applicationId}/tailored-resume`,
+        headers: { cookie: fixture.cookie },
+        payload: { resumeId: fixture.resumeId, approved: PROJECTED_SET },
+      });
+      expect(response.statusCode).toBe(200);
+      const generated = response.json<TailoredResumeResponse>();
+      expect(generated.offeredEditsCeilingScore).toBeNull();
+      expect(generated.matchScore).toBeNull();
+      expect(await ceilingRowCount()).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records no ceiling when the projection's scoring call failed, so no number is invented later", async () => {
+    const fixture = await seedUser("failed-ceiling@example.test");
+    const { client } = fakeScoringClient(new Error("scoring API is down"));
+    const app = projectingApp(client);
+    try {
+      const projection = await project(app, fixture, PROJECTED_SET);
+      expect(projection.projectedScore).toBeNull();
+      expect(projection.unavailableReason).toBe("scoring_failed");
+      // NO ROW, rather than a row with a null score: the absence of a row
+      // is how "no ceiling" is said, so there is no null case for the
+      // generate path to misread.
+      expect(await ceilingRowCount()).toBe(0);
+
+      const generated = await generate(app, fixture, PROJECTED_SET);
+      expect(generated.offeredEditsCeilingScore).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records no ceiling when scoring is switched off entirely", async () => {
+    const fixture = await seedUser("disabled-ceiling@example.test");
+    const app = projectingApp(null);
+    try {
+      const projection = await project(app, fixture, PROJECTED_SET);
+      expect(projection.unavailableReason).toBe("scoring_disabled");
+      expect(await ceilingRowCount()).toBe(0);
+      const generated = await generate(app, fixture, PROJECTED_SET);
+      expect(generated.offeredEditsCeilingScore).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("is scoped to its owner in SQL, not merely by the route's 404", async () => {
+    // `tailored_resume_score_ceilings` has no user_id of its own -- a row
+    // belongs to a user through BOTH parents, exactly like
+    // `tailored_resumes` -- so the ownership filter lives in the query, and
+    // this exercises it directly rather than through a route that would
+    // 404 first for its own reasons.
+    const mine = await seedUser("ceiling-owner@example.test");
+    const theirs = await seedUser("ceiling-stranger@example.test");
+
+    const fingerprints = ["a".repeat(64)];
+    expect(
+      await saveTailoredScoreCeiling({
+        userId: mine.userId,
+        applicationId: mine.applicationId,
+        resumeId: mine.resumeId,
+        ceilingScore: 71,
+        offeredSuggestions: fingerprints,
+      }),
+    ).toBe(true);
+
+    // The stranger cannot WRITE onto my pair...
+    expect(
+      await saveTailoredScoreCeiling({
+        userId: theirs.userId,
+        applicationId: mine.applicationId,
+        resumeId: mine.resumeId,
+        ceilingScore: 99,
+        offeredSuggestions: fingerprints,
+      }),
+    ).toBe(false);
+    // ...and cannot READ it either.
+    expect(
+      await findTailoredScoreCeiling(theirs.userId, mine.applicationId, mine.resumeId),
+    ).toBeNull();
+    // Nor can a pair be mixed across owners: my application with their
+    // resume is not a pair either of us owns.
+    expect(
+      await saveTailoredScoreCeiling({
+        userId: mine.userId,
+        applicationId: mine.applicationId,
+        resumeId: theirs.resumeId,
+        ceilingScore: 99,
+        offeredSuggestions: fingerprints,
+      }),
+    ).toBe(false);
+
+    // Mine is intact and unchanged by any of the refused writes -- 71, not
+    // the 99 the stranger tried to put there.
+    expect(await findTailoredScoreCeiling(mine.userId, mine.applicationId, mine.resumeId)).toEqual({
+      ceilingScore: 71,
+      offeredSuggestions: fingerprints,
+    });
+    expect(await ceilingRowCount()).toBe(1);
+  });
+
+  it("re-projecting replaces the pair's ceiling in place rather than accumulating rows", async () => {
+    const fixture = await seedUser("reproject-ceiling@example.test");
+    const first = fakeTwoDocumentScoringClient(scoringReply(61), scoringReply(70));
+    const second = fakeTwoDocumentScoringClient(scoringReply(61), scoringReply(84));
+    const appOne = projectingApp(first.client);
+    try {
+      await project(appOne, fixture, PROJECTED_SET);
+    } finally {
+      await appOne.close();
+    }
+    const appTwo = projectingApp(second.client);
+    try {
+      await project(appTwo, fixture, PROJECTED_SET);
+      expect(await ceilingRowCount()).toBe(1);
+      // The NEWER measurement is the one a generate picks up. Both are real
+      // numbers from this flow, so this fails loudly if the upsert were
+      // written as an insert-or-ignore.
+      const generated = await generate(appTwo, fixture, PROJECTED_SET);
+      expect(generated.offeredEditsCeilingScore).toBe(84);
+    } finally {
+      await appTwo.close();
+    }
+  });
+
+  it("describes which suggestion set gets scored in ONE place", () => {
+    // Ticket 6809999 asks for the choice to be a single, commented decision
+    // point rather than something smeared across the code, because Nicole
+    // may want the other answer once she has used this. This asserts what
+    // today's answer IS -- so flipping it is a deliberate act that fails a
+    // test naming the cost, not a quiet edit.
+    //
+    // THE COST AT THE SWITCH: "approved_edits_only" means scoring the
+    // document the user actually approved, which is a DIFFERENT document
+    // from the one already scored and therefore one additional
+    // SCORING_MODEL call on every generate. See STORED_PROJECTION_BASIS's
+    // own comment in src/resumes/tailored-routes.ts.
+    expect(STORED_PROJECTION_BASIS).toBe("all_offered_edits");
+  });
+
+  it("fingerprints the edit, not its label: the same text under a different reason is the same edit", () => {
+    // What a fingerprint covers is exactly what determines the document --
+    // operation, actual anchor, new text -- and nothing cosmetic. A client
+    // that worded `reason` differently between the two requests must not
+    // lose a perfectly good ceiling over it.
+    const base = suggestion(1, APPROVED_TEXT.get(1) as string) as ApprovedSuggestionInput;
+    const reworded: ApprovedSuggestionInput = {
+      ...base,
+      reason: "An entirely different explanation, invented for this test.",
+    };
+    expect(suggestionFingerprint(reworded)).toBe(suggestionFingerprint(base));
+
+    // ...but the TEXT is covered, which is the property the staleness
+    // check above depends on.
+    const retexted = suggestion(
+      1,
+      "Different replacement text entirely.",
+    ) as ApprovedSuggestionInput;
+    expect(suggestionFingerprint(retexted)).not.toBe(suggestionFingerprint(base));
+    expect(retexted.suggestionId).toBe(base.suggestionId);
+
+    // ...as is which paragraph it lands on, and an insertion is never the
+    // same edit as a replacement carrying identical text.
+    const elsewhere = suggestion(3, APPROVED_TEXT.get(1) as string) as ApprovedSuggestionInput;
+    expect(suggestionFingerprint(elsewhere)).not.toBe(suggestionFingerprint(base));
+    const inserted: ApprovedSuggestionInput = {
+      suggestionId: base.suggestionId,
+      requestedAnchor: base.requestedAnchor,
+      actualAnchor: base.actualAnchor,
+      placement: base.placement,
+      reason: base.reason,
+      operation: "insert_after",
+      insertedText: APPROVED_TEXT.get(1) as string,
+    };
+    expect(suggestionFingerprint(inserted)).not.toBe(suggestionFingerprint(base));
+
+    // It carries no readable trace of the wording it describes.
+    const digest = suggestionFingerprint(base);
+    expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(digest).not.toContain(APPROVED_TEXT.get(1) as string);
+  });
+});
 
 describe("an approved insertion", () => {
   it("adds a paragraph to the generated file, stores what it was, and leaves the source resume alone", async () => {
