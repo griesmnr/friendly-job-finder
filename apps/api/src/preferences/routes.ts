@@ -1,7 +1,7 @@
 import {
   DATA_SOURCE_IDS,
-  MAX_ANNUAL_SALARY_USD,
   type DataSourceId,
+  MAX_ANNUAL_SALARY_USD,
   type SearchPreferencesResponse,
   type SuggestedTitlesResponse,
   isDataSourceId,

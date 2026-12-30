@@ -2,6 +2,7 @@ import {
   type ApplicationPreferences,
   DISABILITY_STATUS_OPTIONS,
   GENDER_OPTIONS,
+  MAX_ANNUAL_SALARY_USD,
   PRONOUN_OPTIONS,
   RACE_OPTIONS,
   VETERAN_STATUS_OPTIONS,
@@ -367,6 +368,31 @@ describe("GET/PUT /application-preferences", () => {
         minAnnualSalaryUsd: 100_000,
       });
     });
+
+    // Ticket 5284798 scope addition: this file had NO test at all for the
+    // MAX_ANNUAL_SALARY_USD upper bound before this ticket -- the invalid[]
+    // table above covers negative/non-numeric fixedSalaryAskUsd/
+    // minAnnualSalaryUsd but never a too-large one, and nothing asserted
+    // the cap value itself is accepted. This is the enforcement site the
+    // consolidation review called the real hazard (apps/web's copy is a
+    // pre-flight courtesy only), so the boundary is pinned here precisely.
+    it("accepts exactly MAX_ANNUAL_SALARY_USD for both fixedSalaryAskUsd and minAnnualSalaryUsd", async () => {
+      const app = buildApp({ logger: false });
+      const { token } = await newSignedInUser("salary-fields-exactly-max@example.com");
+      const payload = {
+        ...NICOLE,
+        salaryAsk: "fixed_amount" as const,
+        fixedSalaryAskUsd: MAX_ANNUAL_SALARY_USD,
+        minAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD,
+      };
+
+      const saved = await request(app, "PUT", PREFS_URL, token, payload);
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toMatchObject({
+        fixedSalaryAskUsd: MAX_ANNUAL_SALARY_USD,
+        minAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD,
+      });
+    });
   });
 
   it("trims text, stores blank text as null, and de-duplicates AI tools", async () => {
@@ -586,6 +612,15 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["travel over 100%", { ...NICOLE, maxTravelPercent: 101 }, "maxTravelPercent"],
     ["a negative salary floor", { ...NICOLE, minAnnualSalaryUsd: -1 }, "minAnnualSalaryUsd"],
     ["a salary floor as a string", { ...NICOLE, minAnnualSalaryUsd: "100k" }, "minAnnualSalaryUsd"],
+    // Ticket 5284798: this table had no over-the-cap case for either salary
+    // field before this ticket, so MAX_ANNUAL_SALARY_USD + 1 was never
+    // actually asserted rejected here -- only the unrelated negative/
+    // string-typed cases above were.
+    [
+      "a salary floor one over MAX_ANNUAL_SALARY_USD",
+      { ...NICOLE, minAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD + 1 },
+      "minAnnualSalaryUsd",
+    ],
     ["an unknown submission mode", { ...NICOLE, submissionMode: "auto" }, "submissionMode"],
     ["a null submission mode", { ...NICOLE, submissionMode: null }, "submissionMode"],
     ["an unknown salary ask", { ...NICOLE, salaryAsk: "range_average" }, "salaryAsk"],
@@ -600,6 +635,11 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
       "fixedSalaryAskUsd",
     ],
     ["a negative fixed salary amount", { ...NICOLE, fixedSalaryAskUsd: -1 }, "fixedSalaryAskUsd"],
+    [
+      "a fixed salary amount one over MAX_ANNUAL_SALARY_USD",
+      { ...NICOLE, fixedSalaryAskUsd: MAX_ANNUAL_SALARY_USD + 1 },
+      "fixedSalaryAskUsd",
+    ],
     [
       "a fixed salary amount as a string",
       { ...NICOLE, fixedSalaryAskUsd: "140k" },

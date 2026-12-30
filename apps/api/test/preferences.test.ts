@@ -1,3 +1,4 @@
+import { MAX_ANNUAL_SALARY_USD } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
@@ -1482,6 +1483,45 @@ describe("PUT /preferences", () => {
         url: "/preferences",
         cookies: { [SESSION_COOKIE_NAME]: token },
         payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: Number.MAX_SAFE_INTEGER },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect((response.json() as { error: string }).error).toBe("invalid_min_annual_salary_usd");
+    });
+
+    // Ticket 5284798 scope addition: the suite above tested well past the
+    // cap (Number.MAX_SAFE_INTEGER) but never the boundary itself. A
+    // reviewer mutated the (client-side) check from `> MAX` to `>= MAX` and
+    // the mutation survived -- nothing here would have caught an
+    // off-by-one that started rejecting the cap value itself.
+    it("accepts exactly MAX_ANNUAL_SALARY_USD -- the cap is inclusive", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-exactly-max@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(
+        (response.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
+      ).toBe(MAX_ANNUAL_SALARY_USD);
+    });
+
+    it("rejects MAX_ANNUAL_SALARY_USD + 1 with a clean 400", async () => {
+      const app = buildApp({ logger: false });
+      const user = await createUser("min-salary-max-plus-one@example.com");
+      const token = await signInAs(user.id);
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/preferences",
+        cookies: { [SESSION_COOKIE_NAME]: token },
+        payload: { ...VALID_PAYLOAD, minAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD + 1 },
       });
 
       expect(response.statusCode).toBe(400);
