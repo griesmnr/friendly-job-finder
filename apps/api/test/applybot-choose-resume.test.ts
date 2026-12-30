@@ -602,7 +602,10 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
       tailored: { id: "t1", resumeId: "b", offeredEditsCeilingScore: null },
     });
     expect(choice.kind === "ask" && choice.question.options).toEqual([
-      { value: "tailored:t1", label: 'Tailored for this job, from "B" (projected match not recorded)' },
+      {
+        value: "tailored:t1",
+        label: 'Tailored for this job, from "B" (projected match not recorded)',
+      },
       { value: "a", label: "A" },
       { value: "b", label: "B" },
       { value: "c", label: "C" },
