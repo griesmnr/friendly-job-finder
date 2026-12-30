@@ -14836,6 +14836,35 @@ describe("DashboardPage", () => {
       ).toEqual([]);
       consoleError.mockRestore();
     });
+
+    it("leaves the tailoring dialog's own Close button WORKING while the editor is open -- the dead control 045b797 measured is gone with the guard", async () => {
+      // 045b797's second finding, by probe: with the editor open, the
+      // tailoring dialog's Close was "present, enabled, keyboard-reachable
+      // and does nothing", because b42b56b's `onClose` guard
+      // (`if (jobDescriptionApplication) return;`) swallowed the close to
+      // protect an Opus-funded suggestion set underneath. `c0e33b2` removed
+      // the guard with the stacking it served; this pins that the control
+      // works again in the one state that can still reach it.
+      const { fetchMock } = mockFetchForHandDescribedRow({
+        alreadyDescribed: "We are hiring a widget calibrator.",
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("tailor-resume-button"));
+      const cardButton = screen.getByTestId("job-description-button");
+      cardButton.focus();
+      fireEvent.click(cardButton);
+      await screen.findByTestId("job-description-dialog");
+
+      fireEvent.click(screen.getByTestId("close-tailored-resume-dialog"));
+
+      expect(screen.queryByTestId("tailored-resume-dialog")).not.toBeInTheDocument();
+      // The editor is untouched by that press -- closing the one underneath
+      // is not a reason to close the one on top.
+      expect(screen.getByTestId("job-description-dialog")).toBeInTheDocument();
+    });
   });
 
   /**
