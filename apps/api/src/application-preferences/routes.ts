@@ -5,6 +5,8 @@ import {
   DISABILITY_STATUS_OPTIONS,
   GENDER_OPTIONS,
   MAX_ANNUAL_SALARY_USD,
+  MAX_TRAVEL_PERCENT,
+  MAX_YEARS_OF_EXPERIENCE,
   PRONOUN_OPTIONS,
   RACE_OPTIONS,
   SALARY_ASKS,
@@ -100,13 +102,16 @@ const MAX_LIST_ENTRIES = 50;
 /** Longest skill or AI tool name. */
 const MAX_NAME_LENGTH = 100;
 
-const MAX_YEARS_OF_EXPERIENCE = 80;
 // MAX_ANNUAL_SALARY_USD (bound on fixedSalaryAskUsd/minAnnualSalaryUsd
 // below) moved to packages/shared by ticket 5284798 -- see its doc comment
 // there. Previously exported from here (ticket af70329) so ApplyBot's fill
 // plan (fields/plan.ts) could share the same value without a fourth copy;
 // submission/index.ts now imports it from @friendly-job-finder/shared
 // directly instead.
+// MAX_YEARS_OF_EXPERIENCE and MAX_TRAVEL_PERCENT (bounds on
+// yearsOfExperience/maxTravelPercent below) moved to packages/shared by
+// ticket 115414f, finishing the set 5284798 named but left -- see their
+// doc comments there.
 
 /** Deliberately loose: something@something.tld, no spaces. */
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -306,7 +311,7 @@ const APPLICATION_PREFERENCES_PARSERS = {
   currentLocation: optionalText(MAX_ENTRY_LENGTH),
   willingToRelocate: optionalBoolean,
   officeDaysOk: optionalBoolean,
-  maxTravelPercent: optionalInteger(0, 100),
+  maxTravelPercent: optionalInteger(0, MAX_TRAVEL_PERCENT),
   salaryAsk,
   fixedSalaryAskUsd: optionalInteger(0, MAX_ANNUAL_SALARY_USD),
   minAnnualSalaryUsd: optionalInteger(0, MAX_ANNUAL_SALARY_USD),

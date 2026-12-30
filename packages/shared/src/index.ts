@@ -997,6 +997,57 @@ export function isSalaryAsk(value: unknown): value is SalaryAsk {
  */
 export const MAX_ANNUAL_SALARY_USD = 10_000_000;
 
+/**
+ * Plausible upper bound on years of professional experience. Unlike
+ * `MAX_ANNUAL_SALARY_USD`, this is not protecting a Postgres column from
+ * overflow (even `Number.MAX_SAFE_INTEGER` years would fit a 4-byte
+ * `integer`) -- it exists only to reject garbage input the same way the
+ * salary cap does.
+ *
+ * Consolidated here by ticket 115414f, following 5284798's precedent for
+ * the identical shape of duplication: `apps/api/src/application-
+ * preferences/routes.ts` (`yearsOfExperience` on /application-preferences,
+ * the real enforcement) and `apps/web/src/lib/applicationPreferencesForm.ts`
+ * (`INTEGER_FIELDS.yearsOfExperience.max`, a client-side pre-flight courtesy
+ * only -- a drift there would surface as a stale client threshold, never a
+ * wrong stored value).
+ */
+export const MAX_YEARS_OF_EXPERIENCE = 80;
+
+/**
+ * Upper bound on `maxTravelPercent`, a 0-100 percentage field. Unlike the
+ * two constants above, this number is not an independent business
+ * decision -- it is the mathematical maximum of "percent" itself, so there
+ * is no realistic scenario where the two copies could drift to different
+ * but still-defensible values the way a salary or experience cap might.
+ * Consolidated anyway by ticket 115414f for one reason that survives
+ * scrutiny: so `INTEGER_FIELDS` below is either all shared-imported bounds
+ * or none, not a mix that reads arbitrary.
+ *
+ * CORRECTED by that ticket's opus review, 2026-12-30: this comment also
+ * claimed consolidation gave "a future decision to cap travel below 100 ...
+ * one place to make it". That is FALSE, and the review named the other two.
+ * Capping travel at 60 would need (a) this constant, (b) a NEW migration
+ * re-adding `max_travel_percent BETWEEN 0 AND N` -- otherwise the route
+ * rejects 70 with a 400 while the database happily holds it -- and (c) a
+ * deliberate decision NOT to touch `singlePercentageIn`
+ * (`apps/api/src/applybot/fields/vocabulary.ts`), which bounds a percentage
+ * parsed out of a third party's job posting and must not follow this cap.
+ * Three places, one of which must deliberately not change.
+ *
+ * On (b): do NOT make the migration import this constant. A migration is a
+ * frozen historical record; templating a live value into its CHECK means a
+ * database built from scratch gets the new bound while an existing one keeps
+ * the old, with identical migration history. A new migration written at the
+ * moment of the decision, with that moment's literal, is the only safe shape.
+ *
+ * Previously two independent copies that happened to agree on 100:
+ * `apps/api/src/application-preferences/routes.ts` (the real enforcement)
+ * and `apps/web/src/lib/applicationPreferencesForm.ts`
+ * (`INTEGER_FIELDS.maxTravelPercent.max`, a pre-flight courtesy only).
+ */
+export const MAX_TRAVEL_PERCENT = 100;
+
 /** Skill ratings are whole numbers in this inclusive range (e.g. Python 7/10). */
 export const SKILL_RATING_MIN = 0;
 export const SKILL_RATING_MAX = 10;
