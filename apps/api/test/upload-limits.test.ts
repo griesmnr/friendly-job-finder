@@ -412,9 +412,12 @@ interface RawResponse {
  * load with a confident, specific, FALSE diagnosis. The two numbers are also
  * different concepts: the guard bounds "how long before we call this a
  * hang", reasoned from the mechanism (see each test's TIMING comment), while
- * the budget is vitest's unrelated ceiling, which 340ed9b raised purely for
- * contention margin. Coupling them would have silently moved guards for
- * reasons that have nothing to do with what counts as a hang.
+ * the budget is vitest's unrelated ceiling, which 340ed9b raised for two
+ * reasons of its own -- contention margin on "releases the suspended part
+ * iteration" (its per-test decision 2), and on this test so that the 12,000ms
+ * guard it deliberately left alone could reach its own message at all before
+ * the budget fired (decision 3). Coupling them would have silently moved
+ * guards for reasons that have nothing to do with what counts as a hang.
  *
  * So the pair is VERIFIED instead, never computed: ticket f8913e0's
  * test/upload-limits-guard-coherence.test.ts parses this file and fails if

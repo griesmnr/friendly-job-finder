@@ -54,8 +54,8 @@ import { describe, expect, it } from "vitest";
 // measurement.
 //
 // A CHECK THAT CANNOT FAIL IS NOT EVIDENCE, and here the artefact IS a
-// check, so that applies twice over. Every way this walker could go blind is
-// itself a failure, never a skip:
+// check, so that applies twice over. Every way this walker could read a
+// budget WRONGLY is itself a failure, never a skip:
 //
 //  * an unresolvable guard or budget expression fails (it is not ignored),
 //  * a guard call outside any `it` fails (no budget can be established),
@@ -63,11 +63,41 @@ import { describe, expect, it } from "vitest";
 //  * a `readOneResponse` call the test-body walk did not reach fails, by
 //    comparing against a whole-file count of the same callee,
 //  * finding zero guards at all fails,
-//  * an `it`/`test` form this walker does not understand fails.
+//  * an `it`/`test`/`describe` form this walker does not understand fails --
+//    `it.each(...)()`, `it.skipIf(...)()`, `describe.each(...)()`, a
+//    multi-dot chain, `it.todo`,
+//  * an options object carrying a property whose NAME is not statically
+//    knowable fails: a spread (`{ ...opts }`), a computed key
+//    (`{ ["timeout"]: N }`), a method or an accessor could each hide a
+//    `timeout` this walker would otherwise never see.
+//
+// A BUDGET DECLARED ON THE ENCLOSING `describe` IS READ, not ignored. Probed
+// on this branch under vitest 2.1.9: `describe(name, { timeout: N }, fn)` and
+// `describe(name, fn, N)` both bind every test inside, an inner `it`'s own
+// budget overrides the suite's, and an inner `describe`'s overrides an outer
+// one's. The walker tracks suite options on the way down to match. It did not
+// before f8913e0's review, and that was the ticket's own named worst case:
+// with the budget hoisted to `describe(..., { timeout: 20_000 })` the walker
+// read 5,000ms and reported a 12,000ms guard as unable to ever fire --
+// specific, confident and false -- while the same hoist at `{ timeout: 2_000 }`
+// passed a genuinely incoherent pair.
+//
+// WHAT IT DELIBERATELY DOES NOT COVER, stated rather than over-claimed: the
+// list above used to say every `it` form it did not understand fails, and the
+// review refuted that. It finds guards by the helper's NAME, so a call that
+// reaches `readOneResponse` under another name is never examined at all --
+// `const read = readOneResponse; read(s, b, 60_000)`, a `.call`/`.apply`/
+// `.bind`, or an import rename. The whole-file count cannot catch those
+// either: it counts calls to the same name. Nothing in this file is written
+// that way, and the check is GREEN on such a mutant; that is a known limit,
+// not a claim. The sequential sum likewise accounts for guard time only, not
+// for a `setTimeout` sleep spending the same budget (named as a follow-up at
+// review).
 //
 // Its own catching power is demonstrated in the second describe block below,
 // which runs the same analysis over inline source fragments carrying the two
-// real historical values and the synthetic `60_000`.
+// real historical values, the synthetic `60_000`, and every budget form it
+// claims to read -- including the two the review found it read wrongly.
 // --------------------------------------------------------------------------
 
 const TARGET_RELATIVE_PATH = "test/upload-limits.test.ts";
@@ -151,6 +181,25 @@ const RECOGNIZED_TEST_CALLEES = new Set([
   "test.concurrent",
 ]);
 
+/**
+ * Suite callees whose arguments this check knows how to read. vitest's
+ * `describe` (and its `suite` alias) take the same budget forms as `it`, and
+ * apply them to every test inside -- so an unrecognized one is a failure for
+ * exactly the reason an unrecognized `it` is.
+ */
+const RECOGNIZED_SUITE_CALLEES = new Set([
+  "describe",
+  "suite",
+  "describe.only",
+  "suite.only",
+  "describe.skip",
+  "suite.skip",
+  "describe.concurrent",
+  "suite.concurrent",
+  "describe.sequential",
+  "suite.sequential",
+]);
+
 function calleeText(node: ts.CallExpression): string | undefined {
   const target = node.expression;
   if (ts.isIdentifier(target)) return target.text;
@@ -163,6 +212,16 @@ function calleeText(node: ts.CallExpression): string | undefined {
 function looksLikeTestCallee(text: string | undefined): boolean {
   if (text === undefined) return false;
   return text === "it" || text === "test" || text.startsWith("it.") || text.startsWith("test.");
+}
+
+function looksLikeSuiteCallee(text: string | undefined): boolean {
+  if (text === undefined) return false;
+  return (
+    text === "describe" ||
+    text === "suite" ||
+    text.startsWith("describe.") ||
+    text.startsWith("suite.")
+  );
 }
 
 /**
@@ -239,6 +298,101 @@ function lineOf(source: ts.SourceFile, node: ts.Node): number {
   return source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
 }
 
+interface DeclaredBudget {
+  /** The budget this call declares, where this check can read it. */
+  readonly valueMs?: number;
+  /** Source text of a declared budget that could not be resolved to a number. */
+  readonly unresolvable?: string;
+  /** How it was written, e.g. "{ timeout: 15_000 }" -- for the failure message. */
+  readonly asWritten?: string;
+  /** Reasons the declaration cannot be read at all. Never empty-and-ignored. */
+  readonly failures: readonly string[];
+}
+
+/** A budget declared on an enclosing `describe`, inherited by tests inside it. */
+interface SuiteBudget {
+  readonly valueMs?: number;
+  readonly unresolvable?: string;
+  /** e.g. 'declared on the enclosing `describe("block")` as { timeout: 20_000 }'. */
+  readonly source: string;
+}
+
+function nameOf(call: ts.CallExpression, source: ts.SourceFile): string {
+  const nameArg = call.arguments[0];
+  if (nameArg === undefined) return "(unnamed)";
+  return ts.isStringLiteralLike(nameArg) ? nameArg.text : nameArg.getText(source);
+}
+
+/**
+ * The budget declared ON one `it`/`test`/`describe` call, read from its
+ * post-name arguments exactly as authored. vitest accepts `(name, fn)`,
+ * `(name, fn, timeout)`, `(name, { timeout }, fn)` and `(name, fn, { timeout })`,
+ * for suites as well as tests.
+ *
+ * AN OBJECT PROPERTY IS READ ONLY WHERE ITS NAME IS STATICALLY KNOWABLE.
+ * `{ timeout: N }`, `{ "timeout": N }` and the shorthand `{ timeout }` all
+ * name their property in the source, so all three are read -- the shorthand
+ * through the same `const` map a guard expression uses. A spread, a computed
+ * key, a method and an accessor do not, so each is an instrument FAILURE: any
+ * of them could carry a `timeout` that would otherwise be read as "no budget
+ * declared". f8913e0's review measured what that costs -- with
+ * `const timeout = 2_000; it(..., { timeout }, ...)` this check reported the
+ * budget as 5,000ms, where vitest bound 2,000ms, and stayed green over two
+ * incoherent 3,000ms guards.
+ */
+function readDeclaredBudget(
+  call: ts.CallExpression,
+  callee: string,
+  consts: ReadonlyMap<string, number>,
+  source: ts.SourceFile,
+  fileName: string,
+): DeclaredBudget {
+  const failures: string[] = [];
+  const line = lineOf(source, call);
+  let valueMs: number | undefined;
+  let unresolvable: string | undefined;
+  let asWritten: string | undefined;
+
+  const take = (value: number | undefined, text: string, written: string): void => {
+    if (value === undefined) unresolvable = text;
+    else {
+      valueMs = value;
+      asWritten = written;
+    }
+  };
+
+  for (const arg of call.arguments.slice(1)) {
+    if (ts.isObjectLiteralExpression(arg)) {
+      for (const prop of arg.properties) {
+        if (ts.isShorthandPropertyAssignment(prop)) {
+          if (prop.name.text !== "timeout") continue;
+          take(consts.get(prop.name.text), prop.name.text, `{ timeout: ${prop.name.text} }`);
+          continue;
+        }
+        if (
+          ts.isPropertyAssignment(prop) &&
+          (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
+        ) {
+          if (prop.name.text !== "timeout") continue;
+          const text = prop.initializer.getText(source);
+          take(resolveNumber(prop.initializer, consts), text, `{ timeout: ${text} }`);
+          continue;
+        }
+        failures.push(
+          `${fileName}:${line}: the options object on \`${callee}\` carries a property this check cannot name statically (\`${prop.getText(
+            source,
+          )}\`), so a \`timeout\` could be hiding in it and every budget inside would be read as the package default. Write the budget as a plain \`{ timeout: <number> }\` property.`,
+        );
+      }
+    } else if (!ts.isFunctionLike(arg)) {
+      const text = arg.getText(source);
+      take(resolveNumber(arg, consts), text, text);
+    }
+  }
+
+  return { valueMs, unresolvable, asWritten, failures };
+}
+
 function analyze(fileName: string, text: string, fallbackBudgetMs: number): Analysis {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
   const instrumentFailures: string[] = [];
@@ -286,9 +440,43 @@ function analyze(fileName: string, text: string, fallbackBudgetMs: number): Anal
     ts.forEachChild(node, (child) => collectGuards(child, into));
   };
 
-  const walk = (node: ts.Node): void => {
+  const walk = (node: ts.Node, suite: SuiteBudget | undefined): void => {
     if (ts.isCallExpression(node)) {
       const callee = calleeText(node);
+
+      // A `describe` can declare the budget of every test inside it, in the
+      // same forms an `it` accepts (probed under vitest 2.1.9 -- see this
+      // file's header). Tracked on the way DOWN, so an inner `it` that
+      // declares nothing inherits it; an inner `describe` that declares one
+      // replaces it.
+      if (looksLikeSuiteCallee(callee)) {
+        const line = lineOf(source, node);
+        if (callee === undefined || !RECOGNIZED_SUITE_CALLEES.has(callee)) {
+          instrumentFailures.push(
+            `${fileName}:${line}: \`${
+              callee ?? node.expression.getText(source)
+            }\` is a suite form this check does not understand, so a budget it declares for the tests inside it cannot be read. Teach this check that form, or use a plain \`describe\`.`,
+          );
+          return;
+        }
+        const declared = readDeclaredBudget(node, callee, consts, source, fileName);
+        instrumentFailures.push(...declared.failures);
+        let inner = suite;
+        if (declared.valueMs !== undefined) {
+          inner = {
+            valueMs: declared.valueMs,
+            source: `declared on the enclosing \`${callee}("${nameOf(node, source)}")\` as ${declared.asWritten}`,
+          };
+        } else if (declared.unresolvable !== undefined) {
+          inner = {
+            unresolvable: declared.unresolvable,
+            source: `declared on the enclosing \`${callee}("${nameOf(node, source)}")\``,
+          };
+        }
+        ts.forEachChild(node, (child) => walk(child, inner));
+        return;
+      }
+
       if (looksLikeTestCallee(callee)) {
         const line = lineOf(source, node);
         if (callee === undefined || !RECOGNIZED_TEST_CALLEES.has(callee)) {
@@ -299,41 +487,24 @@ function analyze(fileName: string, text: string, fallbackBudgetMs: number): Anal
           );
           return;
         }
-        const nameArg = node.arguments[0];
-        const name =
-          nameArg !== undefined && ts.isStringLiteralLike(nameArg)
-            ? nameArg.text
-            : (nameArg?.getText(source) ?? "(unnamed)");
+        const name = nameOf(node, source);
 
-        // vitest accepts `it(name, fn)`, `it(name, fn, timeout)`,
-        // `it(name, fn, { timeout })` and `it(name, { timeout }, fn)`.
+        // Precedence, as vitest applies it: a budget on the `it` beats one on
+        // the enclosing `describe`, which beats the package default. An `it`
+        // that declares a budget this check CANNOT read does not fall back to
+        // the suite -- that would be guessing; it fails below instead.
+        const own = readDeclaredBudget(node, callee, consts, source, fileName);
+        instrumentFailures.push(...own.failures);
         let budgetMs = fallbackBudgetMs;
         let budgetSource = "vitest's package default";
-        let budgetUnresolvable: string | undefined;
-        for (const arg of node.arguments.slice(1)) {
-          if (ts.isObjectLiteralExpression(arg)) {
-            for (const prop of arg.properties) {
-              if (
-                ts.isPropertyAssignment(prop) &&
-                ts.isIdentifier(prop.name) &&
-                prop.name.text === "timeout"
-              ) {
-                const value = resolveNumber(prop.initializer, consts);
-                if (value === undefined) budgetUnresolvable = prop.initializer.getText(source);
-                else {
-                  budgetMs = value;
-                  budgetSource = `declared on \`${callee}\` as { timeout: ${prop.initializer.getText(source)} }`;
-                }
-              }
-            }
-          } else if (!ts.isFunctionLike(arg)) {
-            const value = resolveNumber(arg, consts);
-            if (value === undefined) budgetUnresolvable = arg.getText(source);
-            else {
-              budgetMs = value;
-              budgetSource = `declared on \`${callee}\` as ${arg.getText(source)}`;
-            }
-          }
+        let budgetUnresolvable = own.unresolvable;
+        if (own.valueMs !== undefined) {
+          budgetMs = own.valueMs;
+          budgetSource = `declared on \`${callee}\` as ${own.asWritten}`;
+        } else if (own.unresolvable === undefined && suite !== undefined) {
+          budgetSource = suite.source;
+          if (suite.valueMs !== undefined) budgetMs = suite.valueMs;
+          else budgetUnresolvable = suite.unresolvable;
         }
 
         const guards: GuardSite[] = [];
@@ -350,9 +521,9 @@ function analyze(fileName: string, text: string, fallbackBudgetMs: number): Anal
         return;
       }
     }
-    ts.forEachChild(node, walk);
+    ts.forEachChild(node, (child) => walk(child, suite));
   };
-  walk(source);
+  walk(source, undefined);
 
   if (totalGuardCalls !== guardCallsInsideTests) {
     instrumentFailures.push(
@@ -457,9 +628,21 @@ describe(`${TARGET_RELATIVE_PATH}: every read guard sits under its own test's bu
   it("commits no more total guard time, per test, than that test's budget allows", () => {
     const analysis = analyzeTargetFile();
     // Exact match against the pinned pre-existing case: a NEW overcommit
-    // fails here, and so does a change to the pinned one. If a pinned entry
-    // has been fixed, delete it from ACKNOWLEDGED_SEQUENTIAL_OVERCOMMIT.
-    expect(sequentialOvercommits(analysis)).toEqual(
+    // fails here, and so does a change to the pinned one -- INCLUDING fixing
+    // it. The instruction for that case has to live in the assertion message
+    // and not only in this comment: f8913e0's review measured the failure and
+    // found a bare `expected [] to deeply equal [ {...} ]` diff, which tells
+    // the developer who fixed the overcommit nothing about why their fix is
+    // red or what to delete.
+    expect(
+      sequentialOvercommits(analysis),
+      "the set of tests whose guards sum to more than their own budget has changed. " +
+        "If you FIXED a pinned overcommit, that is this check working: delete that entry " +
+        "from ACKNOWLEDGED_SEQUENTIAL_OVERCOMMIT at the top of this file (received [] " +
+        "against a pinned entry means exactly that). If a NEW test overcommits, fix the " +
+        "PAIR -- decide which number is wrong -- rather than adding an entry; the one " +
+        "entry pinned here is pre-existing and its reasons are on that constant",
+    ).toEqual(
       ACKNOWLEDGED_SEQUENTIAL_OVERCOMMIT.map((entry) => ({
         testName: entry.testName,
         guardsMs: [...entry.guardsMs],
@@ -492,16 +675,29 @@ describe(`${TARGET_RELATIVE_PATH}: every read guard sits under its own test's bu
 // path is never exercised is indistinguishable from one that cannot fail.
 // --------------------------------------------------------------------------
 
-function fragment(body: string): string {
-  return `
+const FRAGMENT_PREAMBLE = `
     const SHORT_TIMEOUT_MS = 600;
     const TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS = 3_000;
+    const timeout = 2_000;
     function readOneResponse(s: unknown, b: unknown, timeoutMs: number): Promise<unknown> {
       return Promise.resolve([s, b, timeoutMs]);
-    }
+    }`;
+
+function fragment(body: string): string {
+  return `${FRAGMENT_PREAMBLE}
     describe("block", () => {
 ${body}
     });
+  `;
+}
+
+/**
+ * Same, but the SUITE call is the thing under test: `%BODY%` is replaced by
+ * the suite function, so the describe's own arguments can be varied around it.
+ */
+function suiteFragment(suiteCall: string, body: string): string {
+  return `${FRAGMENT_PREAMBLE}
+    ${suiteCall.replace("%BODY%", `() => {\n${body}\n    }`)}
   `;
 }
 
@@ -643,5 +839,162 @@ describe("the coherence check itself fails on an incoherent pair", () => {
     expect(analysis.instrumentFailures).toEqual([]);
     expect(analysis.tests[0].budgetMs).toBe(15_000);
     expect(perCallIncoherences(analysis)).toEqual([]);
+  });
+
+  // ------------------------------------------------------------------------
+  // THE TWO FORMS f8913e0's REVIEW FOUND READ WRONGLY, and the rest of the
+  // budget surface around them. Each case below is the review's own mutant:
+  // before the fix the first produced a confident FALSE diagnosis and the
+  // third and fourth passed over a genuinely incoherent pair.
+  // ------------------------------------------------------------------------
+
+  it("reads a budget declared on the enclosing describe, object form", () => {
+    // The review's false-diagnosis mutant: the budget hoisted to the suite and
+    // dropped from the `it`. Read as the package default this reported a
+    // 12,000ms guard as unable to ever fire against 5,000ms. The real budget
+    // is 20,000ms and the pair is coherent.
+    const analysis = analyze(
+      "fragment.ts",
+      suiteFragment(
+        'describe("a request that never finishes arriving", { timeout: 20_000 }, %BODY%);',
+        `      it("does not cancel a request whose body already arrived", async () => {
+        await readOneResponse(socket, buffered, SHORT_TIMEOUT_MS * 20);
+      });`,
+      ),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toEqual([]);
+    expect(analysis.tests[0].budgetMs).toBe(20_000);
+    expect(analysis.tests[0].budgetSource).toContain("enclosing");
+    expect(perCallIncoherences(analysis)).toEqual([]);
+  });
+
+  it("reads a budget declared on the enclosing describe, positional form", () => {
+    // `describe(name, fn, N)` binds every test inside too -- probed, not
+    // assumed. This is the review's silent-pass mutant: a 2,400ms guard over a
+    // real 2,000ms budget, which used to be 15 green.
+    const analysis = analyze(
+      "fragment.ts",
+      suiteFragment(
+        'describe("block", %BODY%, 2_000);',
+        `      it("answers 408 and stops waiting", async () => {
+        await readOneResponse(socket, buffered, SHORT_TIMEOUT_MS * 4);
+      });`,
+      ),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toEqual([]);
+    expect(analysis.tests[0].budgetMs).toBe(2_000);
+    const problems = perCallIncoherences(analysis);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("2400ms is not under the 2000ms budget");
+  });
+
+  it("lets an inner it's own budget override the enclosing describe's", () => {
+    const analysis = analyze(
+      "fragment.ts",
+      suiteFragment(
+        'describe("block", { timeout: 20_000 }, %BODY%);',
+        `      it("tightened to 1s", async () => {
+        await readOneResponse(socket, buffered, 2_000);
+      }, 1_000);
+      it("inherits the suite's 20s", async () => {
+        await readOneResponse(socket, buffered, 12_000);
+      });`,
+      ),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toEqual([]);
+    expect(analysis.tests[0].budgetMs).toBe(1_000);
+    expect(analysis.tests[1].budgetMs).toBe(20_000);
+    const problems = perCallIncoherences(analysis);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("not under the 1000ms budget");
+  });
+
+  it("resolves the object shorthand a named const makes natural", () => {
+    // `const timeout = 2_000; it(..., { timeout }, ...)`. The review's F2
+    // mutant: read as "no budget declared" this was 15 green over two
+    // 3,000ms guards that vitest gives 2,000ms to finish in.
+    const analysis = analyze(
+      "fragment.ts",
+      fragment(`      it("leaves the keep-alive connection usable", { timeout }, async () => {
+        await readOneResponse(socket, buffered, TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS);
+        await readOneResponse(socket, buffered, TRUNCATED_UPLOAD_RESPONSE_TIMEOUT_MS);
+      });`),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toEqual([]);
+    expect(analysis.tests[0].budgetMs).toBe(2_000);
+    expect(perCallIncoherences(analysis)).toHaveLength(2);
+  });
+
+  it("reads a string-keyed timeout", () => {
+    const analysis = analyze(
+      "fragment.ts",
+      fragment(`      it("string key", { "timeout": 2_000 }, async () => {
+        await readOneResponse(socket, buffered, 3_000);
+      });`),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toEqual([]);
+    expect(analysis.tests[0].budgetMs).toBe(2_000);
+    expect(perCallIncoherences(analysis)).toHaveLength(1);
+  });
+
+  it("fails rather than skips on a spread in an options object", () => {
+    const analysis = analyze(
+      "fragment.ts",
+      fragment(`      it("spread", { ...opts }, async () => {
+        await readOneResponse(socket, buffered, 3_000);
+      });`),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toHaveLength(1);
+    expect(analysis.instrumentFailures[0]).toContain("cannot name statically");
+  });
+
+  it("fails rather than skips on a computed key in an options object", () => {
+    const analysis = analyze(
+      "fragment.ts",
+      fragment(`      it("computed", { ["timeout"]: 2_000 }, async () => {
+        await readOneResponse(socket, buffered, 3_000);
+      });`),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toHaveLength(1);
+    expect(analysis.instrumentFailures[0]).toContain("cannot name statically");
+  });
+
+  it("fails rather than skips on a suite form it does not understand", () => {
+    const analysis = analyze(
+      "fragment.ts",
+      suiteFragment(
+        'describe.each([1, 2])("block %i", %BODY%);',
+        `      it("inside a templated suite", async () => {
+        await readOneResponse(socket, buffered, 1_000);
+      });`,
+      ),
+      5_000,
+    );
+    expect(analysis.instrumentFailures.length).toBeGreaterThan(0);
+    expect(analysis.instrumentFailures.join("\n")).toContain(
+      "suite form this check does not understand",
+    );
+  });
+
+  it("fails rather than skips when the enclosing suite's budget cannot be resolved", () => {
+    const analysis = analyze(
+      "fragment.ts",
+      suiteFragment(
+        'describe("block", %BODY%, budgetFromSomewhere());',
+        `      it("inherits an unreadable budget", async () => {
+        await readOneResponse(socket, buffered, 1_000);
+      });`,
+      ),
+      5_000,
+    );
+    expect(analysis.instrumentFailures).toHaveLength(1);
+    expect(analysis.instrumentFailures[0]).toContain("cannot resolve the test budget");
   });
 });
