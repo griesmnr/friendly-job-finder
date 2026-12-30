@@ -78,6 +78,14 @@ import type { PreparedApplication, SubmissionDependencies, SubmissionPage } from
 export const SUBMIT_OBSERVATION_TIMEOUT_MS = 20_000;
 
 /**
+ * How long to let a navigation the click caused finish, before reading the
+ * post-submit DOM. Short on purpose: by this point the observer has either
+ * seen the matched response or given up, so what remains is the browser
+ * committing a document it already has.
+ */
+export const POST_CLICK_LOAD_TIMEOUT_MS = 2_000;
+
+/**
  * Why the click produced no positive verdict. Every member is
  * `needs_human`; they differ only in what the user is told.
  */
@@ -257,6 +265,27 @@ export function createSubmitStep(
     await control.click({ timeout: observationTimeoutMs });
 
     await observer.settle(observationTimeoutMs);
+    // ---- Let a navigation the CLICK caused finish before reading the DOM,
+    // and bound the wait.
+    //
+    // NOT A NAVIGATION THIS CODE INITIATES -- §5.2 forbids that and this is
+    // its opposite: Lever's form is `method="POST"` with no `action`, so
+    // the click navigates, and without this the condition-3 read races the
+    // commit and sees the OLD document, with the form still on it. That
+    // reads as "the form is still on screen", i.e. an unknown, on a
+    // submission that actually went through -- the expensive direction,
+    // because a false unknown costs a question while the user's
+    // application sits submitted.
+    //
+    // Swallowed on timeout rather than thrown: past the boundary a throw
+    // says strictly less than a verdict does, and a page that never
+    // finished loading is simply read as it stands, which fails toward
+    // unknown.
+    try {
+      await page.waitForLoadState("load", { timeout: POST_CLICK_LOAD_TIMEOUT_MS });
+    } catch {
+      // Still mid-navigation, or the context went away. Read what is there.
+    }
     const pageState = (await page.evaluate(
       buildPostSubmitProbeScript(
         prepared.adapter,

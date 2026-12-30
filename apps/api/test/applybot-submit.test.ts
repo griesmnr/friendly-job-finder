@@ -1,0 +1,1043 @@
+import type {
+  ApplicationPreferences,
+  ApplyBotSubmitObservation,
+} from "@friendly-job-finder/shared";
+import { type Browser, type Page, chromium } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import type { PostSubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
+import { readAtsContext } from "../src/applybot/ats/read.js";
+import type { AtsAdapter, SubmitEndpoint } from "../src/applybot/ats/types.js";
+import { readFieldInventory } from "../src/applybot/fields/inventory.js";
+import type { FieldMapper } from "../src/applybot/fields/mapper.js";
+import { buildFillPlan } from "../src/applybot/fields/plan.js";
+import { claimStructuralAll } from "../src/applybot/fields/structural.js";
+import { ApplySubmitBoundaryError, type ClaimedApplyJob } from "../src/applybot/jobs.js";
+import {
+  RENDERED_CHALLENGE_MIN_PX,
+  decideRenderedChallenge,
+  readRenderedChallenge,
+} from "../src/applybot/submission/bot-check.js";
+import { createFillStep } from "../src/applybot/submission/fill.js";
+import { installSubmissionObserver, observerFor } from "../src/applybot/submission/observer.js";
+import { createPlanStep } from "../src/applybot/submission/plan.js";
+import { createSubmitStep, decideSubmitVerdict } from "../src/applybot/submission/submit.js";
+import { locateSubmitControl } from "../src/applybot/submission/submit-control.js";
+import type {
+  PreparedApplication,
+  SubmissionDependencies,
+} from "../src/applybot/submission/types.js";
+import {
+  EDGE_CASE_FORMS,
+  startApplyBotFormFixtureServer,
+} from "./helpers/applybot-form-fixture.js";
+import {
+  type FixtureRoute,
+  type FixtureServer,
+  startFixtureServer,
+} from "./helpers/recording-http-server.js";
+
+// --------------------------------------------------------------------------
+// Ticket 98c9697 (ApplyBot epic 7dfa30b child #8, design
+// docs/applybot-form-filling.md §5.2, §5.4, §6.3, §6.7).
+//
+// THE TICKET THAT MAKES APPLYBOT CLICK A SUBMIT BUTTON. Four properties,
+// one describe block each:
+//
+//   1. §5.4's three conditions, as a pure decision table. Every row that
+//      rejects a way an application gets silently lost has a test that
+//      fails if the row is removed.
+//   2. §5.2's one irreversible action, against a REAL Chromium and a REAL
+//      HTTP server: exactly one POST reaches the server, the verdict comes
+//      from what the server said and what the page then showed, and the
+//      observation record §5.4 asks for is written on every unknown.
+//   3. §6.3's unconditional row: a visible, rendered challenge always
+//      pauses -- driven against the committed `captcha-visible.html`.
+//   4. §6.7's required attestation: the form fills nothing and PAUSES,
+//      structurally, instead of submitting -- driven against the committed
+//      `required-attestation.html`.
+//
+// WHAT IS DELIBERATELY NOT HERE: nothing in this file changes the
+// destination policy. `AUTOMATE_ALLOWLIST` stays empty, every vendor stays
+// `prepare_only`, and the one test that needs the worker to REACH `submit`
+// uses the test-only policy override (../src/applybot/ats/read.ts's
+// `DestinationPolicyFn`) -- which is this ticket's own acceptance
+// criterion, in those words. The worker/database half lives in
+// test/applybot-submit-worker.test.ts; the SIGKILL half, with a real
+// detached process and a real click, in test/applybot-crash-retry.test.ts.
+//
+// Chromium is launched as every other ApplyBot DOM test launches it. The
+// browser hardening is runBrowserJob's (test/applybot-sandbox.test.ts).
+// --------------------------------------------------------------------------
+
+/**
+ * The page's own `document`, for the callbacks below that Playwright
+ * serializes and runs INSIDE Chromium rather than in this Node process.
+ *
+ * Declared here rather than by putting `"lib": ["DOM"]` in
+ * tsconfig.check.json, for the reason that file gives and
+ * test/applybot-egress.test.ts already follows for `window`: `document` in
+ * a Node file is a real mistake this package can make, and admitting the
+ * DOM package-wide to spare these lines would stop it being caught
+ * anywhere. The shape is the narrowest each call site actually needs.
+ */
+declare const document: {
+  querySelector(selector: string): { replaceWith(node: unknown): void } | null;
+  querySelectorAll(selector: string): ArrayLike<{
+    value: string;
+    type: string;
+    checked: boolean;
+  }>;
+  createElement(tag: string): { textContent: string };
+};
+
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+function observed(
+  overrides: Partial<{
+    method: string;
+    url: string;
+    status: number | null;
+    location: string | null;
+    matchedSubmitEndpoint: boolean | null;
+  }> = {},
+) {
+  return {
+    method: "POST",
+    url: "https://jobs.lever.co/acme/123/apply",
+    status: 200,
+    location: null,
+    matchedSubmitEndpoint: true,
+    ...overrides,
+  };
+}
+
+const DECLARED: SubmitEndpoint = {
+  kind: "declared",
+  derivedFrom: "a test",
+  matcher: {
+    method: "POST",
+    originPattern: /^https:\/\/jobs\.lever\.co$/,
+    pathPattern: /\/apply\/?$/,
+    confirmationUrlPattern: /^https:\/\/jobs\.lever\.co\/[^/]+\/[^/]+\/thanks$/,
+  },
+};
+
+/** A page that satisfies §5.4 condition 3's fallback: form gone, no error. */
+const CLEAN_PAGE: PostSubmitProbeResult = {
+  formPresent: false,
+  errorPhrase: null,
+  confirmationFound: null,
+};
+
+// ==========================================================================
+// 1. Design §5.4's three conditions, pure.
+// ==========================================================================
+
+describe("the evidence test for 'has this actually submitted?' (design §5.4)", () => {
+  it("says submitted when all three conditions pass", () => {
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed()],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("submitted");
+  });
+
+  // ---- Condition 1: the matcher.
+  it("can NEVER reach the positive verdict for an uncalibrated vendor", () => {
+    // §5.4: "A vendor with no declared matcher can never reach the positive
+    // verdict, which is the correct default for a vendor we have not
+    // studied." Greenhouse and Ashby are both uncalibrated today, which is
+    // why this is the single most load-bearing row in the table.
+    const verdict = decideSubmitVerdict({
+      endpoint: { kind: "uncalibrated", reason: "submits from JavaScript" },
+      observed: [observed()],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(/no measured submit endpoint/);
+  });
+
+  it("rejects a 200 from telemetry, which is the whole reason one 2xx is not enough", () => {
+    // §5.4: "'Exactly one non-GET to the ATS origin returned 2xx' is
+    // satisfied by telemetry, a draft autosave, a captcha token exchange,
+    // or an analytics beacon." Here the real submit never happened and a
+    // beacon answered 200; the first draft of the design recorded that as
+    // `succeeded`.
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [
+        observed({ url: "https://jobs.lever.co/events/track", matchedSubmitEndpoint: false }),
+      ],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(/no request matched/);
+  });
+
+  it("refuses to pick between two matching requests", () => {
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed(), observed()],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(/2 requests matched/);
+  });
+
+  it("treats a matching request that never completed as unknown", () => {
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed({ status: null })],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(/never completed/);
+  });
+
+  // ---- Condition 2: the response.
+  it("asks the employer-answered question for a 4xx, and NEVER reports failure", () => {
+    // The two-verdict rule, which is the expensive half of §5.4: a
+    // Cloudflare 502 over a STORED application is indistinguishable from a
+    // rejection, so neither may be read as "safely not submitted".
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed({ status: 422 })],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.httpStatus).toBe(422);
+  });
+
+  it("carries the status for a 5xx too -- the Cloudflare case the rule is priced for", () => {
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed({ status: 504 })],
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.httpStatus).toBe(504);
+  });
+
+  it("accepts a 3xx ONLY when its Location is the declared confirmation URL", () => {
+    const toThanks = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [
+        observed({ status: 303, location: "https://jobs.lever.co/acme/123/thanks" }),
+      ],
+      page: CLEAN_PAGE,
+    });
+    expect(toThanks.kind).toBe("submitted");
+
+    // The bug condition 2 exists to prevent: a redirect to an ERROR page
+    // satisfies "any 3xx on the matched endpoint" just as happily.
+    const toError = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [
+        observed({ status: 302, location: "https://jobs.lever.co/acme/123/error" }),
+      ],
+      page: CLEAN_PAGE,
+    });
+    expect(toError.kind).toBe("unknown");
+    expect(toError.kind === "unknown" && toError.detail).toMatch(/does not recognise/);
+  });
+
+  it("treats a 3xx as unknown for a vendor that declared no confirmation URL", () => {
+    const endpoint: SubmitEndpoint = {
+      kind: "declared",
+      derivedFrom: "a test",
+      matcher: {
+        method: "POST",
+        originPattern: /^https:\/\/jobs\.lever\.co$/,
+        pathPattern: /\/apply\/?$/,
+      },
+    };
+    const verdict = decideSubmitVerdict({
+      endpoint,
+      observed: [observed({ status: 303, location: "https://jobs.lever.co/acme/123/thanks" })],
+      page: CLEAN_PAGE,
+    });
+    // "Absent means no redirect is ever evidence for this vendor."
+    expect(verdict.kind).toBe("unknown");
+  });
+
+  // ---- Condition 3: the page.
+  it("rejects a clean 2xx with the form still on screen", () => {
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed()],
+      page: { ...CLEAN_PAGE, formPresent: true },
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(/still on screen/);
+  });
+
+  it("rejects a form-gone page that reads as an error", () => {
+    // The real hole §5.4 found in its own first draft: "a failed submit
+    // that returns a matched 2xx with an error body and re-renders the page
+    // as an error screen removes the form and would have satisfied this
+    // condition."
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed()],
+      page: { ...CLEAN_PAGE, errorPhrase: "something went wrong" },
+    });
+    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(/reads as an error/);
+  });
+
+  it("distinguishes 'this vendor has no assertion' from 'its assertion failed'", () => {
+    // null vs false. Conflating them is how an un-studied vendor's missing
+    // confirmation selector turns into a failed confirmation, and -- worse
+    // in the other direction -- how a vendor whose confirmation page never
+    // appeared gets read as a success because the form happened to be gone.
+    const noAssertion = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed()],
+      page: { formPresent: false, errorPhrase: null, confirmationFound: null },
+    });
+    expect(noAssertion.kind).toBe("submitted");
+
+    const assertionFailed = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed()],
+      page: { formPresent: false, errorPhrase: null, confirmationFound: false },
+    });
+    expect(assertionFailed.kind).toBe("unknown");
+    expect(assertionFailed.kind === "unknown" && assertionFailed.detail).toMatch(
+      /confirmation page never appeared/,
+    );
+  });
+
+  it("lets a vendor's own confirmation assertion carry condition 3 on its own", () => {
+    // "A vendor confirmation assertion satisfies condition 3 most
+    // strongly": with one found, neither the form's presence nor the error
+    // vocabulary is consulted -- a confirmation page that says "try again
+    // if you don't hear from us" is still a confirmation page.
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: [observed()],
+      page: { formPresent: true, errorPhrase: "try again", confirmationFound: true },
+    });
+    expect(verdict.kind).toBe("submitted");
+  });
+});
+
+// ==========================================================================
+// 2. Design §6.3's visible challenge, pure half.
+// ==========================================================================
+
+describe("a visible, rendered challenge (design §6.3)", () => {
+  it("needs BOTH dimensions to clear the threshold", () => {
+    // A 300x0 container is a collapsed placeholder, which §6.3 hands to the
+    // destination policy, not to the unconditional pause. An `||` here
+    // would stop every Greenhouse application whose captcha had not drawn.
+    expect(
+      decideRenderedChallenge([
+        { selector: "html > body", marker: ".h-captcha", width: 304, height: 0 },
+      ]).kind,
+    ).toBe("none");
+    expect(
+      decideRenderedChallenge([
+        { selector: "html > body", marker: ".h-captcha", width: 304, height: 78 },
+      ]).kind,
+    ).toBe("rendered");
+  });
+
+  it("ignores a 1x1 invisible-check placeholder and catches a real widget", () => {
+    expect(
+      decideRenderedChallenge([
+        { selector: "a", marker: "[data-sitekey]", width: 1, height: 1 },
+      ]).kind,
+    ).toBe("none");
+    expect(RENDERED_CHALLENGE_MIN_PX).toBeGreaterThan(1);
+  });
+
+  it("is `none` for a form with no challenge at all", () => {
+    expect(decideRenderedChallenge([]).kind).toBe("none");
+  });
+});
+
+// ==========================================================================
+// 3. §5.2's one irreversible action, against a real browser and a real
+//    server.
+// ==========================================================================
+
+/**
+ * A form whose every control the plan can answer from stored preferences,
+ * so `fill` has something to fill and `submit` has something to send. Its
+ * action is a parameter because each test wants a different server answer.
+ */
+function formPosting(action: string): string {
+  return `<!doctype html><html lang="en">
+<head><meta charset="utf-8"><title>Apply</title></head>
+<body><h1>Apply</h1>
+<form id="application-form" method="POST" action="${action}">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="last_name">Last Name *</label><input id="last_name" name="last_name" type="text" required></div>
+  <div class="field"><label for="email">Email *</label><input id="email" name="email" type="email" required></div>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+}
+
+/** The same form plus a script that POSTs telemetry and nothing else. */
+function telemetryOnlyForm(telemetryPath: string): string {
+  return formPosting("/never-reached").replace(
+    "</form>",
+    `</form><script>
+  document.getElementById('application-form').addEventListener('submit', function (event) {
+    // The real submit is BLOCKED -- page-side validation, say -- and a
+    // beacon answers 200. Design §5.4's own example of why one 2xx is not
+    // enough, as a real page rather than as a unit-test fixture.
+    event.preventDefault();
+    fetch(${JSON.stringify(telemetryPath)}, { method: 'POST', body: 'x' });
+  });
+</script>`,
+  );
+}
+
+const SUBMIT_PAGES: Record<string, string> = {
+  "/clean": formPosting("/submit/clean"),
+  "/rejected": formPosting("/submit/rejected"),
+  "/hangs": formPosting("/submit/hangs"),
+  "/error-page": formPosting("/submit/error-page"),
+  "/telemetry": telemetryOnlyForm("/submit/telemetry"),
+};
+
+const HANG_MS = 60_000;
+
+function submitRoute(method: string, pathname: string): FixtureRoute {
+  if (method === "GET") {
+    const body = SUBMIT_PAGES[pathname];
+    if (body !== undefined) return { body };
+    return { status: 404, contentType: "text/plain", body: "not found" };
+  }
+  switch (pathname) {
+    case "/submit/clean":
+      return { body: "<!doctype html><title>Thanks</title><p>Thanks for applying.</p>" };
+    case "/submit/rejected":
+      return { status: 422, body: "<!doctype html><title>No</title><p>Not accepted.</p>" };
+    case "/submit/hangs":
+      // Longer than any wait in this file, so the timeout is proved on its
+      // own terms rather than by racing the server.
+      return { body: "<!doctype html><title>Eventually</title>", delayMs: HANG_MS };
+    case "/submit/error-page":
+      return {
+        body: "<!doctype html><title>Oh no</title><p>Something went wrong with your application.</p>",
+      };
+    default:
+      return { body: "<!doctype html><title>Received</title>" };
+  }
+}
+
+/**
+ * An adapter whose declared submit matcher points at the fixture server.
+ *
+ * WHY A TEST ADAPTER AND NOT A REAL ONE. Lever is the only shipped adapter
+ * with a declared matcher, and its `originPattern` is
+ * `^https://jobs(\.eu)?\.lever\.co$` -- a local fixture server can never
+ * match it, so the POSITIVE verdict is unreachable through any real
+ * adapter in any test, forever. The alternative is loosening a shipped
+ * adapter's matcher to admit localhost, which would ship. This builds the
+ * same SHAPE against the server's real origin and leaves every shipped
+ * adapter untouched; the shipped adapters' own declarations are pinned by
+ * test/applybot-ats-resolution.test.ts.
+ */
+function adapterFor(origin: string, overrides: Partial<AtsAdapter> = {}): AtsAdapter {
+  return {
+    vendor: null,
+    hostPatterns: [],
+    fingerprintSelectors: [],
+    applyFormLocation: { kind: "same-page" },
+    domRules: { formRootSelectors: ["form#application-form"] },
+    submit: {
+      kind: "declared",
+      derivedFrom: "the fixture server's own form action",
+      matcher: {
+        method: "POST",
+        originPattern: new RegExp(`^${origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+        pathPattern: /^\/submit\//,
+      },
+    },
+    ...overrides,
+  };
+}
+
+function fakeJob(overrides: Partial<ClaimedApplyJob> = {}): ClaimedApplyJob {
+  return {
+    id: "00000000-0000-4000-8000-000000000001",
+    userId: "00000000-0000-4000-8000-000000000002",
+    applicationId: "00000000-0000-4000-8000-000000000003",
+    leaseId: "00000000-0000-4000-8000-000000000004",
+    attempt: 1,
+    jobUrl: null,
+    ...overrides,
+  };
+}
+
+function preferences(): ApplicationPreferences {
+  return {
+    ...DEFAULT_APPLICATION_PREFERENCES,
+    firstName: "Testy",
+    lastName: "Fixture",
+    email: "testy@example.invalid",
+    authorizedToWorkInUs: true,
+    resumeUploadConsent: true,
+  };
+}
+
+/** A layer-4 reading that agrees with layer 3 on everything it claimed. */
+function agreeingMapper(): FieldMapper {
+  return {
+    async map({ inventory }) {
+      return {
+        status: "mapped",
+        mappings: claimStructuralAll(inventory.controls).map((claim) => ({
+          controlId: claim.controlId,
+          action: "fill" as const,
+          preferenceKey: claim.preferenceKey,
+          polarity: claim.polarity,
+        })),
+      };
+    },
+  };
+}
+
+interface Recorded {
+  observations: ApplyBotSubmitObservation[];
+}
+
+function testDeps(recorded: Recorded, failObservationWrite = false): SubmissionDependencies {
+  return {
+    fieldMapper: agreeingMapper(),
+    maxAnnualSalaryUsd: 10_000_000,
+    async loadAnswers() {
+      return { preferences: preferences(), disclosures: null };
+    },
+    async chooseResume() {
+      return { kind: "none" };
+    },
+    async loadResumeFile() {
+      return null;
+    },
+    async postedSalaryRange() {
+      return null;
+    },
+    async recordPlan() {},
+    async recordSubmitObservation(_job, observation) {
+      if (failObservationWrite) throw new Error("the database is down");
+      recorded.observations.push(observation);
+    },
+    async userPresence() {
+      return "present";
+    },
+  };
+}
+
+/**
+ * Builds a `PreparedApplication` from the REAL production pieces, with the
+ * test adapter above standing in for a vendor whose endpoint is known. The
+ * same shape test/applybot-plan-and-fill.test.ts's `prepare` uses, and for
+ * the same reason it documents: `plan` will not permit filling for any
+ * destination in this repo, and it must not.
+ */
+async function prepare(page: Page, adapter: AtsAdapter): Promise<PreparedApplication> {
+  const { inventory, handles } = await readFieldInventory(page, adapter);
+  const plan = buildFillPlan({
+    inventory,
+    preferences: preferences(),
+    disclosures: null,
+    postedSalaryRange: null,
+    resume: null,
+    maxAnnualSalaryUsd: 10_000_000,
+    structuralClaims: claimStructuralAll(inventory.controls),
+    semantic: await agreeingMapper().map({ inventory }),
+  });
+  const submit = await locateSubmitControl(page, adapter);
+  if (submit.kind !== "resolved") {
+    throw new Error(`fixture's submit control did not resolve: ${JSON.stringify(submit)}`);
+  }
+  const record = {
+    version: 1 as const,
+    applyFormUrl: page.url(),
+    vendor: adapter.vendor,
+    destination: { policy: "automate" as const, reason: "test" },
+    fillPermission: { permitted: true as const },
+    resume: null,
+    submitControlLabel: submit.control.label,
+    plan,
+  };
+  return {
+    job: fakeJob({ jobUrl: page.url() }),
+    applyFormUrl: page.url(),
+    vendor: adapter.vendor,
+    adapter,
+    inventory,
+    handles,
+    plan,
+    resume: null,
+    submitControl: submit.control,
+    record,
+  };
+}
+
+describe("`submit` clicks once and reports what it can prove (design §5.2, §5.4)", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let adapter: AtsAdapter;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer(submitRoute);
+    adapter = adapterFor(server.origin);
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    await browser?.close();
+  });
+
+  async function openAndFill(
+    path: string,
+    options: { adapter?: AtsAdapter; recorded?: Recorded } = {},
+  ): Promise<{ page: Page; prepared: PreparedApplication; deps: SubmissionDependencies }> {
+    const used = options.adapter ?? adapter;
+    const recorded = options.recorded ?? { observations: [] };
+    const deps = testDeps(recorded);
+    const page = await browser.newPage();
+    await page.goto(`${server.origin}${path}`, { waitUntil: "load" });
+    const prepared = await prepare(page, used);
+    const outcome = await createFillStep({ deps })(page, prepared.job, prepared);
+    expect(outcome.kind).toBe("filled");
+    return { page, prepared, deps };
+  }
+
+  it("sends exactly one POST and reports SUBMITTED on a clean 2xx", async () => {
+    const recorded: Recorded = { observations: [] };
+    const { page, prepared, deps } = await openAndFill("/clean", { recorded });
+    try {
+      await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
+        page,
+        prepared.job,
+        prepared,
+      );
+      // THE WHOLE SAFETY STORY IN ONE ASSERTION: one click, one request.
+      expect(server.requestsTo("POST", "/submit/clean")).toHaveLength(1);
+      // A clean positive writes NO observation record -- §5.4 asks for it
+      // "on any outcome other than a clean positive", and a record on every
+      // job would bury the ones an operator has to read.
+      expect(recorded.observations).toEqual([]);
+      // The user's data really did go in (this is the end-to-end part):
+      // the server parsed the fields off the wire.
+      const request = server.lastRequest("POST", "/submit/clean");
+      expect(Object.keys(request?.fields ?? {}).sort()).toEqual([
+        "email",
+        "first_name",
+        "last_name",
+      ]);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("throws the employer-answered reason on a 422, and still clicked only once", async () => {
+    const recorded: Recorded = { observations: [] };
+    const { page, prepared, deps } = await openAndFill("/rejected", { recorded });
+    try {
+      const error = await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
+        page,
+        prepared.job,
+        prepared,
+      ).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
+      const boundary = error as ApplySubmitBoundaryError;
+      // §5.4's third reason string, which had no writer before this ticket.
+      expect(boundary.boundaryReason).toMatch(/answered 422/);
+      expect(boundary.boundaryReason).toMatch(/did not retry/);
+      // And NOT the two-verdict rule's forbidden reading: nothing anywhere
+      // says this was safely not submitted.
+      expect(boundary.boundaryReason).not.toMatch(/not submitted/i);
+      expect(server.requestsTo("POST", "/submit/rejected")).toHaveLength(1);
+
+      // §5.4's observation record, which is how a vendor gets calibrated.
+      expect(recorded.observations).toHaveLength(1);
+      const record = recorded.observations[0];
+      expect(record.version).toBe(1);
+      expect(record.requests).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          url: `${server.origin}/submit/rejected`,
+          status: 422,
+          matchedSubmitEndpoint: true,
+        }),
+      ]);
+      // NEVER A BODY. The user's name and email went into that request and
+      // must not be in this record -- the one assertion in this file that
+      // is about privacy rather than about correctness.
+      const serialized = JSON.stringify(record);
+      expect(serialized).not.toContain("Testy");
+      expect(serialized).not.toContain("Fixture");
+      expect(serialized).not.toContain("testy@example.invalid");
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("times out into an unknown rather than waiting on a hung employer", async () => {
+    const recorded: Recorded = { observations: [] };
+    const { page, prepared, deps } = await openAndFill("/hangs", { recorded });
+    try {
+      const started = Date.now();
+      const error = await createSubmitStep({ deps, observationTimeoutMs: 2_000 })(
+        page,
+        prepared.job,
+        prepared,
+      ).catch((err: unknown) => err);
+      const elapsed = Date.now() - started;
+
+      expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
+      // The server answers after 60s; this returned without it, so the
+      // bound is this code's and not the server's.
+      expect(elapsed).toBeLessThan(HANG_MS / 2);
+      expect((error as ApplySubmitBoundaryError).message).toMatch(/never completed/);
+      // "I do not know", not "the server said something" -- nothing was said.
+      expect((error as ApplySubmitBoundaryError).boundaryReason).toMatch(
+        /does not know whether it went through/,
+      );
+      expect(recorded.observations[0].requests[0].status).toBeNull();
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("is not fooled by a telemetry POST when the real submit was blocked", async () => {
+    // The adapter's matcher deliberately matches `/submit/*`, and the
+    // telemetry beacon posts to `/submit/telemetry` -- i.e. this is the
+    // HARD version of the case: the beacon matches the endpoint pattern.
+    // What saves it is condition 3, the DOM: the form is still on screen
+    // because nothing was ever sent.
+    const recorded: Recorded = { observations: [] };
+    const { page, prepared, deps } = await openAndFill("/telemetry", { recorded });
+    try {
+      const error = await createSubmitStep({ deps, observationTimeoutMs: 5_000 })(
+        page,
+        prepared.job,
+        prepared,
+      ).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
+      expect((error as ApplySubmitBoundaryError).message).toMatch(/still on screen/);
+      expect(server.requestsTo("POST", "/never-reached")).toHaveLength(0);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("reads a form-gone page that says 'something went wrong' as unknown", async () => {
+    const { page, prepared, deps } = await openAndFill("/error-page");
+    try {
+      const error = await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
+        page,
+        prepared.job,
+        prepared,
+      ).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
+      expect((error as ApplySubmitBoundaryError).message).toMatch(/reads as an error/);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("REFUSES TO CLICK when no observer is attached", async () => {
+    // §5.4's first ordering rule, enforced rather than documented: `fill`
+    // attaches the listener before the boundary commits, and a click whose
+    // answer nobody is listening for is worse than no click. Proved by
+    // preparing WITHOUT running `fill`.
+    const deps = testDeps({ observations: [] });
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/clean`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+      expect(observerFor(page)).toBeUndefined();
+      await expect(
+        createSubmitStep({ deps })(page, prepared.job, prepared),
+      ).rejects.toThrow(/no submission observer/);
+      expect(server.requestsTo("POST", "/submit/clean")).toHaveLength(0);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("stops BEFORE clicking when the submit control has moved since `plan`", async () => {
+    // Pre-submit, on the safe side: `resolveSubmitControl` re-verifies the
+    // one path `plan` produced, and a form that re-rendered its button
+    // into something else stops here rather than having whatever is now at
+    // that path clicked.
+    const deps = testDeps({ observations: [] });
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/clean`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+      await createFillStep({ deps })(page, prepared.job, prepared);
+      await page.evaluate(() => {
+        const button = document.querySelector("#application-form button");
+        button?.replaceWith(Object.assign(document.createElement("a"), { textContent: "Apply" }));
+      });
+      await expect(
+        createSubmitStep({ deps })(page, prepared.job, prepared),
+      ).rejects.toThrow(/stopped before submitting/);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("still reports the verdict when the observation record cannot be written", async () => {
+    // The record is calibration, not the answer. A database failure must
+    // not replace "the employer answered 422" with "the database is down".
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/rejected`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+      const deps = testDeps({ observations: [] }, true);
+      await createFillStep({ deps })(page, prepared.job, prepared);
+      const error = await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
+        page,
+        prepared.job,
+        prepared,
+      ).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
+      expect((error as ApplySubmitBoundaryError).boundaryReason).toMatch(/answered 422/);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("replaces, rather than stacks, the observer when `fill` runs twice", async () => {
+    // `fill` is freely retriable (phase 'filling' is pre-submit), and two
+    // sets of listeners on one page would double every recorded request --
+    // which condition 1 reads as "2 requests matched", i.e. an unknown on a
+    // submission that was fine.
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/clean`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+      const deps = testDeps({ observations: [] });
+      await createFillStep({ deps })(page, prepared.job, prepared);
+      const first = observerFor(page);
+      await createFillStep({ deps })(page, prepared.job, prepared);
+      const second = observerFor(page);
+      expect(second).not.toBe(first);
+      await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
+        page,
+        prepared.job,
+        prepared,
+      );
+      expect(second?.observed().filter((r) => r.matchedSubmitEndpoint === true)).toHaveLength(1);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("records a GET nowhere and a non-GET's method, URL and status only", async () => {
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/clean`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+      const observer = installSubmissionObserver(page, null);
+      await page.evaluate(() => fetch("/clean"));
+      await page.evaluate(() => fetch("/submit/other", { method: "POST", body: "x" }));
+      await expect
+        .poll(() => observer.observed().length, { timeout: 5_000 })
+        .toBeGreaterThan(0);
+      // The GET is not in the record at all; §5.4 asks for non-GETs.
+      expect(observer.observed().map((entry) => entry.method)).toEqual(["POST"]);
+      // `null`, not `false`: no matcher was declared, so "did this match"
+      // has no answer. Reporting `false` would read as "we looked and it
+      // didn't", which is the uncalibrated-vendor confusion §5.4's
+      // `SubmitEndpoint` union exists to prevent.
+      expect(observer.observed()[0].matchedSubmitEndpoint).toBeNull();
+      expect(Object.keys(observer.observed()[0]).sort()).toEqual([
+        "location",
+        "matchedSubmitEndpoint",
+        "method",
+        "status",
+        "url",
+      ]);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+});
+
+// ==========================================================================
+// 4. The two §6 rows that must stop a submission, against the COMMITTED
+//    fixtures, through the real `plan` and the real `fill`.
+// ==========================================================================
+
+describe("the rows that stop a submission before it starts (design §6.3, §6.7)", () => {
+  let browser: Browser;
+  let forms: Awaited<ReturnType<typeof startApplyBotFormFixtureServer>>;
+
+  /**
+   * A policy that says `automate`, so these tests exercise the rules
+   * rather than stopping at the destination policy.
+   *
+   * TEST-ONLY, AND THE SHIPPED TABLE IS UNTOUCHED -- this ticket's own
+   * acceptance criterion in its own words: "prove reachability with a
+   * test-only policy override rather than by changing the shipped table".
+   * `AUTOMATE_ALLOWLIST` is still empty and test/applybot-ats-resolution.
+   * test.ts still pins it empty.
+   */
+  const permissive = () => ({ policy: "automate" as const, reason: "test-only override" });
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    forms = await startApplyBotFormFixtureServer();
+  }, 120_000);
+
+  afterAll(async () => {
+    await forms?.close();
+    await browser?.close();
+  });
+
+  async function planFor(path: string) {
+    const deps = testDeps({ observations: [] });
+    const page = await browser.newPage();
+    await page.goto(forms.urlFor(path), { waitUntil: "load" });
+    const plan = createPlanStep({
+      deps,
+      submissionMode: "submit_on_behalf",
+      fillCapability: "present",
+      userPresence: "present",
+      destinationPolicy: permissive,
+    });
+    const outcome = await plan(page, fakeJob({ jobUrl: page.url() }));
+    return { page, outcome, deps };
+  }
+
+  it("pauses a form showing a visible challenge, with nothing typed into it", async () => {
+    const { page, outcome } = await planFor(EDGE_CASE_FORMS.captchaVisible);
+    try {
+      // §6.3: "A visible, rendered challenge -> always pause. 'Prove you're
+      // human' is in the never list, unconditionally."
+      expect(outcome.kind).toBe("pause");
+      if (outcome.kind !== "pause") return;
+      expect(outcome.summary).toMatch(/prove you're human/i);
+      // A STRUCTURAL notice (§6.8): there is no answer to a captcha that the
+      // dashboard could accept, so it renders as a sentence with no input.
+      expect(outcome.questions).toHaveLength(1);
+      expect(outcome.questions[0].kind).toBe("structural");
+      expect(outcome.questions[0].options).toEqual([]);
+      // Nothing was typed: a pause from `plan` is pre-fill by construction,
+      // and the page's own boxes are the proof.
+      const values = await page.evaluate(() =>
+        Array.prototype.map.call(document.querySelectorAll("input"), (input) => input.value),
+      );
+      expect((values as string[]).every((value) => value === "")).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("sees the challenge widget's real rendered size in a real browser", async () => {
+    // The fixture gives the widget an explicit 304x78, and the point of
+    // reading it through Chromium is that the rule is measured against a
+    // LAID-OUT page rather than against a parsed attribute.
+    const page = await browser.newPage();
+    try {
+      await page.goto(forms.urlFor(EDGE_CASE_FORMS.captchaVisible), { waitUntil: "load" });
+      const decision = await readRenderedChallenge(page);
+      expect(decision.kind).toBe("rendered");
+      if (decision.kind !== "rendered") return;
+      expect(decision.challenges[0].width).toBeGreaterThanOrEqual(300);
+      expect(decision.challenges[0].height).toBeGreaterThanOrEqual(70);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("does NOT pause a form whose bot check is invisible -- that is the policy's call", async () => {
+    // §6.3 splits the two deliberately: an invisible check present is
+    // handed to the destination policy (which answers `prepare_only` for
+    // every destination), NOT to the unconditional pause. A rule that
+    // paused on presence alone would make autonomous submission impossible
+    // on every major ATS by accident rather than by decision.
+    const page = await browser.newPage();
+    try {
+      await page.goto(forms.urlFor(EDGE_CASE_FORMS.captchaInvisible), { waitUntil: "load" });
+      expect((await readRenderedChallenge(page)).kind).toBe("none");
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("pauses a form with a required legal attestation instead of submitting it", async () => {
+    const { page, outcome, deps } = await planFor(EDGE_CASE_FORMS.requiredAttestation);
+    try {
+      // The plan itself is permitted -- the destination override says
+      // `automate` -- so this is NOT the policy stopping it. It is §6.7's
+      // first row: the attestation is an `ask`, and `fill` pauses on any
+      // ask before typing anything.
+      expect(outcome.kind).toBe("fill");
+      if (outcome.kind !== "fill") return;
+      const attestation = outcome.prepared.plan.entries.find((entry) =>
+        entry.label.startsWith("I certify"),
+      );
+      expect(attestation?.action).toBe("ask");
+      expect(attestation?.action === "ask" && attestation.reason).toBe("never_attestation");
+
+      const filled = await createFillStep({ deps })(page, outcome.prepared.job, outcome.prepared);
+      expect(filled.kind).toBe("pause");
+      if (filled.kind !== "pause") return;
+      expect(filled.questions.some((q) => q.questionText.startsWith("I certify"))).toBe(true);
+
+      // NOTHING WAS TYPED, which is the §5.1 step 6 ordering: "If the plan
+      // contains any `ask`, pause and do not fill."
+      const values = await page.evaluate(() =>
+        Array.prototype.map.call(document.querySelectorAll("input"), (input) =>
+          input.type === "checkbox" ? String(input.checked) : input.value,
+        ),
+      );
+      expect(values).toEqual(["", "false", "false"]);
+
+      // And `submit` is unreachable from here: the worker returns on a
+      // pause (src/applybot/worker.ts) and never commits the boundary.
+      // Proved structurally in test/applybot-submit-worker.test.ts.
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("pauses an attestation form for a user who answered the background-check question yes", async () => {
+    // §6.7's ORDERED carve-out, driven end to end: the same page carries an
+    // "I consent to a background check" box, which IS fillable for a user
+    // who answered `true`, next to an accuracy attestation that is never
+    // fillable. A flat vocabulary match would either pause both (making
+    // `backgroundCheckConsent` a setting ApplyBot can never use) or fill
+    // both (agreeing to an accuracy attestation on the user's behalf).
+    const page = await browser.newPage();
+    try {
+      await page.goto(forms.urlFor(EDGE_CASE_FORMS.requiredAttestation), { waitUntil: "load" });
+      const adapter = (await readAtsContext(page)).resolution.adapter;
+      const { inventory } = await readFieldInventory(page, adapter);
+      const plan = buildFillPlan({
+        inventory,
+        preferences: { ...preferences(), backgroundCheckConsent: true },
+        disclosures: null,
+        postedSalaryRange: null,
+        resume: null,
+        maxAnnualSalaryUsd: 10_000_000,
+        structuralClaims: claimStructuralAll(inventory.controls),
+        semantic: await agreeingMapper().map({ inventory }),
+      });
+      const byLabel = (prefix: string) =>
+        plan.entries.find((entry) => entry.label.startsWith(prefix));
+      expect(byLabel("I certify")?.action).toBe("ask");
+      expect(byLabel("I consent to a background check")?.action).toBe("fill");
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+});
