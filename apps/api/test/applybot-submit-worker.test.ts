@@ -1,0 +1,475 @@
+import type { ApplyBotSubmitObservation } from "@friendly-job-finder/shared";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import { AUTOMATE_ALLOWLIST, destinationPolicy } from "../src/applybot/ats/policy.js";
+import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
+import type { AtsAdapter } from "../src/applybot/ats/types.js";
+import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
+import { claimStructuralAll } from "../src/applybot/fields/structural.js";
+import {
+  type ApplyJob,
+  enqueueApplyJob,
+  findApplyJob,
+  listApplyJobQuestions,
+} from "../src/applybot/jobs.js";
+import {
+  buildSubmissionDependencies,
+  createApplyBotSubmissionFor,
+} from "../src/applybot/submission/index.js";
+import { createPlanStep } from "../src/applybot/submission/plan.js";
+import {
+  findApplyJobPlan,
+  findApplyJobSubmitObservation,
+} from "../src/applybot/submission/store.js";
+import { createSubmitStep } from "../src/applybot/submission/submit.js";
+import type {
+  ApplyBotPlanOutcome,
+  PreparedApplication,
+  SubmissionDependencies,
+} from "../src/applybot/submission/types.js";
+import { createApplyBotWorker } from "../src/applybot/worker.js";
+import { closePool, getPool } from "../src/db/client.js";
+import { createApplication, createUser, upsertApplicationPreferences } from "../src/db/queries.js";
+import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
+import {
+  type FixtureRoute,
+  type FixtureServer,
+  startFixtureServer,
+} from "./helpers/recording-http-server.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// Ticket 98c9697 (child #8), THE HALF THAT NEEDS A REAL ROW.
+//
+// test/applybot-submit.test.ts proves what `submit` DECIDES. This file
+// proves the three things only a real worker against a real Postgres can:
+//
+//   1. The worker REACHES `submit` -- and reaches it only for a
+//      `submit_on_behalf` job whose destination policy permits it.
+//   2. The row's own story is right on each side of the verdict: phase
+//      'submitted' + 'succeeded' for a positive, phase 'submitting' +
+//      'needs_human' with §5.4's employer-answered sentence for a 422, and
+//      `submit_attempted_at` set exactly once either way.
+//   3. Nothing in production can get there at all, today.
+//
+// THE POLICY OVERRIDE, AND WHY IT IS THE RIGHT INSTRUMENT. This ticket's
+// acceptance criterion says it in these words: "prove reachability with a
+// test-only policy override rather than by changing the shipped table."
+// `AUTOMATE_ALLOWLIST` is still empty -- asserted below as well as in
+// test/applybot-ats-resolution.test.ts -- and the override is passed
+// through `createApplyBotSubmissionFor`, whose production call site
+// (scripts/applybot-worker.ts) passes none.
+//
+// THE ADAPTER'S SUBMIT DECLARATION IS ALSO SUBSTITUTED, in ONE test, and
+// that is a second test-only thing worth naming. A localhost fixture
+// resolves to the GENERIC adapter, whose submit endpoint is
+// `uncalibrated` -- so §5.4's positive verdict is structurally unreachable
+// through the real resolution path, for the same reason it is unreachable
+// for Greenhouse and Ashby in production. Substituting a declared matcher
+// is how the positive path gets tested at all; it is done by wrapping
+// `plan`'s OUTPUT in this file, and no production code has a seam for it.
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+/** Every control answerable from stored preferences, and one real submit. */
+function form(action: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Apply</title></head>
+<body><form id="application-form" method="POST" action="${action}">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="last_name">Last Name *</label><input id="last_name" name="last_name" type="text" required></div>
+  <div class="field"><label for="email">Email *</label><input id="email" name="email" type="email" required></div>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+}
+
+const PAGES: Record<string, string> = {
+  "/accepted": form("/submit/accepted"),
+  "/rejected": form("/submit/rejected"),
+};
+
+function route(method: string, pathname: string): FixtureRoute {
+  if (method === "GET") {
+    const body = PAGES[pathname];
+    return body === undefined
+      ? { status: 404, contentType: "text/plain", body: "not found" }
+      : { body };
+  }
+  if (pathname === "/submit/rejected") {
+    return { status: 422, body: "<!doctype html><title>No</title><p>Not accepted.</p>" };
+  }
+  return { body: "<!doctype html><title>Thanks</title><p>Thanks for applying.</p>" };
+}
+
+let emailCounter = 0;
+async function makeJob(options: {
+  jobUrl: string;
+  submissionMode: "prep_only" | "submit_on_behalf";
+}): Promise<{ userId: string; jobId: string }> {
+  emailCounter++;
+  const user = await createUser(`applybot-submit-${emailCounter}@example.com`);
+  await upsertApplicationPreferences(user.id, {
+    ...DEFAULT_APPLICATION_PREFERENCES,
+    firstName: "Testy",
+    lastName: "Fixture",
+    email: `applybot-submit-${emailCounter}@example.com`,
+    authorizedToWorkInUs: true,
+    submissionMode: options.submissionMode,
+  });
+  const application = await createApplication({
+    userId: user.id,
+    company: `Submit Co ${emailCounter}`,
+    role: "Engineer",
+    jobUrl: options.jobUrl,
+  });
+  const outcome = await enqueueApplyJob(user.id, application.id);
+  if (outcome.kind !== "enqueued") throw new Error(`expected enqueued, got ${outcome.kind}`);
+  return { userId: user.id, jobId: outcome.job.id };
+}
+
+async function waitForFinished(jobId: string, timeoutMs = 90_000): Promise<ApplyJob> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const job = await findApplyJob(jobId);
+    if (job && job.status !== "queued" && job.status !== "running") return job;
+    if (Date.now() > deadline) {
+      throw new Error(`job ${jobId} still ${job?.status}/${job?.phase} after ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/** A layer-4 reading that agrees with layer 3 on everything it claimed. */
+function agreeingMapper(): FieldMapper {
+  return {
+    async map({ inventory }) {
+      return {
+        status: "mapped",
+        mappings: claimStructuralAll(inventory.controls).map((claim) => ({
+          controlId: claim.controlId,
+          action: "fill" as const,
+          preferenceKey: claim.preferenceKey,
+          polarity: claim.polarity,
+        })),
+      };
+    },
+  };
+}
+
+describe("the worker reaches `submit`, and the row says what happened", () => {
+  let server: FixtureServer;
+
+  beforeAll(async () => {
+    try {
+      await pool.query("SELECT submit_observation FROM applybot_jobs LIMIT 0");
+    } catch (err) {
+      throw new Error(
+        `needs a Postgres migrated past 1799300000000_applybot-submit-observation: ${(err as Error).message}`,
+      );
+    }
+    server = await startFixtureServer(route);
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    await closePool();
+  });
+
+  beforeEach(async () => {
+    await truncateTestTables(pool, [
+      "users",
+      "applications",
+      "applybot_jobs",
+      "applybot_job_plans",
+      "applybot_job_questions",
+    ]);
+  });
+
+  function hostOf(): string {
+    return new URL(server.origin).host;
+  }
+
+  /** `automate`, for this file only. The shipped table is untouched. */
+  const permissive = () => ({ policy: "automate" as const, reason: "test-only override" });
+
+  function deps(): SubmissionDependencies {
+    return {
+      ...buildSubmissionDependencies({ fieldMapper: agreeingMapper() }),
+      // Production's own `recordSubmitObservation` and `recordPlan` are kept
+      // (they are the point -- this file reads the rows back); only the two
+      // user-data readers are replaced, because these users have no resume
+      // and the posting has no stored range.
+      async chooseResume() {
+        return { kind: "none" };
+      },
+      async loadResumeFile() {
+        return null;
+      },
+      // NICOLE'S 2026-12-29 RULE, OVERRIDDEN FOR THIS FILE ONLY.
+      // `buildSubmissionDependencies` ships `"absent"`, which on its own
+      // stops the fill phase from ever starting -- asserted as its own test
+      // at the bottom of this file. Here the user is treated as watching,
+      // so the SUBMIT path is what is under test rather than the gate in
+      // front of it.
+      async userPresence() {
+        return "present";
+      },
+    };
+  }
+
+  /**
+   * Substitutes a DECLARED submit matcher onto whatever adapter resolution
+   * chose. See this file's header: a localhost fixture resolves to the
+   * generic adapter, whose endpoint is `uncalibrated`, so without this the
+   * positive verdict cannot be reached through the real plan at all.
+   */
+  function withDeclaredEndpoint(adapter: AtsAdapter): AtsAdapter {
+    return {
+      ...adapter,
+      submit: {
+        kind: "declared",
+        derivedFrom: "the fixture server's own form action (test only)",
+        matcher: {
+          method: "POST",
+          originPattern: new RegExp(`^${server.origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+          pathPattern: /^\/submit\//,
+        },
+      },
+    };
+  }
+
+  function submissionFor(options: {
+    submissionMode: "prep_only" | "submit_on_behalf";
+    userPresence?: "present" | "absent";
+    declareEndpoint?: boolean;
+  }) {
+    const used = {
+      ...deps(),
+      ...(options.userPresence === undefined
+        ? {}
+        : { userPresence: async () => options.userPresence as "present" | "absent" }),
+    };
+    const build = createApplyBotSubmissionFor({
+      deps: used,
+      submit: createSubmitStep({ deps: used, observationTimeoutMs: 10_000 }),
+      destinationPolicy: permissive,
+      async loadSubmissionMode() {
+        return options.submissionMode;
+      },
+    });
+    if (options.declareEndpoint !== true) return build;
+    return async (job: Parameters<typeof build>[0]) => {
+      const capability = await build(job);
+      if (!("fill" in capability)) return capability;
+      const inner = capability.plan;
+      return {
+        ...capability,
+        async plan(page: Parameters<typeof inner>[0], planJob: Parameters<typeof inner>[1]) {
+          const outcome = (await inner(page, planJob)) as ApplyBotPlanOutcome<PreparedApplication>;
+          if (outcome.kind !== "fill") return outcome;
+          return {
+            kind: "fill" as const,
+            prepared: {
+              ...outcome.prepared,
+              adapter: withDeclaredEndpoint(outcome.prepared.adapter),
+            },
+          };
+        },
+      };
+    };
+  }
+
+  function worker(submission: ReturnType<typeof submissionFor>) {
+    return createApplyBotWorker({
+      concurrency: 1,
+      pollIntervalMs: 50,
+      heartbeatIntervalMs: 200,
+      abandonedAfterMs: 60_000,
+      recoverySweepIntervalMs: 30_000,
+      navigationTimeoutMs: 20_000,
+      chromiumSandbox: TEST_CHROMIUM_SANDBOX,
+      egress: { unsafeAllowedAddresses: [hostOf()] },
+      rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
+      submissionFor: submission,
+      logger: { info: () => {}, error: () => {} },
+    });
+  }
+
+  it("crosses the boundary once and records a submitted application as succeeded", async () => {
+    const jobUrl = `${server.origin}/accepted`;
+    const { jobId } = await makeJob({ jobUrl, submissionMode: "submit_on_behalf" });
+    const running = worker(
+      submissionFor({ submissionMode: "submit_on_behalf", declareEndpoint: true }),
+    );
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+
+      expect(job.status).toBe("succeeded");
+      // The boundary was crossed and completed: 'submitted', not
+      // 'submitting'. The phase is what a later crash would be read from.
+      expect(job.phase).toBe("submitted");
+      expect(job.submitAttemptedAt).not.toBeNull();
+      expect(job.error).toBeNull();
+
+      // ONE REQUEST. The whole guarantee, measured off the wire.
+      expect(server.requestsTo("POST", "/submit/accepted")).toHaveLength(1);
+      // And the user's data actually arrived -- this is the end-to-end part.
+      const sent = server.lastRequest("POST", "/submit/accepted");
+      expect(Object.keys(sent?.fields ?? {}).sort()).toEqual(["email", "first_name", "last_name"]);
+
+      // A clean positive writes no observation record (§5.4 asks for one
+      // "on any outcome other than a clean positive").
+      expect(await findApplyJobSubmitObservation(jobId)).toBeNull();
+      // The plan is still the durable artifact either way.
+      expect(await findApplyJobPlan(jobId)).not.toBeNull();
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+
+  it("turns a 422 into needs_human with §5.4's employer-answered question, and an observation record", async () => {
+    const jobUrl = `${server.origin}/rejected`;
+    const { userId, jobId } = await makeJob({ jobUrl, submissionMode: "submit_on_behalf" });
+    const running = worker(
+      submissionFor({ submissionMode: "submit_on_behalf", declareEndpoint: true }),
+    );
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+
+      // THE TWO-VERDICT RULE, ON A REAL ROW. A rejected submit is NOT
+      // `failed` -- `failed` leaves "Apply with ApplyBot" clickable and the
+      // next click sends a second application to a real employer.
+      expect(job.status).toBe("needs_human");
+      expect(job.phase).toBe("submitting");
+      expect(job.submitAttemptedAt).not.toBeNull();
+      expect(job.error).toMatch(/answered 422/);
+      expect(job.error).toMatch(/check before you try again/);
+      expect(server.requestsTo("POST", "/submit/rejected")).toHaveLength(1);
+
+      // §5.4's calibration record, on the row, with no body in it.
+      const record = (await findApplyJobSubmitObservation(jobId)) as ApplyBotSubmitObservation;
+      expect(record).not.toBeNull();
+      expect(record.requests).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          url: `${server.origin}/submit/rejected`,
+          status: 422,
+          matchedSubmitEndpoint: true,
+        }),
+      ]);
+      const serialized = JSON.stringify(record);
+      expect(serialized).not.toContain("Testy");
+      expect(serialized).not.toContain("Fixture");
+
+      // A post-boundary stop is NOT a pause: no questions are written,
+      // because `pauseApplyJobForQuestions` refuses a job at or past the
+      // boundary and the worker never calls it from there.
+      expect(await listApplyJobQuestions(userId, jobId)).toEqual([]);
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+
+  it("never reaches the boundary for a prep_only user, even with the policy permissive", async () => {
+    // The STRUCTURAL half of design §5.5, on a real row: this user's
+    // capability has no `submit` property at all, so the override that made
+    // the two tests above possible changes nothing for them.
+    const jobUrl = `${server.origin}/accepted`;
+    const { jobId } = await makeJob({ jobUrl, submissionMode: "prep_only" });
+    const before = server.requestsTo("POST", "/submit/accepted").length;
+    const running = worker(submissionFor({ submissionMode: "prep_only", declareEndpoint: true }));
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+      expect(job.status).toBe("succeeded");
+      expect(job.phase).toBe("navigating");
+      expect(job.submitAttemptedAt).toBeNull();
+      expect(server.requestsTo("POST", "/submit/accepted").length - before).toBe(0);
+      const plan = await findApplyJobPlan(jobId);
+      expect(plan?.fillPermission).toMatchObject({
+        permitted: false,
+        source: "submission_mode",
+      });
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+
+  it("does not start the fill phase when the user is not there (Nicole, 2026-12-29)", async () => {
+    // Her decision, as behaviour: "Only when you're there." The capability
+    // IS the full three -- the mode is submit_on_behalf and a `submit`
+    // exists -- and the policy IS permissive. The only thing stopping this
+    // is that nobody is watching, and the answer this ticket chose is "do
+    // not start the fill phase at all", not "pause and wait".
+    const jobUrl = `${server.origin}/accepted`;
+    const { jobId } = await makeJob({ jobUrl, submissionMode: "submit_on_behalf" });
+    const before = server.requestsTo("POST", "/submit/accepted").length;
+    const running = worker(
+      submissionFor({
+        submissionMode: "submit_on_behalf",
+        userPresence: "absent",
+        declareEndpoint: true,
+      }),
+    );
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+      // NOT needs_human: a pause is §6.8's shape for a question the user can
+      // answer, and "come back and watch" is not one -- it would hold the
+      // one-active-per-application slot and read as though ApplyBot were
+      // stuck on the form.
+      expect(job.status).toBe("succeeded");
+      expect(job.phase).toBe("navigating");
+      expect(job.submitAttemptedAt).toBeNull();
+      expect(server.requestsTo("POST", "/submit/accepted").length - before).toBe(0);
+      const plan = await findApplyJobPlan(jobId);
+      expect(plan?.fillPermission).toMatchObject({
+        permitted: false,
+        source: "user_not_present",
+      });
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+});
+
+// ==========================================================================
+// What production can actually do today, asserted rather than asserted ABOUT.
+// ==========================================================================
+
+describe("nothing in production can submit anything today", () => {
+  it("has an EMPTY automate allowlist, so every destination is prepare_only", () => {
+    // Pinned here as well as in test/applybot-ats-resolution.test.ts,
+    // because THIS is the ticket that made `submit` exist: from here on,
+    // the emptiness of this list is the only thing between ApplyBot and a
+    // real employer, and a test next to the submit code should say so.
+    expect(AUTOMATE_ALLOWLIST).toEqual([]);
+    for (const url of [
+      "https://jobs.lever.co/acme/123/apply",
+      "https://boards.greenhouse.io/acme/jobs/123",
+      "https://jobs.ashbyhq.com/acme/123/application",
+      "https://careers.example.com/apply",
+    ]) {
+      expect(destinationPolicy(url, null).policy).not.toBe("automate");
+    }
+  });
+
+  it("ships `userPresence` as absent, so the fill phase never starts unattended", async () => {
+    // Nicole, 2026-12-29. The second, independent reason nothing types
+    // today -- and the one that survives the day a destination is
+    // allowlisted, which is the day it starts mattering.
+    const production = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
+    expect(
+      await production.userPresence({
+        id: "00000000-0000-4000-8000-000000000001",
+        userId: "00000000-0000-4000-8000-000000000002",
+        applicationId: "00000000-0000-4000-8000-000000000003",
+        leaseId: "00000000-0000-4000-8000-000000000004",
+        attempt: 1,
+        jobUrl: null,
+      }),
+    ).toBe("absent");
+  });
+});
