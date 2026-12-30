@@ -1,7 +1,12 @@
 import { type AddressInfo, type Server, type Socket, createServer } from "node:net";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { POSTGRES_CONNECT_TIMEOUT_MS, closePool, getPool } from "../src/db/client.js";
+import {
+  POSTGRES_CONNECT_TIMEOUT_MS,
+  POSTGRES_STATEMENT_TIMEOUT_MS,
+  closePool,
+  getPool,
+} from "../src/db/client.js";
 import { readPostgresConfig } from "../src/db/config.js";
 
 // --------------------------------------------------------------------------
@@ -53,10 +58,15 @@ describe("the application pool carries a connect bound (ticket 6d90e79)", () => 
     // legitimately stay occupied) plus a release-overhead margin. Pin the
     // RELATIONSHIP, not just the raw number, so a future change to the
     // statement-timeout bound is forced to reconsider this one too instead
-    // of silently falling out of the argument that justified it.
-    const statementTimeout = getPool().options.statement_timeout ?? 0;
-    expect(statementTimeout).toBeGreaterThan(0);
-    expect(POSTGRES_CONNECT_TIMEOUT_MS).toBeGreaterThan(statementTimeout);
+    // of silently falling out of the argument that justified it. Also read
+    // the live pool's own option (as a number, since this codebase never
+    // sets statement_timeout to pg's other accepted value, `false`), so a
+    // getPool() that stopped wiring statement_timeout through would fail
+    // this assertion for the same reason the sibling test file's own
+    // "keeps the server-side backstop strictly looser" test would.
+    const liveStatementTimeout = getPool().options.statement_timeout;
+    expect(liveStatementTimeout).toBe(POSTGRES_STATEMENT_TIMEOUT_MS);
+    expect(POSTGRES_CONNECT_TIMEOUT_MS).toBeGreaterThan(POSTGRES_STATEMENT_TIMEOUT_MS);
   });
 });
 
