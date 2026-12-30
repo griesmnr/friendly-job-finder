@@ -1184,57 +1184,48 @@ export function suggestionFingerprint(change: ApprovedSuggestionInput): string {
 
 /**
  * ==========================================================================
- * THE ONE DECISION: WHICH SUGGESTION SET THE STORED NUMBER DESCRIBES
+ * WHICH SUGGESTION SET THE STORED NUMBER DESCRIBES -- THE DECISION, INLINE
  * ==========================================================================
  *
- * Ticket 6809999. Changing this is meant to be a one-line edit here, and
- * the cost of each answer is stated so whoever changes it sees the bill at
- * the moment of changing it rather than in next month's usage report.
+ * Ticket 6809999. An earlier version of this made the choice a separate
+ * exported switch (`STORED_PROJECTION_BASIS`) with its own guarding test.
+ * Removed in this ticket's review-fix pass: the switch had no runtime
+ * reader anywhere in this codebase -- this function never branched on it,
+ * and the "approved_edits_only" union member was unreachable -- so flipping
+ * it changed zero behaviour. A decision belongs in a comment read at the
+ * point it is applied, not in a constant nothing consults. The real cost
+ * tripwire already exists and is better: `expect(calls).toHaveLength(2)` in
+ * the behavioural tests, which fires on an actual third scoring call.
  *
- *  - `"all_offered_edits"` (TODAY'S ANSWER). The number is the ceiling the
- *    score-projection request already measured over EVERY offered edit.
- *    **Costs nothing**: that call has already happened and been paid for,
- *    and the generate route spends nothing on scoring. The number can
- *    overstate the file actually produced, because the user usually accepts
- *    a subset -- `offeredEditsCeilingScore` is named and commented to say
- *    exactly that, everywhere it appears.
+ * TODAY'S ANSWER: "all_offered_edits". The number this function returns is
+ * the ceiling the score-projection request already measured over EVERY
+ * offered edit -- a LOOKUP, not a measurement, so this function makes no AI
+ * call, spends nothing, and adds no latency beyond one indexed primary-key
+ * read. The number can overstate the file actually produced, because the
+ * user usually accepts a subset -- `offeredEditsCeilingScore` is named and
+ * commented to say exactly that, everywhere it appears.
  *
- *  - `"approved_edits_only"` (THE ALTERNATIVE, DECLINED). Score the
- *    document the user actually approved, which is a different document
- *    from the one above and therefore **costs one additional SCORING_MODEL
- *    call per generate** (~$0.0172 measured, see
- *    TailoredScoreProjectionResponse's header) on a path that currently
- *    spends nothing. Nicole declined it on cost, 2026-12-29: "I didn't want
- *    to spend another tailoring call ... on figuring out what the new
- *    resume actually scores against the job description. It's just these
- *    tailoring calls are already expensive. That's why I said good enough
- *    also." And it would buy a noisy number, not a true one: 35868e6
- *    measured this scorer fifteen times over byte-identical bytes and 32%
- *    of pairings show a DROP on a document that did not change
- *    (SCORE_NOISE_FLOOR, packages/shared).
+ * THE ALTERNATIVE, DECLINED: score the document the user actually approved,
+ * which is a different document from the one above and therefore costs one
+ * additional SCORING_MODEL call per generate (~$0.0172 measured, see
+ * TailoredScoreProjectionResponse's header) on a path that currently spends
+ * nothing. Nicole declined it on cost, 2026-12-29: "I didn't want to spend
+ * another tailoring call ... on figuring out what the new resume actually
+ * scores against the job description. It's just these tailoring calls are
+ * already expensive. That's why I said good enough also." And it would buy
+ * a noisy number, not a true one: 35868e6 measured this scorer fifteen
+ * times over byte-identical bytes and 32% of pairings show a DROP on a
+ * document that did not change (SCORE_NOISE_FLOOR, packages/shared).
  *
- * WHOEVER FLIPS THIS: the flip is this constant plus `ceilingScoreToStore`
- * below, and it is NOT only a code change -- it is a decision to start
- * spending a third scoring call on every generate, and the column's name,
- * comment and every doc comment pointing at it stop being accurate the
- * moment it is flipped. Rename the column in the same change; a "ceiling"
- * that is really a measurement is the silent-wrongness class this project
- * has ruled out repeatedly.
- */
-type StoredProjectionBasis = "all_offered_edits" | "approved_edits_only";
-export const STORED_PROJECTION_BASIS: StoredProjectionBasis = "all_offered_edits";
-
-/**
- * THE SWITCH POINT'S ONE IMPLEMENTATION: what the generate route freezes
- * onto the row it is about to create, under `STORED_PROJECTION_BASIS`
- * above. Every other part of this ticket -- the column, the carrier table,
- * the response field -- is plumbing around this function's answer.
+ * WHOEVER FLIPS THIS: it is not only a code change to this function's body
+ * -- it is a decision to start spending a third scoring call on every
+ * generate, and the column's name, comment and every doc comment pointing
+ * at it stop being accurate the moment it is flipped. Rename the column
+ * (`offered_edits_ceiling_score`, migration 1799400000000) in the same
+ * change; a "ceiling" that is really a measurement is the silent-wrongness
+ * class this project has ruled out repeatedly.
  *
- * `"all_offered_edits"` means the answer is a LOOKUP, not a measurement, and
- * so this function makes no AI call, spends nothing, and adds no latency
- * beyond one indexed primary-key read.
- *
- * THREE WAYS IT HONESTLY RETURNS NULL, none of them an error:
+ * THREE WAYS THIS FUNCTION HONESTLY RETURNS NULL, none of them an error:
  *  1. No ceiling for the pair -- the user generated without ever opening
  *     the projection, which the dialog does not require.
  *  2. The stored ceiling does not cover every change in this file. The
@@ -1262,11 +1253,11 @@ async function ceilingScoreToStore(args: {
   approved: ApprovedSuggestionInput[];
   log: FastifyBaseLogger;
 }): Promise<number | null> {
-  // TO SWITCH TO `"approved_edits_only"`: this lookup is replaced by a
-  // createClaudeScoreJob call over the bytes the generate route is holding
-  // -- which is ONE MORE SCORING_MODEL CALL ON EVERY GENERATE, on a path
-  // that currently spends nothing. Read STORED_PROJECTION_BASIS above
-  // before doing it; it is a spending decision, not a refactor.
+  // TO SWITCH THE BASIS: this lookup is replaced by a createClaudeScoreJob
+  // call over the bytes the generate route is holding -- which is ONE MORE
+  // SCORING_MODEL CALL ON EVERY GENERATE, on a path that currently spends
+  // nothing. Read this function's doc comment above before doing it; it is
+  // a spending decision, not a refactor.
   try {
     const ceiling = await findTailoredScoreCeiling(args.userId, args.applicationId, args.resumeId);
     if (ceiling === null) return null;
@@ -1466,8 +1457,8 @@ export function registerTailoredResumeRoutes(
    * ... and then when we're in ApplyBot, it'll know a close enough score")
    * and declined the alternative, scoring the file actually produced, on
    * cost: it would need a third SCORING_MODEL call on a path that spends
-   * nothing. See STORED_PROJECTION_BASIS for that decision and the one
-   * place to change it.
+   * nothing. See `ceilingScoreToStore`'s doc comment for that decision and
+   * the one place to change it.
    */
   app.post<{ Params: { id: string }; Body: unknown }>(
     "/applications/:id/tailored-resume/score-projection",

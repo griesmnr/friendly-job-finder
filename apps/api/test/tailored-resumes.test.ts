@@ -29,7 +29,7 @@ import type {
   TailoredScoreProjectionResponse,
   TailoringSuggestionsResponse,
 } from "../src/resumes/tailored-routes.js";
-import { STORED_PROJECTION_BASIS, suggestionFingerprint } from "../src/resumes/tailored-routes.js";
+import { suggestionFingerprint } from "../src/resumes/tailored-routes.js";
 import type {
   TailoringInput,
   TailoringOutcome,
@@ -1682,21 +1682,6 @@ describe("the offered-edits ceiling (ticket 6809999)", () => {
     } finally {
       await appTwo.close();
     }
-  });
-
-  it("describes which suggestion set gets scored in ONE place", () => {
-    // Ticket 6809999 asks for the choice to be a single, commented decision
-    // point rather than something smeared across the code, because Nicole
-    // may want the other answer once she has used this. This asserts what
-    // today's answer IS -- so flipping it is a deliberate act that fails a
-    // test naming the cost, not a quiet edit.
-    //
-    // THE COST AT THE SWITCH: "approved_edits_only" means scoring the
-    // document the user actually approved, which is a DIFFERENT document
-    // from the one already scored and therefore one additional
-    // SCORING_MODEL call on every generate. See STORED_PROJECTION_BASIS's
-    // own comment in src/resumes/tailored-routes.ts.
-    expect(STORED_PROJECTION_BASIS).toBe("all_offered_edits");
   });
 
   it("fingerprints the edit, not its label: the same text under a different reason is the same edit", () => {

@@ -88,12 +88,23 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * replacement text, no anchors, nothing that could reconstruct a document.
  *
  * The alternative -- let the client POST the number back to the generate
- * route -- was rejected. The suggestion TEXT already round-trips through
+ * route -- was rejected, but not on the threat model an earlier version of
+ * this comment claimed. The suggestion TEXT already round-trips through
  * the client (that header's acknowledged statelessness, harmless because a
- * user editing their own resume is not a threat to themselves), but a SCORE
- * is different in kind: `0c08b43` ranks resumes by it, so a client-asserted
- * one decides which file gets sent. Measured-by-us is the only claim this
- * column can honestly make.
+ * user editing their own resume is not a threat to themselves), and a
+ * client-asserted score is not meaningfully worse: the client IS the user,
+ * the pre-selection is among their OWN files, ApplyBot pauses on the resume
+ * question rather than submitting, and the user can already pick any file
+ * they like. Forging your own ceiling harms only you. The real reasons are
+ * quieter:
+ *  - A column whose comment says "measured by us" can only honestly make
+ *    that claim if we are the ones who measured it.
+ *  - The fingerprint-coverage check in `ceilingScoreToStore`
+ *    (src/resumes/tailored-routes.ts) depends on having a fingerprint set
+ *    the client did NOT author alongside the number -- a client that
+ *    supplies both the score and the list of edits it claims to cover could
+ *    make "every approved change is covered by the stored ceiling" true by
+ *    construction, which would make the check decorative rather than real.
  *
  * WHY ONE ROW PER (application, resume) AND NOT PER PROJECTION: the pair is
  * the only key BOTH requests can compute. The generate request carries the
@@ -149,7 +160,7 @@ const CARRIER_SCORE_CHECK = `${CARRIER}_ceiling_score_check`;
  * score, and it is a best case.
  */
 const CEILING_COLUMN_COMMENT =
-  "NOT A SCORE OF THIS ROW'S FILE. The score the scorer gave a document built from EVERY edit offered for this application+resume pair (ticket 6809999) -- a CEILING. The user usually accepts a subset, so the file this row points at generally scores LOWER than this. Never compare it with a measured score as if it were one. The measurement of this file would be match_score, which is deliberately still never written.";
+  "NOT A SCORE OF THIS ROW'S FILE. The score the scorer gave a document built from EVERY edit offered for this application+resume pair (ticket 6809999) -- a CEILING. The user usually accepts a subset, so the file this row points at generally scores LOWER than this. Never compare it with a measured score as if it were one -- except in ticket 0c08b43, which ranks resumes against each other and deliberately does compare this ceiling against other resumes' measured scores; that consumer labels the number as a projection and states its own tie rule, which is what makes the comparison deliberate rather than the bug this sentence otherwise warns about. The measurement of this file would be match_score, which is deliberately still never written.";
 
 const CARRIER_COMMENT =
   "The offered-edits ceiling measured by POST /applications/:id/tailored-resume/score-projection, kept only so the next request (generate) can copy it onto the tailored_resumes row it creates (ticket 6809999). One row per (application, resume); overwritten by each new projection. Holds NO document, suggestion or replacement text -- only the score and one opaque fingerprint per offered edit.";
