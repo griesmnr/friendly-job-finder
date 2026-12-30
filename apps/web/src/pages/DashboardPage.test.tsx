@@ -14555,17 +14555,40 @@ describe("DashboardPage", () => {
       // an assertion rather than an eyeball: the keys are prefixed
       // (`tailoring-` / `job-description-`) in DashboardPage.tsx.
       //
-      // IT HAS TO LIVE IN **THIS** TEST, not the stacking test below, and that
-      // was found by mutation rather than reasoned: React warns ONCE per owner
-      // component per process (`ownerHasKeyUseWarning`), and this is the first
-      // test in this file that ever mounts the two together. With the spy
-      // installed in the later test instead, reverting both key prefixes left
-      // the suite fully GREEN -- the warning had already been spent here.
-      //
       // WHAT THIS PINS IS DISTINCTNESS, not either prefix on its own, and that
-      // is also a mutation result rather than a reading: reverting ONE prefix
+      // is a mutation result rather than a reading: reverting ONE prefix
       // leaves the two keys different anyway ("1" against "tailoring-1") and
       // correctly stays green. Only reverting BOTH reproduces the collision.
+      //
+      // THIS COMMENT USED TO JUSTIFY LIVING IN *THIS* TEST RATHER THAN THE
+      // STACKING TEST BELOW, AND THAT JUSTIFICATION WAS WRONG -- corrected
+      // 2026-12-30 by the `fable` review, which measured it. It claimed React
+      // warns "ONCE per owner component per process (`ownerHasKeyUseWarning`)"
+      // so a spy in the later test could never see a warning this test had
+      // already spent. Both halves are false:
+      //
+      //   - There is no once-guard on this warning. React 18.3.1 raises it
+      //     from `warnOnInvalidKey` (react-dom.development.js:13529) against a
+      //     `knownKeys` set built fresh per reconciliation, and `printWarning`
+      //     reaches `console[level]` dynamically on every call.
+      //     `ownerHasKeyUseWarning` (:13024) guards `warnForMissingKey` -- the
+      //     MISSING-key warning, a different thing.
+      //   - The stated mutation result does not reproduce. With this spy and
+      //     assertion in the second stacking test exactly as they stood at
+      //     504e6db6, running this whole file: both keys bare is **RED** (that
+      //     test catches the warning itself), either key bare alone is green,
+      //     pristine is green.
+      //
+      // So the placement is not what makes the guard bite -- EITHER placement
+      // bites, and this one is kept only because it is where the two dialogs
+      // are first mounted together. The green that prompted the move was a
+      // SINGLE-prefix revert, which is the one mutation that is green with
+      // either placement and is green for the correct reason (the keys stay
+      // distinct), as the paragraph above records; the move's own commit
+      // message says so in the singular -- "reverting *a* key prefix left the
+      // suite GREEN". What remains unestablished is only whether that was
+      // misread at the time as a both-prefix revert; the measurements above
+      // are not inference.
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
       render(<DashboardPage />);
@@ -14616,6 +14639,51 @@ describe("DashboardPage", () => {
 
       expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
       expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+    });
+
+    it("does not destroy the suggestion set when Escape is pressed with focus still on the header button that opened the editor", async () => {
+      // SCENARIO A of the `fable` review's Escape probe, and it was a real
+      // defect before this test existed: `JobDescriptionDialog` moves no focus
+      // on mount, so after pressing "Edit job description" the focused element
+      // is still that button -- which lives inside TAILORING dialog's subtree.
+      // Escape therefore bubbles to the TAILORING backdrop's `onKeyDown` and
+      // fired ITS `onClose`, destroying the suggestion set the stacking exists
+      // to preserve while leaving the editor on screen. The page's `onClose`
+      // for the tailoring dialog is now a no-op while the editor is open.
+      //
+      // `.focus()` is explicit because jsdom does not focus a button on click
+      // the way Chrome and Firefox do; a keyboard user has this focus by
+      // definition, with no click involved at all.
+      vi.stubGlobal("fetch", mockFetchForRowWithPosting());
+
+      render(<DashboardPage />);
+      await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("tailor-resume-button"));
+      const editButton = screen.getByTestId("edit-job-description-button");
+      editButton.focus();
+      fireEvent.click(editButton);
+      await screen.findByTestId("job-description-dialog");
+
+      // The PRECONDITION the defect rests on, asserted rather than assumed:
+      // focus never moved into the editor. The proper fix is focus-on-open
+      // inside `JobDescriptionDialog`, which this ticket declares untouched
+      // and which is filed as a follow-up -- when it lands, THIS line is the
+      // one that should fail first and send its reader back here.
+      expect(document.activeElement).toBe(editButton);
+      expect(
+        screen.getByTestId("job-description-dialog").contains(document.activeElement),
+      ).toBe(false);
+
+      fireEvent.keyDown(editButton, { key: "Escape" });
+
+      // The point of the whole fix: the Opus-funded suggestion set survives.
+      expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+      // And the editor stays up, because its own handler never saw this event.
+      // That is a CONSEQUENCE of swallowing the key, not a goal -- nothing
+      // closes on this press, and the editor's own Close button, backdrop and
+      // in-editor Escape (the test above and scenarios B/C of the probe) all
+      // still work.
+      expect(screen.getByTestId("job-description-dialog")).toBeInTheDocument();
     });
   });
 

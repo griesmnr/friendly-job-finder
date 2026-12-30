@@ -408,7 +408,9 @@ export function TailoredResumeDialog({
    * The dashboard's handler opens JobDescriptionDialog ON TOP of this one
    * rather than replacing it -- the two are independent siblings there, and
    * stacking is what keeps a half-finished suggestion review alive while its
-   * description is corrected underneath.
+   * description is corrected underneath, though only in the sense of not
+   * discarding it: saving a correction re-runs nothing, so the review it
+   * preserves may still be the one aimed at the old text (follow-up filed).
    */
   onEditJobDescription?: () => void;
 }) {

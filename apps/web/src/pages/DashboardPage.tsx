@@ -3493,13 +3493,40 @@ export default function DashboardPage() {
 
              OPENS THE DIALOG ON TOP, leaving this one mounted. Both are
              siblings here and JobDescriptionDialog renders after, so it paints
-             above; each stops click propagation at its own panel and each
-             handles its own Escape, so the top one closes first and alone.
-             Replacing this dialog instead would throw away a suggestion set
-             that cost an Opus call, which is the opposite of what someone
-             pressing "Edit job description" mid-review wants. */
+             above, and each stops click propagation at its own panel.
+
+             ESCAPE IS NOT SO TIDY, and this comment used to claim it was
+             ("each handles its own Escape, so the top one closes first and
+             alone"). That is FALSE while focus has not moved into the editor.
+             `JobDescriptionDialog` moves no focus on mount, so right after
+             this button is pressed the focused element is still the button --
+             which sits inside THIS dialog's subtree -- and Escape bubbles to
+             THIS backdrop's `onKeyDown`, not the editor's. The `onClose`
+             below is therefore a no-op while the editor is open; see its own
+             comment. The real fix is focus-on-open inside
+             JobDescriptionDialog, which this ticket declares untouched and
+             which is filed as a follow-up.
+
+             Replacing this dialog instead of stacking would throw away a
+             suggestion set that cost an Opus call, which is the opposite of
+             what someone pressing "Edit job description" mid-review wants --
+             though that rationale is weaker than it first sounded: saving a
+             corrected description re-runs nothing, so the set this preserves
+             may be the one aimed at the OLD text. Also a follow-up. */
           onEditJobDescription={() => setJobDescriptionApplication(tailoringApplication)}
           onClose={() => {
+            // A NO-OP WHILE THE EDITOR IS OPEN (ticket b42b56b, `fable`
+            // review 2026-12-30). Escape pressed with focus still on the
+            // "Edit job description" button bubbles to this dialog's own
+            // backdrop and would close THIS dialog -- destroying the
+            // suggestion set -- while the editor it opened stays on screen.
+            // Swallowing the close is the smallest correct answer here: the
+            // editor's full-viewport backdrop already intercepts every MOUSE
+            // path to this dialog, so no pointer gesture can reach this
+            // handler while the editor is up, and the only callers it
+            // disables are keyboard ones that are aiming at the editor
+            // anyway. Pinned by the scenario-A test in DashboardPage.test.tsx.
+            if (jobDescriptionApplication) return;
             setTailoringApplication(null);
             // Ticket 900a49f: a close (whether or not it generated a file)
             // is the only moment this page knows to re-check -- see
