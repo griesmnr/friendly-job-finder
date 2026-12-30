@@ -415,6 +415,82 @@ export function TailoredResumeDialog({
   onEditJobDescription?: () => void;
 }) {
   const titleId = useId();
+  /**
+   * FOCUS ON OPEN / RESTORE ON CLOSE (ticket a5ad779).
+   *
+   * Lands on the HEADING, not the resume list or the "Close" button.
+   * Reasons:
+   *  - The heading is the one element that exists in every `Phase`
+   *    (picking_resume / loading_suggestions / reviewing / ...), so this is
+   *    the only choice that does not depend on which phase happens to be
+   *    current the instant the dialog opens.
+   *  - It is inert: landing on a resume-picker button risks a stray Enter
+   *    acting on a choice the user has not actually looked at yet. The
+   *    heading commits to nothing.
+   *  - `aria-labelledby={titleId}` on the dialog already means a screen
+   *    reader announces "Tailor resume for {company}, dialog" the moment
+   *    focus lands anywhere inside it, so moving focus to the heading
+   *    itself is redundant with that announcement, not in tension with it --
+   *    unlike jumping straight to an interactive control, which some
+   *    screen readers would announce before the dialog's own name.
+   *
+   * `previouslyFocusedElement` is captured with a lazy `useState`
+   * initializer so it runs during this component's first render -- before
+   * this dialog's own effects (including the one that moves focus below)
+   * have run, and therefore before anything here could have changed what
+   * was focused. That is what makes it "the element that opened this
+   * dialog" rather than some later focus state. CORRECTED (opus review,
+   * a5ad779): "runs exactly once" overstated this -- under StrictMode's
+   * dev-only double-render the initializer runs twice, but both calls read
+   * the same `document.activeElement` (probed against the real app's
+   * `<StrictMode>` in `main.tsx`), so the result is unaffected either way.
+   * And the lazy form is not load-bearing: a plain `useRef` assigned in the
+   * mount effect, immediately before `.focus()`, measured identically in this dialog, ON THIS PAGE -- which is the
+   * honest scope. The reviewer then probed the general claim this comment
+   * first made ("nothing a sibling effect does can get in ahead of either
+   * form") and REFUTED it: a PRECEDING sibling's mount effect runs before a
+   * later sibling's, so it gets in ahead of a `useRef`-in-effect capture and
+   * cannot get in ahead of a render-time one. That is the one case where the
+   * lazy form is genuinely stronger, and the shipped code uses the stronger
+   * form. No path on this page mounts both dialogs in a single commit today
+   * -- the editor always opens while the tailoring dialog is already mounted
+   * -- so nothing here depends on it. Kept the lazy `useState`
+   * because it reads more directly as "the thing this effect needs," not
+   * because the `useRef` form has a defect.
+   */
+  const [previouslyFocusedElement] = useState<HTMLElement | null>(() =>
+    document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+    return () => {
+      // Only refocus something still attached to the document -- the
+      // invoking element can itself have been unmounted while this dialog
+      // was open (e.g. the row it belonged to disappeared from a refetch).
+      //
+      // NOT GUARDED against `previouslyFocusedElement === document.body`,
+      // a deliberate decision (opus review, a5ad779). On the real dashboard
+      // path -- opening this dialog by CLICKING a button -- jsdom never
+      // focuses the clicked element (it does not model click-to-focus the
+      // way Chrome and Firefox do; `611091f`), so the value captured above
+      // is `document.body`, not the button, and `document.contains(body)`
+      // is always true, so what runs on close is `body.focus()`. The
+      // jsdom half is probed; the real-browser half is REASONED, not
+      // measured -- benign there, since nothing renders a focus ring on
+      // `<body>` and nothing depends on it carrying focus. So the restore
+      // half of this fix is correct in production by relying on
+      // click-to-focus behaviour this container cannot measure directly
+      // -- the keyboard-activation tests below assert the measurable half
+      // instead, by calling `.focus()` explicitly before opening.
+      if (previouslyFocusedElement && document.contains(previouslyFocusedElement)) {
+        previouslyFocusedElement.focus();
+      }
+    };
+    // Deliberately depends on nothing but the stable `previouslyFocusedElement`
+    // (never reassigned after the lazy initializer runs): this effect must
+    // run once on mount and once on unmount, not on every phase change.
+  }, [previouslyFocusedElement]);
   const [resumes, setResumes] = useState<ResumeSummaryResponse[] | null>(null);
   const [resumesError, setResumesError] = useState(false);
   const [phase, setPhase] = useState<Phase>({ kind: "picking_resume" });
@@ -831,7 +907,15 @@ export function TailoredResumeDialog({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 border-b p-4">
-          <h2 id={titleId} className="min-w-0 break-words text-lg font-semibold">
+          <h2
+            id={titleId}
+            ref={headingRef}
+            // -1: focusable programmatically (see the effect above) without
+            // joining the Tab order -- a heading is not a control, and Tab
+            // should still reach "Edit job description" / "Close" first.
+            tabIndex={-1}
+            className="min-w-0 break-words text-lg font-semibold"
+          >
             Tailor resume for {application.company}
           </h2>
           {/*

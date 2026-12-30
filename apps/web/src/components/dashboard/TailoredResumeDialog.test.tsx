@@ -511,6 +511,71 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
   });
 
   // ------------------------------------------------------------------
+  // FOCUS ON OPEN / RESTORE ON CLOSE (ticket a5ad779).
+  //
+  // jsdom genuinely models `.focus()` and `document.activeElement`, so
+  // these are real measurements of this component's own effect, not a
+  // jsdom-only illusion. What jsdom cannot do -- and is not attempted here
+  // -- is drive a real Tab/Shift+Tab SEQUENCE (no browser binary in this
+  // container; ticket 611091f), so there is no tab-order or trap test here.
+  // ------------------------------------------------------------------
+
+  it("moves focus to the dialog's own heading on open, regardless of which phase is current", async () => {
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
+
+    // Asserted immediately, before the resume-list fetch even settles --
+    // the heading is the one element present in every `Phase`, which is
+    // exactly why it was chosen over a resume-picker button or "Close".
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: "Tailor resume for Acme" }),
+    );
+    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
+  });
+
+  it("restores focus to whatever opened it, on close", async () => {
+    const invoker = document.createElement("button");
+    invoker.textContent = "Tailor resume";
+    document.body.appendChild(invoker);
+    invoker.focus();
+    expect(document.activeElement).toBe(invoker);
+
+    const { unmount } = render(
+      <TailoredResumeDialog application={makeApplication()} onClose={() => {}} />,
+    );
+    expect(document.activeElement).not.toBe(invoker);
+
+    unmount();
+
+    expect(document.activeElement).toBe(invoker);
+    invoker.remove();
+  });
+
+  it("does NOT restore focus to an invoking element removed from the document while the dialog was open", async () => {
+    // CORRECTED (opus review, a5ad779, blocker 2): this used to assert
+    // `expect(() => unmount()).not.toThrow()` and
+    // `expect(document.contains(invoker)).toBe(false)` -- both vacuous.
+    // Focusing a detached node is a silent no-op in jsdom and in real
+    // browsers, so no throw was ever possible, and the contains() check
+    // only restates this test's own setup. Deleting the
+    // `document.contains(...)` guard from the component left this test
+    // green. A `focus` spy is the real measurement.
+    const invoker = document.createElement("button");
+    document.body.appendChild(invoker);
+    invoker.focus();
+    const focusSpy = vi.spyOn(invoker, "focus");
+
+    const { unmount } = render(
+      <TailoredResumeDialog application={makeApplication()} onClose={() => {}} />,
+    );
+
+    invoker.remove();
+
+    unmount();
+
+    expect(focusSpy).not.toHaveBeenCalled();
+  });
+
+  // ------------------------------------------------------------------
   // THE JOB-DESCRIPTION EDIT PATH (ticket b42b56b, DECIDED 2026-12-30 by
   // Nicole, git-bug `b14223b`).
   //

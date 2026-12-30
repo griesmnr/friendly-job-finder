@@ -1,6 +1,6 @@
 import type { ApplicationResponse } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { getJobDescription, saveJobDescription } from "@/lib/api";
@@ -95,6 +95,81 @@ type Phase = "loading" | "ready" | "saving";
 export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescriptionDialogProps) {
   const titleId = useId();
   const textareaId = useId();
+  /**
+   * FOCUS ON OPEN / RESTORE ON CLOSE (ticket a5ad779).
+   *
+   * Lands on the HEADING, not the textarea, and not the "Close" button.
+   *
+   * The textarea is explicitly the wrong default here, per the ticket: a
+   * screen-reader user who is dropped straight into an editable field hears
+   * its contents (or its empty state) before ever hearing what dialog they
+   * are in or whose application it is for -- "Job description for
+   * Widgetworks" would go unannounced. The heading says that first.
+   *
+   * It also avoids a second, narrower problem specific to this dialog:
+   * while `phase === "loading"` the textarea is `disabled`, so focusing it
+   * before the GET resolves would land focus on an element that cannot
+   * currently be typed into, for no benefit.
+   *
+   * This `<h2>` and this dialog's own `role="dialog"` element share
+   * `aria-labelledby={titleId}`, so a screen reader announces the dialog's
+   * name and then the focused heading -- the same words twice. Same
+   * redundancy `TailoredResumeDialog`'s own comment argues for, not a
+   * conflict: "Job description for Widgetworks" once as the dialog's name
+   * and once more as the thing now focused is the same information stated
+   * twice, not two different things competing for attention.
+   *
+   * `previouslyFocusedElement` uses a lazy `useState` initializer so it
+   * captures `document.activeElement` on this component's first render --
+   * before the mount effect below has run and could have moved focus
+   * itself. CORRECTED (opus review, a5ad779): "exactly once" overstated
+   * this -- under StrictMode's dev-only double-render the initializer runs
+   * twice, but both calls read the same `document.activeElement` (probed
+   * against the real app's `<StrictMode>` in `main.tsx`), so the result is
+   * unaffected. And the lazy form is not load-bearing here either: a plain
+   * `useRef` assigned in the mount effect, immediately before `.focus()`,
+   * measured identically in this dialog, ON THIS PAGE -- which is the
+   * honest scope. The reviewer then probed the general claim this comment
+   * first made ("nothing a sibling effect does can get in ahead of either
+   * form") and REFUTED it: a PRECEDING sibling's mount effect runs before a
+   * later sibling's, so it gets in ahead of a `useRef`-in-effect capture and
+   * cannot get in ahead of a render-time one. That is the one case where the
+   * lazy form is genuinely stronger, and the shipped code uses the stronger
+   * form. No path on this page mounts both dialogs in a single commit today
+   * -- the editor always opens while the tailoring dialog is already mounted
+   * -- so nothing here depends on it. Kept the lazy `useState` because it reads more directly as "the
+   * thing this effect needs," not because the `useRef` form has a defect.
+   */
+  const [previouslyFocusedElement] = useState<HTMLElement | null>(() =>
+    document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+    return () => {
+      // Only refocus something still attached to the document -- the
+      // invoking element (the dashboard row's edit button, say) can itself
+      // have been unmounted while this dialog was open.
+      //
+      // NOT GUARDED against `previouslyFocusedElement === document.body`,
+      // a deliberate decision (opus review, a5ad779). On the real dashboard
+      // path -- opening this dialog by CLICKING a button -- jsdom never
+      // focuses the clicked element (it does not model click-to-focus the
+      // way Chrome and Firefox do; `611091f`), so the value captured above
+      // is `document.body`, not the button, and `document.contains(body)`
+      // is always true, so what runs on close is `body.focus()`. The
+      // jsdom half is probed; the real-browser half is REASONED, not
+      // measured -- benign there, since nothing renders a focus ring on
+      // `<body>` and nothing depends on it carrying focus. So the restore
+      // half of this fix is correct in production by relying on
+      // click-to-focus behaviour this container cannot measure directly
+      // -- the keyboard-activation tests below assert the measurable half
+      // instead, by calling `.focus()` explicitly before opening.
+      if (previouslyFocusedElement && document.contains(previouslyFocusedElement)) {
+        previouslyFocusedElement.focus();
+      }
+    };
+  }, [previouslyFocusedElement]);
   const [phase, setPhase] = useState<Phase>("loading");
   const [draft, setDraft] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
@@ -173,7 +248,14 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 border-b p-4">
-          <h2 id={titleId} className="min-w-0 break-words text-lg font-semibold">
+          <h2
+            id={titleId}
+            ref={headingRef}
+            // -1: focusable programmatically (see the effect above) without
+            // joining the Tab order -- a heading is not a control.
+            tabIndex={-1}
+            className="min-w-0 break-words text-lg font-semibold"
+          >
             Job description for {application.company}
           </h2>
           <Button
