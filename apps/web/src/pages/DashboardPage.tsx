@@ -3835,17 +3835,17 @@ export function ApplicationRow({
    * (every INSERT/UPDATE of `applications.job_url` and `application_postings`
    * in apps/api was read for this):
    *
-   *   hasPosting | jobUrl | written by                          | button
-   *   -----------+--------+-------------------------------------+--------
+   *   hasPosting | jobUrl | written by                           | button
+   *   -----------+--------+--------------------------------------+-------
    *   false      | null   | the email importer, whose INSERT     | ADD
    *              |        | passes a literal NULL for job_url    |
    *   false      | url    | the tracker-import script, the only  | ADD
-   *              |        | writer that makes a row with a URL  |
-   *              |        | and no posting                      |
-   *   true       | null   | THE SAVE, on a row that had no URL  | EDIT
-   *              |        | -- the hand-described row           |
-   *   true       | url    | live search (it writes both in one  | none
-   *              |        | transaction), or ed55128's upgrade  |
+   *              |        | writer that makes a row with a URL   |
+   *              |        | and no posting                       |
+   *   true       | null   | THE SAVE, on a row that had no URL   | EDIT
+   *              |        | -- the hand-described row            |
+   *   true       | url    | live search (it writes both in one   | none
+   *              |        | transaction), or ed55128's upgrade   |
    *
    * The fourth row is the one Nicole asked to stay clean, and the second is
    * why this is not simply `jobUrl == null`: that one-condition form would
@@ -3868,7 +3868,10 @@ export function ApplicationRow({
    * genuinely are available on it. So the cluster's direct-child count depends
    * on `jobUrl` as well as `hasPosting`; both cluster guards were re-derived
    * against the four shapes above rather than bumped, and the enumeration is
-   * in DashboardPage.test.tsx beside each count.
+   * in DashboardPage.test.tsx beside each count. What DOES survive is
+   * b42b56b's "per-row maximum still four": the shape that gains this button
+   * is exactly the shape that drops "Apply manually", since that one needs a
+   * `jobUrl` and this one needs the absence of it.
    *
    * `== null` (loose), not `=== null`, for exactly the reason
    * `showApplyManually` above uses `!= null`: a stale or malformed cached
