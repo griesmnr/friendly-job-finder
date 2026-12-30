@@ -166,9 +166,9 @@ export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
  *     past `POSTGRES_STATEMENT_TIMEOUT_MS` (35s), on the theory that 35s
  *     is the point at which the SERVER gives up on any one statement. That
  *     bounds a STATEMENT, not a CHECKOUT, and this file already said so
- *     320 lines below without this paragraph noticing it: the
- *     `isConnectionFailure` doc below states that call sites in this
- *     codebase hold a checked-out client across a `BEGIN` -- a checkout
+ *     384 lines below without this paragraph noticing it: the
+ *     `attachPostgresErrorLogging` doc below states that call sites in
+ *     this codebase hold a checked-out client across a `BEGIN` -- a checkout
  *     spanning a `BEGIN` is a multi-statement TRANSACTION, and
  *     `POSTGRES_STATEMENT_TIMEOUT_MS` re-arms fresh on EACH statement
  *     inside it (`src/applications/delete.ts` and
@@ -210,13 +210,20 @@ export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
  *     for any specific release path. In particular, it is NOT because
  *     "the losing client's ROLLBACK has time to complete": ROLLBACK is
  *     itself a query, armed with its own fresh `POSTGRES_QUERY_TIMEOUT_MS`
- *     timer, so this margin does not bound it. In the one path where that
- *     would matter -- a client whose own `query_timeout` just fired --
- *     ROLLBACK is skipped outright, because `isConnectionFailure` treats
- *     "Query read timeout" as a connection failure and the client is
- *     destroyed rather than rolled back; that is a different reason than
- *     "ROLLBACK had time to run", and this margin should not be read as
- *     proving either one.
+ *     timer, so this margin does not bound it. Where a call site guards on
+ *     `isConnectionFailure`, a client whose own `query_timeout` just fired
+ *     skips ROLLBACK entirely -- "Query read timeout" is treated as a
+ *     connection failure and the client is destroyed rather than rolled
+ *     back. But that is NOT universal, and the exception cuts this
+ *     paragraph's own way: `src/applybot/jobs.ts`'s
+ *     `pauseApplyJobForQuestions` (checkout at :966) rolls back from a
+ *     bare `catch` with no such guard, so there a post-`query_timeout`
+ *     ROLLBACK really does run, with a fresh timer of its own. Either way
+ *     this margin bounds none of it, and should not be read as proving
+ *     that it does. (Found by the opus re-review of 6d90e79, which also
+ *     noted that the unguarded site recycles a timed-out client to the
+ *     idle set -- a possible residual of ticket 32b0e78, pre-existing and
+ *     out of scope here.)
  *
  * The trade this makes explicit: a genuinely dead connect (case 1) now
  * waits up to 40s instead of up to 127s. A genuinely saturated pool
