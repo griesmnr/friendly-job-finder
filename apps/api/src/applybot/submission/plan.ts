@@ -249,8 +249,14 @@ export function createPlanStep(
     if (resumeChoice.kind === "ask" && planWantsAResume(fillPlan)) {
       return {
         kind: "pause",
+        // "more than one to choose from", not "you have more than one"
+        // (changed 2026-12-29, ticket 0c08b43): an `ask` can now mean one
+        // base resume plus the file tailored for this posting, and telling
+        // a user with a single resume that she has more than one is a
+        // sentence she would rightly argue with. The option list says which
+        // files they are.
         summary:
-          "This application asks for a resume and you have more than one, so ApplyBot stopped to ask which one to send.",
+          "This application asks for a resume and there is more than one to choose from, so ApplyBot stopped to ask which one to send.",
         questions: [resumeChoice.question],
       };
     }
