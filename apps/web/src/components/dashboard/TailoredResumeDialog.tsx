@@ -445,9 +445,16 @@ export function TailoredResumeDialog({
    * the same `document.activeElement` (probed against the real app's
    * `<StrictMode>` in `main.tsx`), so the result is unaffected either way.
    * And the lazy form is not load-bearing: a plain `useRef` assigned in the
-   * mount effect, immediately before `.focus()`, measured identically in
-   * this dialog -- effects run after render commits, so nothing a sibling
-   * effect does can get in ahead of either form. Kept the lazy `useState`
+   * mount effect, immediately before `.focus()`, measured identically in this dialog, ON THIS PAGE -- which is the
+   * honest scope. The reviewer then probed the general claim this comment
+   * first made ("nothing a sibling effect does can get in ahead of either
+   * form") and REFUTED it: a PRECEDING sibling's mount effect runs before a
+   * later sibling's, so it gets in ahead of a `useRef`-in-effect capture and
+   * cannot get in ahead of a render-time one. That is the one case where the
+   * lazy form is genuinely stronger, and the shipped code uses the stronger
+   * form. No path on this page mounts both dialogs in a single commit today
+   * -- the editor always opens while the tailoring dialog is already mounted
+   * -- so nothing here depends on it. Kept the lazy `useState`
    * because it reads more directly as "the thing this effect needs," not
    * because the `useRef` form has a defect.
    */
@@ -468,8 +475,9 @@ export function TailoredResumeDialog({
       // focuses the clicked element (it does not model click-to-focus the
       // way Chrome and Firefox do; `611091f`), so the value captured above
       // is `document.body`, not the button, and `document.contains(body)`
-      // is always true, so what runs on close is `body.focus()`. Probed:
-      // benign in a real browser, since nothing renders a focus ring on
+      // is always true, so what runs on close is `body.focus()`. The
+      // jsdom half is probed; the real-browser half is REASONED, not
+      // measured -- benign there, since nothing renders a focus ring on
       // `<body>` and nothing depends on it carrying focus. So the restore
       // half of this fix is correct in production by relying on
       // click-to-focus behaviour this container cannot measure directly
