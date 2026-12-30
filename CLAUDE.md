@@ -980,6 +980,8 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    git worktree remove .worktrees/<id>
    git-bug bug status close <BUG_ID>
 
+**Added 2026-12-30:** Read the merge SHA from `git log` AFTER the merge — never from memory or in the same command. A missing SHA reads as plausible hex where `git show` returns `unknown revision`. To repair: `git-bug bug comment edit <comment-id> -m "$(cat file)"`, where comment-id comes from `git-bug bug show <id> --format json`.
+
 Always `--no-ff`: the merge commit is the record of the review decision. Rejections go back to open with the reviewer's findings as a git-bug comment.
 
 ## Known Traps in This Stack
