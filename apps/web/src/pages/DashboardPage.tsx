@@ -4187,7 +4187,35 @@ export function ApplicationRow({
           // `min-[720px]:hidden` elements below), so a buttons-only
           // description of this cluster is only true above the
           // breakpoint.
-          className="flex flex-wrap items-center justify-start gap-2"
+          //
+          // REQUIRED FIX 1 (review `c583131`/opus re-review, F3): below,
+          // every child that is ONLY relevant below 720px (the break span,
+          // the narrow icon, the narrow badge) already carries its own
+          // `min-[720px]:hidden`, so each individually becomes a
+          // non-participating, zero-box child at >=720px. That is NOT the
+          // same as this CLUSTER being a non-participating flex item of
+          // the outer `flex flex-col gap-2` (above) -- a `display:flex`
+          // element with zero-box children still has `display:flex` and
+          // height 0, so it still counts as a flex item for the PARENT's
+          // `gap-2`, and the 8px lands between the title row and whatever
+          // follows regardless. Measured on a terminal (no-button) row at
+          // 720/768/1024/1280: `actionsH 0  actionsDisplay flex  gapDead
+          // 8` -- unchanged from the first review's figure, because the
+          // first fix never touched the cluster's OWN participation, only
+          // its children's. `showActionsBadgeBreak` is already exactly the
+          // disjunction of every button's gate (see its own doc comment
+          // above), so when it is false there are no buttons at >=720px
+          // either -- the whole cluster is empty there and `min-[720px]:
+          // hidden` on the cluster itself removes it from the parent's
+          // flex flow entirely, buying back the 8px. Below 720px
+          // `showActionsBadgeBreak` is irrelevant to this class (the
+          // button-gated conditions below still decide what's visible at
+          // that width), so this is inert there -- verified: as-shipped
+          // and with-fix both measure 124 at 375px.
+          className={cn(
+            "flex flex-wrap items-center justify-start gap-2",
+            !showActionsBadgeBreak && "min-[720px]:hidden",
+          )}
           data-testid="application-row-actions"
         >
           {actionError ? (

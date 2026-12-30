@@ -1119,9 +1119,10 @@ describe("DashboardPage", () => {
     });
 
     // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
-    // >=720px and <720px copies) -- see the test above for why
-    // `getAllByText` is correct here, not a weakening.
-    expect(screen.getAllByText("withdrawn").length).toBeGreaterThan(0);
+    // >=720px and <720px copies). One application, one status: pinned at
+    // exactly 2 (not `toBeGreaterThan(0)`, which would also pass for a
+    // stray third copy) -- opus re-review, non-blocking weakening #1.
+    expect(screen.getAllByText("withdrawn").length).toBe(2);
     expect(screen.queryByText("No status yet")).not.toBeInTheDocument();
   });
 
@@ -4228,6 +4229,76 @@ describe("DashboardPage", () => {
       expect(trailing).toEqual([breakSpan, narrowIcon, narrowBadge]);
     });
 
+    it("keeps the canonical (>=720px) and narrow (<720px) tailored-résumé links in sync on everything but size and testid -- opus re-review, non-blocking weakening #2: nothing else pins these two copies together, so an edit to one is invisible to the suite", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          jsonResponse({
+            id: "tr-1",
+            applicationId: "1",
+            resumeId: "resume-1",
+            fileName: "acme-tailored.docx",
+            contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            fileSize: 1234,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            matchScore: null,
+            approvedChanges: [],
+          }),
+        ),
+      );
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1", jobUrl: "https://example.com/job" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const canonicalLink = await screen.findByTestId("tailored-resume-download-link");
+      const narrowLink = screen.getByTestId("tailored-resume-download-link-narrow");
+
+      // Same destination and the same accessible/visible identity --
+      // both are the "download tailored résumé" control, not two
+      // independently-drifting controls.
+      expect(narrowLink.getAttribute("href")).toBe(canonicalLink.getAttribute("href"));
+      expect(narrowLink.getAttribute("title")).toBe(canonicalLink.getAttribute("title"));
+      expect(narrowLink.querySelector(".sr-only")?.textContent).toBe(
+        canonicalLink.querySelector(".sr-only")?.textContent,
+      );
+      expect(narrowLink.hasAttribute("download")).toBe(canonicalLink.hasAttribute("download"));
+
+      // Same icon: both svgs carry the same `aria-hidden` and the same
+      // two path shapes.
+      const canonicalSvg = canonicalLink.querySelector("svg");
+      const narrowSvg = narrowLink.querySelector("svg");
+      expect(narrowSvg?.getAttribute("aria-hidden")).toBe(
+        canonicalSvg?.getAttribute("aria-hidden"),
+      );
+      const pathData = (svg: SVGElement | null | undefined) =>
+        Array.from(svg?.querySelectorAll("path") ?? []).map((p) => p.getAttribute("d"));
+      expect(pathData(narrowSvg)).toEqual(pathData(canonicalSvg));
+
+      // Same hover treatment. The two links' OWN classes differ only in
+      // size (`h-6 w-6` canonical vs `h-7 w-7` narrow) -- every other
+      // class, including the hover pair, matches exactly.
+      const canonicalClasses = new Set(canonicalLink.className.split(/\s+/));
+      const narrowClasses = new Set(narrowLink.className.split(/\s+/));
+      for (const shared of [
+        "inline-flex",
+        "items-center",
+        "justify-center",
+        "rounded-full",
+        "text-muted-foreground",
+        "hover:bg-secondary",
+        "hover:text-foreground",
+      ]) {
+        expect(canonicalClasses.has(shared)).toBe(true);
+        expect(narrowClasses.has(shared)).toBe(true);
+      }
+      expect(canonicalClasses.has("h-6") && canonicalClasses.has("w-6")).toBe(true);
+      expect(narrowClasses.has("h-7") && narrowClasses.has("w-7")).toBe(true);
+    });
+
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {
       const application = makeApplication({
         id: "1",
@@ -4651,10 +4722,11 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
       // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
-      // >=720px and <720px copies); `getAllByText` is the correct query,
-      // not a weakening -- see the dedicated responsive tests for the
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2, not merely "at least one" (opus re-review, non-blocking
+      // weakening #1) -- see the dedicated responsive tests for the
       // two-copy mechanism itself.
-      expect(screen.getAllByText("Backlog").length).toBeGreaterThan(0);
+      expect(screen.getAllByText("Backlog").length).toBe(2);
 
       // Before the dismiss: pills reflect one backlog application.
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
@@ -4665,7 +4737,10 @@ describe("DashboardPage", () => {
       fireEvent.click(screen.getByTestId("not-interested-button"));
 
       await waitFor(() => {
-        expect(screen.getAllByText("Not interested").length).toBeGreaterThan(0);
+        // One application row: pinned at exactly 2 copies (opus
+        // re-review, non-blocking weakening #1), not merely "at least
+        // one".
+        expect(screen.getAllByText("Not interested").length).toBe(2);
       });
       // The row itself is unambiguously updated -- badge text changed, and
       // the button that triggered it is gone (no longer an eligible row).
@@ -4758,9 +4833,9 @@ describe("DashboardPage", () => {
       });
       // Must not silently look like it worked: still Backlog, button still
       // offered. Ticket c811d4a (responsive, `cf8d191`): renders twice in
-      // jsdom (the >=720px and <720px copies) -- `getAllByText` here is
-      // the correct query, not a weakening.
-      expect(screen.getAllByText("Backlog").length).toBeGreaterThan(0);
+      // jsdom (the >=720px and <720px copies). One application row:
+      // pinned at exactly 2 (opus re-review, non-blocking weakening #1).
+      expect(screen.getAllByText("Backlog").length).toBe(2);
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
 
       // Let the held-open refetch resolve so nothing is left in flight
@@ -4811,10 +4886,10 @@ describe("DashboardPage", () => {
       // state: "Applied", no dismiss button -- no longer eligible, so
       // nothing left inviting a retry that could only ever 409 again.
       // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
-      // >=720px and <720px copies) -- `getAllByText` here is the correct
-      // query, not a weakening.
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2 (opus re-review, non-blocking weakening #1).
       await waitFor(() => {
-        expect(screen.getAllByText("Applied").length).toBeGreaterThan(0);
+        expect(screen.getAllByText("Applied").length).toBe(2);
       });
       expect(applicationsCallCount).toBeGreaterThanOrEqual(2);
       expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
@@ -5514,9 +5589,9 @@ describe("DashboardPage", () => {
       // The row's own status is untouched -- still "Backlog": this button
       // enqueues a job, it does not itself change the application. Ticket
       // c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
-      // >=720px and <720px copies) -- `getAllByText` here is the correct
-      // query, not a weakening.
-      expect(screen.getAllByText("Backlog").length).toBeGreaterThan(0);
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2 (opus re-review, non-blocking weakening #1).
+      expect(screen.getAllByText("Backlog").length).toBe(2);
       expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
     });
 
@@ -7087,10 +7162,10 @@ describe("DashboardPage", () => {
       fireEvent.click(screen.getByTestId("not-interested-button"));
 
       // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
-      // >=720px and <720px copies) -- `getAllByText` here is the correct
-      // query, not a weakening.
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2 (opus re-review, non-blocking weakening #1).
       await waitFor(() => {
-        expect(screen.getAllByText("Not interested").length).toBeGreaterThan(0);
+        expect(screen.getAllByText("Not interested").length).toBe(2);
       });
       expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
     });
@@ -14009,6 +14084,14 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("job-description-button").parentElement).toBe(
         screen.getByTestId("application-row-actions"),
       );
+      // REQUIRED FIX 1 (opus re-review, F3): this cluster carries a real
+      // button, so `showActionsBadgeBreak` is true and the cluster itself
+      // must NOT carry `min-[720px]:hidden` -- only the terminal,
+      // zero-button case does. Pinned here so the F3 fix cannot flip to
+      // hiding every actions cluster at >=720px, buttons included.
+      expect(screen.getByTestId("application-row-actions").className.split(/\s+/)).not.toContain(
+        "min-[720px]:hidden",
+      );
     });
 
     it("[<720px] restores the break span and the narrow badge copy into the actions cluster for this same one-button row -- the exact case e270207 was written for", () => {
@@ -14060,12 +14143,24 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("actions-badge-break")).not.toBeInTheDocument();
       // Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): below 720px the
       // narrow badge copy is still this cluster's one child (matching
-      // `main`, which also always rendered the badge here) -- it is the
-      // F3 fix (review `c583131`) that keeps that child's own box from
-      // contributing dead `gap` space once it is `display:none` above
-      // 720px; see the real-Chromium measurement in this ticket's git-bug
-      // comment for the geometry, which jsdom cannot assert.
+      // `main`, which also always rendered the badge here).
+      //
+      // CORRECTED by the opus re-review's REQUIRED FIX 1: an earlier
+      // version of this comment claimed the narrow badge's own
+      // `min-[720px]:hidden` was what kept this cluster from contributing
+      // dead `gap` space to the title-row stack at >=720px. Measured and
+      // false: a `display:flex` element whose only children are
+      // `display:none` is still itself a participating flex item of the
+      // OUTER `flex flex-col gap-2` -- gapDead was 8, not 0, on exactly
+      // this terminal-row case. The real fix is the cluster's OWN
+      // `min-[720px]:hidden`, applied below when `showActionsBadgeBreak`
+      // is false (there are no buttons to show at that width either); see
+      // that conditional class, and the real-Chromium gapDead-before/
+      // gapDead-after measurement, in this ticket's git-bug comment.
       expect(screen.getByTestId("application-row-actions").children.length).toBe(1);
+      expect(screen.getByTestId("application-row-actions").className.split(/\s+/)).toContain(
+        "min-[720px]:hidden",
+      );
       expect(screen.getByTestId("status-badge-narrow").parentElement).toBe(
         screen.getByTestId("application-row-actions"),
       );
@@ -14301,6 +14396,17 @@ describe("DashboardPage", () => {
       // The tooltip is a MOUSE-ONLY bonus on top of that accessible name,
       // not the only way to learn what this control does.
       expect(link).toHaveAttribute("title", "Download tailored résumé");
+      // REQUIRED FIX 2 (opus re-review): F2 (first review, `c583131`)
+      // found this wide link at `h-7 w-7` (28px) against the title row's
+      // 24px line box (`text-base`'s default 1.5 line height under
+      // `items-start`), so a tailored row's title line sat 4px taller
+      // than a plain row's -- the narrow (<720px) copy was pinned
+      // byte-for-byte against this exact regression, but this canonical
+      // link never was, so the fix could silently revert here. `h-6 w-6`
+      // is the 24px match; pin it.
+      expect(link.className).toBe(
+        "inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground",
+      );
     });
 
     it("renders no match-score anywhere -- the pill that used to show one is gone, and nothing invents a replacement (ticket bfd1536)", async () => {
@@ -14464,7 +14570,7 @@ describe("DashboardPage", () => {
       expect(indicator.nextElementSibling).toBe(badge);
     });
 
-    it("[<720px] restores the narrow indicator+badge pair as the actions cluster's only two children on this same terminal-status row -- the mechanism behind the F3 dead-space fix (review `c583131`): an all-display:none pair at >=720px contributes nothing to this cluster's own gap-2", async () => {
+    it("[<720px] restores the narrow indicator+badge pair as the actions cluster's only two children on this same terminal-status row, and the cluster itself carries the F3 dead-space fix (opus re-review, REQUIRED FIX 1) since `showActionsBadgeBreak` is false on this terminal row", async () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
       render(
         <ApplicationRow
@@ -14492,11 +14598,18 @@ describe("DashboardPage", () => {
       expect(narrowIndicator.parentElement).toBe(actionsDiv);
       expect(narrowBadge.parentElement).toBe(actionsDiv);
       expect(narrowIndicator.nextElementSibling).toBe(narrowBadge);
-      // Both carry `min-[720px]:hidden`, which is what keeps this
-      // non-empty-in-jsdom cluster from being non-empty in a REAL
-      // >=720px browser too: see the recorded real-Chromium measurement
-      // in this ticket's git-bug comment for the actual gapDead=0 figure,
-      // which jsdom cannot reproduce.
+      // Both children carry `min-[720px]:hidden` -- that only zeroes out
+      // their own box and this cluster's OWN internal `gap-2` between
+      // them, which was never the dead-space problem. The actual F3 fix
+      // is the cluster DIV itself also carrying `min-[720px]:hidden`
+      // (applied whenever `showActionsBadgeBreak` is false, as it is on
+      // this terminal row) -- without it, a `display:flex` cluster whose
+      // only children are `display:none` still participates in the
+      // OUTER `flex flex-col gap-2`'s layout and the 8px gap still lands.
+      // See the real-Chromium gapDead-before (8) / gapDead-after (0)
+      // measurement in this ticket's git-bug comment, which jsdom cannot
+      // reproduce.
+      expect(actionsDiv.className.split(/\s+/)).toContain("min-[720px]:hidden");
       expect(narrowIndicator.className.split(/\s+/)).toContain("min-[720px]:hidden");
       expect(narrowBadge.className.split(/\s+/)).toContain("min-[720px]:hidden");
     });
