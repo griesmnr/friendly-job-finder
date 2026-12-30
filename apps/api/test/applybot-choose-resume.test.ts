@@ -130,7 +130,7 @@ function optionsOf(choice: Awaited<ReturnType<typeof chooseResume>>) {
   return (choice.question.options ?? []).map((option) => option.label);
 }
 
-describe("chooseResume with no tailored resume -- the common case", () => {
+describe("chooseResume with no tailored resume -- PINNED (recommendation added by f895ad5)", () => {
   it("still uses the only base resume without asking", async () => {
     const user = await createUser("one-base-no-tailored@example.com");
     const only = await linkedResume(user.id, "Only Resume");
@@ -575,11 +575,14 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
   // `break`, for instance, produces the identical `null` result on that one
   // fixture and would survive. These add: the newly-reachable path with NO
   // tailored attempt at all (impossible to hit this branch before f895ad5),
-  // a case with three options instead of two so a positional mutant has
-  // somewhere to show itself, and a case where `scores` explicitly lists a
-  // `null` `matchScore` (as opposed to the resume being absent from
-  // `scores` entirely) so both ways of producing "no measured score" are
-  // covered.
+  // a case with three options instead of two (measured, f895ad5 review: no
+  // positional mutant needs it -- every positional mutant is already killed
+  // identically by the two-option fixtures below; this one is killed only by
+  // the null-coercion and display-order mutants, which those same
+  // two-option fixtures also kill. Kept for the shape, not for a unique
+  // kill), and a case where `scores` explicitly lists a `null` `matchScore`
+  // (as opposed to the resume being absent from `scores` entirely) so both
+  // ways of producing "no measured score" are covered.
   // ----------------------------------------------------------------------
 
   it("f895ad5: recommends nothing when every base resume is unscored and there is no tailored attempt either", () => {
