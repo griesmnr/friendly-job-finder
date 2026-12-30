@@ -2756,12 +2756,16 @@ describe("PreferencesPage", () => {
 
     it("does not resurrect a title the user removed THIS SESSION, even though the server's union still includes it (no save has happened yet to record a formal f1e686b/43b1ee8 dismissal)", async () => {
       // The one reachable form of "never resurrect a cleared title" for
-      // THIS merge path: a formal, server-recorded dismissal only exists
-      // after a save, and a save makes the user `configured`, which
-      // permanently skips suggestions altogether (see the "already-
-      // configured user" test below) -- so the merge branch this ticket
-      // adds can only ever run for a user who has never saved, i.e. one
-      // for whom no title has ever been through that formal mechanism.
+      // THIS merge path -- as of ticket b5ab1b8, and NO LONGER THE ONLY
+      // ONE as of df070c1, which made a configured user's added resume
+      // reach this same branch (see the nested describe below, and its
+      // deliberately-deleted-title test). When this test was written a
+      // formal, server-recorded dismissal only existed after a save, and
+      // a save made the user `configured`, which permanently skipped
+      // suggestions altogether -- so this branch could only ever run for
+      // a user who had never saved, i.e. one for whom no title had ever
+      // been through that formal mechanism. This test's own scenario is
+      // unchanged and still unconfigured.
       // What protects a title removed IN THIS SESSION, before any save,
       // is previousSuggestedTitlesRef's diff-against-the-last-answer
       // (see its own comment in PreferencesPage.tsx): a title already
@@ -3124,26 +3128,519 @@ describe("PreferencesPage", () => {
       ]);
     });
 
-    it("does not gate Save for an already-configured user who adds a resume -- they are never offered suggestions at all", async () => {
-      // Ticket f1e686b / design 56050f5: a user with a saved preferences
-      // row never has suggestions fetched, so there is nothing for Save
-      // to wait on and holding it would be a wait with no payoff.
-      // Re-offering suggestions to a configured user is ticket df070c1,
-      // deliberately not decided here.
+    it("SUPERSEDED BY df070c1 (was: 'does not gate Save for an already-configured user who adds a resume -- they are never offered suggestions at all'): an already-configured user who adds a resume IS gated and IS offered, and only the MOUNT-TIME half of f1e686b survives", async () => {
+      // WHAT THIS TEST USED TO ASSERT, AND WHY IT IS NOT DELETED. Ticket
+      // f1e686b / design 56050f5 made a saved preferences row mean
+      // "never fetch suggestions again", so an added resume gated
+      // nothing: the old body asserted `suggestionCalls() === 0` both
+      // before and after the add, and no pending reason ever. That was a
+      // faithful statement of the behaviour -- the PM reproduced it
+      // independently on main on 2026-12-29 (zero fetches, no chips, no
+      // spinner, no gate) -- and it is exactly the defect df070c1
+      // exists to close. Nicole, same day: "I'd love for it to behave as
+      // you described, just like a new user situation on already saved
+      // preferences."
+      //
+      // So the assertions INVERT after the add, and survive unchanged
+      // before it. The surviving half is load-bearing, not a leftover:
+      // the suggestions route records what it serves as seen, and a
+      // mount-time serve to a configured user would land in no field at
+      // all, so her next save of any unrelated field would silently
+      // dismiss it forever.
       const api = stubAnalysisApi(
-        { suggestedTitles: [], pending: false },
+        { suggestedTitles: ["Operations Analyst"], pending: false },
         { preferences: CLEARED_AND_SAVED_PREFERENCES },
       );
       await renderReady();
+
+      // UNCHANGED from the superseded version: on mount, a configured
+      // user still asks for nothing and waits for nothing.
       expect(api.suggestionCalls()).toBe(0);
-      expect(saveButton()).not.toBeDisabled();
-
-      await addResumeOnPage(1);
-      await advance(BOUND_MS);
-
       expect(saveButton()).not.toBeDisabled();
       expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
-      expect(api.suggestionCalls()).toBe(0);
+      expect(chipTexts()).toEqual([]);
+
+      await addResumeOnPage(1);
+
+      // INVERTED: the add is a user action that starts a known analysis,
+      // so from here a configured user is treated exactly as an
+      // unconfigured one.
+      await waitFor(() => {
+        expect(saveButton()).toBeDisabled();
+      });
+      expect(screen.getByTestId("save-preferences-pending-reason")).toBeInTheDocument();
+      expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(api.suggestionCalls()).toBeGreaterThan(0);
+      });
+
+      api.finishAnalysis(["Operations Analyst"]);
+      await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+      await waitFor(() => {
+        expect(saveButton()).not.toBeDisabled();
+      });
+      expect(chipTexts()).toEqual(["Operations Analyst"]);
+    });
+
+    // ------------------------------------------------------------------
+    // Ticket df070c1: the same auto-add-with-attribution experience for a
+    // user who ALREADY HAS saved preferences.
+    //
+    // Nicole's decision, 2026-12-29, verbatim: "Yes, I'd love for it to
+    // behave as you described, just like a new user situation on already
+    // saved preferences." Her reasoning for holding Save while it runs is
+    // that the user should see the effect of what she waited for.
+    //
+    // WHY THESE ARE THE FIRST REAL COVERAGE OF THIS PATH. Before this
+    // ticket the auto-add-and-attribute branch was unreachable for a
+    // configured user, so it could not be covered for one: the whole
+    // describe block above runs unconfigured, the only `configured: true`
+    // test that touched an attribution marker was a draft-restore render
+    // reading the marker back out of localStorage, and the one
+    // `configured: true` test in this block was the negative above.
+    //
+    // The tests above are deliberately left alone. They pin b5ab1b8's
+    // unconfigured behaviour, which Nicole already relies on and which
+    // this ticket must not change -- the implementation touches neither
+    // the pre-fill effect's branching nor anything else downstream of
+    // `suggestedTitles`, only which users reach it.
+    // ------------------------------------------------------------------
+    describe("an already-configured user adds a resume (ticket df070c1)", () => {
+      /** A returning user with two titles already saved and in the field. */
+      const CONFIGURED_WITH_SAVED_TITLES: SearchPreferencesResponse = {
+        ...EMPTY_PREFERENCES,
+        titleInclude: ["Backend Engineer", "Platform Engineer"],
+        configured: true,
+      };
+
+      /**
+       * A fetch stub whose GET /preferences/suggested-titles COMPUTES its
+       * answer the way apps/api's real handler does, instead of replaying
+       * a canned list:
+       *
+       *     union  minus dismissed (by key)  minus already-SAVED (by key)
+       *
+       * in that order. That matters for the dismissal tests below in a
+       * way a canned list cannot reproduce: the thing being proved is
+       * that the page renders *the server's computed answer* and adds
+       * nothing from any wider list, so the wider list has to exist in
+       * the stub and has to be visibly withheld. `union` is what every
+       * analysed resume suggested, exactly what
+       * findResumeTitleSuggestionsForUser returns before any subtraction.
+       *
+       * `savedTitles` is the SAVED row, never the page's current draft --
+       * also faithful: the real route reads search_preferences, so a chip
+       * the user removed without saving is still "kept" as far as the
+       * server is concerned. One of the tests below turns on precisely
+       * that.
+       *
+       * The key fold here is case-and-whitespace only, a deliberately
+       * narrower mirror of apps/api's jobTitleKey: the case-only variant
+       * is the one the real pipeline actually produces (two resumes
+       * storing "Software Engineer" and "software engineer" is ordinary
+       * -- see that module's header), and the full fold (NFKC/NFD, marks,
+       * apostrophes, trailing periods) is pinned by apps/api's own
+       * "a dismissed title stays dismissed however it is spelled" suite
+       * against a real Postgres. Mirroring all of it here would be
+       * re-testing the server in jsdom.
+       */
+      function stubServerSideSubtraction(options: {
+        union: string[];
+        dismissed?: string[];
+        savedTitles: string[];
+        pending?: boolean;
+      }) {
+        const key = (title: string) => title.toLowerCase().replace(/\s+/g, " ").trim();
+        const dismissedKeys = new Set((options.dismissed ?? []).map(key));
+        const keptKeys = new Set(options.savedTitles.map(key));
+        const server = { union: options.union, pending: options.pending ?? false };
+        let suggestionCalls = 0;
+        let served: string[][] = [];
+        let uploads = 0;
+
+        const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+          const method = (init?.method ?? "GET").toUpperCase();
+
+          if (url === SUGGESTIONS_URL) {
+            suggestionCalls += 1;
+            const offered = server.union.filter((title) => {
+              const folded = key(title);
+              return !dismissedKeys.has(folded) && !keptKeys.has(folded);
+            });
+            served = [...served, offered];
+            return Promise.resolve(
+              jsonResponse({ suggestedTitles: offered, pending: server.pending }),
+            );
+          }
+
+          if (url === RESUMES_URL && method === "GET") {
+            return Promise.resolve(jsonResponse({ resumes: [] }));
+          }
+
+          if (url === RESUMES_URL && method === "POST") {
+            uploads += 1;
+            // POST /resumes claims the analysis synchronously before it
+            // answers, so the first poll after it already sees pending.
+            server.pending = true;
+            return Promise.resolve(
+              jsonResponse(makeResume({ id: `added-${uploads}`, name: `Resume ${uploads}` })),
+            );
+          }
+
+          return Promise.resolve(
+            jsonResponse({
+              ...CONFIGURED_WITH_SAVED_TITLES,
+              titleInclude: options.savedTitles,
+            } satisfies SearchPreferencesResponse),
+          );
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        return {
+          fetchMock,
+          suggestionCalls: () => suggestionCalls,
+          /** Every list the route actually answered with, in order. */
+          servedAnswers: () => served,
+          /** The new resume's analysis lands: the union grows, pending drops. */
+          finishAnalysis(nextUnion: string[]) {
+            server.union = nextUnion;
+            server.pending = false;
+          },
+        };
+      }
+
+      function noteTexts(): string[] {
+        return screen.getAllByTestId("title-chip-note").map((el) => el.textContent ?? "");
+      }
+
+      it("holds Save with the spinner, then auto-adds the new resume's titles into her already-saved chips, attributed to that resume", async () => {
+        // Nicole's own description of what she wants here, from the
+        // onboarding path she had been seeing: "the ability to save
+        // search preferences is temporarily disabled, and it has a
+        // spinner. And titles come up and are very obvious that they've
+        // been added from that second resume."
+        const api = stubAnalysisApi(
+          { suggestedTitles: [], pending: false },
+          { preferences: CONFIGURED_WITH_SAVED_TITLES },
+        );
+        await renderReady();
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+        expect(saveButton()).not.toBeDisabled();
+        expect(api.suggestionCalls()).toBe(0);
+
+        fireEvent.change(screen.getByTestId("add-resume-name-input"), {
+          target: { value: "Non-tech resume" },
+        });
+        await addResumeOnPage(1);
+
+        // The gate, the reason and the in-field spinner, all three.
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+        expect(screen.getByTestId("save-preferences-pending-reason")).toBeInTheDocument();
+        expect(screen.getByTestId("title-suggestions-loading")).toBeInTheDocument();
+        // Her existing chips are untouched WHILE she waits -- the gate is
+        // not a blank field.
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+
+        // It keeps polling through a non-empty `pending: true` answer,
+        // the same way the unconfigured path does.
+        await waitFor(() => {
+          expect(api.suggestionCalls()).toBe(1);
+        });
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+        expect(api.suggestionCalls()).toBe(2);
+        expect(saveButton()).toBeDisabled();
+
+        api.finishAnalysis(["Operations Analyst", "Management Analyst"]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[1]);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        // Additive: her two saved chips first and in order, the two new
+        // ones appended -- and ONLY the new ones carry the marker, which
+        // names the resume she actually typed a name for.
+        await waitFor(() => {
+          expect(chipTexts()).toEqual([
+            "Backend Engineer",
+            "Platform Engineer",
+            "Operations Analyst",
+            "Management Analyst",
+          ]);
+        });
+        expect(noteTexts()).toEqual([
+          "· just added from Non-tech resume",
+          "· just added from Non-tech resume",
+        ]);
+      });
+
+      it("the added titles are in the NEXT PUT body, so what she waited for is what gets saved", async () => {
+        // The gate and the marker would be theatre if the merge did not
+        // reach the save. PUT /preferences is a whole-document write, so
+        // the merged field is what persists.
+        const api = stubServerSideSubtraction({
+          savedTitles: ["Backend Engineer", "Platform Engineer"],
+          union: ["Backend Engineer", "Platform Engineer"],
+        });
+        const fetchMock = api.fetchMock;
+        await renderReady();
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        api.finishAnalysis(["Operations Analyst"]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+        await waitFor(() => {
+          expect(chipTexts()).toEqual([
+            "Backend Engineer",
+            "Platform Engineer",
+            "Operations Analyst",
+          ]);
+        });
+
+        fireEvent.click(saveButton());
+        await waitFor(() => {
+          const put = fetchMock.mock.calls.find(
+            ([url, init]) =>
+              url === "/api/preferences" &&
+              ((init as RequestInit | undefined)?.method ?? "GET").toUpperCase() === "PUT",
+          );
+          expect(put).toBeDefined();
+          expect(JSON.parse(String((put?.[1] as RequestInit).body)).titleInclude).toEqual([
+            "Backend Engineer",
+            "Platform Engineer",
+            "Operations Analyst",
+          ]);
+        });
+      });
+
+      it("NEVER resurrects a title she deliberately deleted, even when the new resume suggests it again -- the single way this change could do harm", async () => {
+        // Nicole: "if they've deliberately deleted Project Manager, that
+        // shouldn't do it." This is the constraint the whole ticket is
+        // conditioned on, and the newly-reachable fetch is what makes it
+        // live: until now, no title had ever been through the formal
+        // dismissal mechanism by the time this branch ran, because a
+        // dismissal is recorded by a save and a save used to end
+        // suggestions forever.
+        //
+        // The protection is the server's subtraction (dismissed keys,
+        // then saved keys, then the cap -- apps/api's own
+        // "never re-offers a dismissed title, not even when a NEWLY
+        // ANALYZED resume suggests it again" pins that against a real
+        // Postgres), and the client's side of the bargain is that it adds
+        // ONLY out of the answer. The stub holds the full union so the
+        // difference is observable: "Project Manager" is in it, is
+        // withheld, and must never become a chip.
+        const api = stubServerSideSubtraction({
+          savedTitles: ["Backend Engineer"],
+          dismissed: ["Project Manager"],
+          union: ["Backend Engineer", "Project Manager"],
+        });
+        await renderReady();
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        // The second resume suggests the deleted title AGAIN -- Nicole's
+        // own predicted common case, "I bet most of them will be the
+        // same" -- plus one genuinely new one.
+        api.finishAnalysis([
+          "Backend Engineer",
+          "Project Manager",
+          "project manager",
+          "Operations Analyst",
+        ]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        // Only the genuinely new title arrives, and only it is marked.
+        await waitFor(() => {
+          expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst"]);
+        });
+        expect(noteTexts()).toEqual(["· just added from Resume 1"]);
+        // Not merely absent from the chips -- absent from the page, and
+        // absent from every answer the route gave, in either spelling.
+        expect(screen.queryByText("Project Manager")).not.toBeInTheDocument();
+        expect(screen.queryByText("project manager")).not.toBeInTheDocument();
+        for (const answer of api.servedAnswers()) {
+          expect(answer).not.toContain("Project Manager");
+          expect(answer).not.toContain("project manager");
+        }
+        // And it DID ask -- silence about "Project Manager" means
+        // "subtracted", not "never fetched". Without this the test would
+        // pass on the defect it exists to prove fixed.
+        expect(api.suggestionCalls()).toBeGreaterThan(0);
+      });
+
+      it("does not bring back a SAVED chip she removed in this session but has not saved yet -- the server still counts it as kept", async () => {
+        // Worth pinning separately because the mechanism differs from
+        // the dismissal above, and from the unconfigured case. For an
+        // unconfigured user, previousSuggestedTitlesRef's diff is what
+        // protects an in-session removal (see the test of that name
+        // above). A configured user's mount-time answer is `[]`, so that
+        // baseline is empty and the whole next answer counts as "new" --
+        // what actually protects her here is that the route subtracts her
+        // SAVED title_include, which still contains the chip she only
+        // removed in the page. If that ever stops being true, this test
+        // is the one that says so.
+        const api = stubServerSideSubtraction({
+          savedTitles: ["Backend Engineer", "Project Manager"],
+          union: ["Backend Engineer", "Project Manager"],
+        });
+        await renderReady();
+        expect(chipTexts()).toEqual(["Backend Engineer", "Project Manager"]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Remove Project Manager" }));
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        api.finishAnalysis(["Backend Engineer", "Project Manager", "Operations Analyst"]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        await waitFor(() => {
+          expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst"]);
+        });
+        expect(screen.queryByText("Project Manager")).not.toBeInTheDocument();
+      });
+
+      it("does not duplicate, or falsely attribute, a chip she TYPED but has not saved -- the server cannot know about it, so the client has to", async () => {
+        // Found by mutation, not by design: with the `toAdd` dedupe
+        // against the current field removed, NOTHING in the suite went
+        // red. The dedupe looks redundant because the route already
+        // subtracts her SAVED titles -- and for a configured user it is
+        // the only thing left that can catch an UNSAVED one, because
+        // previousSuggestedTitlesRef (which protects the unconfigured
+        // path) is always `[]` at her first add: her mount-time answer
+        // was never fetched, so the whole next answer counts as new.
+        //
+        // The visible damage without it is two chips reading the same
+        // text, one of them wearing "just added from Resume 1" over a
+        // title she typed herself.
+        const api = stubServerSideSubtraction({
+          savedTitles: ["Backend Engineer"],
+          union: ["Backend Engineer"],
+        });
+        await renderReady();
+        expect(chipTexts()).toEqual(["Backend Engineer"]);
+
+        const titleInput = screen.getByTestId("title-chip-input");
+        fireEvent.change(titleInput, { target: { value: "Operations Analyst" } });
+        fireEvent.keyDown(titleInput, { key: "Enter" });
+        expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst"]);
+
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        // The new resume suggests the title she typed (the server has no
+        // way to know she has it -- it is not in her saved row) plus one
+        // genuinely new one.
+        api.finishAnalysis(["Backend Engineer", "Operations Analyst", "Data Analyst"]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        await waitFor(() => {
+          expect(chipTexts()).toEqual(["Backend Engineer", "Operations Analyst", "Data Analyst"]);
+        });
+        // The server DID offer it -- so this is the client's dedupe
+        // working, not the server's subtraction.
+        expect(api.servedAnswers().at(-1)).toContain("Operations Analyst");
+        // And only the genuinely new one is attributed. Marking the one
+        // she typed would credit a resume for her own work.
+        expect(noteTexts()).toEqual(["· just added from Resume 1"]);
+      });
+
+      it("a resume whose titles are ALL already present produces no visible change and no marker -- but it did ask", async () => {
+        // Nicole predicted this is the common case ("I bet most of them
+        // will be the same"), so silence has to read as deliberate. The
+        // last assertion is what distinguishes "nothing new" from the
+        // defect this ticket closes, which also shows nothing.
+        const api = stubServerSideSubtraction({
+          savedTitles: ["Backend Engineer", "Platform Engineer"],
+          union: ["Backend Engineer", "Platform Engineer"],
+        });
+        await renderReady();
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        // The second resume suggests nothing the first did not, in a
+        // different spelling of one of them for good measure.
+        api.finishAnalysis(["Backend Engineer", "platform engineer", "Platform Engineer"]);
+        await advance(SUGGESTION_RETRY_DELAYS_MS[0]);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+        expect(screen.queryByTestId("title-chip-note")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("title-suggestions-loading")).not.toBeInTheDocument();
+        expect(api.suggestionCalls()).toBeGreaterThan(0);
+      });
+
+      it("NEVER leaves Save stuck disabled for a configured user either: a request that never settles still releases the gate", async () => {
+        // Ticket 4c74773's never-stuck guarantee, re-established for the
+        // users this ticket newly exposes to the gate. It rests on
+        // `suggestedTitles` becoming non-null on every exit from the
+        // suggestions effect -- and a configured user now gets a FULL run
+        // of that effect, its own wall-clock gateBackstop included,
+        // rather than the early return that used to stand in for one.
+        const api = stubAnalysisApi(
+          { suggestedTitles: [], pending: false },
+          { preferences: CONFIGURED_WITH_SAVED_TITLES, hangFromCall: 1 },
+        );
+        await renderReady();
+        expect(saveButton()).not.toBeDisabled();
+
+        await addResumeOnPage(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeDisabled();
+        });
+
+        await advance(BOUND_MS);
+
+        expect(saveButton()).not.toBeDisabled();
+        expect(screen.queryByTestId("save-preferences-pending-reason")).not.toBeInTheDocument();
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+        expect(api.suggestionCalls()).toBe(1);
+      });
+
+      it("releases the gate and keeps her chips when the newly-reachable fetch fails outright", async () => {
+        const api = stubAnalysisApi(
+          { suggestedTitles: [], pending: false },
+          { preferences: CONFIGURED_WITH_SAVED_TITLES, failFromCall: 1 },
+        );
+        await renderReady();
+        await addResumeOnPage(1);
+
+        await waitFor(() => {
+          expect(saveButton()).not.toBeDisabled();
+        });
+        expect(chipTexts()).toEqual(["Backend Engineer", "Platform Engineer"]);
+        expect(screen.queryByTestId("title-chip-note")).not.toBeInTheDocument();
+        expect(api.suggestionCalls()).toBe(1);
+      });
     });
   });
 

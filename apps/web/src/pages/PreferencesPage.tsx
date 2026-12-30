@@ -913,12 +913,40 @@ export default function PreferencesPage() {
   useEffect(() => {
     if (loadState !== "ready") return;
 
-    // A saved preferences row exists at all -- never fetch suggestions,
+    // A saved preferences row exists and the user has NOT added a resume
+    // on this page during this visit -- never fetch suggestions,
     // regardless of whether titleInclude is currently empty (ticket
     // f1e686b). `suggestedTitles` is set directly to "nothing to suggest"
     // so the rest of the page (suggestionsLoading, the pre-fill effect
     // below) behaves exactly as it does once a real empty answer arrives.
-    if (configured) {
+    //
+    // THE NONCE DISJUNCT IS TICKET df070c1, and it is one of the two
+    // guards that had to fall together for Nicole's decision of
+    // 2026-12-29: "I'd love for it to behave as you described, just like
+    // a new user situation on already saved preferences." Before it, a
+    // configured user who added a resume here got ZERO fetches --
+    // measured on main, not inferred -- so no spinner, no Save gate and
+    // no chips, while an unconfigured user got the whole b5ab1b8
+    // auto-add-with-attribution experience. Neutralising only
+    // handleAddResume's own `configured` check changed nothing, because
+    // this early return put the empty list straight back on the re-run
+    // the nonce triggered.
+    //
+    // WHY MOUNT-TIME STILL NEVER FETCHES FOR A CONFIGURED USER, and why
+    // that half of f1e686b is load-bearing rather than merely retained:
+    // this route RECORDS what it serves as "seen", and
+    // upsertSearchPreferences' second statement dismisses every seen
+    // title that a later save does not contain. A mount-time serve to a
+    // configured user would be recorded as seen while landing nowhere --
+    // the pre-fill branches all decline a populated field without a
+    // resume add behind them -- so her next save of any unrelated field
+    // would silently and permanently dismiss titles she was never shown
+    // acting on. (That is exactly finding F1 of the rejected offer
+    // design on this same ticket.) Behind a resume add the invariant
+    // holds instead: what is served is auto-added to the field, so
+    // served implies in-the-field again, which is the invariant 43b1ee8
+    // relied on. Hence the nonce, not a blanket removal.
+    if (configured && resumeAnalysisNonce === 0) {
       setSuggestedTitles([]);
       return;
     }
@@ -1133,6 +1161,21 @@ export default function PreferencesPage() {
     // never contain one. f1e686b's rule holds with no client-side
     // re-check needed; this component simply never receives a cleared
     // title to resurrect.
+    //
+    // THAT SENTENCE STOPPED BEING THEORETICAL WITH TICKET df070c1. Until
+    // this branch became reachable for a CONFIGURED user, no title had
+    // ever been through the formal dismissal mechanism by the time it
+    // ran (a dismissal is recorded by a save, and a save used to end
+    // suggestions forever), so the only resurrection this branch could
+    // actually face was an in-session chip removal. It now runs for a
+    // user whose `seen_job_titles` rows carry real `dismissed_at`
+    // values, and Nicole's constraint -- "if they've deliberately
+    // deleted Project Manager, that shouldn't do it" -- rests entirely
+    // on the server's subtraction being applied to THIS answer. This
+    // code must therefore keep adding only out of `suggestedTitles`,
+    // never out of any wider list (GET /resumes' own
+    // `suggestedTitles`, say): the server's answer is the only list
+    // that has had dismissals taken out of it.
     const toAdd = newlyArrivedFromThisResume.filter((title) => !titleInclude.includes(title));
     if (toAdd.length === 0) return;
 
@@ -1196,9 +1239,15 @@ export default function PreferencesPage() {
   // a real value (titles, or `[]` for "nothing to suggest") the instant
   // that loop stops, for ANY reason: titles arrived, a fetch failed, the
   // retry schedule ran out, or there was never a loop to begin with
-  // (`configured` true, or a non-empty titleInclude already loaded). So
-  // this can never stay `true` once the loop itself is done, which is
-  // what keeps the Save button from ever being permanently stuck.
+  // (`configured` true with no resume added this visit -- ticket
+  // df070c1 narrowed that early return from "configured" to "configured
+  // and resumeAnalysisNonce === 0" -- or a non-empty titleInclude
+  // already loaded). So this can never stay `true` once the loop itself
+  // is done, which is what keeps the Save button from ever being
+  // permanently stuck. The narrowing adds no new way for this to stay
+  // true: a configured user who adds a resume now gets a FULL run of
+  // that effect, which re-establishes every one of its non-null exits,
+  // its own `gateBackstop` included.
   //
   // `titlesTouched` itself (bcbb1ee) now has a THIRD way to become `true`
   // beyond the two above (a keystroke in the title field; adding/removing
@@ -1498,31 +1547,40 @@ export default function PreferencesPage() {
     //    single value that can't correctly name two pending adds at once
     //    -- see that branch's own comment (review F1).
     //
-    // ONLY FOR A NOT-YET-`configured` USER, matching the suggestions
-    // effect's own f1e686b early return exactly: a user with a saved
-    // preferences row is never offered suggestions at all (design ticket
-    // 56050f5), so gating Save on an analysis whose results this page
-    // would then refuse to show would disable the button for a wait with
-    // no payoff. Re-offering suggestions to a configured user is ticket
-    // df070c1, deliberately not decided here.
-    if (!configured) {
-      if (suggestedTitles !== null) {
-        previousSuggestedTitlesRef.current = suggestedTitles;
-        pendingAddedResumeNameRef.current = trimmedName;
-      } else {
-        // A second add before the first one's analysis finished -- the
-        // baseline above is deliberately left alone (see comment above),
-        // but the name slot is a single value that can only hold ONE
-        // resume's name. With two adds pending, naming either one here
-        // would misattribute the other's titles once both land. Fall back
-        // to the generic label instead (see its use below) rather than
-        // guess.
-        pendingAddedResumeNameRef.current = null;
-      }
-      prefillDecidedRef.current = false;
-      setSuggestedTitles(null);
-      setResumeAnalysisNonce((current) => current + 1);
+    // RUNS FOR EVERY USER, CONFIGURED OR NOT (ticket df070c1). This block
+    // used to be wrapped in `if (!configured)`, mirroring the suggestions
+    // effect's own f1e686b early return: a user with a saved preferences
+    // row was never offered suggestions at all (design ticket 56050f5),
+    // so gating Save on an analysis whose results this page would then
+    // refuse to show would have disabled the button for a wait with no
+    // payoff. Nicole's decision of 2026-12-29 removed the premise rather
+    // than the consequence -- a resume added by a user who already has
+    // saved preferences now behaves exactly as it does during onboarding
+    // ("just like a new user situation on already saved preferences"),
+    // because the user should see the effect of what she waited for. The
+    // payoff exists now, so the wait is honest.
+    //
+    // THE OTHER HALF OF THE SAME CHANGE is the nonce disjunct on the
+    // suggestions effect's early return. BOTH were required: with that
+    // return intact, bumping the nonce here re-ran the effect and the
+    // return put `[]` straight back, so this block alone produced no
+    // fetch, no gate and no chips -- measured on main.
+    if (suggestedTitles !== null) {
+      previousSuggestedTitlesRef.current = suggestedTitles;
+      pendingAddedResumeNameRef.current = trimmedName;
+    } else {
+      // A second add before the first one's analysis finished -- the
+      // baseline above is deliberately left alone (see comment above),
+      // but the name slot is a single value that can only hold ONE
+      // resume's name. With two adds pending, naming either one here
+      // would misattribute the other's titles once both land. Fall back
+      // to the generic label instead (see its use below) rather than
+      // guess.
+      pendingAddedResumeNameRef.current = null;
     }
+    prefillDecidedRef.current = false;
+    setSuggestedTitles(null);
+    setResumeAnalysisNonce((current) => current + 1);
     const nextResumes = [result.data, ...resumes];
     setResumes(nextResumes);
     setAddResumeFile(null);
