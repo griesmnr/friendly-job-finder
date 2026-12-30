@@ -471,6 +471,26 @@ const CHALLENGE_ON_INPUT_FORM = formPosting("/submit/clean").replace(
 );
 
 /**
+ * THE SAME PAGE WITH ONE OPTIONAL FREE-TEXT BOX, which the real plan turns
+ * into a `skip` entry (never-answer item: ApplyBot does not write in the
+ * user's own words) because it is not required and nothing claims it.
+ *
+ * WHY A SECOND PAGE EXISTS FOR ONE EXTRA FIELD. `fill`'s mid-fill pause
+ * counts `filled` -- the entries step 7 actually WROTE -- and on every
+ * other page in this file every entry is a `fill`, so `filled.length` and
+ * `prepared.plan.entries.length` are the same number and the distinction
+ * the count exists for is unpinned. The `fable` re-review of 98c9697
+ * measured exactly that: mutating `filled.length` to
+ * `prepared.plan.entries.length` left the whole suite green. Here the two
+ * differ by one, so the mutation reddens.
+ */
+const CHALLENGE_ON_INPUT_WITH_SKIP_FORM = CHALLENGE_ON_INPUT_FORM.replace(
+  '  <button type="submit">Submit application</button>',
+  `  <div class="field"><label for="why_us">Why do you want to work here?</label><textarea id="why_us" name="why_us"></textarea></div>
+  <button type="submit">Submit application</button>`,
+);
+
+/**
  * THE STANDARD INVISIBLE-reCAPTCHA BADGE, and nothing else: the floating
  * `div.grecaptcha-badge` every invisible integration appends on EVERY page
  * load, 256x60, holding an `api2/anchor?...&size=invisible` frame and the
@@ -527,12 +547,39 @@ const RECAPTCHA_CHECKBOX_MARKUP = `
   </div></div>
 </div>`;
 
+/**
+ * A VISIBLE hCAPTCHA WIDGET FRAME WHOSE QUERY SAYS `size=invisible`, and
+ * it is a page no employer serves today: hCaptcha's own parameters ride
+ * the URL FRAGMENT, so this exact shape is not reachable in the wild.
+ *
+ * IT IS HERE BECAUSE THE FIRST VERSION OF THE BADGE SKIP WAS NOT
+ * HOST-BOUND. `dom-probe.ts` ran `if (invisibleAnchor) continue;` ahead of
+ * the host loop, so ANY iframe on ANY challenge host whose path ended
+ * `/anchor` with that parameter was skipped -- the `fable` re-review
+ * measured this very markup going from `rendered` to `none`. The comment
+ * above the constant said "one vendor" while the code said all four. A
+ * safety control is allowed to be narrow; it is not allowed to be wider
+ * than its own description, and the only thing that keeps the two honest
+ * is a test on the far side of the boundary.
+ *
+ * Deliberately carries NO `.h-captcha` class, so the frame-host rule is
+ * the only thing that can catch it.
+ */
+const HCAPTCHA_INVISIBLE_ANCHOR_MARKUP = `
+<div style="display:block;visibility:visible">
+  <iframe title="widget containing checkbox for hCaptcha security challenge"
+          src="https://newassets.hcaptcha.com/captcha/v1/not-a-real-version/static/hcaptcha-checkbox/anchor?size=invisible&amp;sitekey=not-a-real-sitekey"
+          style="width:304px;height:78px;display:block;visibility:visible"></iframe>
+</div>`;
+
 function formWithMarkupBeforeBody(markup: string): string {
   return formPosting("/submit/clean").replace("</body>", `${markup}</body>`);
 }
 
 const SUBMIT_PAGES: Record<string, string> = {
   "/challenge-on-input": CHALLENGE_ON_INPUT_FORM,
+  "/challenge-on-input-with-skip": CHALLENGE_ON_INPUT_WITH_SKIP_FORM,
+  "/hcaptcha-invisible-anchor": formWithMarkupBeforeBody(HCAPTCHA_INVISIBLE_ANCHOR_MARKUP),
   "/invisible-badge": formWithMarkupBeforeBody(RECAPTCHA_BADGE_MARKUP),
   "/invisible-badge-challenged": formWithMarkupBeforeBody(
     RECAPTCHA_BADGE_MARKUP + RECAPTCHA_BFRAME_MARKUP,
@@ -943,6 +990,53 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
     }
   }, 120_000);
 
+  it("counts what it WROTE and not what it PLANNED, on a plan holding a skip", async () => {
+    // THE PIN THE `fable` RE-REVIEW ASKED FOR, and the reason it is a
+    // separate page. `filled` is the subset of entries step 7 actually
+    // wrote; `prepared.plan.entries` also holds the ones it deliberately
+    // did not. On every other page in this file every entry is a `fill`,
+    // so the two counts are the same number and swapping one for the other
+    // left all 39 tests green -- "written, not planned" is the whole
+    // reason the count exists, and it was unpinned.
+    const deps = testDeps({ observations: [] });
+    const before = posts("/submit/clean");
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/challenge-on-input-with-skip`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+
+      // The fixture's own precondition, ASSERTED rather than assumed: the
+      // real plan did produce a skip beside the fills, so the two counts
+      // genuinely differ here.
+      const actions = prepared.plan.entries.map((entry) => entry.action);
+      expect(actions).toContain("skip");
+      const fills = actions.filter((action) => action === "fill").length;
+      expect(fills).toBeGreaterThan(0);
+      expect(prepared.plan.entries.length).toBeGreaterThan(fills);
+
+      const outcome = await createFillStep({ deps })(page, prepared.job, prepared);
+      expect(outcome.kind).toBe("pause");
+      if (outcome.kind !== "pause") return;
+
+      // THE PAGE IS THE WITNESS again: the boxes holding something are the
+      // boxes step 7 wrote, and that is the number in the user's sentence.
+      const typed = (await page.evaluate(() =>
+        Array.prototype.map.call(
+          document.querySelectorAll("input, textarea"),
+          (control) => control.value,
+        ),
+      )) as string[];
+      expect(typed.filter((value) => value !== "")).toHaveLength(fills);
+      expect(outcome.summary).toContain(`already typed ${fills} answers into the page`);
+      expect(outcome.summary).not.toContain(
+        `already typed ${prepared.plan.entries.length} answers into the page`,
+      );
+      expect(posts("/submit/clean") - before).toBe(0);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
   it("REFUSES TO CLICK when no observer is attached", async () => {
     // §5.4's first ordering rule, enforced rather than documented: `fill`
     // attaches the listener before the boundary commits, and a click whose
@@ -1079,26 +1173,62 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
   // ----------------------------------------------------------------------
 
   /**
-   * Opens one of the three reCAPTCHA pages with google.com aborted AT THE
-   * BROWSER. The probe reads the frame's `src` ATTRIBUTE and never needs
-   * it to load, so aborting costs the test nothing -- and asserting that
-   * the abort list is NON-EMPTY is the positive control: without it, a
-   * route that silently failed to match would look exactly like a test
-   * that passed, while the request went to Google.
+   * Opens one of the vendor pages with EVERY third-party challenge host
+   * aborted AT THE BROWSER. The probe reads the frame's `src` ATTRIBUTE
+   * and never needs it to load, so aborting costs the test nothing -- and
+   * asserting that the abort list is NON-EMPTY is the positive control:
+   * without it, a route that silently failed to match would look exactly
+   * like a test that passed, while the request went to the vendor.
+   *
+   * Both hosts in one matcher because the `size=invisible` rule has to be
+   * measured on a non-Google host too (see
+   * HCAPTCHA_INVISIBLE_ANCHOR_MARKUP) and a page that reaches hCaptcha for
+   * real is the same mistake as one that reaches Google for real.
    */
-  async function openRecaptchaPage(path: string): Promise<{ page: Page; aborted: string[] }> {
+  async function openChallengePage(path: string): Promise<{ page: Page; aborted: string[] }> {
     const page = await browser.newPage();
     const aborted: string[] = [];
-    await page.route(/^https:\/\/www\.google\.com\//, async (route) => {
-      aborted.push(route.request().url());
-      await route.abort();
-    });
+    await page.route(
+      /^https:\/\/(www\.google\.com|[a-z0-9.-]*\.?hcaptcha\.com)\//,
+      async (route) => {
+        aborted.push(route.request().url());
+        await route.abort();
+      },
+    );
     await page.goto(`${server.origin}${path}`, { waitUntil: "load" });
     return { page, aborted };
   }
 
+  it("still sees a /anchor frame that is NOT reCAPTCHA's, size=invisible and all", async () => {
+    // FIX 1 OF THE RE-REVIEW, PINNED. The skip is reCAPTCHA's badge
+    // anchor, on reCAPTCHA's own hosts; it is not "any /anchor path
+    // anywhere that mentions size=invisible". Ahead of the host loop it
+    // was the latter, and this 304x78 hCaptcha frame read `none`.
+    const { page, aborted } = await openChallengePage("/hcaptcha-invisible-anchor");
+    try {
+      // The control: the frame really was requested and really was stopped
+      // here, so nothing left the box and the markup is genuinely loaded.
+      expect(aborted.length).toBeGreaterThan(0);
+      expect(aborted[0]).toContain("hcaptcha.com");
+      expect(aborted[0]).toContain("size=invisible");
+
+      const decision = await readRenderedChallenge(page);
+      expect(decision.kind).toBe("rendered");
+      if (decision.kind !== "rendered") return;
+      // Caught by the frame-host rule ALONE -- the markup carries no
+      // `.h-captcha` class, so nothing else could have found it.
+      expect(decision.challenges.map((challenge) => challenge.marker)).toEqual([
+        "iframe hcaptcha.com",
+      ]);
+      expect(decision.challenges[0].width).toBeGreaterThanOrEqual(300);
+      expect(decision.challenges[0].height).toBeGreaterThanOrEqual(70);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
   it("does NOT read the invisible-reCAPTCHA badge as a rendered challenge", async () => {
-    const { page, aborted } = await openRecaptchaPage("/invisible-badge");
+    const { page, aborted } = await openChallengePage("/invisible-badge");
     try {
       // The control first: the frame really was requested and really was
       // stopped here, so the rule below was measured without a third-party
@@ -1124,7 +1254,7 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
     // skip this returned `{ kind: "pause" }` and the worker wrote
     // `needs_human`.
     const deps = testDeps({ observations: [] });
-    const { page } = await openRecaptchaPage("/invisible-badge");
+    const { page } = await openChallengePage("/invisible-badge");
     try {
       const outcome = await createPlanStep({
         deps,
@@ -1156,7 +1286,7 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
     // declaring `size=invisible`. reCAPTCHA's solve overlay is a `bframe`
     // frame in its own top-level div, and it must still be seen -- this is
     // the assertion that stops the fix becoming a silent false negative.
-    const { page } = await openRecaptchaPage("/invisible-badge-challenged");
+    const { page } = await openChallengePage("/invisible-badge-challenged");
     try {
       const decision = await readRenderedChallenge(page);
       expect(decision.kind).toBe("rendered");
@@ -1176,7 +1306,7 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
   it("STILL pauses on the visible reCAPTCHA checkbox, whose anchor says size=normal", async () => {
     // One query parameter apart from the badge, and on the other side of
     // §6.3's split: this is a widget a human is looking at.
-    const { page } = await openRecaptchaPage("/recaptcha-checkbox");
+    const { page } = await openChallengePage("/recaptcha-checkbox");
     try {
       const decision = await readRenderedChallenge(page);
       expect(decision.kind).toBe("rendered");

@@ -62,8 +62,10 @@ import type { SubmissionPage } from "./types.js";
  * lands under an unsolved challenge, so either the vendor's own script
  * refuses to let the form post, or the server rejects a submission with no
  * solved token. ../ats/dom-probe.ts's post-submit read then finds no
- * confirmation, ./submit.ts returns `unknown`, and the job stops past the
- * submit boundary as `needs_human` with its observation record written.
+ * confirmation, ./submit.ts's internal verdict is `unknown` -- and what
+ * the CALLER sees is a thrown `ApplySubmitBoundaryError`, not a returned
+ * value, which is how the job stops past the submit boundary as
+ * `needs_human` with its observation record already written.
  * THERE IS NEVER A SECOND ATTEMPT -- `submit_attempted_at` is write-once
  * (migration 1798700000000) and the crash-retry sweep refuses to re-run a
  * job past the boundary.
@@ -77,9 +79,29 @@ import type { SubmissionPage } from "./types.js";
  *
  * AN UNREADABLE PAGE IS THE OTHER DIRECTION, and it is the right one:
  * `readRenderedChallenge` awaits `page.evaluate`, so a page that cannot be
- * read at all THROWS out of `plan` or out of `fill`, and the job fails
- * pre-submit having filled nothing. A probe that cannot answer stops the
- * job rather than waving it through.
+ * read at all THROWS, and the job fails on THIS side of the submit
+ * boundary -- no click, no observation record. A probe that cannot answer
+ * stops the job rather than waving it through.
+ *
+ * WHICH READ threw decides what is left behind on the employer's page, and
+ * the two are not alike: out of `plan` nothing has been typed, while out
+ * of `fill` the read sits AFTER step 7, so every `fill` entry in the plan
+ * is already in the form. Pre-submit, both; "having filled nothing", only
+ * the first.
+ *
+ * AND ONE FAILURE IN THE OTHER DIRECTION, recorded by the re-review of
+ * 98c9697 rather than fixed: Google's documented BUTTON binding --
+ * `<button class="g-recaptcha" data-sitekey="..." data-size="invisible">`
+ * -- still reads `rendered`, because the marker sits on a real, visible
+ * button rather than on a widget container, while ../ats/dom-probe.ts's
+ * exception is about the badge's anchor FRAME. So an invisible check bound
+ * that way is a FALSE PAUSE: a prep_only job on such a page comes back
+ * `needs_human` where it should succeed `prepared-only`. It fails closed,
+ * it predates this ticket, and NEITHER committed vendor capture uses that
+ * binding -- Greenhouse and Ashby both ship the badge with no
+ * `.g-recaptcha` element at all -- so the badge fix is complete for the
+ * vendors actually measured and this is the next shape to look at if a
+ * third vendor pauses for no visible reason.
  */
 
 /**
@@ -172,6 +194,13 @@ export function challengePauseSummary(decision: {
  * reachable -- a plan whose every entry is `skip` reaches this check
  * having written nothing -- and "it had already typed 0 answers" would be
  * the same class of false sentence, one revision later.
+ *
+ * HOW NARROWLY reachable, measured by the re-review so nobody has to
+ * re-derive it: step 9's `assertNothingInvalid` runs BEFORE this read, so
+ * an all-`skip` plan on a form carrying any required field throws there
+ * first and never gets here. The zero case therefore needs a form whose
+ * fields are all optional. The 0 and 1 wordings below were both read back
+ * and are grammatical; they are reachable, not dead.
  */
 export function midFillChallengePauseSummary(
   decision: { challenges: readonly RenderedChallenge[] },
