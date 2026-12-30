@@ -623,4 +623,25 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
       { value: "b", label: "B" },
     ]);
   });
+
+  it("f895ad5: a null-scored option FIRST in ranking order does not suppress a later, real score -- the loop must skip it, not stop at it", () => {
+    // This is the mutant the thinness note above is really about, made
+    // concrete and independent of any other test: `recommendedOptionValue`
+    // must SKIP a null and keep scanning, not stop scanning the moment it
+    // meets one. Every other no-score fixture in this file puts its null(s)
+    // last or leaves every option null, so a loop that stops at the first
+    // null (break) rather than skipping it (continue) would still produce
+    // the right answer there by accident. Here the null comes first and a
+    // real score follows, so stopping early would wrongly recommend
+    // nothing instead of "B".
+    const choice = resumeChoiceFor({
+      resumes: [base("a", "A"), base("b", "B")],
+      scores: [{ resumeId: "b", matchScore: 50 }],
+      tailored: null,
+    });
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: "a", label: "A" },
+      { value: "b", label: "B (match 50) -- highest score, recommended" },
+    ]);
+  });
 });
