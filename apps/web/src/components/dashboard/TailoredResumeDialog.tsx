@@ -379,40 +379,27 @@ function SuggestionCard({
   );
 }
 
+/**
+ * NO JOB-DESCRIPTION AFFORDANCE HERE, and there used to be one (ticket
+ * `c0e33b2`, 2026-12-30). b42b56b gave this dialog an `onEditJobDescription`
+ * prop and an "Edit job description" button in its header, on the reasoning
+ * that the edit path belonged "next to the only thing that reads it" -- a
+ * reviewer's idea, bundled into a decision Nicole took about something else.
+ * Her answer on seeing it: "i dont see a need to have an edit job desc in the
+ * tailoring flow. so a lot of this is unnecessary."
+ *
+ * The whole of that path is gone -- the prop, the button, the wrapper the two
+ * controls were grouped into, and the `onClose` swallow the stacking needed on
+ * the page. The editor is reached from the card, which since `c0e33b2` keeps
+ * its button on hand-described rows too (see DashboardPage's
+ * `showJobDescription`).
+ */
 export function TailoredResumeDialog({
   application,
   onClose,
-  onEditJobDescription,
 }: {
   application: ApplicationResponse;
   onClose: () => void;
-  /**
-   * Ticket b42b56b, DECIDED 2026-12-30 (Nicole, git-bug `b14223b`): THE EDIT
-   * PATH FOR AN EXISTING JOB DESCRIPTION LIVES HERE, "next to the only thing
-   * that reads it."
-   *
-   * The dashboard used to carry a "Job description" button on every
-   * non-terminal row, in both the has-a-posting and the has-none state. It now
-   * carries "Add job description" ONLY on rows with no posting -- which is
-   * every row this dialog can never open on, because "Tailor resume" is itself
-   * gated on `hasPosting`. So the two halves partition cleanly: the card is the
-   * entry point for rows with nothing stored, and this dialog is the entry
-   * point for rows that have something to change.
-   *
-   * OPTIONAL, and the default is to render nothing. This dialog is rendered
-   * directly by a dozen of its own tests with no page around it; a required
-   * prop would make all of them assert a control they are not about, and an
-   * always-rendered button with no handler would be a dead control. The
-   * dashboard always passes it (see DashboardPage.tsx).
-   *
-   * The dashboard's handler opens JobDescriptionDialog ON TOP of this one
-   * rather than replacing it -- the two are independent siblings there, and
-   * stacking is what keeps a half-finished suggestion review alive while its
-   * description is corrected underneath, though only in the sense of not
-   * discarding it: saving a correction re-runs nothing, so the review it
-   * preserves may still be the one aimed at the old text (follow-up filed).
-   */
-  onEditJobDescription?: () => void;
 }) {
   const titleId = useId();
   /**
@@ -912,53 +899,34 @@ export function TailoredResumeDialog({
             ref={headingRef}
             // -1: focusable programmatically (see the effect above) without
             // joining the Tab order -- a heading is not a control, and Tab
-            // should still reach "Edit job description" / "Close" first.
+            // should still reach "Close" first. (It read "Edit job
+            // description" / "Close" until ticket `c0e33b2` removed the first
+            // of those two.)
             tabIndex={-1}
             className="min-w-0 break-words text-lg font-semibold"
           >
             Tailor resume for {application.company}
           </h2>
           {/*
-            Ticket b42b56b (DECIDED 2026-12-30, git-bug `b14223b`): the edit
-            path for an existing description -- see `onEditJobDescription`'s
-            own doc comment on the props above.
-
-            IN THE HEADER, NOT IN THE RESUME PICKER. The picker is only the
-            FIRST phase; the two moments a user most wants to fix a
-            description are both later ones -- the `empty_job_description`
-            skipped message ("This application has no job description saved,
-            so there's nothing to tailor towards"), and a suggestion set that
-            came back aimed at the wrong job. A control inside the picker is
-            unreachable from either. The header renders in every phase, so
-            this is reachable the whole time the dialog is open.
-
-            Grouped with Close in a `shrink-0` row rather than added as a
-            third `justify-between` child, which would have pushed Close into
-            the middle of the header; the title keeps `min-w-0`/`break-words`
-            so a long company name still wraps instead of squeezing these two.
+            Close is this header's only control again (ticket `c0e33b2`): it
+            is back to being a direct `justify-between` child, not one of two
+            inside a `shrink-0` group, because there is no longer a second
+            button to group it with. `shrink-0` moves onto it for the reason
+            the group carried it -- the title keeps `min-w-0`/`break-words`
+            (both b42b56b's, both kept: they are about a long company name
+            wrapping, not about the control that is gone) and must not be
+            squeezed by this.
           */}
-          <div className="flex shrink-0 items-center gap-1">
-            {onEditJobDescription ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-testid="edit-job-description-button"
-                onClick={onEditJobDescription}
-              >
-                Edit job description
-              </Button>
-            ) : null}
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="close-tailored-resume-dialog"
-              onClick={onClose}
-            >
-              Close
-            </Button>
-          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="shrink-0"
+            data-testid="close-tailored-resume-dialog"
+            onClick={onClose}
+          >
+            Close
+          </Button>
         </div>
 
         {/*

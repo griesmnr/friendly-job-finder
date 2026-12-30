@@ -3476,92 +3476,54 @@ export default function DashboardPage() {
       {tailoringApplication ? (
         <TailoredResumeDialog
           /* PREFIXED, not the bare application id (ticket b42b56b,
-             2026-12-30). This dialog and JobDescriptionDialog below are
-             siblings in the same children list, and since this ticket they
-             can be open AT THE SAME TIME on the SAME application -- so two
-             bare `key={application.id}` values collide, and React warns that
-             children "may be duplicated and/or omitted". The prefix keeps the
-             keys distinct while preserving what the key is for: a remount
-             when the application changes. */
+             2026-12-30; RE-EXAMINED by `c0e33b2` the same day rather than
+             removed with the rest of the stacking). This dialog and
+             JobDescriptionDialog below are siblings in the same children
+             list, and two bare `key={application.id}` values collide if both
+             are ever mounted at once -- React warns that children "may be
+             duplicated and/or omitted", and nothing visible breaks, which is
+             why it needs an assertion rather than an eyeball.
+
+             WHY THESE SURVIVED A TICKET THAT DELETED THE STACKING. `c0e33b2`
+             removed the only path that OFFERED both at once (the edit button
+             in this dialog's own header). It did not make both-at-once
+             unreachable: this page has no focus trap (ticket `045b797`,
+             finding 1), and since `c0e33b2` a hand-described row carries BOTH
+             the "Tailor resume" and "Edit job description" buttons, so a
+             keyboard user can leave this dialog, reach that row's own edit
+             button behind the backdrop and activate it -- both dialogs
+             mounted, same application id. Measured by mutation, not assumed:
+             reverting both prefixes turns the duplicate-key test in
+             DashboardPage.test.tsx red on exactly that path. They become
+             genuinely dead the day `045b797` lands a trap; until then they
+             cost two string literals. */
           key={`tailoring-${tailoringApplication.id}`}
           application={tailoringApplication}
-          /* Ticket b42b56b, DECIDED 2026-12-30 (`b14223b`): the edit path for a
-             row that ALREADY has a description. The card's own button is gone
-             from these rows -- it renders only where `hasPosting` is false --
-             so this is the only way in, and it is deliberately next to the one
-             thing that reads the description.
-
-             OPENS THE DIALOG ON TOP, leaving this one mounted. Both are
-             siblings here and JobDescriptionDialog renders after, so it paints
-             above, and each stops click propagation at its own panel.
-
-             ESCAPE IS NOT SO TIDY, and this comment used to claim it was
-             ("each handles its own Escape, so the top one closes first and
-             alone"). That was FALSE at the time it was written: focus had
-             not moved into the editor, `JobDescriptionDialog` moved no focus
-             on mount, so right after this button was pressed the focused
-             element was still the button -- which sits inside THIS dialog's
-             subtree -- and Escape bubbled to THIS backdrop's `onKeyDown`,
-             not the editor's. The `onClose` below was a no-op while the
-             editor was open for exactly that reason.
-
-             CORRECTED (ticket a5ad779, `opus` review 2026-12-30): this is no
-             longer the follow-up it was filed as -- it has landed.
-             `JobDescriptionDialog` now moves focus to its own heading on
-             mount, so Escape, pressed from inside the editor, bubbles to the
-             EDITOR's own backdrop and closes it directly, never reaching
-             this one. The `onClose` guard just below is KEPT anyway, for a
-             narrower, still-live reason -- see its own comment, corrected
-             alongside this one.
-
-             Replacing this dialog instead of stacking would throw away a
-             suggestion set that cost an Opus call, which is the opposite of
-             what someone pressing "Edit job description" mid-review wants --
-             though that rationale is weaker than it first sounded: saving a
-             corrected description re-runs nothing, so the set this preserves
-             may be the one aimed at the OLD text. Also a follow-up. */
-          onEditJobDescription={() => setJobDescriptionApplication(tailoringApplication)}
           onClose={() => {
-            // A NO-OP WHILE THE EDITOR IS OPEN (ticket b42b56b, `fable`
-            // review 2026-12-30). ORIGINALLY: Escape pressed with focus
-            // still on the "Edit job description" button bubbles to this
-            // dialog's own backdrop and would close THIS dialog --
-            // destroying the suggestion set -- while the editor it opened
-            // stays on screen. Swallowing the close was the smallest
-            // correct answer to THAT scenario.
-            //
-            // CORRECTED (ticket a5ad779, `opus` review 2026-12-30): that
-            // scenario is gone now that JobDescriptionDialog moves focus to
-            // its own heading on mount -- Escape fired from inside the
-            // editor closes the editor directly via its own backdrop and
-            // never reaches here. The guard is KEPT for a narrower, still
-            // real scenario the review named: neither dialog traps focus,
-            // this dialog renders first and the editor after it, so a
-            // single Shift+Tab from the editor's first focusable control
-            // lands back on THIS dialog's own buttons -- its "Close"
-            // included -- while the editor is still open on top. Escape
-            // fired from there must not destroy the suggestion set
-            // underneath, and that is the one job this guard still does.
-            //
-            // The editor's full-viewport backdrop still intercepts every
-            // MOUSE path to this dialog while it is open, so no pointer
-            // gesture can reach this handler either way. But the sentence
-            // that used to sit here -- "the only callers it disables are
-            // keyboard ones aiming at the editor anyway" -- is FALSE:
-            // someone who Shift+Tabs onto THIS dialog's own Close button
-            // (reachable, enabled, and a dead control while the editor
-            // covers it -- same clickable-but-does-nothing class as
-            // c5a5100) is aiming at THIS dialog, not the editor. A real
-            // fix needs a focus trap, which is out of scope here and filed
-            // separately as a PM follow-up.
-            //
-            // No longer pinned by the scenario-A test in
-            // DashboardPage.test.tsx -- that test now pins the fix above
-            // (Escape closing the editor directly) and explicitly
-            // disclaims pinning this guard. The sibling test right after
-            // it ("still swallows Escape on the tailoring dialog's OWN
-            // backdrop...") is what pins this guard now.
-            if (jobDescriptionApplication) return;
+            /* NO GUARD HERE ANY MORE (ticket `c0e33b2`). What stood here was
+               `if (jobDescriptionApplication) return;` -- b42b56b's swallow of
+               a close that would have destroyed an Opus-funded suggestion set
+               while the editor it opened sat on top. It went with the stacking
+               it served: this dialog no longer opens the editor, so the state
+               it keyed on is no longer one this page puts a user into.
+
+               AND IT WAS NOT FREE. While it was live, this dialog's own
+               "Close" button was present, enabled, keyboard-reachable and did
+               nothing whenever the editor was open -- the clickable-but-inert
+               class of `c5a5100`, measured by the `opus` reviewer of
+               `a5ad779` and filed as `045b797`'s second finding. Removing the
+               guard is what retires that dead control -- ONE of `045b797`'s
+               three findings, not most of it. (Corrected by the fable review
+               of c0e33b2, which measured that the other two survive: there is
+               still no focus trap -- which is precisely why the key prefixes
+               above stay -- and `RecruiterOutreachPane` still has no focus
+               management at all.)
+
+               The residual case is honestly stated rather than re-guarded: a
+               keyboard user who fights their way back here while an editor is
+               open (the same no-trap path the key prefixes above describe)
+               can still close this dialog underneath it. That is the focus
+               trap's job in `045b797`, not a swallow's. */
             setTailoringApplication(null);
             // Ticket 900a49f: a close (whether or not it generated a file)
             // is the only moment this page knows to re-check -- see
@@ -3576,13 +3538,15 @@ export default function DashboardPage() {
 
           `onSaved` REFETCHES, and that is not cosmetic: saving a description
           flips this row's `hasPosting` from false to true, and that field is
-          what gates "Tailor resume" and the per-resume score bars. Without
-          the refetch the row would keep rendering its pre-save capabilities
-          until something else happened to reload the page. */}
+          what gates "Tailor resume", the per-resume score bars, and -- since
+          ticket `c0e33b2` -- this button's own label ("Add job description"
+          becomes "Edit job description" on the row just saved). Without the
+          refetch the row would keep rendering its pre-save capabilities until
+          something else happened to reload the page. */}
       {jobDescriptionApplication ? (
         <JobDescriptionDialog
           /* Prefixed for the same reason as TailoredResumeDialog's key just
-             above -- see that comment. */
+             above -- see that comment, including why `c0e33b2` kept both. */
           key={`job-description-${jobDescriptionApplication.id}`}
           application={jobDescriptionApplication}
           onClose={() => setJobDescriptionApplication(null)}
@@ -3853,44 +3817,75 @@ export function ApplicationRow({
   /**
    * Ticket b42b56b: the entry point into the job-description editor.
    *
-   * GATED ON STATUS **AND ON THE ABSENCE OF A POSTING** -- DECIDED 2026-12-30
-   * (Nicole, git-bug comment `b14223b`), reversing this ticket's own first
-   * shape. It used to render on every non-terminal row with one label for both
-   * states; it is now the exact inverse of `showTailorResume` just above.
+   * GATED ON STATUS **AND ON "NO POSTING, OR NO URL"** -- DECIDED 2026-12-30
+   * (Nicole, ticket `c0e33b2`), replacing b42b56b's `!hasPosting` gate hours
+   * after it shipped. The sentence that stood here, now WITHDRAWN rather than
+   * deleted so a reader who remembers it can see it go: *"it is now the exact
+   * inverse of `showTailorResume` just above."* It is not, deliberately -- see
+   * the last paragraph but one.
    *
-   * WHAT SHE CHOSE, and she chose it twice -- the second time re-asked on its
-   * own with the trade spelled out, because the first answer came inside a
-   * two-part "yes to both":
+   * WHAT SHE REMOVED, and the hole it left: b42b56b paired `!hasPosting` with
+   * an edit path inside the tailoring dialog (see that component's own header
+   * for her words on it). But `hasPosting` means "has a posting row", and
+   * **the save creates one** -- PUT /applications/:id/job-description answers
+   * `hasPosting: true` -- so under `!hasPosting` this button disappeared the
+   * moment it was used, and b42b56b's own criterion, "a user who pastes the
+   * wrong thing can fix it", was met only by the placement she removed.
    *
-   *   - "Add job description" appears ONLY on rows with no posting, taking the
-   *     slot `showTailorResume` would otherwise use.
-   *   - Editing an existing description moves INSIDE the tailoring dialog,
-   *     next to the only thing that reads it (see TailoredResumeDialog's
-   *     `onEditJobDescription` prop, and this page's wiring of it).
+   * WHAT SHE CHOSE INSTEAD: *"show the button on rows with no posting AND on
+   * rows she described by hand."* `|| jobUrl == null` is that second half, and
+   * it is a **proxy**: nothing in the list response says "a human typed this."
+   * The four shapes, measured against the writers rather than reasoned about
+   * (every INSERT/UPDATE of `applications.job_url` and `application_postings`
+   * in apps/api was read for this):
    *
-   * Net: +1 control on the ~130 email-origin rows that today have almost none,
-   * **0** new controls on the 14 search-origin rows, per-row maximum still
-   * four. It is the same "collapse two controls into one" move she made with
-   * the "Tailored" pill and the "Download" link (`bfd1536`), and she has spent
-   * two evenings removing controls from this card. On a search-sourced row,
-   * editing a scraped description is the rarest action available, so the
-   * button that used to sit there cost the most and earned the least.
+   *   hasPosting | jobUrl | written by                           | button
+   *   -----------+--------+--------------------------------------+-------
+   *   false      | null   | the email importer, whose INSERT     | ADD
+   *              |        | passes a literal NULL for job_url    |
+   *   false      | url    | the tracker-import script, the only  | ADD
+   *              |        | writer that makes a row with a URL   |
+   *              |        | and no posting                       |
+   *   true       | null   | THE SAVE, on a row that had no URL   | EDIT
+   *              |        | -- the hand-described row            |
+   *   true       | url    | live search (it writes both in one   | none
+   *              |        | transaction), ed55128's upgrade, or  |
+   *              |        | the tracker import's URL backfill    |
    *
-   * WHY THE OLD SHAPE'S OWN DEFENCE DOES NOT SURVIVE: it argued that a control
-   * varying with `hasPosting` would make the cluster's wrap point depend on a
-   * per-row data field (the class of defect `e270207`/`ad1d910` removed). The
-   * `fable` reviewer refuted it -- `showTailorResume` **already** toggles on
-   * `hasPosting`, so the wrap point already depended on that field. And this
-   * shape is strictly better than the one that argument was defending: because
-   * the two gates are exact complements, a non-terminal row renders **exactly
-   * one** of them, so the cluster's child count is now INDEPENDENT of
-   * `hasPosting` rather than merely varying by a label's width. That invariant
-   * is asserted directly in DashboardPage.test.tsx's flat-cluster guard.
+   * The fourth row is the one Nicole asked to stay clean, and the second is
+   * why this is not simply `jobUrl == null`: that one-condition form would
+   * drop the button from a URL-carrying row with no posting -- a row `main`
+   * offers it on today, with no other way to become scorable.
    *
-   * The editing acceptance criterion ("a user who pastes the wrong thing can
-   * fix it") is still met, by the in-dialog path: a row with a posting is a
-   * row that can be tailored, and that dialog is where the description is
-   * read, so that is where it is now edited.
+   * WHAT THE PROXY MISSES, stated rather than hidden: a hand-described row
+   * that a LATER live search matches has `job_url` written onto it by
+   * ed55128's upgrade-in-place (createApplicationFromSearch), which keeps the
+   * typed description and from then on reads exactly like a search-sourced
+   * row -- so its edit path is gone. The fable review of c0e33b2 found a
+   * SECOND writer with the same outcome, which this comment first missed:
+   * `scripts/import-tracker.ts`'s `updateApplicationJobUrl` backfills a URL
+   * onto any `job_url IS NULL` row matching company+role, whether or not it
+   * has a posting. The email half of the same worry does NOT
+   * apply: the importer cannot write a URL at all. Closing the rest needs a
+   * real signal in the list response (an explicit `descriptionSource`, or "the
+   * posting exists and has no job_url") -- an API change this ticket
+   * deliberately did not make.
+   *
+   * NOT THE COMPLEMENT OF `showTailorResume` ANY MORE, and that is the one
+   * property b42b56b bought with the shape above. A hand-described row
+   * (`true`/`null`) renders **both** buttons, which is right -- both actions
+   * genuinely are available on it. So the cluster's direct-child count depends
+   * on `jobUrl` as well as `hasPosting`; both cluster guards were re-derived
+   * against the four shapes above rather than bumped, and the enumeration is
+   * in DashboardPage.test.tsx beside each count. What DOES survive is
+   * b42b56b's "per-row maximum still four": the shape that gains this button
+   * is exactly the shape that drops "Apply manually", since that one needs a
+   * `jobUrl` and this one needs the absence of it.
+   *
+   * `== null` (loose), not `=== null`, for exactly the reason
+   * `showApplyManually` above uses `!= null`: a stale or malformed cached
+   * response could hand this `undefined`, and treating that as "no URL" errs
+   * toward offering an edit path rather than hiding one.
    *
    * On status, with the same set and the same reasoning as `showTailorResume`
    * just above (TAILORING_INELIGIBLE_STATUSES): a description's only payoff is
@@ -3901,7 +3896,8 @@ export function ApplicationRow({
    * row it did not have.
    */
   const showJobDescription =
-    !application.hasPosting && (status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status));
+    (!application.hasPosting || application.jobUrl == null) &&
+    (status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status));
 
   /**
    * Ticket c811d4a, DECIDED 2026-12-29 (git-bug comment `cf8d191`,
@@ -4455,26 +4451,28 @@ export function ApplicationRow({
             </Button>
           ) : null}
           {/*
-            Ticket b42b56b: the one new control on this card, and the ONLY new
-            thing this ticket renders. Nicole's own 2026-12-29 decision was
-            that the description itself does not appear here -- "the regular
-            apps dont show JDs, so these ones dont need to either" -- so the
-            text lives entirely inside the dialog this opens.
+            Ticket b42b56b: the one new control on this card. Nicole's own
+            2026-12-29 decision was that the description itself does not appear
+            here -- "the regular apps dont show JDs, so these ones dont need to
+            either" -- so the text lives entirely inside the dialog this opens.
 
-            IT RENDERS IN "Tailor resume"'s SLOT, NEVER BESIDE IT (DECIDED
-            2026-12-30, git-bug `b14223b`) -- see `showJobDescription`'s own
-            doc comment above for her decision and its reasoning. The two
-            gates are exact complements of each other on `hasPosting`, so this
-            button and the one just above are mutually exclusive: an
-            email-origin row gets this, a search-origin row gets that, and
-            neither ever gets both.
+            IT CAN SIT BESIDE "Tailor resume" AGAIN (ticket `c0e33b2`,
+            2026-12-30). WITHDRAWN, kept visible because it was argued hard
+            for: "IT RENDERS IN `Tailor resume`'s SLOT, NEVER BESIDE IT ... the
+            two gates are exact complements ... neither ever gets both." That
+            held only while this button's gate was `!hasPosting`; on a
+            hand-described row both now render, because both actions are really
+            available there -- see `showJobDescription`'s own doc comment.
 
-            "ADD JOB DESCRIPTION", NOT "JOB DESCRIPTION". The old label was
-            deliberately state-neutral because the button rendered in both
-            states and a width that varied with `hasPosting` would have moved
-            the cluster's wrap point per row. It now renders in exactly one
-            state -- the row has no posting -- so the label can say what
-            pressing it does, and there is no second label to vary against.
+            THE LABEL SAYS WHICH OF THE TWO THIS IS, which is b42b56b's own
+            reasoning ("the label can say what pressing it does") minus its
+            premise ("it renders in exactly one state"). Two states, two
+            labels, rather than telling someone they are ADDING a description
+            the row already has. The width varies by row again, which the
+            pre-b42b56b neutral label existed to prevent -- but that defence
+            was already refuted for `showTailorResume` (which has always
+            toggled on `hasPosting`), and the cluster's child count varies by
+            row regardless now.
 
             `h-11 sm:h-9` like every other button here -- ticket d2449cf's
             44px touch target below `sm`, the pre-ticket height at 1280.
@@ -4488,7 +4486,7 @@ export function ApplicationRow({
               data-testid="job-description-button"
               onClick={() => onEditJobDescription(application)}
             >
-              Add job description
+              {application.hasPosting ? "Edit job description" : "Add job description"}
             </Button>
           ) : null}
           {/*

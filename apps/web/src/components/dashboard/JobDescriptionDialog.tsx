@@ -136,9 +136,14 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
    * cannot get in ahead of a render-time one. That is the one case where the
    * lazy form is genuinely stronger, and the shipped code uses the stronger
    * form. No path on this page mounts both dialogs in a single commit today
-   * -- the editor always opens while the tailoring dialog is already mounted
-   * -- so nothing here depends on it. Kept the lazy `useState` because it reads more directly as "the
-   * thing this effect needs," not because the `useRef` form has a defect.
+   * -- so nothing here depends on it. (The clause that used to justify that
+   * sentence, "the editor always opens while the tailoring dialog is already
+   * mounted", stopped being true with ticket `c0e33b2`: the tailoring dialog
+   * no longer opens this one at all, and the ordinary path is now the card's
+   * own button with no other dialog mounted. The conclusion is unchanged --
+   * neither path mounts both in one commit.) Kept the lazy `useState` because
+   * it reads more directly as "the thing this effect needs," not because the
+   * `useRef` form has a defect.
    */
   const [previouslyFocusedElement] = useState<HTMLElement | null>(() =>
     document.activeElement instanceof HTMLElement ? document.activeElement : null,
