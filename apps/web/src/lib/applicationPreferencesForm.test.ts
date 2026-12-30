@@ -1,4 +1,4 @@
-import type { ApplicationPreferences } from "@friendly-job-finder/shared";
+import { type ApplicationPreferences, MAX_ANNUAL_SALARY_USD } from "@friendly-job-finder/shared";
 import { describe, expect, it } from "vitest";
 import {
   type ApplicationPreferencesForm,
@@ -163,9 +163,27 @@ describe("fromForm normalising and validation", () => {
     ["yearsOfExperience", "81"],
     ["yearsOfExperience", "ten"],
     ["minAnnualSalaryUsd", "-5"],
+    // Ticket 5284798: this file hardcoded its own two copies of
+    // MAX_ANNUAL_SALARY_USD (now imported from packages/shared) and had no
+    // test at all asserting the boundary -- added alongside the fix.
+    ["minAnnualSalaryUsd", String(MAX_ANNUAL_SALARY_USD + 1)],
+    ["fixedSalaryAskUsd", String(MAX_ANNUAL_SALARY_USD + 1)],
   ] as const)("rejects %s = %s, naming the field", (field, raw) => {
     const result = fromForm(withForm({ [field]: raw }));
     expect(result).toMatchObject({ ok: false, field });
+  });
+
+  it("accepts exactly MAX_ANNUAL_SALARY_USD for minAnnualSalaryUsd and fixedSalaryAskUsd -- the cap is inclusive", () => {
+    const result = fromForm(
+      withForm({
+        salaryAsk: "fixed_amount",
+        minAnnualSalaryUsd: String(MAX_ANNUAL_SALARY_USD),
+        fixedSalaryAskUsd: String(MAX_ANNUAL_SALARY_USD),
+      }),
+    );
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.minAnnualSalaryUsd).toBe(MAX_ANNUAL_SALARY_USD);
+    expect(result.value.fixedSalaryAskUsd).toBe(MAX_ANNUAL_SALARY_USD);
   });
 
   it.each([
