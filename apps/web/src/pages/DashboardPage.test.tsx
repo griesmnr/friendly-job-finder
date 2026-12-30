@@ -14590,7 +14590,9 @@ describe("DashboardPage", () => {
         ),
       );
       expect(
-        consoleError.mock.calls.map((args) => String(args[0])).filter((m) => m.includes("same key")),
+        consoleError.mock.calls
+          .map((args) => String(args[0]))
+          .filter((m) => m.includes("same key")),
       ).toEqual([]);
       consoleError.mockRestore();
     });
