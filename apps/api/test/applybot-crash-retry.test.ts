@@ -3,6 +3,7 @@ import { type IncomingMessage, type ServerResponse, createServer } from "node:ht
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import {
   APPLY_JOB_PHASES,
   APPLY_JOB_STATUSES,
@@ -22,7 +23,7 @@ import {
 } from "../src/applybot/jobs.js";
 import type { ApplyJob, ClaimedApplyJob } from "../src/applybot/jobs.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createApplication, createUser } from "../src/db/queries.js";
+import { createApplication, createUser, upsertApplicationPreferences } from "../src/db/queries.js";
 import { withoutApplybotJobChecks } from "./helpers/applybot-job-constraints.js";
 import type { WorkerChildConfig } from "./helpers/applybot-worker-child.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -104,12 +105,39 @@ interface JobServer {
   pageHits: Map<string, number>;
   steps: string[];
   stepsFor(jobId: string): string[];
+  /**
+   * Every POST this server received, by token, in arrival order (ticket
+   * 98c9697). The crash tests' strongest assertion: a real worker really
+   * clicked a real button, and no SECOND click ever reached the server.
+   */
+  submits: string[];
   close(): Promise<void>;
+}
+
+/**
+ * A form a real `plan`/`fill`/`submit` can actually drive (ticket 98c9697),
+ * served at `/form/<token>` and posting to `/submit/<token>`.
+ *
+ * Every control is answerable from stored preferences, because a plan with
+ * an `ask` in it pauses before the boundary and the whole point here is to
+ * REACH the boundary.
+ */
+function applyForm(token: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Apply ${token}</title></head>
+<body><form id="application-form" method="POST" action="/submit/${token}">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="last_name">Last Name *</label><input id="last_name" name="last_name" type="text" required></div>
+  <div class="field"><label for="email">Email *</label><input id="email" name="email" type="email" required></div>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
 }
 
 async function startJobServer(): Promise<JobServer> {
   const pageHits = new Map<string, number>();
   const steps: string[] = [];
+  const submits: string[] = [];
+  /** Responses deliberately never answered, so a submit sits past the boundary. */
+  const held: ServerResponse[] = [];
 
   function handle(req: IncomingMessage, res: ServerResponse): void {
     const url = new URL(req.url ?? "/", "http://x");
@@ -121,6 +149,23 @@ async function startJobServer(): Promise<JobServer> {
       res.end(
         `<!doctype html><html><head><title>job ${token}</title></head><body>ok</body></html>`,
       );
+      return;
+    }
+    if (kind === "form") {
+      const token = rest.join("/");
+      pageHits.set(token, (pageHits.get(token) ?? 0) + 1);
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(applyForm(token));
+      return;
+    }
+    if (kind === "submit") {
+      // RECORDED AND THEN HELD OPEN, NEVER ANSWERED. The worker's `submit`
+      // is therefore genuinely waiting on the employer when the SIGKILL
+      // lands -- which is the exact instant design §9.3 cares about, and
+      // the one that was previously only reachable with a stubbed step
+      // that hung on purpose.
+      submits.push(rest.join("/"));
+      held.push(res);
       return;
     }
     if (kind === "step") {
@@ -148,8 +193,10 @@ async function startJobServer(): Promise<JobServer> {
         .filter((step) => step.split("/")[1] === jobId)
         .map((step) => `${step.split("/")[0]}/${step.split("/")[2]}`);
     },
+    submits,
     close: () =>
       new Promise<void>((resolve) => {
+        for (const response of held.splice(0)) response.destroy();
         server.closeAllConnections();
         server.close(() => resolve());
       }),
@@ -280,6 +327,22 @@ async function makeJob(jobUrl: string | null): Promise<{
   return { userId: user.id, applicationId: app.id, jobId: outcome.job.id };
 }
 
+/**
+ * Stored answers for the one test that drives a REAL fill (ticket 98c9697).
+ * Every control on `applyForm`'s page is answerable from these, which is
+ * what lets the job reach the boundary instead of pausing on an `ask`.
+ */
+async function preferencesFor(userId: string): Promise<void> {
+  await upsertApplicationPreferences(userId, {
+    ...DEFAULT_APPLICATION_PREFERENCES,
+    firstName: "Testy",
+    lastName: "Fixture",
+    email: "testy@example.invalid",
+    authorizedToWorkInUs: true,
+    submissionMode: "submit_on_behalf",
+  });
+}
+
 async function claimOne(): Promise<ClaimedApplyJob> {
   const claimed = await claimNextApplyJob();
   if (claimed === null) {
@@ -310,6 +373,7 @@ beforeEach(async () => {
   await truncateTestTables(pool, ["users", "applications", "applybot_jobs"]);
   server.pageHits.clear();
   server.steps.length = 0;
+  server.submits.length = 0;
 });
 
 afterEach(async () => {
@@ -539,6 +603,88 @@ describe("a worker SIGKILLed AT the submit boundary", () => {
     );
     expect((await requireJob(jobId)).status).toBe("needs_human");
   }, 180_000);
+});
+
+describe("a worker SIGKILLed with a REAL submit in flight (ticket 98c9697)", () => {
+  it("never sends a second application, and the job is never claimed again", async () => {
+    // WHY THIS EXISTS ALONGSIDE THE TEST ABOVE. That one aims its kill at a
+    // STUB that hangs where `submit` would be; it proves the ordering. This
+    // one runs the real plan, the real fill and the real `submit` against a
+    // real form, so the kill lands on a process that has already clicked a
+    // real button and already put a real POST on the wire -- which is the
+    // state ticket 98c9697 had to check, in its own words, "since until now
+    // there has been nothing past the boundary to retry".
+    //
+    // The server records the POST and then NEVER ANSWERS IT, so `submit` is
+    // genuinely blocked on the employer at the moment of the kill.
+    const url = `${server.origin}/form/real-submit`;
+    const { userId, applicationId, jobId } = await makeJob(url);
+    await preferencesFor(userId);
+
+    const first = await startWorkerProcess(
+      childConfig({
+        // Longer than this test's own patience, so the process does not
+        // time out into a verdict before the kill arrives.
+        realSubmission: { observationTimeoutMs: 120_000 },
+      }),
+    );
+    await waitFor(
+      () => server.submits.includes("real-submit"),
+      "the first worker to actually POST the application",
+      90_000,
+      () => first.output.join(""),
+    );
+
+    // COMMIT-BEFORE-ACT, read against a REAL irreversible act: the POST is
+    // on the wire, so the row must already say 'submitting'. Reverse
+    // `beginApplyJobSubmit` and `step.submit` in worker.ts and this fails.
+    const atBoundary = await requireJob(jobId);
+    expect(atBoundary.status).toBe("running");
+    expect(atBoundary.phase).toBe("submitting");
+    expect(atBoundary.submitAttemptedAt).not.toBeNull();
+
+    await sigkill(first);
+    const crossedAt = (await requireJob(jobId)).submitAttemptedAt;
+
+    // A fresh process with the SAME real capability -- so if it ever did
+    // claim this job it would fill and submit it again, and the server
+    // would record a second POST.
+    const second = await startWorkerProcess(
+      childConfig({ realSubmission: { observationTimeoutMs: 120_000 } }),
+    );
+    await waitFor(
+      async () => (await requireJob(jobId)).status === "needs_human",
+      "the second worker to surface the crashed submission to the user",
+      90_000,
+      () => second.output.join(""),
+    );
+
+    const stuck = await requireJob(jobId);
+    expect(stuck.phase).toBe("submitting");
+    expect(stuck.error).toMatch(/does not know whether it went through/);
+    // THE WRITE-ONCE COLUMN SURVIVED THE RECOVERY. `recoverAbandonedApplyJobs`
+    // rewrote this row, and the instant the boundary was crossed is
+    // unchanged -- which is what the trigger in migration 1798700000000
+    // guarantees and what makes "never requeue a submitted job" structural
+    // rather than a property of whichever CASE arm ran.
+    expect(stuck.submitAttemptedAt).toEqual(crossedAt);
+
+    // Never re-claimed, from the second worker's polling AND from here.
+    await new Promise((resolve) => setTimeout(resolve, 3 * TIMINGS.abandonedAfterMs));
+    for (let i = 0; i < 20; i++) {
+      expect(await claimNextApplyJob()).toBeNull();
+    }
+
+    // THE ASSERTION THE WHOLE FILE IS FOR, now measured off a real wire:
+    // one application reached the employer, not two.
+    expect(server.submits.filter((token) => token === "real-submit")).toHaveLength(1);
+    expect(server.pageHits.get("real-submit")).toBe(1);
+    expect((await requireJob(jobId)).attempts).toBe(1);
+
+    // And the user cannot start a second one while the outcome is unknown.
+    const again = await enqueueApplyJob(userId, applicationId);
+    expect(again.kind).toBe("needs-human");
+  }, 300_000);
 });
 
 // ==========================================================================

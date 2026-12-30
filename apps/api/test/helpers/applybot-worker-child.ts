@@ -34,7 +34,13 @@
 // --------------------------------------------------------------------------
 import type { Page } from "playwright";
 import { DomainRateLimiter } from "../../src/applybot/ats/rate-limit.js";
+import { claimStructuralAll } from "../../src/applybot/fields/structural.js";
 import type { ClaimedApplyJob } from "../../src/applybot/jobs.js";
+import {
+  buildSubmissionDependencies,
+  createApplyBotSubmissionFor,
+} from "../../src/applybot/submission/index.js";
+import { createSubmitStep } from "../../src/applybot/submission/submit.js";
 import {
   type ApplyBotFillOutcome,
   type ApplyBotPlanOutcome,
@@ -63,6 +69,34 @@ export interface WorkerChildConfig {
     hangIn: "filling" | "submit" | "none";
     /** Only this attempt hangs; later attempts run straight through. */
     hangOnAttempt: number;
+  };
+  /**
+   * THE REAL SUBMISSION PIPELINE (ticket 98c9697, child #8), instead of the
+   * named-step stub above.
+   *
+   * The stub exists so a kill can be aimed at a named step without a real
+   * form; this exists because ticket 98c9697 has to show the boundary still
+   * holds **with a real `submit` present** -- "since until now there has
+   * been nothing past the boundary to retry". With this, the SIGKILL lands
+   * on a process that has really clicked a real button and really sent a
+   * real POST to a real server, and the assertion that no SECOND POST ever
+   * arrives is made against the server's own record.
+   *
+   * It is the production wiring with exactly two test-only substitutions,
+   * both of them the ones this ticket's acceptance criteria name: the
+   * destination policy (so the job is permitted to fill at all --
+   * `AUTOMATE_ALLOWLIST` is empty and stays empty) and `userPresence` (so
+   * Nicole's "only when you're there" gate is not the thing under test
+   * here).
+   */
+  realSubmission?: {
+    /**
+     * How long `submit` waits for the employer's answer. The crash tests
+     * want this LONGER than the kill they are about to send, so the
+     * process is genuinely sitting past the boundary rather than having
+     * already timed out into a verdict.
+     */
+    observationTimeoutMs: number;
   };
 }
 
@@ -115,8 +149,60 @@ function buildSubmission(config: WorkerChildConfig): ApplyBotSubmission<null> | 
   };
 }
 
+/**
+ * The production capability, with the two substitutions documented on
+ * `realSubmission` above. `P` is the real `PreparedApplication` here, not
+ * `null` -- this child drives the actual plan/fill/submit against the
+ * actual page.
+ */
+function buildRealSubmission(config: WorkerChildConfig) {
+  const spec = config.realSubmission;
+  if (spec === undefined) return undefined;
+  const base = buildSubmissionDependencies({
+    fieldMapper: {
+      // Layer 3 and layer 4 must independently name the same key before
+      // anything fills (design §3.1), so a child that is meant to actually
+      // TYPE needs a second reading that agrees. The real one is an
+      // Anthropic call; this is test/applybot-plan-and-fill.test.ts's own
+      // `agreeingMapper`.
+      async map({ inventory }) {
+        return {
+          status: "mapped",
+          mappings: claimStructuralAll(inventory.controls).map((claim) => ({
+            controlId: claim.controlId,
+            action: "fill" as const,
+            preferenceKey: claim.preferenceKey,
+            polarity: claim.polarity,
+          })),
+        };
+      },
+    },
+  });
+  const deps = {
+    ...base,
+    async chooseResume() {
+      return { kind: "none" as const };
+    },
+    async loadResumeFile() {
+      return null;
+    },
+    async userPresence() {
+      return "present" as const;
+    },
+  };
+  return createApplyBotSubmissionFor({
+    deps,
+    submit: createSubmitStep({ deps, observationTimeoutMs: spec.observationTimeoutMs }),
+    destinationPolicy: () => ({ policy: "automate", reason: "test-only override" }),
+    async loadSubmissionMode() {
+      return "submit_on_behalf";
+    },
+  });
+}
+
 const config = JSON.parse(process.argv[2]) as WorkerChildConfig;
 const childSubmission = buildSubmission(config);
+const realSubmissionFor = buildRealSubmission(config);
 
 const worker = createApplyBotWorker({
   concurrency: config.concurrency ?? 1,
@@ -140,7 +226,8 @@ const worker = createApplyBotWorker({
   // `undefined` when the config names no submission -- a worker that only
   // navigates and records, which is exactly what production ran before
   // ticket af70329 and what several of these tests still want.
-  submissionFor: childSubmission === undefined ? undefined : async () => childSubmission,
+  submissionFor:
+    realSubmissionFor ?? (childSubmission === undefined ? undefined : async () => childSubmission),
   logger: {
     info: (obj, msg) => console.log(JSON.stringify({ level: "info", msg, ...obj })),
     error: (obj, msg) => console.error(JSON.stringify({ level: "error", msg, ...obj })),
