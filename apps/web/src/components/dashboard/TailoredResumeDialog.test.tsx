@@ -576,36 +576,41 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
   });
 
   // ------------------------------------------------------------------
-  // THE JOB-DESCRIPTION EDIT PATH (ticket b42b56b, DECIDED 2026-12-30 by
-  // Nicole, git-bug `b14223b`).
+  // THE JOB-DESCRIPTION EDIT PATH IS GONE FROM THIS DIALOG (ticket
+  // `c0e33b2`, 2026-12-30), and the two tests below replaced the three of
+  // b42b56b's that pinned it here: that the header offered "Edit job
+  // description" and handed the press back, that it stayed reachable in
+  // every phase, and that it was absent when no handler was passed.
   //
-  // The dashboard card no longer carries a job-description button on a row
-  // that HAS a posting -- it carries "Add job description" only where there
-  // is none. Which makes this dialog the only way in for a row with
-  // something stored, and it is here on purpose: "next to the only thing
-  // that reads the description."
+  // Nicole: "i dont see a need to have an edit job desc in the tailoring
+  // flow." The one below proves the absence by SEARCHING the rendered
+  // header rather than by asserting one testid is missing -- a testid
+  // assertion passes just as happily if the control is renamed.
   // ------------------------------------------------------------------
 
-  it("offers 'Edit job description' in the header and hands the press straight back to the page", async () => {
-    const onEditJobDescription = vi.fn();
-    render(
-      <TailoredResumeDialog
-        application={makeApplication()}
-        onClose={() => {}}
-        onEditJobDescription={onEditJobDescription}
-      />,
-    );
+  it("offers NOTHING in the header but Close -- no job-description control under any testid, in the picker phase", async () => {
+    render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
     await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
 
-    fireEvent.click(screen.getByTestId("edit-job-description-button"));
-    expect(onEditJobDescription).toHaveBeenCalledTimes(1);
+    const header = screen.getByTestId("tailored-resume-dialog").firstElementChild as HTMLElement;
+    const controls = Array.from(header.querySelectorAll("button"));
+    expect(controls.map((button) => button.textContent)).toEqual(["Close"]);
+    expect(controls[0]).toBe(screen.getByTestId("close-tailored-resume-dialog"));
+    // The search a renamed-testid revert would survive and this does not:
+    // no control anywhere in the dialog says anything about a description.
+    const everyButton = Array.from(
+      screen.getByTestId("tailored-resume-dialog").querySelectorAll("button"),
+    );
+    expect(
+      everyButton.filter((button) => /description/i.test(button.textContent ?? "")),
+    ).toEqual([]);
   });
 
-  it("keeps that control reachable in EVERY phase, not just the resume picker -- the moments someone wants to fix a description are the later ones", async () => {
-    // The two cases this exists for: a suggestion set that came back aimed
-    // at the wrong job, and the "no job description saved, so there's
-    // nothing to tailor towards" message. Both are past the picker, so a
-    // control living inside the picker would be unreachable from either.
+  it("offers nothing in the LATER phases either -- the phases b42b56b's control existed for", async () => {
+    // Its whole argument for living in the header was that the two moments
+    // someone wants to fix a description are both past the picker: a
+    // suggestion set aimed at the wrong job, and the "no job description
+    // saved" skip. Both are reached here, and neither offers one now.
     vi.mocked(requestTailoringSuggestions).mockResolvedValue({
       ok: true,
       data: {
@@ -618,35 +623,23 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
         refusals: [],
       },
     });
-    render(
-      <TailoredResumeDialog
-        application={makeApplication()}
-        onClose={() => {}}
-        onEditJobDescription={() => {}}
-      />,
-    );
-    // Phase 1: picking a resume.
-    await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
-    expect(screen.getByTestId("edit-job-description-button")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("pick-resume-button"));
-
-    // Phase 3: reviewing suggestions -- the header is outside the phase
-    // switch below it, so the control survives the transition.
-    await waitFor(() => expect(screen.getByTestId("suggestions-review")).toBeInTheDocument());
-    expect(screen.getByTestId("edit-job-description-button")).toBeInTheDocument();
-  });
-
-  it("renders NO such control when the page does not hand it one -- a button with nothing behind it is a dead control", async () => {
-    // Every other test in this file renders this dialog with no page around
-    // it. The prop is optional for exactly that reason, and this pins the
-    // default: absent, not present-and-inert.
     render(<TailoredResumeDialog application={makeApplication()} onClose={() => {}} />);
     await waitFor(() => expect(screen.getByTestId("pick-resume-button")).toBeInTheDocument());
 
-    expect(screen.queryByTestId("edit-job-description-button")).not.toBeInTheDocument();
-    // Close is unaffected by the wrapper the control is grouped into.
-    expect(screen.getByTestId("close-tailored-resume-dialog")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("pick-resume-button"));
+
+    await waitFor(() => expect(screen.getByTestId("suggestions-review")).toBeInTheDocument());
+    expect(
+      Array.from(screen.getByTestId("tailored-resume-dialog").querySelectorAll("button")).filter(
+        (button) => /description/i.test(button.textContent ?? ""),
+      ),
+    ).toEqual([]);
+    // Close survived the removal of the thing it was grouped with, and is a
+    // direct child of the header row again rather than of a wrapper div.
+    const close = screen.getByTestId("close-tailored-resume-dialog");
+    expect(close.parentElement).toBe(
+      screen.getByTestId("tailored-resume-dialog").firstElementChild,
+    );
   });
 
   it("closes by clicking the backdrop, but not by clicking inside the dialog panel", async () => {
