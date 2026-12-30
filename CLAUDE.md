@@ -246,9 +246,12 @@ and that assumption is expensive to unwind later if built single-user-first.
 
   **Superseded 2026-12-29 (ticket `455fa00`): the reconciliation above (22
   excluded = 15 fully-`skipIf`'d files + 7 mixed) was done under an
-  incomplete method -- it never anchors the banner grep and never accounts
-  for `test-db-guard.test.ts`'s own test population, both of which the
-  correction below fixes.** It is kept as a dated snapshot, not deleted; read
+  incomplete method -- it never anchors the banner grep, so
+  `test-db-guard.test.ts`'s own lines are mistakable for banner noise, which
+  is what the correction below fixes. There is no missing TERM in the sum
+  above: that file's tests are listed like any other, and reading this note
+  as "the old sum forgot a population" is the exact wrong conclusion the
+  correction below exists to retire.** It is kept as a dated snapshot, not deleted; read
   the method below for the current approach.
 
   **Corrected 2026-12-29 (ticket `455fa00`): the paragraph above never
@@ -285,7 +288,7 @@ and that assumption is expensive to unwind later if built single-user-first.
   database.ts` also has a sweep-line `console.log` and a KEEP-line
   `console.log`, each printing its own `[test-db]`-prefixed line under
   conditions this run didn't hit (abandoned databases to sweep;
-  `KEEP_PER_RUN_DATABASE_ENV=1`), so a run that hits either would show more
+  `KEEP_TEST_DATABASE=1`), so a run that hits either would show more
   than one anchored banner line too. And of the unanchored 11, exactly
   **10** are lines whose FILE PATH is `test-db-guard.test.ts`, not banner
   noise at all and not matches against the test names themselves.
