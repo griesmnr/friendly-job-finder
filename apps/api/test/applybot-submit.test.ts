@@ -21,8 +21,8 @@ import {
 import { createFillStep } from "../src/applybot/submission/fill.js";
 import { installSubmissionObserver, observerFor } from "../src/applybot/submission/observer.js";
 import { createPlanStep } from "../src/applybot/submission/plan.js";
-import { createSubmitStep, decideSubmitVerdict } from "../src/applybot/submission/submit.js";
 import { locateSubmitControl } from "../src/applybot/submission/submit-control.js";
+import { createSubmitStep, decideSubmitVerdict } from "../src/applybot/submission/submit.js";
 import type {
   PreparedApplication,
   SubmissionDependencies,
@@ -223,9 +223,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
   it("accepts a 3xx ONLY when its Location is the declared confirmation URL", () => {
     const toThanks = decideSubmitVerdict({
       endpoint: DECLARED,
-      observed: [
-        observed({ status: 303, location: "https://jobs.lever.co/acme/123/thanks" }),
-      ],
+      observed: [observed({ status: 303, location: "https://jobs.lever.co/acme/123/thanks" })],
       page: CLEAN_PAGE,
     });
     expect(toThanks.kind).toBe("submitted");
@@ -234,9 +232,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
     // satisfies "any 3xx on the matched endpoint" just as happily.
     const toError = decideSubmitVerdict({
       endpoint: DECLARED,
-      observed: [
-        observed({ status: 302, location: "https://jobs.lever.co/acme/123/error" }),
-      ],
+      observed: [observed({ status: 302, location: "https://jobs.lever.co/acme/123/error" })],
       page: CLEAN_PAGE,
     });
     expect(toError.kind).toBe("unknown");
@@ -347,9 +343,8 @@ describe("a visible, rendered challenge (design §6.3)", () => {
 
   it("ignores a 1x1 invisible-check placeholder and catches a real widget", () => {
     expect(
-      decideRenderedChallenge([
-        { selector: "a", marker: "[data-sitekey]", width: 1, height: 1 },
-      ]).kind,
+      decideRenderedChallenge([{ selector: "a", marker: "[data-sitekey]", width: 1, height: 1 }])
+        .kind,
     ).toBe("none");
     expect(RENDERED_CHALLENGE_MIN_PX).toBeGreaterThan(1);
   });
@@ -583,6 +578,16 @@ async function prepare(page: Page, adapter: AtsAdapter): Promise<PreparedApplica
 }
 
 describe("`submit` clicks once and reports what it can prove (design §5.2, §5.4)", () => {
+  /**
+   * How many POSTs this server has seen at `path`, so every count below is
+   * a DELTA. The fixture server accumulates across tests in this file --
+   * measured, after an absolute `toHaveLength(1)` passed only because its
+   * test happened to run first.
+   */
+  function posts(path: string): number {
+    return server.requestsTo("POST", path).length;
+  }
+
   let browser: Browser;
   let server: FixtureServer;
   let adapter: AtsAdapter;
@@ -615,15 +620,12 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
 
   it("sends exactly one POST and reports SUBMITTED on a clean 2xx", async () => {
     const recorded: Recorded = { observations: [] };
+    const before = posts("/submit/clean");
     const { page, prepared, deps } = await openAndFill("/clean", { recorded });
     try {
-      await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
-        page,
-        prepared.job,
-        prepared,
-      );
+      await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(page, prepared.job, prepared);
       // THE WHOLE SAFETY STORY IN ONE ASSERTION: one click, one request.
-      expect(server.requestsTo("POST", "/submit/clean")).toHaveLength(1);
+      expect(posts("/submit/clean") - before).toBe(1);
       // A clean positive writes NO observation record -- §5.4 asks for it
       // "on any outcome other than a clean positive", and a record on every
       // job would bury the ones an operator has to read.
@@ -659,7 +661,7 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
       // And NOT the two-verdict rule's forbidden reading: nothing anywhere
       // says this was safely not submitted.
       expect(boundary.boundaryReason).not.toMatch(/not submitted/i);
-      expect(server.requestsTo("POST", "/submit/rejected")).toHaveLength(1);
+      expect(posts("/submit/rejected")).toBe(1);
 
       // §5.4's observation record, which is how a vendor gets calibrated.
       expect(recorded.observations).toHaveLength(1);
@@ -756,15 +758,16 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
     // answer nobody is listening for is worse than no click. Proved by
     // preparing WITHOUT running `fill`.
     const deps = testDeps({ observations: [] });
+    const before = posts("/submit/clean");
     const page = await browser.newPage();
     try {
       await page.goto(`${server.origin}/clean`, { waitUntil: "load" });
       const prepared = await prepare(page, adapter);
       expect(observerFor(page)).toBeUndefined();
-      await expect(
-        createSubmitStep({ deps })(page, prepared.job, prepared),
-      ).rejects.toThrow(/no submission observer/);
-      expect(server.requestsTo("POST", "/submit/clean")).toHaveLength(0);
+      await expect(createSubmitStep({ deps })(page, prepared.job, prepared)).rejects.toThrow(
+        /no submission observer/,
+      );
+      expect(posts("/submit/clean") - before).toBe(0);
     } finally {
       await page.close();
     }
@@ -785,9 +788,9 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
         const button = document.querySelector("#application-form button");
         button?.replaceWith(Object.assign(document.createElement("a"), { textContent: "Apply" }));
       });
-      await expect(
-        createSubmitStep({ deps })(page, prepared.job, prepared),
-      ).rejects.toThrow(/stopped before submitting/);
+      await expect(createSubmitStep({ deps })(page, prepared.job, prepared)).rejects.toThrow(
+        /stopped before submitting/,
+      );
     } finally {
       await page.close();
     }
@@ -829,11 +832,7 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
       await createFillStep({ deps })(page, prepared.job, prepared);
       const second = observerFor(page);
       expect(second).not.toBe(first);
-      await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(
-        page,
-        prepared.job,
-        prepared,
-      );
+      await createSubmitStep({ deps, observationTimeoutMs: 15_000 })(page, prepared.job, prepared);
       expect(second?.observed().filter((r) => r.matchedSubmitEndpoint === true)).toHaveLength(1);
     } finally {
       await page.close();
@@ -848,9 +847,7 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
       const observer = installSubmissionObserver(page, null);
       await page.evaluate(() => fetch("/clean"));
       await page.evaluate(() => fetch("/submit/other", { method: "POST", body: "x" }));
-      await expect
-        .poll(() => observer.observed().length, { timeout: 5_000 })
-        .toBeGreaterThan(0);
+      await expect.poll(() => observer.observed().length, { timeout: 5_000 }).toBeGreaterThan(0);
       // The GET is not in the record at all; §5.4 asks for non-GETs.
       expect(observer.observed().map((entry) => entry.method)).toEqual(["POST"]);
       // `null`, not `false`: no matcher was declared, so "did this match"

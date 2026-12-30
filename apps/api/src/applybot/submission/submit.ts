@@ -262,48 +262,51 @@ export function createSubmitStep(
     // ======================================================================
     // THE ONE IRREVERSIBLE ACTION. Nothing below it initiates a request.
     // ======================================================================
-    await control.click({ timeout: observationTimeoutMs });
+    //
+    // `noWaitAfter`, because the wait this code needs is the OBSERVER's and
+    // not Playwright's. Without it, `click` blocks until the navigation the
+    // click triggered succeeds or fails -- which for a hung employer is the
+    // whole click timeout, and then the observer's timeout on top of it,
+    // for a submission already sent.
+    //
+    // AND A CATCH, which is the load-bearing half. MEASURED, not
+    // anticipated: driven against a server that holds the POST open, the
+    // bare `await control.click(...)` threw a Playwright `TimeoutError`
+    // AFTER the request had already reached the server -- so letting it
+    // propagate means the one case the observation record exists for is
+    // the one case it is never written. A click that threw is NOT evidence
+    // that nothing was sent (§5.4's two-verdict rule: there is no
+    // "definitely not submitted" at or past the boundary), so the verdict
+    // is still established from the wire and the page below. If the
+    // employer answered and the page confirms, this submitted -- a
+    // Playwright wait expiring does not un-send a POST. If it did not, the
+    // failure becomes part of the unknown's detail, where it is useful.
+    //
+    // This is NOT one of §5.2's forbidden "if that didn't work, try..."
+    // branches: nothing is retried, re-clicked, reloaded or navigated. The
+    // catch changes no action at all -- only which sentence the user gets.
+    let clickFailure: string | null = null;
+    try {
+      await control.click({ noWaitAfter: true, timeout: observationTimeoutMs });
+    } catch (err) {
+      clickFailure = err instanceof Error ? err.name : "Error";
+    }
 
     await observer.settle(observationTimeoutMs);
-    // ---- Let a navigation the CLICK caused finish before reading the DOM,
-    // and bound the wait.
-    //
-    // NOT A NAVIGATION THIS CODE INITIATES -- §5.2 forbids that and this is
-    // its opposite: Lever's form is `method="POST"` with no `action`, so
-    // the click navigates, and without this the condition-3 read races the
-    // commit and sees the OLD document, with the form still on it. That
-    // reads as "the form is still on screen", i.e. an unknown, on a
-    // submission that actually went through -- the expensive direction,
-    // because a false unknown costs a question while the user's
-    // application sits submitted.
-    //
-    // Swallowed on timeout rather than thrown: past the boundary a throw
-    // says strictly less than a verdict does, and a page that never
-    // finished loading is simply read as it stands, which fails toward
-    // unknown.
-    try {
-      await page.waitForLoadState("load", { timeout: POST_CLICK_LOAD_TIMEOUT_MS });
-    } catch {
-      // Still mid-navigation, or the context went away. Read what is there.
-    }
-    const pageState = (await page.evaluate(
-      buildPostSubmitProbeScript(
-        prepared.adapter,
-        prepared.adapter.submit.kind === "declared"
-          ? prepared.adapter.submit.matcher.confirmationSelector
-          : undefined,
-      ),
-    )) as PostSubmitProbeResult;
+    const pageState = await readPostSubmitState(page, prepared);
     const observed = observer.observed();
     const verdict = decideSubmitVerdict({
       endpoint: prepared.adapter.submit,
       observed,
       page: pageState,
     });
-
     if (verdict.kind === "submitted") {
       return;
     }
+    const detail =
+      clickFailure === null
+        ? verdict.detail
+        : `${verdict.detail} (the click itself also reported ${clickFailure}, which does not establish that nothing was sent)`;
 
     // ---- §5.4's OBSERVATION RECORD, written on every outcome other than a
     // clean positive. "The user sees 'ApplyBot does not know whether this
@@ -334,17 +337,80 @@ export function createSubmitStep(
           matchedSubmitEndpoint: entry.matchedSubmitEndpoint,
         })),
         formStillPresent: pageState.formPresent,
-        verdict: verdict.detail,
+        verdict: detail,
       });
     } catch {
       // Deliberately silent. See above.
     }
 
     throw new ApplySubmitBoundaryError(
-      `ApplyBot clicked submit and could not establish that the application went through: ${verdict.detail}.`,
+      `ApplyBot clicked submit and could not establish that the application went through: ${detail}.`,
       verdict.httpStatus === undefined
         ? UNKNOWN_SUBMIT_REASON
         : employerServerAnsweredReason(verdict.httpStatus),
     );
   };
+}
+
+/**
+ * §5.4 CONDITION 3'S READING, MADE SURVIVABLE.
+ *
+ * A read and nothing else -- no navigation, no reload, no second click.
+ * The retry is for ONE measured failure mode and not for "if that didn't
+ * work, try something": a `method="POST"` form (Lever's shape, and every
+ * fixture here) navigates on click, and `page.evaluate` against a document
+ * that is being replaced throws `Execution context was destroyed`. That is
+ * a failure to READ the page, not a fact about the page, and treating it
+ * as one would misreport a submission that went through perfectly.
+ *
+ * If the page still cannot be read inside the bound, the state returned
+ * forces an UNKNOWN -- §5.4: "nothing may be inferred from the absence of
+ * evidence in either direction", and unknown is the default. A page nobody
+ * could read is exactly an absence of evidence.
+ */
+async function readPostSubmitState(
+  page: SubmissionPage,
+  prepared: PreparedApplication,
+): Promise<PostSubmitProbeResult> {
+  const script = buildPostSubmitProbeScript(
+    prepared.adapter,
+    prepared.adapter.submit.kind === "declared"
+      ? prepared.adapter.submit.matcher.confirmationSelector
+      : undefined,
+  );
+  const deadline = Date.now() + POST_CLICK_LOAD_TIMEOUT_MS;
+  /** Read as an absence of evidence, which §5.4 says is an unknown. */
+  const unreadable: PostSubmitProbeResult = {
+    formPresent: true,
+    errorPhrase: null,
+    confirmationFound: null,
+  };
+
+  // Waits for a pending navigation to commit. Bounded, and its own failure
+  // is not fatal: a page that never finishes loading is read as it stands.
+  await page
+    .waitForLoadState("load", { timeout: POST_CLICK_LOAD_TIMEOUT_MS })
+    .catch(() => undefined);
+
+  for (;;) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return unreadable;
+    // RACED, AND THAT IS NOT BELT-AND-BRACES. Measured: against a server
+    // holding the POST open for sixty seconds, `page.evaluate` does not
+    // return until the navigation the click started resolves -- it has no
+    // timeout option of its own, so the only bound available is this one.
+    // Without it the whole observation timeout is a fiction: `submit` sat
+    // for the server's full sixty seconds on a job it had already decided
+    // it could not wait for.
+    const state = await Promise.race([
+      page.evaluate(script).then(
+        (value) => value as PostSubmitProbeResult,
+        () => "unreadable" as const,
+      ),
+      new Promise<"unreadable">((resolve) => setTimeout(() => resolve("unreadable"), remainingMs)),
+    ]);
+    if (state !== "unreadable") return state;
+    if (Date.now() >= deadline) return unreadable;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
