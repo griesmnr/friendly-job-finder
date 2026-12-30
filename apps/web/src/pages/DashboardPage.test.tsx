@@ -749,15 +749,30 @@ describe("DashboardPage", () => {
     expect(new Set(dotClasses).size).toBe(dotClasses.length);
 
     expect(screen.getByText("Acme")).toBeInTheDocument();
-    expect(screen.getByText("Backlog")).toBeInTheDocument();
-    expect(screen.getByText("Needs action")).toBeInTheDocument();
-    expect(screen.getByText("Applied")).toBeInTheDocument();
-    expect(screen.getByText("Heard back")).toBeInTheDocument();
-    expect(screen.getByText("Interviewing")).toBeInTheDocument();
-    expect(screen.getByText("Offer")).toBeInTheDocument();
-    expect(screen.getByText("Rejected")).toBeInTheDocument();
-    expect(screen.getByText("Closed")).toBeInTheDocument();
-    expect(screen.getByText("No status yet")).toBeInTheDocument();
+    // Ticket c811d4a (responsive, `cf8d191`): every status label below
+    // now renders TWICE in jsdom -- once in the >=720px title-row copy,
+    // once in the <720px actions-cluster copy (see that ticket's own doc
+    // comments on `application-row-title-meta`/`application-row-actions`
+    // in the component) -- jsdom never evaluates the `min-[720px]:`
+    // classes that make only one of them actually paint in a real
+    // browser, so both are always present here. `getAllByText` plus "at
+    // least one" is what distinguishes "this label renders somewhere" (an
+    // assertion this test still cares about) from "this label renders
+    // exactly once" (not what this test is for -- the two-copy mechanism
+    // itself is covered by its own dedicated tests).
+    for (const label of [
+      "Backlog",
+      "Needs action",
+      "Applied",
+      "Heard back",
+      "Interviewing",
+      "Offer",
+      "Rejected",
+      "Closed",
+      "No status yet",
+    ]) {
+      expect(screen.getAllByText(label).length).toBeGreaterThan(0);
+    }
 
     // When the fetched page already holds every application the user has,
     // the subtitle must not claim a count it can't back up either way --
@@ -1103,7 +1118,11 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("application-list")).toBeInTheDocument();
     });
 
-    expect(screen.getByText("withdrawn")).toBeInTheDocument();
+    // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
+    // >=720px and <720px copies). One application, one status: pinned at
+    // exactly 2 (not `toBeGreaterThan(0)`, which would also pass for a
+    // stray third copy) -- opus re-review, non-blocking weakening #1.
+    expect(screen.getAllByText("withdrawn").length).toBe(2);
     expect(screen.queryByText("No status yet")).not.toBeInTheDocument();
   });
 
@@ -3737,16 +3756,27 @@ describe("DashboardPage", () => {
      *    size; it doesn't make an unbreakable word breakable).
      *  - The 44px-at-narrow/36px-at-`sm` touch-target classes on every
      *    action button, untouched by either ticket.
-     *  - Every action element -- every button AND the badge -- stays a
-     *    DIRECT child of the actions cluster div, not nested in a
-     *    wrapper of their own. This guards the test gap an opus review
-     *    found in d2449cf's own suite: an "ordinary tidying refactor"
-     *    that groups the buttons into their own nested
+     *  - Every button stays a DIRECT child of the actions cluster div,
+     *    not nested in a wrapper of their own. This guards the test gap
+     *    an opus review found in d2449cf's own suite: an "ordinary
+     *    tidying refactor" that groups the buttons into their own nested
      *    `<div className="flex items-center gap-2">` passes every
      *    class-level assertion above while reintroducing overflow,
      *    because the new nested div has no `flex-wrap`/`min-w-0` of its
      *    own and so pins a width floor equal to the buttons' combined
      *    unwrapped width.
+     *  - Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`) as a RESPONSIVE
+     *    split: "AND the badge" above is no longer true unconditionally.
+     *    At >=720px the badge (and, when present, the tailored-résumé
+     *    icon) sit on the TITLE row instead, and this cluster's direct
+     *    children are buttons only. Below 720px they are BACK in this
+     *    cluster, behind a restored `showActionsBadgeBreak` forced
+     *    break, exactly as `main` had them before this ticket. jsdom
+     *    never evaluates the `min-[720px]:` classes that pick one of the
+     *    two for a real browser, so both copies are always literally
+     *    present here -- see the dedicated tests below for each side of
+     *    the breakpoint, and the `-narrow` testid suffix on the copy
+     *    that lives in this cluster.
      *
      * None of this re-measures layout this test runner cannot perform --
      * it is a guard against a future edit silently reverting one of the
@@ -3880,7 +3910,7 @@ describe("DashboardPage", () => {
       expect(roleClasses).toContain("break-words");
     });
 
-    it("renders the actions cluster (buttons + badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
+    it("renders the actions cluster (buttons, plus -- below 720px -- its own narrow copy of the badge) with flex-wrap and WITHOUT shrink-0 -- shrink-0 is what pinned it to an unwrapped, overflowing width", () => {
       // backlog + a jobUrl renders all three status-independent action
       // elements (apply-manually, apply-for-me, not-interested) alongside
       // the badge -- the worst-case, widest cluster this header ever has
@@ -3904,23 +3934,35 @@ describe("DashboardPage", () => {
       const classes = actionsDiv.className.split(/\s+/);
       expect(classes).toContain("flex-wrap");
       expect(classes).not.toContain("shrink-0");
-      // All three buttons and the badge are still present -- this is a
-      // wrapping fix, not a content-removal one.
+      // All three buttons are still present -- this is a wrapping fix,
+      // not a content-removal one.
       expect(screen.getByTestId("apply-manually-button")).toBeInTheDocument();
       expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
+      // The CANONICAL (>=720px) badge lives on the title row, not here --
+      // see the dedicated tests further down for both copies.
       expect(screen.getByTestId("status-badge")).toBeInTheDocument();
+      expect(screen.getByTestId("status-badge").parentElement).not.toBe(actionsDiv);
     });
 
-    it("keeps every action element -- every button AND the badge -- as a DIRECT child of the actions cluster div, not nested in a wrapper of their own (ticket 43d44d0's test-gap fix)", () => {
+    it("keeps every button as a DIRECT child of the actions cluster div, not nested in a wrapper of their own (ticket 43d44d0's test-gap fix, re-scoped by c811d4a's responsive split)", () => {
       // The gap an opus review found in d2449cf's own suite: an ordinary
       // tidying refactor -- group the buttons into their own
       // `<div className="flex items-center gap-2">` inside the actions
-      // cluster, leaving the badge a sibling -- passes every assertion
-      // above (the actionsDiv itself keeps flex-wrap/no shrink-0)
-      // while reintroducing overflow in real Chromium, because the new
-      // nested div has no flex-wrap or min-w-0 of its own and so pins a
-      // width floor equal to the buttons' combined unwrapped width.
+      // cluster -- passes every assertion above (the actionsDiv itself
+      // keeps flex-wrap/no shrink-0) while reintroducing overflow in real
+      // Chromium, because the new nested div has no flex-wrap or min-w-0
+      // of its own and so pins a width floor equal to the buttons'
+      // combined unwrapped width.
+      //
+      // Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): the CANONICAL
+      // (>=720px) badge lives on the title row, not here -- see
+      // `application-row-title-meta`'s own tests below. But below 720px
+      // the badge (and the break span that protects the buttons from it)
+      // are back in THIS cluster, exactly as `main` had them before this
+      // ticket -- jsdom never evaluates `min-[720px]:`, so that narrow
+      // copy is always present here too, and is included in the flat
+      // direct-child count below under its own `-narrow` testid.
       const application = makeApplication({
         id: "1",
         company: "Acme",
@@ -3950,43 +3992,35 @@ describe("DashboardPage", () => {
         // was, so this guard covers it rather than silently stopping at the
         // buttons that predate it.
         "job-description-button",
-        "status-badge",
       ]) {
         expect(screen.getByTestId(testId).parentElement).toBe(actionsDiv);
       }
       // Belt-and-suspenders against a variant that nests through MULTIPLE
       // nested wrapper divs rather than just one: no element strictly
-      // between an action element and the actions cluster div.
-      // 6, not 5: ticket e270207 added one direct child that is not an
-      // action element -- the forced-line-break span right before the
-      // badge (see the next test), which is why it isn't in the testId
-      // list looped above but IS a sibling of everything else in this
-      // cluster rather than a wrapper around any of it. (Ticket 99caad6
-      // removed the Delete button that used to make this count 7 --
-      // there is no longer a sixth action element here.)
+      // between a button and the actions cluster div.
       //
-      // 7 as of ticket b42b56b, which adds the job-description button to this
-      // same flat cluster: four buttons, the break span, the badge, and now a
-      // fifth button. The number is incidental; what this assertion is for is
-      // that NOTHING sits between an action element and this div.
+      // 7, not 5: this fixture's five buttons (APPLYBOT_UI_ENABLED is
+      // mocked true above), PLUS the restored `actions-badge-break` span
+      // and the restored NARROW badge (`status-badge-narrow`) -- both
+      // real, flat, direct children now, not nested in anything either.
+      // No icon: `tailoredResume` is null here (this test is synchronous
+      // and does not mock fetch), so neither icon copy renders.
       expect(actionsDiv.children.length).toBe(7);
+      expect(screen.getByTestId("actions-badge-break").parentElement).toBe(actionsDiv);
+      expect(screen.getByTestId("status-badge-narrow").parentElement).toBe(actionsDiv);
+      // The CANONICAL badge is on the title row, never here.
+      expect(screen.getByTestId("status-badge").parentElement).not.toBe(actionsDiv);
       // This test is synchronous and does not mock fetch, so it asserts
       // "not rendered *before data arrives*" -- true regardless of the
       // move, and would stay true if reverted. The real pin for the
       // "indicator absent" case is the pre-existing test around line
       // 13682 that mocks a 404 and awaits act(), which genuinely pins
-      // the no-résumé outcome. The children.length === 7 assertion above
-      // is what this test actually pins: the cluster structure is
-      // unaffected when there is no tailored résumé.
+      // the no-résumé outcome.
       expect(screen.queryByTestId("tailored-resume-indicator")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("tailored-resume-indicator-narrow")).not.toBeInTheDocument();
     });
 
-    it("places the tailored-resume download icon as a FLAT sibling in the actions cluster, immediately before the status badge and after the break span, left of the pill -- not in its own trailing container at the bottom of the card (ticket cardlayout, Nicole's own words: 'I don't want it just sitting by itself in the left-hand bottom corner')", async () => {
-      // Old count (no tailored resume, the 43d44d0 guard above): 7.
-      // New count, with a tailored resume present: 8 -- one more direct
-      // child (the icon's own single-element wrapper div), still flat,
-      // still a sibling of the badge and every button, nothing nested
-      // between it and the actions cluster div.
+    it("places the tailored-resume download icon as a FLAT sibling in the title-row meta cluster (>=720px), immediately before the status badge, and not in its own trailing container at the bottom of the card -- with a matching flat narrow copy restored in the actions cluster for <720px (ticket cardlayout/c811d4a, Nicole's own words: 'I don't want it just sitting by itself in the left-hand bottom corner')", async () => {
       vi.stubGlobal(
         "fetch",
         vi.fn().mockResolvedValue(
@@ -4019,44 +4053,47 @@ describe("DashboardPage", () => {
         />,
       );
       const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      const titleMeta = screen.getByTestId("application-row-title-meta");
       const indicator = await screen.findByTestId("tailored-resume-indicator");
-      // Flat: the indicator is a DIRECT child of the actions cluster, same
-      // as every button and the badge -- not nested inside a wrapper that
+      // Flat: the indicator is a DIRECT child of the title-row meta
+      // cluster, same as the badge -- not nested inside a wrapper that
       // also holds the badge (that would reintroduce 43d44d0's overflow
-      // bug for a combined icon+badge width floor).
-      expect(indicator.parentElement).toBe(actionsDiv);
+      // bug for a combined icon+badge width floor). It is NOT a
+      // descendant of the actions cluster -- that is true of the
+      // CANONICAL (>=720px) copy unconditionally.
+      expect(indicator.parentElement).toBe(titleMeta);
+      expect(actionsDiv.contains(indicator)).toBe(false);
       const badge = screen.getByTestId("status-badge");
-      const breakSpan = screen.getByTestId("actions-badge-break");
-      const children = Array.from(actionsDiv.children);
-      expect(children.indexOf(breakSpan)).toBeLessThan(children.indexOf(indicator));
+      expect(badge.parentElement).toBe(titleMeta);
       // Immediately before the badge -- no element between them.
       expect(indicator.nextElementSibling).toBe(badge);
-      expect(children.length).toBe(8);
+      expect(Array.from(titleMeta.children).length).toBe(2);
+      // Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): below 720px the
+      // icon and badge are back in the actions cluster too, under their
+      // own `-narrow` testids -- 7 (the previous test's count) plus the
+      // narrow icon's own single-element wrapper = 8, still flat, still
+      // nothing nested between any of them and this div.
+      expect(actionsDiv.children.length).toBe(8);
+      const narrowIndicator = screen.getByTestId("tailored-resume-indicator-narrow");
+      const narrowBadge = screen.getByTestId("status-badge-narrow");
+      expect(narrowIndicator.parentElement).toBe(actionsDiv);
+      expect(narrowBadge.parentElement).toBe(actionsDiv);
+      expect(narrowIndicator.nextElementSibling).toBe(narrowBadge);
     });
 
-    it("forces the status badge onto its own trailing line with a flex-basis:100% break, so the badge can never share the buttons' first line and therefore can never push a BUTTON onto a second line either (ticket e270207)", () => {
-      // Nicole's own priority, verbatim: "i really want the buttons to be
-      // in the same place vertically with other cards, but other
-      // decisions can be flexible." Before this ticket, the badge was
-      // just the last flex-wrap item alongside the buttons, so whether it
-      // shared their line depended on available width -- which varies by
-      // how many buttons a given status renders; nothing guaranteed the
-      // badge (or, in a narrower case, a button itself) wouldn't be the
-      // one that moved.
-      //
-      // jsdom runs no real layout, so this cannot assert the actual pixel
-      // claim (that measurement needs a real browser, same limitation
-      // noted in the describe block's own comment above). What it CAN
-      // prove is the mechanism that claim depends on: there is a direct
-      // sibling of the buttons and the badge, inside the SAME flex-wrap
-      // actions div (not a nested wrapper -- see the previous test for
-      // why that distinction matters), carrying `basis-full` -- the
-      // standard CSS technique for forcing a flex-wrap line break
-      // unconditionally, regardless of how much room was left. Nothing
-      // can share a line with a 100%-wide item, so whatever comes right
-      // after it (the badge) is guaranteed its own line every time, and
-      // the buttons -- which all come BEFORE this break -- are never in
-      // contention with the badge for the first line's width.
+    it("[>=720px] gives the title row a real justify-between split -- a shrinkable, flex-wrap text block and a fixed-width, shrink-0 meta cluster, visible only at min-[720px] -- which is what keeps the badge/icon from ever colliding with the title or overflowing the document, without needing a forced line break (ticket c811d4a)", () => {
+      // The title row's own version of "don't let these two collide" is
+      // structural, not a forced break: real-Chromium measurement (see
+      // this ticket's own doc comment on `application-row-title` in the
+      // component) showed the text block shrinks via its own
+      // `flex-wrap`/`min-w-0` while the meta cluster's `shrink-0` holds
+      // its width fixed, at 320/375/720/1280px, with her longest real
+      // title, a synthetic worst-plausible title, and an unbreakable long
+      // token -- never overlapping, never overflowing. jsdom cannot
+      // re-run that measurement; what it CAN and does assert is the
+      // class-level mechanism that measurement depends on, including the
+      // `hidden`/`min-[720px]:flex` pair that makes this copy specific to
+      // >=720px.
       const application = makeApplication({
         id: "1",
         company: "Acme",
@@ -4073,31 +4110,193 @@ describe("DashboardPage", () => {
         />,
       );
       const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
-      const lineBreak = screen.getByTestId("actions-badge-break");
-      // Direct child of the SAME actions div as everything else -- not a
-      // wrapper around the buttons, not nested inside the badge.
-      expect(lineBreak.parentElement).toBe(actionsDiv);
-      expect(lineBreak.className.split(/\s+/)).toContain("basis-full");
-      // Every button comes BEFORE the break in DOM order; the badge comes
-      // AFTER it. compareDocumentPosition's PRECEDING bit on the result
-      // of (a).compareDocumentPosition(b) means "a precedes b" -- i.e.
-      // "a comes before b in the document" is read off the FOLLOWING bit
-      // being set on b relative to a.
-      for (const testId of [
-        "apply-manually-button",
-        "apply-for-me-button",
-        "not-interested-button",
-        "tailor-resume-button",
+      // The actions cluster's first child is the first BUTTON -- nothing
+      // ever precedes it, for any button count. Ticket c811d4a, DECIDED
+      // 2026-12-29 (`cf8d191`): below 720px the break span and a narrow
+      // badge copy ARE restored into this same cluster (see the dedicated
+      // tests for that side), so -- unlike the unconditional one-row
+      // design this replaces -- `actions-badge-break` is correctly
+      // PRESENT here, not absent; F5 (adversarial review `c583131`): use
+      // `getByTestId`, which throws if the canonical badge does not
+      // exist, rather than `queryByTestId`, which would pass just as
+      // happily if the badge were deleted outright.
+      expect(actionsDiv.firstElementChild).toBe(screen.getByTestId("apply-manually-button"));
+      expect(screen.getByTestId("actions-badge-break")).toBeInTheDocument();
+      expect(screen.getByTestId("status-badge").parentElement).not.toBe(actionsDiv);
+
+      const titleRow = screen.getByTestId("application-row-title");
+      const titleText = screen.getByTestId("application-row-title-text");
+      const titleMeta = screen.getByTestId("application-row-title-meta");
+      expect(titleRow.className.split(/\s+/)).toEqual(
+        expect.arrayContaining(["justify-between", "items-start"]),
+      );
+      expect(Array.from(titleRow.children)).toEqual([titleText, titleMeta]);
+      expect(titleText.className.split(/\s+/)).toEqual(
+        expect.arrayContaining(["flex-wrap", "min-w-0"]),
+      );
+      const titleMetaClasses = titleMeta.className.split(/\s+/);
+      expect(titleMetaClasses).toEqual(expect.arrayContaining(["shrink-0"]));
+      expect(titleMetaClasses).not.toContain("flex-wrap");
+      // The responsive mechanism itself: invisible below 720px, a real
+      // flex sibling at and above it.
+      expect(titleMetaClasses).toContain("hidden");
+      expect(titleMetaClasses).toContain("min-[720px]:flex");
+    });
+
+    it("[<720px] restores main's exact pre-ticket actions-cluster markup -- the forced break, then the icon, then the badge, each additionally carrying ONLY a min-[720px]:hidden class, with the title row holding just the two text spans (ticket c811d4a, DECIDED 2026-12-29, `cf8d191`)", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          jsonResponse({
+            id: "tr-1",
+            applicationId: "1",
+            resumeId: "resume-1",
+            fileName: "acme-tailored.docx",
+            contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            fileSize: 1234,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            matchScore: null,
+            approvedChanges: [],
+          }),
+        ),
+      );
+      const application = makeApplication({
+        id: "1",
+        company: "Acme",
+        role: "Engineer",
+        currentStatus: "backlog",
+        jobUrl: "https://example.com/job",
+      });
+      render(
+        <ApplicationRow
+          application={application}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const { actionsDiv } = headerDivs(screen.getByTestId("application-row"));
+      await screen.findByTestId("tailored-resume-indicator-narrow");
+
+      // The title row below 720px is EXACTLY main's: the two spans are
+      // the title-text wrapper's only children (that wrapper itself adds
+      // nothing visible below 720px -- the title ROW's own `justify-between
+      // items-start` has no effect with only one participating child,
+      // since the meta cluster is `hidden` there; see the test above).
+      const titleText = screen.getByTestId("application-row-title-text");
+      expect(Array.from(titleText.children).map((el) => el.tagName)).toEqual(["SPAN", "SPAN"]);
+
+      // The actions cluster's own trailing elements, in main's exact
+      // order, each with exactly ONE class added relative to main
+      // (`min-[720px]:hidden`), proven by diffing the class list against
+      // what main shipped:
+      const breakSpan = screen.getByTestId("actions-badge-break");
+      expect(breakSpan.className.split(/\s+/).sort()).toEqual(
+        ["h-0", "basis-full", "min-[720px]:hidden"].sort(),
+      );
+      const narrowIcon = screen.getByTestId("tailored-resume-indicator-narrow");
+      expect(narrowIcon.className.split(/\s+/).sort()).toEqual(
+        ["flex", "min-[720px]:hidden"].sort(),
+      );
+      const narrowLink = screen.getByTestId("tailored-resume-download-link-narrow");
+      // main's own link classes, byte-for-byte -- no `min-[720px]:` on
+      // the link itself, only on its wrapper div above.
+      expect(narrowLink.className).toBe(
+        "inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground",
+      );
+      const narrowBadge = screen.getByTestId("status-badge-narrow");
+      expect(narrowBadge.className.split(/\s+/).sort()).toEqual(
+        [
+          "inline-flex",
+          "items-center",
+          "gap-1.5",
+          "rounded-full",
+          "px-2.5",
+          "py-0.5",
+          "text-xs",
+          "font-semibold",
+          "whitespace-nowrap",
+          "bg-secondary",
+          "text-secondary-foreground",
+          "shrink-0",
+          "min-[720px]:hidden",
+        ].sort(),
+      );
+      // Order matches main: break, then icon, then badge, all flat
+      // children of the same actions cluster, with the five buttons
+      // ahead of them (unchanged from the >=720px test above).
+      const trailing = Array.from(actionsDiv.children).slice(-3);
+      expect(trailing).toEqual([breakSpan, narrowIcon, narrowBadge]);
+    });
+
+    it("keeps the canonical (>=720px) and narrow (<720px) tailored-résumé links in sync on everything but size and testid -- opus re-review, non-blocking weakening #2: nothing else pins these two copies together, so an edit to one is invisible to the suite", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          jsonResponse({
+            id: "tr-1",
+            applicationId: "1",
+            resumeId: "resume-1",
+            fileName: "acme-tailored.docx",
+            contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            fileSize: 1234,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            matchScore: null,
+            approvedChanges: [],
+          }),
+        ),
+      );
+      render(
+        <ApplicationRow
+          application={makeApplication({ id: "1", jobUrl: "https://example.com/job" })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const canonicalLink = await screen.findByTestId("tailored-resume-download-link");
+      const narrowLink = screen.getByTestId("tailored-resume-download-link-narrow");
+
+      // Same destination and the same accessible/visible identity --
+      // both are the "download tailored résumé" control, not two
+      // independently-drifting controls.
+      expect(narrowLink.getAttribute("href")).toBe(canonicalLink.getAttribute("href"));
+      expect(narrowLink.getAttribute("title")).toBe(canonicalLink.getAttribute("title"));
+      expect(narrowLink.querySelector(".sr-only")?.textContent).toBe(
+        canonicalLink.querySelector(".sr-only")?.textContent,
+      );
+      expect(narrowLink.hasAttribute("download")).toBe(canonicalLink.hasAttribute("download"));
+
+      // Same icon: both svgs carry the same `aria-hidden` and the same
+      // two path shapes.
+      const canonicalSvg = canonicalLink.querySelector("svg");
+      const narrowSvg = narrowLink.querySelector("svg");
+      expect(narrowSvg?.getAttribute("aria-hidden")).toBe(
+        canonicalSvg?.getAttribute("aria-hidden"),
+      );
+      const pathData = (svg: SVGElement | null | undefined) =>
+        Array.from(svg?.querySelectorAll("path") ?? []).map((p) => p.getAttribute("d"));
+      expect(pathData(narrowSvg)).toEqual(pathData(canonicalSvg));
+
+      // Same hover treatment. The two links' OWN classes differ only in
+      // size (`h-6 w-6` canonical vs `h-7 w-7` narrow) -- every other
+      // class, including the hover pair, matches exactly.
+      const canonicalClasses = new Set(canonicalLink.className.split(/\s+/));
+      const narrowClasses = new Set(narrowLink.className.split(/\s+/));
+      for (const shared of [
+        "inline-flex",
+        "items-center",
+        "justify-center",
+        "rounded-full",
+        "text-muted-foreground",
+        "hover:bg-secondary",
+        "hover:text-foreground",
       ]) {
-        const button = screen.getByTestId(testId);
-        expect(
-          button.compareDocumentPosition(lineBreak) & Node.DOCUMENT_POSITION_FOLLOWING,
-        ).toBeTruthy();
+        expect(canonicalClasses.has(shared)).toBe(true);
+        expect(narrowClasses.has(shared)).toBe(true);
       }
-      const badge = screen.getByTestId("status-badge");
-      expect(
-        lineBreak.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBeTruthy();
+      expect(canonicalClasses.has("h-6") && canonicalClasses.has("w-6")).toBe(true);
+      expect(narrowClasses.has("h-7") && narrowClasses.has("w-7")).toBe(true);
     });
 
     it("gives every action button a 44px-tall touch target below the `sm` breakpoint, reverting to the original 36px (`h-9`) height at `sm` and up -- 1280px must render exactly as it did before this ticket", () => {
@@ -4522,7 +4721,12 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
-      expect(screen.getByText("Backlog")).toBeInTheDocument();
+      // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2, not merely "at least one" (opus re-review, non-blocking
+      // weakening #1) -- see the dedicated responsive tests for the
+      // two-copy mechanism itself.
+      expect(screen.getAllByText("Backlog").length).toBe(2);
 
       // Before the dismiss: pills reflect one backlog application.
       expect(screen.getByTestId("status-filter-backlog")).toHaveTextContent("Backlog (1)");
@@ -4533,7 +4737,10 @@ describe("DashboardPage", () => {
       fireEvent.click(screen.getByTestId("not-interested-button"));
 
       await waitFor(() => {
-        expect(screen.getByText("Not interested")).toBeInTheDocument();
+        // One application row: pinned at exactly 2 copies (opus
+        // re-review, non-blocking weakening #1), not merely "at least
+        // one".
+        expect(screen.getAllByText("Not interested").length).toBe(2);
       });
       // The row itself is unambiguously updated -- badge text changed, and
       // the button that triggered it is gone (no longer an eligible row).
@@ -4624,8 +4831,11 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.getByTestId("not-interested-error")).toBeInTheDocument();
       });
-      // Must not silently look like it worked: still Backlog, button still offered.
-      expect(screen.getByText("Backlog")).toBeInTheDocument();
+      // Must not silently look like it worked: still Backlog, button still
+      // offered. Ticket c811d4a (responsive, `cf8d191`): renders twice in
+      // jsdom (the >=720px and <720px copies). One application row:
+      // pinned at exactly 2 (opus re-review, non-blocking weakening #1).
+      expect(screen.getAllByText("Backlog").length).toBe(2);
       expect(screen.getByTestId("not-interested-button")).toBeInTheDocument();
 
       // Let the held-open refetch resolve so nothing is left in flight
@@ -4675,8 +4885,11 @@ describe("DashboardPage", () => {
       // initial page load) and the row now reflects the server's current
       // state: "Applied", no dismiss button -- no longer eligible, so
       // nothing left inviting a retry that could only ever 409 again.
+      // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2 (opus re-review, non-blocking weakening #1).
       await waitFor(() => {
-        expect(screen.getByText("Applied")).toBeInTheDocument();
+        expect(screen.getAllByText("Applied").length).toBe(2);
       });
       expect(applicationsCallCount).toBeGreaterThanOrEqual(2);
       expect(screen.queryByTestId("not-interested-button")).not.toBeInTheDocument();
@@ -5374,8 +5587,11 @@ describe("DashboardPage", () => {
       // No navigation triggered by the click.
       expect(window.location.pathname).toBe(pathBeforeClick);
       // The row's own status is untouched -- still "Backlog": this button
-      // enqueues a job, it does not itself change the application.
-      expect(screen.getByText("Backlog")).toBeInTheDocument();
+      // enqueues a job, it does not itself change the application. Ticket
+      // c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2 (opus re-review, non-blocking weakening #1).
+      expect(screen.getAllByText("Backlog").length).toBe(2);
       expect(screen.getByTestId("apply-for-me-button")).toBeInTheDocument();
     });
 
@@ -6945,8 +7161,11 @@ describe("DashboardPage", () => {
 
       fireEvent.click(screen.getByTestId("not-interested-button"));
 
+      // Ticket c811d4a (responsive, `cf8d191`): renders twice in jsdom (the
+      // >=720px and <720px copies). One application row: pinned at
+      // exactly 2 (opus re-review, non-blocking weakening #1).
       await waitFor(() => {
-        expect(screen.getByText("Not interested")).toBeInTheDocument();
+        expect(screen.getAllByText("Not interested").length).toBe(2);
       });
       expect(screen.queryByTestId("apply-manually-button")).not.toBeInTheDocument();
     });
@@ -13831,11 +14050,12 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("job-description-button").parentElement).toBe(actions);
     });
 
-    it("keeps the badge on its own line when this is the ONLY button on the row -- e270207's fix, on the commonest shape in her tracker", () => {
+    it("[>=720px] keeps the canonical badge on the title row regardless of whether this is the ONLY button on the row -- e270207's fix, re-scoped by c811d4a's responsive split, on the commonest shape in her tracker", () => {
       // An 'applied' row with no posting and no URL: Not-interested,
-      // Apply-for-me, Apply-manually and Tailor-resume are all off, so before
-      // this ticket the actions cluster was empty and the break span was
-      // correctly absent. Now there IS a button, so the break must be back.
+      // Apply-for-me, Apply-manually and Tailor-resume are all off, so the
+      // actions cluster has exactly this one button. The CANONICAL
+      // (>=720px) badge lives on the title row, structurally independent
+      // of how many buttons (even just one) render here.
       render(
         <ApplicationRow
           application={makeApplication({
@@ -13850,10 +14070,59 @@ describe("DashboardPage", () => {
         />,
       );
       expect(screen.getByTestId("job-description-button")).toBeInTheDocument();
+      // Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): below 720px the
+      // break span is back -- this one button is enough to trip
+      // `showActionsBadgeBreak`, exactly as it would on `main`. See the
+      // dedicated <720px test just below for that restored copy; this
+      // test is about the >=720px (canonical) side only.
       expect(screen.getByTestId("actions-badge-break")).toBeInTheDocument();
+      // The canonical badge is on the title row's meta cluster, not a
+      // sibling of this lone button.
+      expect(screen.getByTestId("status-badge").parentElement).toBe(
+        screen.getByTestId("application-row-title-meta"),
+      );
+      expect(screen.getByTestId("job-description-button").parentElement).toBe(
+        screen.getByTestId("application-row-actions"),
+      );
+      // REQUIRED FIX 1 (opus re-review, F3): this cluster carries a real
+      // button, so `showActionsBadgeBreak` is true and the cluster itself
+      // must NOT carry `min-[720px]:hidden` -- only the terminal,
+      // zero-button case does. Pinned here so the F3 fix cannot flip to
+      // hiding every actions cluster at >=720px, buttons included.
+      expect(screen.getByTestId("application-row-actions").className.split(/\s+/)).not.toContain(
+        "min-[720px]:hidden",
+      );
     });
 
-    it("leaves a terminal row's geometry exactly as it was -- no button, and therefore no break span", () => {
+    it("[<720px] restores the break span and the narrow badge copy into the actions cluster for this same one-button row -- the exact case e270207 was written for", () => {
+      render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            currentStatus: "applied",
+            jobUrl: null,
+            hasPosting: false,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+      const actionsDiv = screen.getByTestId("application-row-actions");
+      const breakSpan = screen.getByTestId("actions-badge-break");
+      const narrowBadge = screen.getByTestId("status-badge-narrow");
+      expect(breakSpan.parentElement).toBe(actionsDiv);
+      expect(narrowBadge.parentElement).toBe(actionsDiv);
+      // The lone button, then the break, then the narrow badge -- flat,
+      // in that order, matching main's e270207 layout exactly.
+      expect(Array.from(actionsDiv.children)).toEqual([
+        screen.getByTestId("job-description-button"),
+        breakSpan,
+        narrowBadge,
+      ]);
+    });
+
+    it("[>=720px] leaves a terminal row's geometry exactly as it was apart from the badge's position -- no button, and the canonical badge still renders on the title row (ticket c811d4a)", () => {
       render(
         <ApplicationRow
           application={makeApplication({
@@ -13868,7 +14137,37 @@ describe("DashboardPage", () => {
         />,
       );
       expect(screen.queryByTestId("job-description-button")).not.toBeInTheDocument();
+      // No break span: on a terminal row with zero buttons, there is
+      // nothing for it to protect, on `main` or here -- unchanged by this
+      // ticket at any width.
       expect(screen.queryByTestId("actions-badge-break")).not.toBeInTheDocument();
+      // Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): below 720px the
+      // narrow badge copy is still this cluster's one child (matching
+      // `main`, which also always rendered the badge here).
+      //
+      // CORRECTED by the opus re-review's REQUIRED FIX 1: an earlier
+      // version of this comment claimed the narrow badge's own
+      // `min-[720px]:hidden` was what kept this cluster from contributing
+      // dead `gap` space to the title-row stack at >=720px. Measured and
+      // false: a `display:flex` element whose only children are
+      // `display:none` is still itself a participating flex item of the
+      // OUTER `flex flex-col gap-2` -- gapDead was 8, not 0, on exactly
+      // this terminal-row case. The real fix is the cluster's OWN
+      // `min-[720px]:hidden`, applied below when `showActionsBadgeBreak`
+      // is false (there are no buttons to show at that width either); see
+      // that conditional class, and the real-Chromium gapDead-before/
+      // gapDead-after measurement, in this ticket's git-bug comment.
+      expect(screen.getByTestId("application-row-actions").children.length).toBe(1);
+      expect(screen.getByTestId("application-row-actions").className.split(/\s+/)).toContain(
+        "min-[720px]:hidden",
+      );
+      expect(screen.getByTestId("status-badge-narrow").parentElement).toBe(
+        screen.getByTestId("application-row-actions"),
+      );
+      expect(screen.getByTestId("status-badge")).toBeInTheDocument();
+      expect(screen.getByTestId("status-badge").parentElement).toBe(
+        screen.getByTestId("application-row-title-meta"),
+      );
     });
 
     it("hands the clicked row's OWN application to the page, not just an id", () => {
@@ -14087,11 +14386,27 @@ describe("DashboardPage", () => {
       // name is asserted directly via role+name, not merely "does some
       // element with this testid exist" -- an icon-only control can pass
       // a bare existence check while being completely unlabelled for
-      // anyone not hovering it with a mouse.
-      expect(screen.getByRole("link", { name: "Download tailored résumé" })).toBe(link);
+      // anyone not hovering it with a mouse. Ticket c811d4a (responsive,
+      // `cf8d191`): a second link with the SAME accessible name (the
+      // <720px narrow copy) is also in the jsdom tree, so this must
+      // query among all matches and find the canonical one specifically,
+      // not assume there is only one.
+      const accessibleLinks = screen.getAllByRole("link", { name: "Download tailored résumé" });
+      expect(accessibleLinks).toContain(link);
       // The tooltip is a MOUSE-ONLY bonus on top of that accessible name,
       // not the only way to learn what this control does.
       expect(link).toHaveAttribute("title", "Download tailored résumé");
+      // REQUIRED FIX 2 (opus re-review): F2 (first review, `c583131`)
+      // found this wide link at `h-7 w-7` (28px) against the title row's
+      // 24px line box (`text-base`'s default 1.5 line height under
+      // `items-start`), so a tailored row's title line sat 4px taller
+      // than a plain row's -- the narrow (<720px) copy was pinned
+      // byte-for-byte against this exact regression, but this canonical
+      // link never was, so the fix could silently revert here. `h-6 w-6`
+      // is the 24px match; pin it.
+      expect(link.className).toBe(
+        "inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground",
+      );
     });
 
     it("renders no match-score anywhere -- the pill that used to show one is gone, and nothing invents a replacement (ticket bfd1536)", async () => {
@@ -14215,11 +14530,16 @@ describe("DashboardPage", () => {
       );
 
       await screen.findByTestId("tailored-resume-indicator");
-      expect(screen.getByRole("link", { name: "Download tailored résumé" })).toBeInTheDocument();
+      // Ticket c811d4a (responsive, `cf8d191`): two accessible matches now
+      // exist in jsdom (the >=720px and <720px copies) -- `getAllByRole`
+      // is the correct query here, not a weakening.
+      expect(
+        screen.getAllByRole("link", { name: "Download tailored résumé" }).length,
+      ).toBeGreaterThan(0);
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
-    it("renders the indicator and badge as the only two children in a terminal-status row's cluster, sharing that single line", async () => {
+    it("[>=720px] renders the canonical indicator and badge as the only two children of the title-row meta cluster on a terminal-status row, sharing that row's line (ticket c811d4a)", async () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
       render(
         <ApplicationRow
@@ -14237,16 +14557,61 @@ describe("DashboardPage", () => {
 
       const indicator = await screen.findByTestId("tailored-resume-indicator");
       const badge = screen.getByTestId("status-badge");
+      const titleMeta = within(screen.getByTestId("application-row")).getByTestId(
+        "application-row-title-meta",
+      );
+
+      // The canonical indicator and badge are the title row's meta
+      // cluster's only two children, sharing that row's line.
+      expect(titleMeta.children.length).toBe(2);
+      expect(indicator.parentElement).toBe(titleMeta);
+      expect(badge.parentElement).toBe(titleMeta);
+      // Indicator immediately precedes the badge with no element between.
+      expect(indicator.nextElementSibling).toBe(badge);
+    });
+
+    it("[<720px] restores the narrow indicator+badge pair as the actions cluster's only two children on this same terminal-status row, and the cluster itself carries the F3 dead-space fix (opus re-review, REQUIRED FIX 1) since `showActionsBadgeBreak` is false on this terminal row", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(tailoredResumeRecord())));
+      render(
+        <ApplicationRow
+          application={makeApplication({
+            id: "1",
+            currentStatus: "not_interested",
+            jobUrl: null,
+            hasPosting: false,
+          })}
+          applicationPreferencesConfigured={true}
+          onMarkedNotInterested={() => {}}
+          onStatusConflict={async () => {}}
+        />,
+      );
+
+      const narrowIndicator = await screen.findByTestId("tailored-resume-indicator-narrow");
+      const narrowBadge = screen.getByTestId("status-badge-narrow");
       const actionsDiv = within(screen.getByTestId("application-row")).getByTestId(
         "application-row-actions",
       );
-
-      // Terminal status renders no buttons and no break span, so the
-      // cluster has only two children: the indicator and the badge,
-      // sharing the cluster's single line.
+      // main always rendered the badge (and, with a tailored résumé, the
+      // icon) here even on a terminal row with zero buttons -- restored
+      // exactly, as this cluster's only two children.
       expect(actionsDiv.children.length).toBe(2);
-      // Indicator immediately precedes the badge with no element between.
-      expect(indicator.nextElementSibling).toBe(badge);
+      expect(narrowIndicator.parentElement).toBe(actionsDiv);
+      expect(narrowBadge.parentElement).toBe(actionsDiv);
+      expect(narrowIndicator.nextElementSibling).toBe(narrowBadge);
+      // Both children carry `min-[720px]:hidden` -- that only zeroes out
+      // their own box and this cluster's OWN internal `gap-2` between
+      // them, which was never the dead-space problem. The actual F3 fix
+      // is the cluster DIV itself also carrying `min-[720px]:hidden`
+      // (applied whenever `showActionsBadgeBreak` is false, as it is on
+      // this terminal row) -- without it, a `display:flex` cluster whose
+      // only children are `display:none` still participates in the
+      // OUTER `flex flex-col gap-2`'s layout and the 8px gap still lands.
+      // See the real-Chromium gapDead-before (8) / gapDead-after (0)
+      // measurement in this ticket's git-bug comment, which jsdom cannot
+      // reproduce.
+      expect(actionsDiv.className.split(/\s+/)).toContain("min-[720px]:hidden");
+      expect(narrowIndicator.className.split(/\s+/)).toContain("min-[720px]:hidden");
+      expect(narrowBadge.className.split(/\s+/)).toContain("min-[720px]:hidden");
     });
   });
   // ------------------------------------------------------------------
