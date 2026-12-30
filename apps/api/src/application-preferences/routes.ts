@@ -4,6 +4,7 @@ import {
   type ApplicationPreferencesResponse,
   DISABILITY_STATUS_OPTIONS,
   GENDER_OPTIONS,
+  MAX_ANNUAL_SALARY_USD,
   PRONOUN_OPTIONS,
   RACE_OPTIONS,
   SALARY_ASKS,
@@ -100,19 +101,12 @@ const MAX_LIST_ENTRIES = 50;
 const MAX_NAME_LENGTH = 100;
 
 const MAX_YEARS_OF_EXPERIENCE = 80;
-/**
- * Generous upper bound on "never under $X". It only exists to reject
- * garbage.
- *
- * EXPORTED, as of ticket af70329, and deliberately not copied: ApplyBot's
- * fill plan needs the same bound (design §4.4's second bound check) and
- * `fields/plan.ts` takes it as a required parameter precisely so a caller
- * cannot quietly invent a fourth value for it. Ticket `5284798` is still
- * open and still owns moving this into `packages/shared`; until it lands,
- * the copy that validates `fixedSalaryAskUsd` and `minAnnualSalaryUsd` --
- * the two fields the plan reads -- is the right one to share.
- */
-export const MAX_ANNUAL_SALARY_USD = 10_000_000;
+// MAX_ANNUAL_SALARY_USD (bound on fixedSalaryAskUsd/minAnnualSalaryUsd
+// below) moved to packages/shared by ticket 5284798 -- see its doc comment
+// there. Previously exported from here (ticket af70329) so ApplyBot's fill
+// plan (fields/plan.ts) could share the same value without a fourth copy;
+// submission/index.ts now imports it from @friendly-job-finder/shared
+// directly instead.
 
 /** Deliberately loose: something@something.tld, no spaces. */
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

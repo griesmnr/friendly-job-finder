@@ -974,6 +974,29 @@ export function isSalaryAsk(value: unknown): value is SalaryAsk {
   return typeof value === "string" && (SALARY_ASKS as readonly string[]).includes(value);
 }
 
+/**
+ * Generous upper bound on an annual salary figure, in whole US dollars per
+ * year. It only exists to reject garbage: it also keeps a huge value (e.g.
+ * `Number.MAX_SAFE_INTEGER`) from ever reaching the database, where the
+ * relevant columns are 4-byte Postgres `integer`s (max ~2.1 billion) --
+ * without this cap, a value JS can represent but Postgres cannot would fail
+ * the INSERT/UPDATE and leak a raw "integer out of range" error as a 500.
+ *
+ * Consolidated here by ticket 5284798. Until then there were three
+ * independent copies that happened to agree on 10_000_000 but had nothing
+ * keeping them that way: `apps/api/src/preferences/routes.ts`
+ * (`minAnnualSalaryUsd` on /preferences), `apps/api/src/application-
+ * preferences/routes.ts` (`fixedSalaryAskUsd` and `minAnnualSalaryUsd` on
+ * /application-preferences), and `apps/web/src/pages/PreferencesPage.tsx`
+ * (a client-side pre-flight check only -- the two apps/api copies are the
+ * real enforcement; a drift in the web copy alone would surface as a stale
+ * client-side threshold, never a wrong stored value). ApplyBot's fill plan
+ * (`apps/api/src/applybot/fields/plan.ts`) also takes this value, passed
+ * in by `apps/api/src/applybot/submission/index.ts` rather than importing
+ * it a fourth time.
+ */
+export const MAX_ANNUAL_SALARY_USD = 10_000_000;
+
 /** Skill ratings are whole numbers in this inclusive range (e.g. Python 7/10). */
 export const SKILL_RATING_MIN = 0;
 export const SKILL_RATING_MAX = 10;

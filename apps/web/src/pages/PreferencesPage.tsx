@@ -1,6 +1,7 @@
 import type { DataSourceId, ResumeSummaryResponse } from "@friendly-job-finder/shared";
 import {
   DATA_SOURCE_IDS,
+  MAX_ANNUAL_SALARY_USD,
   MAX_SELECTED_RESUMES_FOR_SCORING,
   RESUME_FORMAT_HINT,
 } from "@friendly-job-finder/shared";
@@ -137,21 +138,6 @@ export const DATA_SOURCE_LABELS: Record<DataSourceId, string> = {
   usajobs: "USAJOBS",
   himalayas: "Himalayas",
 };
-
-/**
- * Mirrors apps/api/src/preferences/routes.ts's own MAX_ANNUAL_SALARY_USD
- * (review fix 3 on ticket 575d166: the first version of this input
- * validated shape -- digits only -- but not range, so a value the
- * server would 400 on got all the way to a PUT with no client-side
- * error, and since PUT /preferences is whole-document, that 400 blocked
- * saving every OTHER field too). Duplicated, not imported: apps/web has
- * no dependency on apps/api, and this ticket is scoped to apps/web only
- * (see its own Notes on not touching apps/api/packages/shared) -- a
- * drift here is a stale client-side error threshold, never a
- * correctness bug, since apps/api's own check is what actually
- * enforces this.
- */
-const MAX_ANNUAL_SALARY_USD = 10_000_000;
 
 /**
  * Minimum-salary input (ticket 575d166). Accepts the way people actually

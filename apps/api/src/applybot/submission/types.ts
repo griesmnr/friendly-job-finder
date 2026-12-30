@@ -178,9 +178,10 @@ export interface SubmissionDependencies {
   fieldMapper: FieldMapper;
   /**
    * The app's accepted upper bound for a salary. A parameter for the
-   * reason fields/plan.ts states: `5284798` has not consolidated
-   * `MAX_ANNUAL_SALARY_USD` into packages/shared yet, and a fourth copy is
-   * worse than a parameter.
+   * reason fields/plan.ts states: even with `MAX_ANNUAL_SALARY_USD` in
+   * packages/shared (ticket 5284798), importing it here too would be a
+   * fourth copy with nothing forcing it to stay in sync -- a required
+   * parameter is what makes every caller supply it explicitly.
    */
   maxAnnualSalaryUsd: number;
   loadAnswers(userId: string): Promise<StoredAnswers>;

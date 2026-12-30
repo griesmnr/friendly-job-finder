@@ -1,5 +1,6 @@
 import {
   type ApplicationPreferences,
+  MAX_ANNUAL_SALARY_USD,
   SKILL_RATING_MAX,
   SKILL_RATING_MIN,
   type VoluntaryDisclosures,
@@ -34,11 +35,16 @@ export const TEXT_FIELDS = [
 ] as const satisfies readonly (keyof ApplicationPreferences)[];
 export type TextField = (typeof TEXT_FIELDS)[number];
 
-/** Whole-number fields, each with the API's own inclusive range. */
+/**
+ * Whole-number fields, each with the API's own inclusive range. Found
+ * hardcoding its own two copies of MAX_ANNUAL_SALARY_USD (ticket 5284798's
+ * grep for stale literals) -- fixed by importing the now-shared constant
+ * rather than left as a fourth/fifth independent 10_000_000.
+ */
 export const INTEGER_FIELDS = {
   maxTravelPercent: { min: 0, max: 100 },
-  fixedSalaryAskUsd: { min: 0, max: 10_000_000 },
-  minAnnualSalaryUsd: { min: 0, max: 10_000_000 },
+  fixedSalaryAskUsd: { min: 0, max: MAX_ANNUAL_SALARY_USD },
+  minAnnualSalaryUsd: { min: 0, max: MAX_ANNUAL_SALARY_USD },
   yearsOfExperience: { min: 0, max: 80 },
 } as const satisfies Partial<Record<keyof ApplicationPreferences, { min: number; max: number }>>;
 export type IntegerField = keyof typeof INTEGER_FIELDS;

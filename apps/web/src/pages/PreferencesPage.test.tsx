@@ -1,5 +1,9 @@
 import type { ResumeSummaryResponse, SearchPreferencesResponse } from "@friendly-job-finder/shared";
-import { RESUME_FORMAT_HINT, UNSUPPORTED_RESUME_FORMAT_MESSAGE } from "@friendly-job-finder/shared";
+import {
+  MAX_ANNUAL_SALARY_USD,
+  RESUME_FORMAT_HINT,
+  UNSUPPORTED_RESUME_FORMAT_MESSAGE,
+} from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -863,7 +867,14 @@ describe("PreferencesPage", () => {
         target: { value: "120.000" },
       });
 
-      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      // Ticket 5284798: pinned to the decimal-specific message, not just
+      // "some error rendered" -- a mutant that drops ONLY the `includes('.')`
+      // check (keeping the integer regex, which still rejects "120.000" for
+      // having a non-digit character) still shows an error, but the wrong,
+      // generic one. toBeInTheDocument() alone cannot tell those apart.
+      expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent(
+        "Enter a whole dollar amount with no decimal point, like 120000 or $120,000 -- the server only stores whole dollars.",
+      );
       expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
     });
 
@@ -884,7 +895,13 @@ describe("PreferencesPage", () => {
         target: { value: "120000.50" },
       });
 
-      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      // Pinned for the same reason as the "120.000" case above: this input
+      // is ALSO digits-only after the decimal point is removed, so a mutant
+      // that drops the decimal-specific branch would still show an error
+      // here -- just the generic one, not this one.
+      expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent(
+        "Enter a whole dollar amount with no decimal point, like 120000 or $120,000 -- the server only stores whole dollars.",
+      );
     });
 
     it("rejects a negative value visibly", async () => {
@@ -911,14 +928,16 @@ describe("PreferencesPage", () => {
       });
 
       const input = screen.getByTestId("min-annual-salary-input");
+      const decimalMessage =
+        "Enter a whole dollar amount with no decimal point, like 120000 or $120,000 -- the server only stores whole dollars.";
 
       // Trailing fractional part.
       fireEvent.change(input, { target: { value: "120000.5" } });
-      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent(decimalMessage);
 
       // European thousands grouping (a "." in the middle/start).
       fireEvent.change(input, { target: { value: "1.200.000" } });
-      expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
+      expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent(decimalMessage);
     });
 
     // Review fix 3's cap case: apps/api rejects anything above
@@ -940,6 +959,46 @@ describe("PreferencesPage", () => {
 
       expect(screen.getByTestId("min-annual-salary-error")).toBeInTheDocument();
       expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent("10,000,000");
+    });
+
+    // Ticket 5284798 scope addition: the cap is never asserted inclusive
+    // anywhere in this suite before this test -- the case above tests a
+    // 21-digit number and nothing tests MAX_ANNUAL_SALARY_USD itself. A
+    // reviewer mutated the check from `> MAX` to `>= MAX` and this mutant
+    // survived: that off-by-one would reject exactly 10,000,000 with the
+    // self-contradictory copy "Enter an amount of 10,000,000 or less."
+    it("accepts exactly MAX_ANNUAL_SALARY_USD -- the cap is inclusive, not exclusive", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: String(MAX_ANNUAL_SALARY_USD) },
+      });
+
+      expect(screen.queryByTestId("min-annual-salary-error")).not.toBeInTheDocument();
+      expect(screen.getByTestId("save-preferences-button")).not.toBeDisabled();
+    });
+
+    it("rejects MAX_ANNUAL_SALARY_USD + 1 with the specific cap message", async () => {
+      stubApi({ preferences: EMPTY_PREFERENCES });
+
+      render(<PreferencesPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("save-preferences-button")).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId("min-annual-salary-input"), {
+        target: { value: String(MAX_ANNUAL_SALARY_USD + 1) },
+      });
+
+      expect(screen.getByTestId("min-annual-salary-error")).toHaveTextContent(
+        `Enter an amount of ${MAX_ANNUAL_SALARY_USD.toLocaleString("en-US")} or less.`,
+      );
+      expect(screen.getByTestId("save-preferences-button")).toBeDisabled();
     });
 
     it("has no stepper/spinner affordance -- the input is text, not number", async () => {
