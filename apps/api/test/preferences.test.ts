@@ -1507,9 +1507,9 @@ describe("PUT /preferences", () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(
-        (response.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd,
-      ).toBe(MAX_ANNUAL_SALARY_USD);
+      expect((response.json() as { minAnnualSalaryUsd: number | null }).minAnnualSalaryUsd).toBe(
+        MAX_ANNUAL_SALARY_USD,
+      );
     });
 
     it("rejects MAX_ANNUAL_SALARY_USD + 1 with a clean 400", async () => {
