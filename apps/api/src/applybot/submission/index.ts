@@ -458,14 +458,13 @@ export function resumeChoiceFor(inputs: {
   }));
 
   if (tailored === null) {
-    // THE COMMON CASE, AND DELIBERATELY IDENTICAL TO WHAT SHIPPED BEFORE
-    // THIS TICKET -- same options, same labels, same order, and nothing
-    // marked. An application with no tailored resume must not change at all
-    // (the ticket pins this), and that includes not gaining a recommendation
-    // it never had: the ranking exists because a projection was introduced
-    // into the list, and where none was, no new kind of number is being
-    // compared.
-    return askWith(baseOptions, null);
+    // SUPERSEDED BY TICKET f895ad5, on Nicole's instruction: every resume
+    // question gets a recommendation now, tailored or not -- her reason is
+    // consistency, never wondering why one question is annotated and
+    // another is not. `0c08b43` shipped this branch with nothing ever
+    // marked (see the test named for that below); same options, same
+    // labels, same order here -- only the recommendation suffix is new.
+    return askWith(baseOptions, recommendedOptionValue(baseOptions));
   }
 
   const fromName = resumes.find((resume) => resume.id === tailored.resumeId)?.name ?? null;
