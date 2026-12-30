@@ -142,10 +142,11 @@ async function seedPair(): Promise<{ applicationId: string; resumeId: string }> 
   // Invented bytes: this file never reads a real resume (see
   // test/tailored-resumes.test.ts's header on docx-samples/real).
   const resume = await pool.query<{ id: string }>(
-    `INSERT INTO ${s}.resumes (user_id, name, file_name, content_type, file_size, file_bytes)
-     VALUES ($1, 'Invented resume', 'invented.docx', 'application/octet-stream', 4, $2)
+    `INSERT INTO ${s}.resumes
+       (user_id, correlation_token_hash, name, file_name, content_type, file_size, file_bytes)
+     VALUES ($1, $2, 'Invented resume', 'invented.docx', 'application/octet-stream', 4, $3)
      RETURNING id`,
-    [userId, Buffer.from("fake")],
+    [userId, `ceiling-migration-${seedCounter}`, Buffer.from("fake")],
   );
   return { applicationId: application.rows[0].id, resumeId: resume.rows[0].id };
 }
@@ -164,6 +165,14 @@ async function insertAttempt(
     content_type: "application/octet-stream",
     file_size: 4,
     file_bytes: Buffer.from("fake"),
+    // `is_current` DEFAULTs true, and `tailored_resumes_one_current_per_
+    // application` is a partial unique index -- so several attempts for one
+    // application can only coexist if all but one are non-current (that
+    // index is 1797800000000's own property and is pinned by
+    // test/migrate-tailored-resumes.test.ts, not re-tested here). This file
+    // inserts several attempts per pair purely to exercise the new column's
+    // CHECK, so none of them claims to be current.
+    is_current: false,
     ...overrides,
   };
   const columns = Object.keys(row);
