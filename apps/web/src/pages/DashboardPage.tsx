@@ -3798,22 +3798,49 @@ export function ApplicationRow({
    */
   const showJobDescription = status === null || !TAILORING_INELIGIBLE_STATUSES.includes(status);
 
-  /*
-   * Ticket c811d4a removed `showActionsBadgeBreak` and the `basis-full`
-   * break span it gated. That mechanism (e270207) existed only to keep
-   * the status badge from competing with the action BUTTONS for the
-   * actions cluster's first line. The badge (and the tailored-résumé
-   * icon beside it) no longer render in that cluster at all -- Nicole,
-   * 2026-12-29, right after the buttons were left-justified: "I think we
-   * could put the status pill and the download tailored resume clipboard
-   * pin right justified [on the title's row] and maybe make us some more
-   * space." They now render in the TITLE row instead (see
-   * `application-row-title-meta` below), so there is nothing left for a
-   * forced break to protect the buttons from -- the actions cluster's
-   * only children are buttons now, and e270207's invariant ("buttons
-   * always start the cluster's first line") holds trivially because nothing
-   * else is in that cluster to contend with them.
+  /**
+   * Ticket c811d4a, DECIDED 2026-12-29 (git-bug comment `cf8d191`,
+   * correcting an earlier accidental answer recorded as `c78f1e1`):
+   * **responsive, not unconditional.** At >=720px the status badge and
+   * tailored-résumé icon sit right-justified on the TITLE row (see
+   * `application-row-title-meta` below) and this cluster is buttons
+   * only. Below 720px the layout is -- deliberately -- exactly what
+   * shipped on `main` before this ticket: this flag, and the
+   * `basis-full` break span it gates (ticket e270207), are both back in
+   * force for that case, with the badge and icon rendered a second time
+   * as this cluster's own trailing children (see the
+   * `min-[720px]:hidden` duplicates further down).
+   *
+   * WHY 720 and not a stock `sm:`/`md:` breakpoint: the adversarial
+   * review's width sweep (comment `c583131`) found Nicole's real
+   * 78-character company+role title still gains a line from 580px to
+   * 700px, and the `needs_action` + tailored case is clean only from
+   * 720px up. A named breakpoint (640/768) would land inside that dead
+   * zone, so this uses Tailwind's arbitrary `min-[720px]:` variant --
+   * this project's `tailwind.config.ts` defines no custom `screens` key
+   * and no other `min-[...]` convention exists yet, so there was nothing
+   * to reuse and nothing this introduces conflicts with.
+   *
+   * WHY duplicate the badge/icon instead of reparenting one instance:
+   * the review's own measurement (confirmed again by this pass) showed
+   * the badge must be a REAL flex sibling inside whichever container is
+   * keeping it clear of overflow -- `shrink-0` beside the title's
+   * `min-w-0`/`flex-wrap` text block above 720, and AFTER a forced
+   * `basis-full` break inside the actions cluster below 720. Those are
+   * two different DOM parents; CSS alone cannot move one element between
+   * two sibling containers (`order`/`position` cannot do it without
+   * breaking the very overflow guarantees both designs depend on), so
+   * each copy is a real element, visible in exactly one of the two
+   * regimes via `hidden`/`min-[720px]:hidden`, and inert (zero box, zero
+   * contribution to the other side's flex `gap`) in the other. The
+   * NARROW copies carry a `-narrow` testid suffix so they stay
+   * independently addressable from the canonical (>=720px) ones below --
+   * jsdom does not evaluate `min-[720px]:` at all, so both copies are
+   * always literally present in the test DOM regardless of viewport;
+   * only a real browser's media query decides which one actually paints.
    */
+  const showActionsBadgeBreak =
+    isDismissible || showApplyForMe || showApplyManually || showTailorResume || showJobDescription;
 
   /**
    * THE REAL THING (ticket b3235ef), replacing ae8519d/143a3ec's
@@ -3987,43 +4014,57 @@ export function ApplicationRow({
         open about jsdom not catching additive-class layout breakage);
         that remains a real-browser claim, not a jsdom one.
 
-        Ticket c811d4a put the status badge and tailored-résumé icon back
-        onto the TITLE row's own slack (see that row's doc comment just
-        below) -- that does not reopen the dependency this ticket removed.
-        The actions cluster is untouched: it is still the sole occupant of
-        its own full-width row, still independent of the title, still
-        buttons-only. Only the title now shares its row with a fixed-width
-        cluster, and only the title's own wrap point is affected.
+        Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`) as a RESPONSIVE
+        split: at >=720px the status badge and tailored-résumé icon sit
+        on the TITLE row's own slack (see that row's doc comment just
+        below) -- that does not reopen the dependency this ticket removed,
+        and the actions cluster is still the sole occupant of its own
+        full-width row, still independent of the title, at every width.
+        Below 720px the badge and icon are back where `main` always had
+        them -- inside the actions cluster, behind `showActionsBadgeBreak`'s
+        forced break -- so "buttons-only" and "only the title's own wrap
+        point is affected" are both true ONLY at >=720px; see each row's
+        own doc comment for the `min-[720px]:` mechanics that make both
+        halves hold at once.
       */}
       <div className="flex flex-col gap-2">
         {/*
           Ticket c811d4a, per Nicole's own direction immediately after
           d3adc73 left-justified the buttons: "I think you should write
           [the badge and icon] justify it on the same bar as the title,
-          because I don't think the title will run into those." The badge
-          and the tailored-résumé icon moved OFF the buttons' row (where
-          d3adc73/e270207 had them) and onto THIS row instead -- one row
-          instead of two, reclaiming the second line entirely rather than
-          relocating it within the buttons' row.
+          because I don't think the title will run into those." DECIDED
+          2026-12-29 (`cf8d191`), after an adversarial review measured the
+          unconditional version and an accidental "leave it" answer was
+          corrected: this is a RESPONSIVE split, one row only from
+          `min-[720px]:` up. Below that, `application-row-title-meta`
+          just below is `hidden` and contributes nothing -- the badge and
+          icon render a second time, as this ticket found them on `main`,
+          inside `application-row-actions` (see that div further down).
 
-          This is `justify-between` for real, unlike the actions cluster's
-          `justify-start` (a no-op class, per d3adc73's review): with slack
-          on this line, the text block and the meta cluster really do sit
-          at opposite ends.
+          Above 720px this is `justify-between` for real, unlike the
+          actions cluster's `justify-start` (a no-op class, per d3adc73's
+          review): with slack on this line, the text block and the meta
+          cluster really do sit at opposite ends.
 
           Measured in real Chromium (playwright-core against
           chrome-headless-shell, CSS built from this project's own
-          Tailwind config) before shipping, against her actual longest
-          `company`+`role` in the dev database (CCC Intelligent Solutions /
-          "Senior Software Engineer (Python / AI Insurance SaaS)", 78
-          characters) and a synthetic worst-plausible title combining the
-          longest `company` and longest `role` columns separately on
-          record (101 characters) and an unbreakable 47-character single
-          token: at 320, 375 and 1280px, in every case the title wraps
-          onto more lines than it would alone, but never overlaps the
-          meta cluster and never produces horizontal document overflow.
-          That holds structurally, not by luck -- see the two children's
-          own classes just below for why.
+          Tailwind config, including `src/index.css`'s tokens -- the
+          review's own correction after the implementer's first pass
+          omitted the real `Badge`'s status dot and the real buttons'
+          `whitespace-nowrap`) against her actual longest `company`+`role`
+          in the dev database (CCC Intelligent Solutions / "Senior
+          Software Engineer (Python / AI Insurance SaaS)", 78 characters),
+          a synthetic worst-plausible title combining the longest
+          `company` and longest `role` columns separately on record (101
+          characters), and an unbreakable 45-character single token: at
+          320, 375, 720 and 1280px, the title wraps onto more lines than
+          it would alone, but never overlaps the meta cluster and never
+          produces horizontal document overflow. The 720px floor itself
+          is measured, not guessed: the review's 560-900px sweep found
+          her real 78-character title still gains a line from 580px to
+          700px, and the `needs_action` + tailored case (the widest meta
+          cluster this row renders) is clean only from 720px up -- a
+          stock `sm:`/`md:` breakpoint lands inside that dead zone.
         */}
         <div className="flex items-start justify-between gap-2" data-testid="application-row-title">
           <div
@@ -4047,6 +4088,12 @@ export function ApplicationRow({
             </span>
           </div>
           {/*
+            `hidden min-[720px]:flex`: this is the >=720px copy, invisible
+            and non-participating below that -- see the title row's own
+            doc comment above for why a responsive pair of copies, not one
+            reparented element, is what the two designs' own overflow
+            guarantees each depend on.
+
             `shrink-0`, no `flex-wrap`: this cluster's own width (the
             badge, plus the icon and its gap when a tailored résumé
             exists) is fixed and never shrinks. Combined with `min-w-0` on
@@ -4061,14 +4108,16 @@ export function ApplicationRow({
             assumed.
           */}
           <div
-            className="flex shrink-0 items-center gap-2"
+            className="hidden shrink-0 items-center gap-2 min-[720px]:flex"
             data-testid="application-row-title-meta"
           >
             {/*
               Ticket cardlayout (900a49f/bfd1536) added this control;
               d3adc73 moved it beside the badge instead of sitting alone at
               the card's bottom-left; c811d4a moves the pair of them here,
-              onto the title's row. Still renders nothing while
+              onto the title's row (>=720px only -- the NARROW copy, same
+              markup apart from sizing and testid, is further down inside
+              `application-row-actions`). Still renders nothing while
               `tailoredResume` is null, so a row with no tailored résumé
               keeps its current footprint here apart from the badge's
               position, same as before this ticket. The icon's own markup
@@ -4081,10 +4130,22 @@ export function ApplicationRow({
                 {/* `flex` collapses the block line box, so the icon's
                     centre aligns with the badge's centre -- same reasoning
                     as before this ticket, just against the badge's new
-                    position. */}
+                    position.
+
+                    F2 (adversarial review, `c583131`): this was `h-7 w-7`
+                    (28px) against a 24px title line box (`items-start` on
+                    the title row above, text-base's default 1.5 line
+                    height), so the icon alone made a tailored row's title
+                    line 4px taller than a plain row's at the same width --
+                    measured as a 4-28px first-button-top spread across
+                    statuses, which is exactly e270207's invariant
+                    breaking again, now via the title row instead of the
+                    actions row. `h-6 w-6` (24px) matches the line box
+                    exactly, so `items-start` on the title row has nothing
+                    left to misalign. */}
                 <a
                   href={tailoredResumeFileUrl(application.id)}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
                   data-testid="tailored-resume-download-link"
                   title="Download tailored résumé"
                 >
@@ -4118,10 +4179,14 @@ export function ApplicationRow({
           // Ticket cardlayout: left-justified, not right -- Nicole's own
           // words, "Let's left justify the buttons now." Was `justify-end`.
           // `justify-content` only matters when a line has slack (short
-          // title, few buttons). Ticket c811d4a removed the badge and icon
-          // (and the forced-break span that used to keep them clear of the
-          // buttons) from this cluster entirely -- see the title row above
-          // for where they live now. This cluster is buttons only.
+          // title, few buttons). Ticket c811d4a moved the badge and icon
+          // onto the title row ABOVE 720px only (`cf8d191`'s responsive
+          // decision) -- below 720px this cluster still carries its own
+          // NARROW copies of the break span, icon and badge, exactly as
+          // `main` had them before this ticket (see the trailing
+          // `min-[720px]:hidden` elements below), so a buttons-only
+          // description of this cluster is only true above the
+          // breakpoint.
           className="flex flex-wrap items-center justify-start gap-2"
           data-testid="application-row-actions"
         >
@@ -4287,15 +4352,70 @@ export function ApplicationRow({
             </Button>
           ) : null}
           {/*
-            Ticket c811d4a moved the status badge and the tailored-résumé
-            download icon off this cluster entirely, onto the title row
-            above (`application-row-title-meta`) -- see that row's own
-            doc comments for why and for the real-Chromium measurement
-            backing it. This cluster's only children are buttons now, so
-            e270207's invariant ("buttons always start the cluster's
-            first line") holds with nothing left to protect them from;
-            the forced-break span that invariant used to need is gone.
+            Ticket c811d4a, DECIDED 2026-12-29 (`cf8d191`): above 720px
+            the status badge and tailored-résumé icon live on the title
+            row instead (`application-row-title-meta`, above) -- see that
+            row's own doc comments for why and for the real-Chromium
+            measurement backing the 720px floor. Above that width this
+            cluster's only children are buttons, so e270207's invariant
+            ("buttons always start the cluster's first line") holds with
+            nothing left to protect them from.
+
+            BELOW 720px, everything from here down is deliberately
+            `main`'s own pre-ticket markup, byte-for-byte apart from one
+            added `min-[720px]:hidden` per element (and this pair's
+            `-narrow` testid suffix, needed only so jsdom -- which never
+            evaluates that class -- can address this copy separately from
+            the title row's): `showActionsBadgeBreak`'s forced break,
+            then the icon, then the badge, same order, same classes, same
+            reasoning as e270207/cardlayout/900a49f/bfd1536 originally
+            wrote it. At `min-[720px]` and up these three are `display:
+            none` -- zero box, zero contribution to this cluster's own
+            `gap-2` -- which is also what keeps a terminal, buttonless row
+            at that width from the dead space F3 (review `c583131`) found
+            in the unconditional version: an all-hidden set of children
+            is not a participating flex item, so there is nothing left
+            for `gap` to insert space around.
           */}
+          {showActionsBadgeBreak ? (
+            <span
+              aria-hidden="true"
+              className="h-0 basis-full min-[720px]:hidden"
+              data-testid="actions-badge-break"
+            />
+          ) : null}
+          {tailoredResume ? (
+            <div className="flex min-[720px]:hidden" data-testid="tailored-resume-indicator-narrow">
+              <a
+                href={tailoredResumeFileUrl(application.id)}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
+                data-testid="tailored-resume-download-link-narrow"
+                title="Download tailored résumé"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-4 w-4"
+                >
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                  <path d="M14 2v6h6" />
+                </svg>
+                <span className="sr-only">Download tailored résumé</span>
+              </a>
+            </div>
+          ) : null}
+          <Badge
+            variant={meta?.variant ?? "default"}
+            data-testid="status-badge-narrow"
+            className="shrink-0 min-[720px]:hidden"
+          >
+            {label}
+          </Badge>
         </div>
       </div>
       {/*
