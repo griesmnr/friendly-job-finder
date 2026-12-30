@@ -392,7 +392,32 @@ function telemetryOnlyForm(telemetryPath: string): string {
   );
 }
 
+/**
+ * A form that renders its challenge only once the user starts typing.
+ *
+ * THE CASE `plan`'s CHECK CANNOT SEE, and the reason the same rule is asked
+ * twice: on the committed `captcha-visible.html` the widget is there before
+ * anything is touched, so `plan` refuses and `fill` never runs. A vendor
+ * that draws its challenge in response to the form being filled -- which is
+ * what a risk-scored hCaptcha does -- gets past `plan` honestly. Found as a
+ * MUTANT SURVIVOR: deleting the end-of-`fill` check passed the whole suite
+ * until this page existed.
+ */
+const CHALLENGE_ON_INPUT_FORM = formPosting("/submit/clean").replace(
+  "</form>",
+  `</form><script>
+  document.getElementById('application-form').addEventListener('input', function () {
+    if (document.querySelector('.h-captcha')) return;
+    const widget = document.createElement('div');
+    widget.className = 'h-captcha';
+    widget.setAttribute('style', 'width:304px;height:78px;display:block');
+    document.getElementById('application-form').appendChild(widget);
+  }, { once: false });
+</script>`,
+);
+
 const SUBMIT_PAGES: Record<string, string> = {
+  "/challenge-on-input": CHALLENGE_ON_INPUT_FORM,
   "/clean": formPosting("/submit/clean"),
   "/rejected": formPosting("/submit/rejected"),
   "/hangs": formPosting("/submit/hangs"),
@@ -747,6 +772,32 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
       ).catch((err: unknown) => err);
       expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
       expect((error as ApplySubmitBoundaryError).message).toMatch(/reads as an error/);
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("pauses mid-fill when a challenge appears while the form is being filled", async () => {
+    // §6.3's unconditional row, asked the second time. The form is already
+    // filled by this point -- that is the §5.0 exposure, accepted as the
+    // lesser of two evils, because the alternative is clicking submit
+    // underneath a challenge nobody solved.
+    const deps = testDeps({ observations: [] });
+    const before = posts("/submit/clean");
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${server.origin}/challenge-on-input`, { waitUntil: "load" });
+      const prepared = await prepare(page, adapter);
+      const outcome = await createFillStep({ deps })(page, prepared.job, prepared);
+
+      expect(outcome.kind).toBe("pause");
+      if (outcome.kind !== "pause") return;
+      expect(outcome.summary).toMatch(/prove you're human/i);
+      expect(outcome.questions[0].kind).toBe("structural");
+      // The pause is PRE-SUBMIT and the observer was never attached, so
+      // `submit` could not have been called even if the worker tried.
+      expect(observerFor(page)).toBeUndefined();
+      expect(posts("/submit/clean") - before).toBe(0);
     } finally {
       await page.close();
     }
