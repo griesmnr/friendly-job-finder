@@ -400,6 +400,32 @@ interface RawResponse {
  * parameter required makes the omission unrepresentable: every call site
  * must state a number, which puts the budget question in front of its
  * author instead of silently defaulting past it.
+ *
+ * WHY THE GUARD IS NOT DERIVED FROM THE TEST'S BUDGET, which is the first
+ * thing the next author will ask. It was proposed on b4c254d and measured
+ * to be actively harmful: under vitest 2.1.9 the task object carries no
+ * `timeout` field at all, so the only number reachable at runtime is
+ * `config.testTimeout`, which returns the package default 5,000 even inside
+ * a test declared `it(..., 15_000)` -- a derived guard there would compute
+ * about 4,000ms, TIGHTER than the 12,000ms guard that exists precisely
+ * because that handler deliberately sleeps 2,400ms, and would fire under
+ * load with a confident, specific, FALSE diagnosis. The two numbers are also
+ * different concepts: the guard bounds "how long before we call this a
+ * hang", reasoned from the mechanism (see each test's TIMING comment), while
+ * the budget is vitest's unrelated ceiling, which 340ed9b raised for two
+ * reasons of its own -- contention margin on "releases the suspended part
+ * iteration" (its per-test decision 2), and on this test so that the 12,000ms
+ * guard it deliberately left alone could reach its own message at all before
+ * the budget fired (decision 3). Coupling them would have silently moved
+ * guards for reasons that have nothing to do with what counts as a hang.
+ *
+ * So the pair is VERIFIED instead, never computed: ticket f8913e0's
+ * test/upload-limits-guard-coherence.test.ts parses this file and fails if
+ * any guard here -- or the sum of a test's sequential guards -- is not under
+ * the budget written on its own `it`. That closes the INCOHERENCE path the
+ * required parameter leaves open: `readOneResponse(socket, buffered,
+ * 60_000)` still compiles, and was still exactly as broken as the original
+ * 6,000ms and 12,000ms guards, until that check existed.
  */
 function readOneResponse(
   socket: net.Socket,
