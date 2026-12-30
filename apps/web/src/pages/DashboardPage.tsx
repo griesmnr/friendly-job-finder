@@ -3512,8 +3512,12 @@ export default function DashboardPage() {
                nothing whenever the editor was open -- the clickable-but-inert
                class of `c5a5100`, measured by the `opus` reviewer of
                `a5ad779` and filed as `045b797`'s second finding. Removing the
-               guard is what retires that dead control; it is most of what
-               `045b797` was about.
+               guard is what retires that dead control -- ONE of `045b797`'s
+               three findings, not most of it. (Corrected by the fable review
+               of c0e33b2, which measured that the other two survive: there is
+               still no focus trap -- which is precisely why the key prefixes
+               above stay -- and `RecruiterOutreachPane` still has no focus
+               management at all.)
 
                The residual case is honestly stated rather than re-guarded: a
                keyboard user who fights their way back here while an editor is
@@ -3845,7 +3849,8 @@ export function ApplicationRow({
    *   true       | null   | THE SAVE, on a row that had no URL   | EDIT
    *              |        | -- the hand-described row            |
    *   true       | url    | live search (it writes both in one   | none
-   *              |        | transaction), or ed55128's upgrade   |
+   *              |        | transaction), ed55128's upgrade, or  |
+   *              |        | the tracker import's URL backfill    |
    *
    * The fourth row is the one Nicole asked to stay clean, and the second is
    * why this is not simply `jobUrl == null`: that one-condition form would
@@ -3856,7 +3861,11 @@ export function ApplicationRow({
    * that a LATER live search matches has `job_url` written onto it by
    * ed55128's upgrade-in-place (createApplicationFromSearch), which keeps the
    * typed description and from then on reads exactly like a search-sourced
-   * row -- so its edit path is gone. The email half of the same worry does NOT
+   * row -- so its edit path is gone. The fable review of c0e33b2 found a
+   * SECOND writer with the same outcome, which this comment first missed:
+   * `scripts/import-tracker.ts`'s `updateApplicationJobUrl` backfills a URL
+   * onto any `job_url IS NULL` row matching company+role, whether or not it
+   * has a posting. The email half of the same worry does NOT
    * apply: the importer cannot write a URL at all. Closing the rest needs a
    * real signal in the list response (an explicit `descriptionSource`, or "the
    * posting exists and has no job_url") -- an API change this ticket

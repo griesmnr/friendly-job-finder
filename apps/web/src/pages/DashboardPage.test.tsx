@@ -14553,13 +14553,18 @@ describe("DashboardPage", () => {
 
     // ---- THE EDIT PATH, AND THE STACKING THAT IS GONE (ticket `c0e33b2`) ----
     //
-    // These four tests replace four of b42b56b's, one for one. Its own were:
+    // FIVE tests follow, replacing four of b42b56b's. (CORRECTED by the
+    // fable review of c0e33b2: this comment said "these four ... one for
+    // one", written before the Close-works test was appended below. Getting
+    // a count wrong in a comment is the exact thing this ticket's own brief
+    // said not to do, so it is corrected here rather than quietly.) Its own
+    // were:
     // "reaches the editor from INSIDE the tailoring dialog", "leaves the
     // tailoring dialog MOUNTED underneath", the Escape scenario-A test, and
     // "still swallows Escape on the tailoring dialog's OWN backdrop". All
     // four described a stacking Nicole did not ask for -- "i dont see a need
-    // to have an edit job desc in the tailoring flow" -- and the first three
-    // of these carry forward what was worth keeping from them: the edit path
+    // to have an edit job desc in the tailoring flow" -- and three of the
+    // five below carry forward what was worth keeping from them: the edit path
     // itself, a5ad779's restore-on-close on the real invoker (which the
     // scenario-A test was the only place to exercise), and the duplicate-key
     // guard, re-aimed at the one path that can still mount both dialogs.
