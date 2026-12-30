@@ -14667,6 +14667,27 @@ describe("DashboardPage", () => {
       // has this focus by definition, with no click involved at all. It is
       // not asserted afterward: the point of this test is what focus becomes
       // AFTER the editor mounts, not what it was before.
+      //
+      // RESTORED (opus review, a5ad779, fix 3): this line replaced b42b56b's
+      // own comment here -- "`.focus()` is explicit because jsdom does not
+      // focus a button on click the way Chrome and Firefox do" -- and that
+      // caveat is still true and now MORE relevant than when it was written,
+      // not less. `editButton.focus()` below is in fact now VESTIGIAL for
+      // this test: delete it and the test still passes, because by the time
+      // this line runs `document.activeElement` is already
+      // TailoredResumeDialog's own `<h2>` (that dialog's a5ad779 focus-on-
+      // open effect put it there), not `editButton` -- jsdom's refusal to
+      // move focus on click meant `editButton` was never going to become
+      // `document.activeElement` via the `fireEvent.click` below regardless.
+      // Kept anyway, unexecuted-in-vain, because it documents the SCENARIO
+      // this test means to exercise (a keyboard user) rather than leaving a
+      // reader to wonder why a mouse click alone would have been enough.
+      //
+      // The same jsdom gap is why `TailoredResumeDialog`'s own restore-on-
+      // close effect, on the real click-driven dashboard path, ends up
+      // calling `body.focus()` rather than refocusing a button -- see that
+      // effect's own comment. This test cannot exercise that path because it
+      // never closes the tailoring dialog.
       vi.stubGlobal("fetch", mockFetchForRowWithPosting());
 
       render(<DashboardPage />);
@@ -14698,6 +14719,13 @@ describe("DashboardPage", () => {
       // outcome the old test pinned, reached by the real fix instead of by
       // the workaround swallowing a misdirected event.
       expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
+      // ADDED (opus review, a5ad779, fix 4): both restore-on-close tests in
+      // JobDescriptionDialog.test.tsx hand-focus a synthetic button appended
+      // to document.body, never the real invoker inside the React tree --
+      // this is the one place the real path is exercised. Pins the ticket's
+      // own acceptance criterion in the stacked case: closing the editor
+      // hands focus back to "Edit job description" on the dashboard itself.
+      expect(document.activeElement).toBe(editButton);
     });
 
     it("still swallows Escape on the tailoring dialog's OWN backdrop while the editor is open, as belt-and-braces for any focus state the fix above does not cover", async () => {
