@@ -14544,8 +14544,24 @@ describe("DashboardPage", () => {
       });
     }
 
-    it("reaches the editor from INSIDE the tailoring dialog on a row that has a posting -- the only way in, since that row has no card button", async () => {
+    it("reaches the editor from INSIDE the tailoring dialog on a row that has a posting -- the only way in, since that row has no card button, with no duplicate-key collision between the two stacked dialogs", async () => {
       vi.stubGlobal("fetch", mockFetchForRowWithPosting());
+      // THE DUPLICATE-KEY GUARD, and it is not hypothetical -- it fired the
+      // first time these two dialogs were open together. Both are siblings in
+      // the page's children list and both key off the SAME application id, so
+      // a bare `key={application.id}` on each collides the moment stacking
+      // became possible, and React warns that children "may be duplicated
+      // and/or omitted". Nothing visible broke, which is exactly why it needs
+      // an assertion rather than an eyeball: the keys are prefixed
+      // (`tailoring-` / `job-description-`) in DashboardPage.tsx.
+      //
+      // IT HAS TO LIVE IN **THIS** TEST, not the stacking test below, and that
+      // was found by mutation rather than reasoned: React warns ONCE per owner
+      // component per process (`ownerHasKeyUseWarning`), and this is the first
+      // test in this file that ever mounts the two together. With the spy
+      // installed in the later test instead, reverting a key prefix left the
+      // suite fully GREEN -- the warning had already been spent here.
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
       render(<DashboardPage />);
       await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
@@ -14568,6 +14584,10 @@ describe("DashboardPage", () => {
           "We are hiring a widget calibrator.",
         ),
       );
+      expect(
+        consoleError.mock.calls.map((args) => String(args[0])).filter((m) => m.includes("same key")),
+      ).toEqual([]);
+      consoleError.mockRestore();
     });
 
     it("leaves the tailoring dialog MOUNTED underneath, and closing the editor returns to it rather than to the list", async () => {
@@ -14576,16 +14596,6 @@ describe("DashboardPage", () => {
       // it away, which is the opposite of what pressing "Edit job
       // description" asks for.
       vi.stubGlobal("fetch", mockFetchForRowWithPosting());
-      // THE DUPLICATE-KEY GUARD, and it is not hypothetical -- it fired the
-      // first time these two were open together. Both dialogs are siblings in
-      // the page's children list and both are keyed off the SAME application
-      // id, so bare `key={application.id}` on each collides the moment
-      // stacking became possible, and React warns that children "may be
-      // duplicated and/or omitted". Nothing visible broke, which is exactly
-      // why it needs an assertion rather than an eyeball: the keys are
-      // prefixed (`tailoring-` / `job-description-`) in DashboardPage.tsx,
-      // and removing either prefix reddens this.
-      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
       render(<DashboardPage />);
       await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
@@ -14594,15 +14604,11 @@ describe("DashboardPage", () => {
       await screen.findByTestId("job-description-dialog");
 
       expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
-      expect(
-        consoleError.mock.calls.map((args) => String(args[0])).filter((m) => m.includes("same key")),
-      ).toEqual([]);
 
       fireEvent.click(screen.getByTestId("close-job-description-dialog"));
 
       expect(screen.queryByTestId("job-description-dialog")).not.toBeInTheDocument();
       expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
-      consoleError.mockRestore();
     });
   });
 
