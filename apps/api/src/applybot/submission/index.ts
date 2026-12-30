@@ -1,8 +1,5 @@
-import type { SubmissionMode } from "@friendly-job-finder/shared";
-import {
-  DEFAULT_APPLICATION_PREFERENCES,
-  MAX_ANNUAL_SALARY_USD,
-} from "../../application-preferences/routes.js";
+import { MAX_ANNUAL_SALARY_USD, type SubmissionMode } from "@friendly-job-finder/shared";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../../application-preferences/routes.js";
 import {
   findApplicationPreferences,
   findCurrentTailoredResumeForUser,
@@ -146,11 +143,10 @@ export function buildSubmissionDependencies(options: {
 }): SubmissionDependencies {
   return {
     fieldMapper: options.fieldMapper,
-    // 5284798 (consolidating this into packages/shared) is still open, so
-    // this is IMPORTED from the module that validates the very fields the
-    // plan reads -- `fixedSalaryAskUsd` and `minAnnualSalaryUsd` -- rather
-    // than copied. fields/plan.ts takes it as a required parameter for
-    // exactly this reason.
+    // Ticket 5284798 consolidated this into packages/shared -- imported
+    // from there, not copied. fields/plan.ts still takes it as a required
+    // parameter rather than importing it directly itself, so that nothing
+    // in that file can quietly invent its own value; see its own comment.
     maxAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD,
     async loadAnswers(userId: string): Promise<StoredAnswers> {
       const [preferences, disclosures] = await Promise.all([

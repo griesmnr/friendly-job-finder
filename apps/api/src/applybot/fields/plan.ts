@@ -96,15 +96,14 @@ export interface FillPlanInput {
    * The app's accepted upper bound for a salary, in whole dollars
    * (design §4.4's second bound check).
    *
-   * REQUIRED, AND DELIBERATELY A PARAMETER RATHER THAN AN IMPORT. The
-   * design says to import `MAX_ANNUAL_SALARY_USD` from `packages/shared`
-   * "once ticket 5284798 has consolidated it" and to "not add a fourth
-   * copy". 5284798 is still open and labelled `blocked`, so there is
-   * nothing in `packages/shared` to import yet. Taking it as a required
-   * field is the only option that neither adds a fourth copy of the number
-   * nor silently skips the bound check: TypeScript makes every caller
-   * supply it. When 5284798 lands, callers import the shared constant and
-   * pass it here; nothing in this file changes.
+   * REQUIRED, AND DELIBERATELY A PARAMETER RATHER THAN AN IMPORT, even
+   * though `MAX_ANNUAL_SALARY_USD` now lives in `packages/shared` (ticket
+   * 5284798 consolidated it there). Taking it as a required field, rather
+   * than importing it here too, is what makes it impossible for a caller
+   * to silently skip the bound check or invent its own value: TypeScript
+   * makes every caller supply it. `submission/index.ts` is the one
+   * production caller, and it imports the shared constant and passes it
+   * here.
    */
   maxAnnualSalaryUsd: number;
   /** Layer 3's claims (see structural.ts). */

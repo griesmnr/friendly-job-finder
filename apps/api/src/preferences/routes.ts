@@ -1,5 +1,6 @@
 import {
   DATA_SOURCE_IDS,
+  MAX_ANNUAL_SALARY_USD,
   type DataSourceId,
   type SearchPreferencesResponse,
   type SuggestedTitlesResponse,
@@ -99,22 +100,6 @@ const MAX_ENTRIES_PER_LIST = 50;
  * newest resume's surplus is dropped, rather than the reverse.
  */
 const MAX_UNION_SUGGESTED_TITLES = MAX_SUGGESTED_TITLES * 2;
-
-/**
- * Generous upper bound on `minAnnualSalaryUsd`. Reused as-is from
- * application-preferences/routes.ts's identically-named, identically-
- * reasoned MAX_ANNUAL_SALARY_USD ("It only exists to reject garbage") --
- * same value, same unit (whole US dollars/year), same column convention
- * (see the add-min-annual-salary-usd-to-search-preferences migration).
- * It also keeps a huge value (e.g. Number.MAX_SAFE_INTEGER) from ever
- * reaching the database, where the column is a 4-byte Postgres `integer`
- * (max ~2.1 billion) -- without this cap, a value JS can represent but
- * Postgres cannot would fail the INSERT/UPDATE and leak a raw "integer out
- * of range" error as a 500, the same class of bug this file's other
- * caps/CONTROL_CHARACTER_PATTERN (now src/validation/constants.ts) checks
- * exist to avoid.
- */
-const MAX_ANNUAL_SALARY_USD = 10_000_000;
 
 type FieldResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
