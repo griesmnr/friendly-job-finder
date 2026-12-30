@@ -551,9 +551,18 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
   });
 
   it("does NOT restore focus to an invoking element removed from the document while the dialog was open", async () => {
+    // CORRECTED (opus review, a5ad779, blocker 2): this used to assert
+    // `expect(() => unmount()).not.toThrow()` and
+    // `expect(document.contains(invoker)).toBe(false)` -- both vacuous.
+    // Focusing a detached node is a silent no-op in jsdom and in real
+    // browsers, so no throw was ever possible, and the contains() check
+    // only restates this test's own setup. Deleting the
+    // `document.contains(...)` guard from the component left this test
+    // green. A `focus` spy is the real measurement.
     const invoker = document.createElement("button");
     document.body.appendChild(invoker);
     invoker.focus();
+    const focusSpy = vi.spyOn(invoker, "focus");
 
     const { unmount } = render(
       <TailoredResumeDialog application={makeApplication()} onClose={() => {}} />,
@@ -561,8 +570,9 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
 
     invoker.remove();
 
-    expect(() => unmount()).not.toThrow();
-    expect(document.contains(invoker)).toBe(false);
+    unmount();
+
+    expect(focusSpy).not.toHaveBeenCalled();
   });
 
   // ------------------------------------------------------------------

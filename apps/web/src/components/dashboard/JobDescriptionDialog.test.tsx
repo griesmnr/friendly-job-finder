@@ -157,11 +157,22 @@ describe("JobDescriptionDialog", () => {
   });
 
   it("does NOT restore focus to an invoking element that was itself removed from the document while the dialog was open", async () => {
+    // CORRECTED (opus review, a5ad779, blocker 2): this test used to assert
+    // `expect(() => unmount()).not.toThrow()` and
+    // `expect(document.contains(invoker)).toBe(false)` -- both vacuous.
+    // Focusing a detached node is a silent no-op in jsdom and in real
+    // browsers, so no throw was ever possible, and the contains() check only
+    // restates this test's own setup (it removed `invoker` itself, two lines
+    // up). Deleting the `document.contains(...)` guard from the component
+    // left this test green. A `focus` spy is the real measurement: it fails
+    // if the guard is removed, because `.focus()` would then be called on
+    // the detached node.
     stubFetch({ description: null });
 
     const invoker = document.createElement("button");
     document.body.appendChild(invoker);
     invoker.focus();
+    const focusSpy = vi.spyOn(invoker, "focus");
 
     const { unmount } = render(
       <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
@@ -171,10 +182,9 @@ describe("JobDescriptionDialog", () => {
     // (e.g. a refetch), same as a real dashboard row can.
     invoker.remove();
 
-    expect(() => unmount()).not.toThrow();
-    // Nothing to assert `document.activeElement` against -- the contract is
-    // only "do not throw, and do not hand focus to a detached node."
-    expect(document.contains(invoker)).toBe(false);
+    unmount();
+
+    expect(focusSpy).not.toHaveBeenCalled();
   });
 
   it("OPENS ON WHAT IS STORED, so the wrong paste can be corrected rather than blindly replaced", async () => {
