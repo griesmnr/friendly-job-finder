@@ -1,6 +1,6 @@
 import type { ApplicationResponse } from "@friendly-job-finder/shared";
 import { motion } from "framer-motion";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { getJobDescription, saveJobDescription } from "@/lib/api";
@@ -95,6 +95,42 @@ type Phase = "loading" | "ready" | "saving";
 export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescriptionDialogProps) {
   const titleId = useId();
   const textareaId = useId();
+  /**
+   * FOCUS ON OPEN / RESTORE ON CLOSE (ticket a5ad779).
+   *
+   * Lands on the HEADING, not the textarea, and not the "Close" button.
+   *
+   * The textarea is explicitly the wrong default here, per the ticket: a
+   * screen-reader user who is dropped straight into an editable field hears
+   * its contents (or its empty state) before ever hearing what dialog they
+   * are in or whose application it is for -- "Job description for
+   * Widgetworks" would go unannounced. The heading says that first.
+   *
+   * It also avoids a second, narrower problem specific to this dialog:
+   * while `phase === "loading"` the textarea is `disabled`, so focusing it
+   * before the GET resolves would land focus on an element that cannot
+   * currently be typed into, for no benefit.
+   *
+   * `previouslyFocusedElement` uses a lazy `useState` initializer so it
+   * captures `document.activeElement` exactly once, on this component's
+   * first render -- before the mount effect below has run and could have
+   * moved focus itself.
+   */
+  const [previouslyFocusedElement] = useState<HTMLElement | null>(() =>
+    document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+    return () => {
+      // Only refocus something still attached to the document -- the
+      // invoking element (the dashboard row's edit button, say) can itself
+      // have been unmounted while this dialog was open.
+      if (previouslyFocusedElement && document.contains(previouslyFocusedElement)) {
+        previouslyFocusedElement.focus();
+      }
+    };
+  }, [previouslyFocusedElement]);
   const [phase, setPhase] = useState<Phase>("loading");
   const [draft, setDraft] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
@@ -173,7 +209,14 @@ export function JobDescriptionDialog({ application, onClose, onSaved }: JobDescr
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 border-b p-4">
-          <h2 id={titleId} className="min-w-0 break-words text-lg font-semibold">
+          <h2
+            id={titleId}
+            ref={headingRef}
+            // -1: focusable programmatically (see the effect above) without
+            // joining the Tab order -- a heading is not a control.
+            tabIndex={-1}
+            className="min-w-0 break-words text-lg font-semibold"
+          >
             Job description for {application.company}
           </h2>
           <Button

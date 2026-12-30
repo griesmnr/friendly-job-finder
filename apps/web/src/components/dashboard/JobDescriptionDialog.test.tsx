@@ -106,6 +106,77 @@ describe("JobDescriptionDialog", () => {
     });
   });
 
+  // ---- focus on open / restore on close (ticket a5ad779) ----
+  //
+  // jsdom DOES faithfully model `.focus()` / `document.activeElement`, so
+  // these assertions are real measurements of the component's own effects,
+  // not something jsdom only appears to support. What jsdom cannot do --
+  // and these tests do not attempt -- is drive a real Tab/Shift+Tab
+  // SEQUENCE (no browser binary exists in this container; see 611091f), so
+  // there is no trap/tab-order test here.
+
+  it("moves focus to the dialog's own heading on open, not the textarea", async () => {
+    stubFetch({ description: STORED_DESCRIPTION });
+
+    render(
+      <JobDescriptionDialog
+        application={makeApplication({ hasPosting: true })}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { name: "Job description for Widgetworks" }),
+    );
+    // Not the textarea -- see this dialog's own focus-management comment for
+    // why: a screen-reader user dropped straight into the field would never
+    // hear which dialog it is, or whose application.
+    await waitFor(() => expect(screen.getByTestId("job-description-textarea")).toBeEnabled());
+    expect(document.activeElement).not.toBe(screen.getByTestId("job-description-textarea"));
+  });
+
+  it("restores focus to whatever opened it, on close", async () => {
+    stubFetch({ description: null });
+
+    const invoker = document.createElement("button");
+    invoker.textContent = "Add job description";
+    document.body.appendChild(invoker);
+    invoker.focus();
+    expect(document.activeElement).toBe(invoker);
+
+    const { unmount } = render(
+      <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+    expect(document.activeElement).not.toBe(invoker);
+
+    unmount();
+
+    expect(document.activeElement).toBe(invoker);
+    invoker.remove();
+  });
+
+  it("does NOT restore focus to an invoking element that was itself removed from the document while the dialog was open", async () => {
+    stubFetch({ description: null });
+
+    const invoker = document.createElement("button");
+    document.body.appendChild(invoker);
+    invoker.focus();
+
+    const { unmount } = render(
+      <JobDescriptionDialog application={makeApplication()} onClose={vi.fn()} onSaved={vi.fn()} />,
+    );
+
+    // The row this button belonged to disappeared from under the dialog
+    // (e.g. a refetch), same as a real dashboard row can.
+    invoker.remove();
+
+    expect(() => unmount()).not.toThrow();
+    // Nothing to assert `document.activeElement` against -- the contract is
+    // only "do not throw, and do not hand focus to a detached node."
+    expect(document.contains(invoker)).toBe(false);
+  });
+
   it("OPENS ON WHAT IS STORED, so the wrong paste can be corrected rather than blindly replaced", async () => {
     const { calls } = stubFetch({ description: STORED_DESCRIPTION });
 

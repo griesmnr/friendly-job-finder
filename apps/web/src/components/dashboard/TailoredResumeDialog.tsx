@@ -415,6 +415,50 @@ export function TailoredResumeDialog({
   onEditJobDescription?: () => void;
 }) {
   const titleId = useId();
+  /**
+   * FOCUS ON OPEN / RESTORE ON CLOSE (ticket a5ad779).
+   *
+   * Lands on the HEADING, not the resume list or the "Close" button.
+   * Reasons:
+   *  - The heading is the one element that exists in every `Phase`
+   *    (picking_resume / loading_suggestions / reviewing / ...), so this is
+   *    the only choice that does not depend on which phase happens to be
+   *    current the instant the dialog opens.
+   *  - It is inert: landing on a resume-picker button risks a stray Enter
+   *    acting on a choice the user has not actually looked at yet. The
+   *    heading commits to nothing.
+   *  - `aria-labelledby={titleId}` on the dialog already means a screen
+   *    reader announces "Tailor resume for {company}, dialog" the moment
+   *    focus lands anywhere inside it, so moving focus to the heading
+   *    itself is redundant with that announcement, not in tension with it --
+   *    unlike jumping straight to an interactive control, which some
+   *    screen readers would announce before the dialog's own name.
+   *
+   * `previouslyFocusedElement` is captured with a lazy `useState`
+   * initializer so it runs exactly once, during this component's first
+   * render -- before this dialog's own effects (including the one that
+   * moves focus below) have run, and therefore before anything here could
+   * have changed what was focused. That is what makes it "the element that
+   * opened this dialog" rather than some later focus state.
+   */
+  const [previouslyFocusedElement] = useState<HTMLElement | null>(() =>
+    document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+    return () => {
+      // Only refocus something still attached to the document -- the
+      // invoking element can itself have been unmounted while this dialog
+      // was open (e.g. the row it belonged to disappeared from a refetch).
+      if (previouslyFocusedElement && document.contains(previouslyFocusedElement)) {
+        previouslyFocusedElement.focus();
+      }
+    };
+    // Deliberately depends on nothing but the stable `previouslyFocusedElement`
+    // (never reassigned after the lazy initializer runs): this effect must
+    // run once on mount and once on unmount, not on every phase change.
+  }, [previouslyFocusedElement]);
   const [resumes, setResumes] = useState<ResumeSummaryResponse[] | null>(null);
   const [resumesError, setResumesError] = useState(false);
   const [phase, setPhase] = useState<Phase>({ kind: "picking_resume" });
@@ -831,7 +875,15 @@ export function TailoredResumeDialog({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 border-b p-4">
-          <h2 id={titleId} className="min-w-0 break-words text-lg font-semibold">
+          <h2
+            id={titleId}
+            ref={headingRef}
+            // -1: focusable programmatically (see the effect above) without
+            // joining the Tab order -- a heading is not a control, and Tab
+            // should still reach "Edit job description" / "Close" first.
+            tabIndex={-1}
+            className="min-w-0 break-words text-lg font-semibold"
+          >
             Tailor resume for {application.company}
           </h2>
           {/*
