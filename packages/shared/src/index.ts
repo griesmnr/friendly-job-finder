@@ -1020,11 +1020,28 @@ export const MAX_YEARS_OF_EXPERIENCE = 80;
  * decision -- it is the mathematical maximum of "percent" itself, so there
  * is no realistic scenario where the two copies could drift to different
  * but still-defensible values the way a salary or experience cap might.
- * Consolidated anyway by ticket 115414f for consistency with them (so
- * `INTEGER_FIELDS` below is either all shared-imported bounds or none, not
- * a mix) and so a future decision to cap travel below 100 -- which WOULD be
- * an arbitrary business choice -- has one place to make it. Previously two
- * independent copies that happened to agree on 100:
+ * Consolidated anyway by ticket 115414f for one reason that survives
+ * scrutiny: so `INTEGER_FIELDS` below is either all shared-imported bounds
+ * or none, not a mix that reads arbitrary.
+ *
+ * CORRECTED by that ticket's opus review, 2026-12-30: this comment also
+ * claimed consolidation gave "a future decision to cap travel below 100 ...
+ * one place to make it". That is FALSE, and the review named the other two.
+ * Capping travel at 60 would need (a) this constant, (b) a NEW migration
+ * re-adding `max_travel_percent BETWEEN 0 AND N` -- otherwise the route
+ * rejects 70 with a 400 while the database happily holds it -- and (c) a
+ * deliberate decision NOT to touch `singlePercentageIn`
+ * (`apps/api/src/applybot/fields/vocabulary.ts`), which bounds a percentage
+ * parsed out of a third party's job posting and must not follow this cap.
+ * Three places, one of which must deliberately not change.
+ *
+ * On (b): do NOT make the migration import this constant. A migration is a
+ * frozen historical record; templating a live value into its CHECK means a
+ * database built from scratch gets the new bound while an existing one keeps
+ * the old, with identical migration history. A new migration written at the
+ * moment of the decision, with that moment's literal, is the only safe shape.
+ *
+ * Previously two independent copies that happened to agree on 100:
  * `apps/api/src/application-preferences/routes.ts` (the real enforcement)
  * and `apps/web/src/lib/applicationPreferencesForm.ts`
  * (`INTEGER_FIELDS.maxTravelPercent.max`, a pre-flight courtesy only).
