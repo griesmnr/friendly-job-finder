@@ -1,4 +1,4 @@
-import type { ApplyBotSubmitObservation } from "@friendly-job-finder/shared";
+import { MAX_ANNUAL_SALARY_USD, type ApplyBotSubmitObservation } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { AUTOMATE_ALLOWLIST, destinationPolicy } from "../src/applybot/ats/policy.js";
@@ -454,6 +454,19 @@ describe("nothing in production can submit anything today", () => {
     ]) {
       expect(destinationPolicy(url, null).policy).not.toBe("automate");
     }
+  });
+
+  it("feeds the plan step the shared salary cap, not a locally invented value", () => {
+    // Ticket 5284798's review-fix pass. `fields/plan.ts`'s enforcement site
+    // (`if (amount < 0 || amount > input.maxAnnualSalaryUsd)`) is fed by
+    // exactly this function in production, and nothing in the suite had
+    // ever asserted on the value it supplies -- the fixtures that exercise
+    // the bound logic deliberately use their own TEST_MAX_ANNUAL_SALARY_USD,
+    // which pins the *logic* but not this *wiring*. Mutating this call site
+    // to `maxAnnualSalaryUsd: 1` left every ApplyBot suite green; this is
+    // the assertion that now catches it.
+    const production = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
+    expect(production.maxAnnualSalaryUsd).toBe(MAX_ANNUAL_SALARY_USD);
   });
 
   it("ships `userPresence` as absent, so the fill phase never starts unattended", async () => {
