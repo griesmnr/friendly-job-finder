@@ -1,4 +1,9 @@
-import { type ApplicationPreferences, MAX_ANNUAL_SALARY_USD } from "@friendly-job-finder/shared";
+import {
+  type ApplicationPreferences,
+  MAX_ANNUAL_SALARY_USD,
+  MAX_TRAVEL_PERCENT,
+  MAX_YEARS_OF_EXPERIENCE,
+} from "@friendly-job-finder/shared";
 import { describe, expect, it } from "vitest";
 import {
   type ApplicationPreferencesForm,
@@ -184,6 +189,23 @@ describe("fromForm normalising and validation", () => {
     if (!result.ok) throw new Error("expected ok");
     expect(result.value.minAnnualSalaryUsd).toBe(MAX_ANNUAL_SALARY_USD);
     expect(result.value.fixedSalaryAskUsd).toBe(MAX_ANNUAL_SALARY_USD);
+  });
+
+  // Ticket 115414f: finishing 5284798's set (MAX_YEARS_OF_EXPERIENCE and
+  // MAX_TRAVEL_PERCENT, now also in packages/shared). The it.each table
+  // above already asserted one-over-the-cap rejected for both fields (101,
+  // 81) but neither boundary's exactly-at-the-cap ACCEPTED case was ever
+  // asserted here -- the same gap 5284798 fixed for salary.
+  it("accepts exactly MAX_TRAVEL_PERCENT and MAX_YEARS_OF_EXPERIENCE -- the cap is inclusive", () => {
+    const result = fromForm(
+      withForm({
+        maxTravelPercent: String(MAX_TRAVEL_PERCENT),
+        yearsOfExperience: String(MAX_YEARS_OF_EXPERIENCE),
+      }),
+    );
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.value.maxTravelPercent).toBe(MAX_TRAVEL_PERCENT);
+    expect(result.value.yearsOfExperience).toBe(MAX_YEARS_OF_EXPERIENCE);
   });
 
   it.each([

@@ -3,6 +3,8 @@ import {
   DISABILITY_STATUS_OPTIONS,
   GENDER_OPTIONS,
   MAX_ANNUAL_SALARY_USD,
+  MAX_TRAVEL_PERCENT,
+  MAX_YEARS_OF_EXPERIENCE,
   PRONOUN_OPTIONS,
   RACE_OPTIONS,
   VETERAN_STATUS_OPTIONS,
@@ -392,6 +394,39 @@ describe("GET/PUT /application-preferences", () => {
         fixedSalaryAskUsd: MAX_ANNUAL_SALARY_USD,
         minAnnualSalaryUsd: MAX_ANNUAL_SALARY_USD,
       });
+    });
+
+    // Ticket 115414f: finishing 5284798's set (MAX_YEARS_OF_EXPERIENCE and
+    // MAX_TRAVEL_PERCENT, now also in packages/shared). The invalid[] table
+    // already asserted one-over-the-cap rejected for maxTravelPercent
+    // (101) but never for yearsOfExperience (81), and neither boundary's
+    // exactly-at-the-cap ACCEPTED case was ever asserted at this
+    // enforcement site -- the same gap 5284798's review found for salary.
+    it("accepts exactly MAX_YEARS_OF_EXPERIENCE and MAX_TRAVEL_PERCENT", async () => {
+      const app = buildApp({ logger: false });
+      const { token } = await newSignedInUser("experience-and-travel-exactly-max@example.com");
+      const payload = {
+        ...NICOLE,
+        yearsOfExperience: MAX_YEARS_OF_EXPERIENCE,
+        maxTravelPercent: MAX_TRAVEL_PERCENT,
+      };
+
+      const saved = await request(app, "PUT", PREFS_URL, token, payload);
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toMatchObject({
+        yearsOfExperience: MAX_YEARS_OF_EXPERIENCE,
+        maxTravelPercent: MAX_TRAVEL_PERCENT,
+      });
+    });
+
+    it("rejects MAX_YEARS_OF_EXPERIENCE + 1 with a clean 400", async () => {
+      const app = buildApp({ logger: false });
+      const { token } = await newSignedInUser("experience-one-over-max@example.com");
+      const payload = { ...NICOLE, yearsOfExperience: MAX_YEARS_OF_EXPERIENCE + 1 };
+
+      const response = await request(app, "PUT", PREFS_URL, token, payload);
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ error: "invalid_body", field: "yearsOfExperience" });
     });
   });
 
