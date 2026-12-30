@@ -70,7 +70,10 @@ let cachedPool: Pool | null = null;
  * backfill inside `singleTransaction: true` -- and bounding it from here
  * would be a timeout the migration author never asked for and cannot see.
  * This bound belongs to the long-lived application pool, not to the shared
- * connection-parameter reader.
+ * connection-parameter reader. `POSTGRES_CONNECT_TIMEOUT_MS` below is kept
+ * out of `readPostgresConfig()` for the identical reason -- node-pg-migrate
+ * also has to be able to hold a connection open for as long as a migration
+ * needs, not just a statement.
  */
 export const POSTGRES_QUERY_TIMEOUT_MS = 30_000;
 
@@ -99,6 +102,85 @@ export const POSTGRES_QUERY_TIMEOUT_MS = 30_000;
  * reach us. Neither bound subsumes the other.
  */
 export const POSTGRES_STATEMENT_TIMEOUT_MS = POSTGRES_QUERY_TIMEOUT_MS + 5_000;
+
+/**
+ * CLIENT-SIDE bound on `pool.connect()` itself -- ticket 6d90e79, the
+ * residual `e48ef3d`'s own fable review named and its implementer got
+ * wrong. Neither constant above touches this path: `query_timeout` arms its
+ * timer when a QUERY is dispatched on an already-open connection (pg/lib/
+ * client.js), and `pool.connect()` -- the nine call sites in this codebase
+ * that check a client out to run a transaction, plus every `pool.query()`
+ * call internally -- can hang long before any query exists to time. Left
+ * unset, that hang is bounded by nothing this codebase chooses: a `connect()`
+ * to an address that silently drops the SYN (the exact dark-socket shape
+ * `e48ef3d` is about, just one hop earlier) waits out the OS's own TCP
+ * connect timeout, roughly 127s on Linux defaults
+ * (`net.ipv4.tcp_syn_retries`). `isConnectionFailure` and the staleness guard
+ * both assume a bounded failure to recover from; this is what bounds it.
+ *
+ * `connectionTimeoutMillis` is pg's one knob for this, and pg-pool spends it
+ * on TWO distinct things, confirmed by reading pg-pool's own `connect()`
+ * (pg-pool/index.js) and pg's `Client#_connect` (pg/lib/client.js) rather
+ * than assumed from the option's name:
+ *
+ *   1. CONNECTING a brand-new client -- `newClient()`'s timer, armed around
+ *      the whole sequence from `con.connect()` through TLS negotiation and
+ *      the auth handshake, cleared only on `_handleReadyForQuery`. This is
+ *      the case the ticket names: a dark socket here means `pool.connect()`
+ *      would otherwise ride the OS SYN timeout.
+ *   2. WAITING FOR A FREE CLIENT when the pool is already at `max` and every
+ *      client is checked out -- pg-pool's `connect()` arms the SAME option
+ *      as a second, independent timer on the queued waiter, rejecting with
+ *      "timeout exceeded when trying to connect" if no client frees up in
+ *      time. Pool `max` is never configured here (pg's own default, 10), so
+ *      this is live in production the first time ten callers are ever
+ *      concurrently checked out.
+ *
+ *   One option, two different things it is bounding, and no way to set them
+ *   separately -- so the value has to work for both at once.
+ *
+ * THE FIGURE: `POSTGRES_STATEMENT_TIMEOUT_MS + 5_000` (40s), not 30s by
+ * analogy to `POSTGRES_QUERY_TIMEOUT_MS`:
+ *
+ *   - Case 1 (connecting). Docker-compose puts this process and Postgres on
+ *     one bridge network today, and Railway's managed Postgres (the
+ *     production target, see docker-compose.yml's `dev` service comments)
+ *     is the same-region private network case, not a cross-continent one --
+ *     a real TCP+TLS+auth handshake in either topology is a sub-second
+ *     operation, not a multi-second one. 40s is generous for that case by
+ *     roughly two orders of magnitude, which is fine: the acceptance bar is
+ *     "does not ride the ~127s OS default", not "fails fast", and 40s
+ *     clears that by better than 3x.
+ *   - Case 2 (queued behind a full pool). This is the binding constraint,
+ *     and it is NOT the "no legitimately slow statement" case
+ *     `POSTGRES_QUERY_TIMEOUT_MS`'s own comment establishes for a single
+ *     query -- that argument is about one statement's own work, not about
+ *     how long a checked-out client can legitimately occupy its slot before
+ *     the slot frees up. The longest that can be, by this file's own other
+ *     bounds, is `POSTGRES_STATEMENT_TIMEOUT_MS` (35s): that is the point at
+ *     which the SERVER gives up on a connection this process's own
+ *     `query_timeout` failed to reach (the dark-socket-but-reachable-server
+ *     case `POSTGRES_STATEMENT_TIMEOUT_MS` exists for), so no legitimately
+ *     busy client can hold a slot past it. A tighter connect-side number --
+ *     5s or 10s would be amply generous for case 1 alone -- would start
+ *     failing an 11th caller's checkout under exactly the kind of
+ *     contention this file already treats as expected (the account-reset
+ *     and test-suite `TRUNCATE ... CASCADE` lock waits named above), well
+ *     before the slow occupants holding the pool's 10 slots would
+ *     themselves be torn down. 40s gives 5s of margin over that 35s ceiling
+ *     for the losing client's ROLLBACK and release to actually complete --
+ *     the same shape of margin `POSTGRES_STATEMENT_TIMEOUT_MS` already
+ *     keeps over `POSTGRES_QUERY_TIMEOUT_MS`, reused here rather than
+ *     invented fresh.
+ *
+ * The trade this makes explicit: a genuinely dead connect (case 1) now
+ * waits up to 40s instead of up to 127s, and a legitimately saturated pool
+ * (case 2) is not failed until 10 slots have ALL been occupied for longer
+ * than the server-side backstop would itself tolerate -- at which point
+ * failing the 11th caller with a clear, typed error is the right outcome,
+ * not a false negative.
+ */
+export const POSTGRES_CONNECT_TIMEOUT_MS = POSTGRES_STATEMENT_TIMEOUT_MS + 5_000;
 
 /**
  * Whether `err` means the pooled connection itself can no longer be trusted
@@ -460,6 +542,7 @@ export function getPool(): Pool {
       ...readPostgresConfig(),
       query_timeout: POSTGRES_QUERY_TIMEOUT_MS,
       statement_timeout: POSTGRES_STATEMENT_TIMEOUT_MS,
+      connectionTimeoutMillis: POSTGRES_CONNECT_TIMEOUT_MS,
     });
     attachPostgresErrorLogging(pool);
     // Assigned last: a half-wired pool must never reach the cache, because
