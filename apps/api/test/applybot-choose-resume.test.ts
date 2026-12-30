@@ -577,8 +577,8 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
   // tailored attempt at all (impossible to hit this branch before f895ad5),
   // a case with three options instead of two (measured, f895ad5 review: no
   // positional mutant needs it -- every positional mutant is already killed
-  // identically by the two-option fixtures below; this one is killed only by
-  // the null-coercion and display-order mutants, which those same
+  // by a two-option fixture elsewhere in this file; this one is killed here
+  // only by the null-coercion and display-order mutants, which those same
   // two-option fixtures also kill. Kept for the shape, not for a unique
   // kill), and a case where `scores` explicitly lists a `null` `matchScore`
   // (as opposed to the resume being absent from `scores` entirely) so both
