@@ -4064,14 +4064,18 @@ describe("DashboardPage", () => {
       const alwaysOn = ["apply-for-me-button", "not-interested-button"];
       const withUrl = [...alwaysOn, "apply-manually-button"];
       expect(
-        checkShape({ hasPosting: true }, [...withUrl, "tailor-resume-button"], [
-          "job-description-button",
-        ]),
+        checkShape(
+          { hasPosting: true },
+          [...withUrl, "tailor-resume-button"],
+          ["job-description-button"],
+        ),
       ).toBe(6);
       expect(
-        checkShape({ hasPosting: false }, [...withUrl, "job-description-button"], [
-          "tailor-resume-button",
-        ]),
+        checkShape(
+          { hasPosting: false },
+          [...withUrl, "job-description-button"],
+          ["tailor-resume-button"],
+        ),
       ).toBe(6);
       // THE SHAPE THIS TICKET ADDS: both of the pair, and it is the one that
       // keeps `job-description-button` inside this guard at all. Dropping it
@@ -4087,10 +4091,11 @@ describe("DashboardPage", () => {
         ),
       ).toBe(6);
       expect(
-        checkShape({ hasPosting: false, jobUrl: null }, [...alwaysOn, "job-description-button"], [
-          "tailor-resume-button",
-          "apply-manually-button",
-        ]),
+        checkShape(
+          { hasPosting: false, jobUrl: null },
+          [...alwaysOn, "job-description-button"],
+          ["tailor-resume-button", "apply-manually-button"],
+        ),
       ).toBe(5);
 
       // This test is synchronous and does not mock fetch, so it asserts
@@ -14230,10 +14235,7 @@ describe("DashboardPage", () => {
         // AND, on the hand-described row, it sits BESIDE "Tailor resume"
         // rather than in its slot -- both actions are genuinely available
         // there, which is the property b42b56b's complement gate traded away.
-        expect(
-          screen.queryByTestId("tailor-resume-button") !== null,
-          label,
-        ).toBe(shape.tailor);
+        expect(screen.queryByTestId("tailor-resume-button") !== null, label).toBe(shape.tailor);
         unmount();
       }
 
@@ -14274,9 +14276,7 @@ describe("DashboardPage", () => {
           onStatusConflict={async () => {}}
         />,
       );
-      expect(screen.getByTestId("job-description-button").textContent).toBe(
-        "Edit job description",
-      );
+      expect(screen.getByTestId("job-description-button").textContent).toBe("Edit job description");
     });
 
     it("hides it on a TERMINAL row, where there is nothing left to score for", () => {
@@ -14753,9 +14753,7 @@ describe("DashboardPage", () => {
         });
         vi.stubGlobal("fetch", fetchMock);
         render(<DashboardPage />);
-        await waitFor(() =>
-          expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument(),
-        );
+        await waitFor(() => expect(screen.getByTestId("tailor-resume-button")).toBeInTheDocument());
         fireEvent.click(screen.getByTestId("tailor-resume-button"));
         // The dialog fetches its own resume list on mount; without this the
         // sweep would read the picker's controls before they exist and
@@ -14832,7 +14830,9 @@ describe("DashboardPage", () => {
       expect(await screen.findByTestId("job-description-dialog")).toBeInTheDocument();
       expect(screen.getByTestId("tailored-resume-dialog")).toBeInTheDocument();
       expect(
-        consoleError.mock.calls.map((args) => String(args[0])).filter((m) => m.includes("same key")),
+        consoleError.mock.calls
+          .map((args) => String(args[0]))
+          .filter((m) => m.includes("same key")),
       ).toEqual([]);
       consoleError.mockRestore();
     });

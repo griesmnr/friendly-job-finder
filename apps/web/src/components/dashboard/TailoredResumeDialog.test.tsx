@@ -601,9 +601,9 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     const everyButton = Array.from(
       screen.getByTestId("tailored-resume-dialog").querySelectorAll("button"),
     );
-    expect(
-      everyButton.filter((button) => /description/i.test(button.textContent ?? "")),
-    ).toEqual([]);
+    expect(everyButton.filter((button) => /description/i.test(button.textContent ?? ""))).toEqual(
+      [],
+    );
   });
 
   it("offers nothing in the LATER phases either -- the phases b42b56b's control existed for", async () => {
