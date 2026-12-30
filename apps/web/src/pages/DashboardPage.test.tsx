@@ -1708,7 +1708,7 @@ describe("DashboardPage", () => {
     });
   });
 
-  describe("recruiter outreach entry point (ticket faa49d9, epic 7cb2f02; moved beside \"Update from email\" by ticket 733aaa1)", () => {
+  describe('recruiter outreach entry point (ticket faa49d9, epic 7cb2f02; moved beside "Update from email" by ticket 733aaa1)', () => {
     // Full presence coverage (renders once, in the right row, opens/closes
     // the pane, label byte-identical, wrapping classes, flag-irrelevance)
     // now lives in "the recruiter-outreach entry, moved beside it (ticket
@@ -11348,7 +11348,7 @@ describe("DashboardPage", () => {
      * gate test above. These tests cover its presence once the gate is open.
      */
     describe("the recruiter-outreach entry, moved beside it (ticket 733aaa1)", () => {
-      it("renders as a Button immediately to the right of \"Update from email\", in the same row, exactly once in the whole document, with the byte-identical label", async () => {
+      it('renders as a Button immediately to the right of "Update from email", in the same row, exactly once in the whole document, with the byte-identical label', async () => {
         vi.stubGlobal("fetch", mockFetchForGmailSection(makeGmailSectionSearchRun()));
 
         render(<DashboardPage />);
