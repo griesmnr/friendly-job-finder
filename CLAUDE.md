@@ -980,6 +980,22 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    git worktree remove .worktrees/<id>
    git-bug bug status close <BUG_ID>
 
+**Added 2026-12-30: read the merge SHA from `git log` AFTER the merge, never
+from memory and never composed in the same command.** A WRONG SHA is the
+failure, not a missing one -- it reads as a perfectly plausible hex string and
+only `git show` says otherwise (`fatal: ambiguous argument '32bd1c0b': unknown
+revision`), by which time the ticket is closed and the worktree is gone. **The
+mechanism, because prohibition alone does not work here and this file says so
+elsewhere: the failure is INVITED by the correct behaviour.** The gate rule
+above demands recording the merge promptly rather than batching it, and the
+natural way to obey that is to write the comment while performing the merge --
+which is exactly the moment the SHA does not yet exist. It happened twice in one
+session. To repair: `git-bug bug comment edit <comment-id> -m "$(cat file)"`,
+taking the id from `git-bug bug show <id> --format json`, which exposes both
+`comments[].id` and the short `comments[].human_id` (either works). **Never
+`-F`** -- it strips headings from a `comment edit` exactly as it does from a
+`comment new`.
+
 Always `--no-ff`: the merge commit is the record of the review decision. Rejections go back to open with the reviewer's findings as a git-bug comment.
 
 ## Known Traps in This Stack
