@@ -567,7 +567,7 @@ export function createSearchScheduler(
       // PURE BELT, UNTESTED (fable review of ticket 8c8a3f8, 2026-12-30):
       // sweepMissingScores already swallows and logs its own failures, so
       // removing only this .catch survives the suite -- same as
-      // scoreApplicationOnSave's own .catch above. Acceptable; recorded so
+      // scoreApplicationOnSave's own .catch below. Acceptable; recorded so
       // it reads as a deliberate redundancy rather than an unverified one.
       .catch((err) => {
         app.log.warn({ userId, ...describeError(err) }, "re-score sweep failed unexpectedly");
@@ -663,7 +663,7 @@ export function createSearchScheduler(
       // Neither buildScoringTargets nor sweepMissingScores actually throws
       // -- both already swallow and log their own failures -- so removing
       // only this .catch survives the suite. Acceptable, and the same is
-      // true of sweep()'s own .catch below: recorded here so a reader does
+      // true of sweep()'s own .catch above: recorded here so a reader does
       // not have to wonder whether either is load-bearing or just assume
       // it is because it's there.
       .catch((err) => {
