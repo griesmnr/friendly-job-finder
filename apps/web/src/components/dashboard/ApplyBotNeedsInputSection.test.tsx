@@ -6,7 +6,7 @@ import type {
   ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   abandonApplyBotJob,
@@ -35,6 +35,25 @@ const mockAbandon = vi.mocked(abandonApplyBotJob);
 
 afterEach(() => {
   vi.resetAllMocks();
+});
+
+/**
+ * `resetAllMocks` above also clears any implementation, so this default is
+ * reapplied fresh before every test body runs; a test that sets its own
+ * `mockAnswer.mockResolvedValue(...)` / `mockImplementation(...)` simply
+ * overrides it (verified for every such test, ticket `24214d7`).
+ *
+ * It exists for tests whose only claim on `mockAnswer` is
+ * `expect(mockAnswer).not.toHaveBeenCalled()` and that supply no value of
+ * their own. On the green path the spy really is never called, so this is
+ * dead setup there -- but a mutant that DOES make it reach the spy gets an
+ * `.ok`-bearing object back instead of `undefined`, so the test fails on its
+ * own assertion instead of an unhandled `TypeError` that drowns it out.
+ * Measured on `023a276` and `24214d7`; see those tickets for the mutation
+ * evidence.
+ */
+beforeEach(() => {
+  mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
 });
 
 function makeApplication(overrides: Partial<ApplicationResponse> = {}): ApplicationResponse {
@@ -1773,10 +1792,10 @@ describe("ApplyBotNeedsInputSection", () => {
         ok: true,
         data: { jobs: [makeJob({ questions: [stale, fresh] })] },
       });
-      // Dead setup on the green path: the spy is never called because the form is
-      // untouched. This resolved value exists so that if `filterAnswerToOptions` is
-      // ever mutated to call the spy, the test fails on its actual assertion
-      // (mockAnswer not called) rather than a TypeError from an undefined result.
+      // Dead setup on the green path, same reason as the `mockAnswer` default
+      // in `beforeEach` above (`023a276`) -- kept explicit here because the
+      // mutant this guards (`filterAnswerToOptions`) echoes back the stale
+      // pair, not the default's empty list.
       mockAnswer.mockResolvedValue({ ok: true, data: { questions: [stale, fresh] } });
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
