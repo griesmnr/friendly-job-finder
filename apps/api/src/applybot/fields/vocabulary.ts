@@ -307,6 +307,53 @@ export const OWN_WORDS_PHRASES = [
   "essay",
 ] as const;
 
+/**
+ * Layer 2 of the save-for-future-applications classification (ticket
+ * f4caf89, `reuse.ts`): the generically-phrased company question that
+ * layer 1 cannot see, because it names the employer with a pronoun
+ * instead of a name.
+ *
+ * READ THIS LIST TOGETHER WITH `OWN_WORDS_PHRASES` ABOVE, AND DO NOT MERGE
+ * THEM. They overlap in intent and answer two unrelated questions:
+ *
+ *   - `OWN_WORDS_PHRASES` asks "must the USER write this?" -- a refusal.
+ *     ApplyBot does not author prose in the user's voice, so the question
+ *     goes to them (never-answer item 1).
+ *   - this list asks "is the ANSWER about one employer?" -- a reuse
+ *     decision. It changes only whether a "save this answer for future
+ *     applications" checkbox is offered, and never whether ApplyBot
+ *     answers anything.
+ *
+ * They collide on exactly one real question -- "Why are you interested in
+ * <employer>?" is in both -- and that is a coincidence of one question
+ * being two kinds of thing at once, not evidence the lists are the same.
+ * A question can be own-words and still reusable ("Tell us about your
+ * highest degree"), and company-specific without being own-words ("Are
+ * you currently a <employer> client?", a yes/no radio).
+ *
+ * KEPT SHORT ON PURPOSE. Every entry is a phrase that cannot mean anything
+ * but *this* employer: "here", "us", "our" and "this" all resolve to the
+ * company whose form the user is standing in. A longer list drifts towards
+ * guessing, and a wrong guess in the reusable direction is the expensive
+ * one (an essay about one employer sent to another), so this list grows
+ * only when a real posting shows a phrase it missed.
+ *
+ * A FALSE POSITIVE HERE IS THE CHEAP DIRECTION AND IS ACCEPTED. "How many
+ * years of experience do you have relevant to this role?" matches "this
+ * role" and is classified company-specific even though its answer is
+ * durable: the user loses the checkbox and types the answer again on the
+ * next application. One extra click, which is the side this whole function
+ * is deliberately wrong on.
+ */
+export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
+  "work here",
+  "join us",
+  "this role",
+  "this company",
+  "our team",
+  "our mission",
+] as const;
+
 /** Never-answer item 11. The response control every measured ATS ships (§6.3). */
 export const BOT_CHECK_NAME_TOKENS = [
   "g-recaptcha-response",

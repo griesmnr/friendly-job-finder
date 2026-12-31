@@ -12,6 +12,10 @@
  *   mapper.ts      layer 4: the injected Anthropic call site
  *   plan.ts        the agreement rule, the never-answer rules, and §4.1's
  *                  mapping table as code
+ *   reuse.ts       whether ONE question's answer is safe to reuse on a
+ *                  different employer's form -- the saved-answers
+ *                  classification (f4caf89). Reads labels only; it is not
+ *                  part of the fill decision and changes no refusal.
  *
  * Everything here is pure except `mapper.ts`'s real implementation, which
  * is injected, and `inventory.ts`'s three browser-facing functions, which
@@ -23,6 +27,7 @@
 export * from "./inventory.js";
 export * from "./mapper.js";
 export * from "./plan.js";
+export * from "./reuse.js";
 export * from "./structural.js";
 export * from "./types.js";
 export * from "./vocabulary.js";
