@@ -398,6 +398,127 @@ describe("ApplicationPreferencesPage", () => {
     );
 
     // ======================================================================
+    // THE RETIRED CLAIMS THEMSELVES, shared between the source-text
+    // tripwire below and the rendered-text tripwire that follows it
+    // (ticket `5268e2f`) -- one list, so the two mechanisms are provably
+    // banning the same sentences rather than two lists that can drift
+    // apart.
+    //
+    // NOTE WHAT IS *NOT* BANNED: "types nothing into the page at all" and
+    // "nothing is ever typed into the page" are in the new copy and are
+    // TRUE -- of `prep_only`, which is a mode a user can still choose and
+    // which Nicole intends to test. The falsehood is the UNCONDITIONAL
+    // claim, so the needles below are unconditional sentences, not the word
+    // "type".
+    //
+    // TWO HAZARDS AN `opus` REVIEW FOUND IN THIS ARRAY ITSELF, both fixed
+    // below rather than left for the next edit to rediscover:
+    //
+    // HAZARD A -- AN EMPTY (OR SHRUNK) LIST SILENTLY DISARMS BOTH TESTS.
+    // Neither loop below asserts the needle population is non-empty, the
+    // same gap the source scan's OWN file-population guard
+    // (`expect(files.length).toBeGreaterThan(20)`, a few lines down) exists
+    // to close for files. Measured: emptying this array to `[]` -- or
+    // emptying it AND shipping a retired sentence verbatim in plain JSX --
+    // both leave the suite at 55/55 green. One bad edit to this list used to
+    // disarm one test; sharing it means one bad edit now disarms two. Fixed
+    // by asserting this array's own length in both tests below.
+    //
+    // HAZARD B -- AN ENTRY MUST ALREADY BE IN ITS OWN NORMALISED FORM, AND
+    // NOTHING SAID SO. Both readers normalise the HAYSTACK (the scanned
+    // text) but neither normalises the NEEDLE (an entry of this array), so
+    // if the person editing this list pastes a retired sentence from the
+    // same chat or document the copy itself came from, the needle can carry
+    // a curly apostrophe or doubled whitespace that the live copy does NOT
+    // have in that exact form -- and then the needle never matches anything,
+    // in EITHER test, which is silent and looks identical to "nothing to
+    // find." Measured: a needle written `won’t submit` (curly
+    // apostrophe) against copy containing the same curly apostrophe is dead
+    // in both readers (exit 0, no failure) even though the straight-quote
+    // form of the exact same sentence (`won't submit`) is correctly killed.
+    // Likewise a needle with a doubled space against single-spaced copy.
+    // THE CONSTRAINT: every entry here must already be ASCII-apostrophe,
+    // single-spaced, straight-quoted, and free of invisible Unicode "Cf"
+    // characters -- i.e. already equal to its own fold under `pasteFold`
+    // below. `pasteFold` is the UNION of every reader's normalisation, NOT
+    // their common subset: a needle has to survive EVERY reader's fold to
+    // stay matchable, so `pasteFold` must apply every step ANY reader
+    // applies, including a step only one reader happens to use (the
+    // rendered-text reader strips `\p{Cf}`; the source-text reader does
+    // not). Taking the subset instead of the union is exactly how a needle
+    // carrying a pasted invisible character used to pass this file's own
+    // self-check while being dead in both scanners -- see the self-check
+    // test immediately below this array, which now guards against that.
+    // `pasteFold` is NOT a third reader and must not be used to mutate an
+    // entry at scan time -- it exists only so this file can assert the
+    // constraint against itself.
+    // ======================================================================
+    const RETIRED_CLAIMS = [
+      "never submits an application for you",
+      "ApplyBot doesn't do it",
+      "it does not type anything into the page",
+      "never types anything into a page",
+      "ApplyBot never submits",
+      "does not submit anything to anyone",
+      // Added by `3d38caf`'s `opus` review: paired with the fill-and-submit
+      // paragraph above it on this same page, "hands you that last click"
+      // reads as "did everything else, one click left" -- false on a
+      // posting with a required attestation, where nothing is typed or
+      // attached at all (see fill.ts step 6, and §7.4's correction).
+      "hands you that last click",
+    ];
+
+    /** The paste-safety fold: HAZARD B above, not a third reader. */
+    const pasteFold = (s: string): string =>
+      s
+        // First step, deliberately: strips exactly what the rendered-text
+        // reader's own `\p{Cf}` strip removes from the haystack, so a
+        // needle carrying a pasted invisible character (e.g. U+200B) does
+        // not read as "already paste-safe" while still being dead in both
+        // scanners.
+        .replace(/\p{Cf}/gu, "")
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201c\u201d]/g, '"')
+        .replace(/\s+/g, " ")
+        .trim();
+
+    it("RETIRED_CLAIMS stays non-trivial and every entry is already paste-safe (HAZARD A/B self-check)", () => {
+      // HAZARD A: a shrunk or emptied array must not pass silently. Both
+      // tripwire tests below repeat this same assertion against the same
+      // array so that editing it out of ONE of them cannot disarm the
+      // other.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+
+      // THE SELF-CHECK NEEDS ITS OWN GUARD, found by an `opus` re-review:
+      // `expect(retired).toBe(pasteFold(retired))`, below, compares a
+      // value to a function of ITSELF, so it holds for any identity-like
+      // fold -- including a neutered `pasteFold` that folds nothing at
+      // all. Measured: neutering `pasteFold` to `(s) => s` while adding a
+      // curly-apostrophe needle left this test, and the whole suite,
+      // green (57/57). So that loop is not itself evidence `pasteFold`
+      // folds anything; this fixed, independent assertion is what makes
+      // it evidence -- pinned to an input the loop above never controls,
+      // and exercising two fold steps at once (curly-apostrophe fold AND
+      // whitespace collapse). The apostrophe below is a real U+2019
+      // character typed into the source, not a `’` escape: an
+      // escape would only test JS string decoding, not the fold itself.
+      expect(pasteFold("a’b  c")).toBe("a'b c");
+
+      // HAZARD B: every entry must already equal its own paste-safety fold
+      // -- a curly apostrophe, doubled space, or invisible Unicode "Cf"
+      // character in the array itself would make that entry permanently
+      // unmatchable by either reader. (`pasteFold` strips `\p{Cf}` as its
+      // first step for exactly this reason -- see `pasteFold`'s own
+      // comment, above, for the hole that left open before that step
+      // existed.)
+      for (const retired of RETIRED_CLAIMS) {
+        expect(retired, `needle not paste-safe: ${JSON.stringify(retired)}`).toBe(
+          pasteFold(retired),
+        );
+      }
+    });
+
+    // ======================================================================
     // THE TRIPWIRE: the retired claims must not come back, anywhere a user
     // can read them.
     //
@@ -413,12 +534,15 @@ describe("ApplicationPreferencesPage", () => {
     // which here are the exact sentences that were true until 2026-12-30
     // and are false now. It is a regression tripwire, not a proof.
     //
-    // NOTE WHAT IS *NOT* BANNED: "types nothing into the page at all" and
-    // "nothing is ever typed into the page" are in the new copy and are
-    // TRUE -- of `prep_only`, which is a mode a user can still choose and
-    // which Nicole intends to test. The falsehood is the UNCONDITIONAL
-    // claim, so the needles below are unconditional sentences, not the word
-    // "type".
+    // THIS SCAN'S DIVISION OF LABOUR WITH THE RENDERED-TEXT TRIPWIRE BELOW
+    // (ticket `5268e2f`): this one reads every shipped `.ts(x)` file under
+    // `apps/web/src` regardless of whether anything ever renders it, so it
+    // is the blanket that still catches a retired claim sitting in a path
+    // this test suite never exercises (a different page, an error branch,
+    // behind a feature flag). What it CANNOT do is see past how the text is
+    // assembled at compile- or run-time -- see the rendered-text tripwire's
+    // own comment for the five-plus-two ways that defeats it. Keep both;
+    // neither one subsumes the other.
     // ======================================================================
     it("no shipped web source claims ApplyBot never types or never submits", () => {
       const srcRoot = join(import.meta.dirname, "..");
@@ -486,26 +610,178 @@ describe("ApplicationPreferencesPage", () => {
       // copy must be FOUND by this exact reader before a zero from it means
       // anything.
       expect(files.length).toBeGreaterThan(20);
+      // HAZARD A (see RETIRED_CLAIMS's own comment, above): repeated here
+      // so that shrinking the shared array cannot disarm THIS test while
+      // the self-check test above still passes against a stale copy.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
-      for (const retired of [
-        "never submits an application for you",
-        "ApplyBot doesn't do it",
-        "it does not type anything into the page",
-        "never types anything into a page",
-        "ApplyBot never submits",
-        "does not submit anything to anyone",
-        // Added by `3d38caf`'s `opus` review: paired with the fill-and-submit
-        // paragraph above it on this same page, "hands you that last click"
-        // reads as "did everything else, one click left" -- false on a
-        // posting with a required attestation, where nothing is typed or
-        // attached at all (see fill.ts step 6, and §7.4's correction).
-        "hands you that last click",
-      ]) {
+      for (const retired of RETIRED_CLAIMS) {
         const offenders = files.filter((file) => readable(file).includes(retired));
         expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
       }
     });
+
+    // ======================================================================
+    // THE RENDERED-TEXT TRIPWIRE (ticket `5268e2f`). The scan above reads
+    // characters in a FILE; this one reads characters in the DOM, which is
+    // a different population and closes a different class of hole.
+    //
+    // `fbf4c11`'s `fable` review mutated the source scanner above and found
+    // five probes that survive it, every one because the compiler or the
+    // runtime assembles the final text at a point a source-text scan never
+    // looks:
+    //
+    //   P1  zero-width space U+200B spliced into a word
+    //   P7  soft hyphen U+00AD spliced into a word
+    //   P3  the needle split across two adjacent JSX expressions,
+    //       `{"ApplyBot never "}{"submits ..."}`
+    //   P4  an HTML entity, `doesn&apos;t`
+    //   P6  a template literal, `` `ApplyBot ${"never"} submits ...` ``
+    //
+    // and one that is not an encoding trick at all, and is the real reason
+    // this test exists:
+    //
+    //   P5  a JSX text line that happens to start with `*` -- dropped by
+    //       the scan above's COMMENT filter (`!/^\s*(\/\/|\/\*|\*)/`),
+    //       which cannot tell a real user-facing line from an actual
+    //       comment. Ordinary formatting, not malice, defeats it.
+    //
+    // Two more were already closed in the scan above with explicit regex
+    // folds:
+    //
+    //   M7b the needle split by JSX's whitespace token, `never{" "}submits`
+    //   M8  a curly apostrophe, `doesn't` typed or pasted as U+2019
+    //
+    // ALL EIGHT DIE HERE, measured by planting each one into this page and
+    // watching this test fail, then reverting -- and the reason each one
+    // dies is different, which is the actual argument for reading rendered
+    // output instead of adding an eighth regex to the scan above:
+    //
+    //   - P3 and M7b need NO handling at all. `document.body.textContent`
+    //     concatenates DOM text nodes in document order with no separator,
+    //     so two adjacent JSX expressions, or a `{" "}` whitespace token,
+    //     read as exactly the text a user sees -- the split only ever
+    //     existed in source syntax, never in the DOM.
+    //   - P4 needs NO handling either, for a different reason: JSX decodes
+    //     named HTML entities in text children AT COMPILE TIME (the same
+    //     rule that lets you write `&amp;` in JSX text), so `&apos;` is
+    //     already a literal apostrophe by the time `render()` runs.
+    //   - P6 needs NO handling: a template literal is evaluated by the JS
+    //     engine before React ever sees the resulting string.
+    //   - P5 needs NO handling, and this is the point of the whole ticket:
+    //     there is no such thing as a "comment" in rendered output, so the
+    //     one filter step this mechanism omits entirely is exactly the one
+    //     that had a hole.
+    //   - P1 and P7 are new normalisation, NOT "same as the scan above
+    //     did" (an earlier draft of this comment said that, and it was
+    //     wrong -- corrected the same day an `opus` review caught it). The
+    //     source scan above folds curly quotes, but it never strips a
+    //     zero-width space or soft hyphen -- that is exactly why P1/P7
+    //     survive it. M8 (curly quote) IS the one case genuinely carried
+    //     over unchanged from the scan above. So of the three real
+    //     exceptions, two are this mechanism's own new work and one is
+    //     inherited.
+    //   - Widened further by the same review, which found FOUR MORE
+    //     survivors by mutation in one pass: ZERO-WIDTH NON-JOINER
+    //     (U+200C), ZERO-WIDTH JOINER (U+200D), WORD JOINER (U+2060), and
+    //     BYTE-ORDER-MARK-AS-ZWNBSP (U+FEFF) -- every one a literal,
+    //     present, invisible character the same way P1/P7 are. Rather than
+    //     naming a sixth, seventh and eighth exception by hand, `readable`
+    //     below strips the whole Unicode "Cf" (Format) general category in
+    //     one class (`\p{Cf}`, which already subsumes U+00AD and U+200B,
+    //     so the two are no longer named separately in the regex itself).
+    //     This is a category, not an enumeration, so it does not need a
+    //     ninth exception found by the next mutation pass -- but it is
+    //     still an enumeration of ONE Unicode general category, and a
+    //     malicious or merely obscure invisible character from a different
+    //     category (e.g. a default-ignorable combining mark) is not ruled
+    //     out. Malice-only in either case: none of these characters are a
+    //     plausible accidental paste.
+    //
+    // WHAT THIS MECHANISM CANNOT SEE, named here so the next person does
+    // not have to rediscover it by mutation:
+    //   - Any state this test never renders into. This test renders the
+    //     page's ready state in both submission modes (`it.each` below) --
+    //     a retired claim sitting in an error branch, a different page, or
+    //     behind `APPLYBOT_UI_ENABLED` would never reach
+    //     `document.body.textContent` here. The source-text scan above is
+    //     the blanket for that -- it is read regardless of whether any test
+    //     ever renders the file -- which is why BOTH tripwires stay;
+    //     neither replaces the other.
+    //   - Non-text DOM content, with a precision an `opus` review added:
+    //     this splits into two different cases, not one. A LITERAL
+    //     attribute value (`title="ApplyBot never submits"`) never reaches
+    //     `textContent`, but IS still plain source text, so the scan above
+    //     still catches it. A RUNTIME-ASSEMBLED attribute
+    //     (`` title={`...${"never"}...`} ``) escapes BOTH tripwires: the
+    //     scan above sees only the unevaluated template-literal source, and
+    //     this one never looks at attributes at all. No test here covers
+    //     that combination; it would need a dedicated attribute scan.
+    //   - A `\u` escape sequence typed directly into JSX TEXT (not a JS
+    //     string literal), e.g. a literal `su\u200bmits` typed as a text
+    //     child. JSX text does not decode `\u` escapes (only JS string
+    //     literals do), so that sequence reaches the DOM as the literal
+    //     six characters `\`, `u`, `2`, `0`, `0`, `b` -- not a decoded
+    //     character -- and survives both tripwires. Found by an `opus`
+    //     review while re-deriving these probes; noted here, not fixed,
+    //     because it is the same mistake this test's own author made once
+    //     while writing the mutation harness that verified this file (an
+    //     escape sequence is not the same probe as a literal character),
+    //     so it is realistic enough that a future copy-edit (human or LLM)
+    //     could reproduce it by hand.
+    // ======================================================================
+    it.each(["prep_only", "submit_on_behalf"] as const)(
+      "no rendered ApplyBot preferences copy claims ApplyBot never types or never submits, with submissionMode=%s",
+      async (submissionMode) => {
+        stubApi({ prefs: { ...DEFAULTS, submissionMode } });
+        await renderReady();
+
+        const renderedText = (): string =>
+          (document.body.textContent ?? "")
+            // Every Unicode "Format" (Cf) character in one class -- see the
+            // comment above for why this replaced naming U+200B/U+00AD by
+            // hand, and what it still does not cover. The `u` flag is
+            // required for `\p{...}` property escapes.
+            .replace(/\p{Cf}/gu, "")
+            .replace(/[\u2018\u2019]/g, "'")
+            .replace(/[\u201c\u201d]/g, '"')
+            .replace(/\s+/g, " ")
+            .trim();
+
+        const text = renderedText();
+
+        // Positive control: the current copy must be FOUND by this exact
+        // reader before a zero from it means anything (ticket `5268e2f`'s
+        // acceptance criterion). Remove the live copy and this line is what
+        // fails.
+        expect(text).toContain("What you pick above is what ApplyBot does.");
+
+        // HAZARD A (see RETIRED_CLAIMS's own comment, above): repeated here
+        // for the same reason as the source scan's copy of this assertion
+        // -- shrinking the shared array must not be able to disarm this
+        // test while leaving the other one (or the self-check above) green.
+        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+
+        for (const retired of RETIRED_CLAIMS) {
+          expect(
+            text,
+            `retired claim back on screen (rendered): ${JSON.stringify(retired)}`,
+          ).not.toContain(retired);
+        }
+      },
+    );
+
+    // A caveat on the mechanism itself, not a probe: `document.body.
+    // textContent` concatenates sibling text nodes with NO separator, so a
+    // junction between two unrelated, independently-true elements could in
+    // principle form a banned phrase that neither element contains on its
+    // own (e.g. one element ending "...it never" immediately followed by
+    // another starting "submits..."). Contrived, and the failure direction
+    // is safe -- a false positive (an unnecessary investigation), never a
+    // missed regression -- but worth knowing before treating a future
+    // failure here as proof the copy itself regressed without reading the
+    // surrounding elements first.
 
     it("renders every saved field from the API", async () => {
       stubApi({
