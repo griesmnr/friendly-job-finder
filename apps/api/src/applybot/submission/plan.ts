@@ -330,11 +330,18 @@ export function permissionFor(
     // is still optional by design (./index.ts says why) and because
     // filling a form nothing can submit is the §5.0 exposure -- a
     // capability built without one must still refuse rather than fill.
+    //
+    // THE WORD "yet" CAME OUT OF THIS SENTENCE ON 2026-12-30 (`fbf4c11`).
+    // It read "ApplyBot cannot send applications on your behalf YET",
+    // which is a build-state claim -- the exact kind this ticket exists to
+    // stop shipping -- and it was false the moment 98c9697 landed. The
+    // sentence now says something true of THIS RUN, which is all a
+    // permission reason is ever entitled to say.
     return {
       permitted: false,
       source: "submission_mode",
       reason:
-        "ApplyBot cannot send applications on your behalf yet, so it prepared this one and left the submit to you.",
+        "ApplyBot isn't able to send this one on your behalf, so it prepared the application and left the submit to you.",
     };
   }
   if (policy.policy !== "automate") {
