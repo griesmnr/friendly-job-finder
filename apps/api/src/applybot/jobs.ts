@@ -1,3 +1,5 @@
+import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
+import type { PoolClient } from "pg";
 import { getPool } from "../db/client.js";
 
 // --------------------------------------------------------------------------
@@ -952,6 +954,107 @@ function mapQuestionRow(row: ApplyJobQuestionRow): ApplyJobQuestion {
   };
 }
 
+/**
+ * THE APPLICATION-STATUS SIDE OF A PAUSE (ticket 483bb56).
+ *
+ * Nicole, twice: "If it needs input, the status on those jobs should change
+ * to the needs action status" -- and again, "when something needs the
+ * user's input from ApplyBot, I want that job card's status to get
+ * updated." Before this ticket, a pause left `status_events` untouched: the
+ * application's own status column -- the half of this product Nicole calls
+ * the reason it is an app at all -- said nothing about the thing actually
+ * blocking the user.
+ *
+ * `source: 'applybot'` is new (migration 1799600000000): neither a person,
+ * an email, nor the live search engine wrote this row, so none of the
+ * three existing sources describe it honestly.
+ *
+ * THE GUARD, AND WHY IT IS NARROWER THAN THE THREE STATUSES THE TICKET
+ * NAMES. "Pausing must not overwrite a terminal status the user set
+ * themselves -- not interested, rejected, offer." The straightforward
+ * reading of that is an exclusion list naming three values. This is a
+ * narrower, stricter ALLOWLIST instead: a pause only writes `needs_action`
+ * when the application's current status is `backlog`, or has no status
+ * history at all (which no production creator of an application can
+ * produce -- see ApplicationWithCurrentStatus's own doc comment in
+ * src/db/queries.ts -- but a bare `createApplication` call, as several
+ * test fixtures use, can). Everything else -- not just the three named
+ * terminal statuses, but also `applied`, `heard_back`, `interviewing`, and
+ * idempotently `needs_action` itself -- is left untouched.
+ *
+ * This is deliberately more conservative than the ticket's own list: an
+ * application ApplyBot is somehow running against that already reads
+ * `applied` (the user submitted it some other way while the job was
+ * in flight, say) should not be dragged BACKWARD to `needs_action` any
+ * more than a `rejected` one should be overwritten. `backlog` is the one
+ * status a pause can honestly supersede, because it is also the only
+ * status this codebase's funnel treats as "nothing has happened yet" --
+ * exactly the condition a pause is reporting out of.
+ *
+ * NOT REUSED FROM src/email/import/status-updates.ts's
+ * `isTerminalApplicationStatus`/`isLegalEmailStatusTransition`, on purpose:
+ * that rule treats `offer` as non-terminal (rank 5 in its funnel, so a
+ * later `rejected` can legally supersede it), which is the opposite of
+ * what THIS ticket asks for. Reusing it here would mean "protect offer"
+ * silently stops being true. The two rules serve different callers asking
+ * different questions and must not be collapsed into one.
+ */
+const APPLYBOT_PAUSE_ELIGIBLE_STATUS: ApplicationStatus = "backlog";
+
+const APPLYBOT_STATUS_SOURCE: StatusEventSource = "applybot";
+
+/**
+ * Writes `status_events` for a pause or a resume, inside the CALLER's own
+ * transaction and on the CALLER's own client -- this function never opens
+ * its own connection or transaction, because the whole point is for the
+ * application-status write to live or die with the `applybot_jobs` write
+ * that motivated it.
+ *
+ * `FOR UPDATE` on the `applications` row first, exactly like
+ * markApplicationNotInterested and the email status-update path (both in
+ * src/db/queries.ts / src/email/import/store.ts): two concurrent writers to
+ * this application's status_events (an email import, a dismiss, another
+ * ApplyBot job on the same application after an abandon) must not both read
+ * the same "current status" snapshot and both decide they are allowed to
+ * write. The lock serializes them; the second one re-reads under its own
+ * transaction, after the first has committed.
+ *
+ * `detected_at` uses the same `GREATEST(now(), max(existing))` expression
+ * every other status write in this codebase uses, computed inside the SQL
+ * statement rather than round-tripped through JS (see
+ * markApplicationNotInterested's doc comment for why the round trip would
+ * truncate sub-millisecond precision and could let this row sort BEFORE an
+ * existing one instead of after it).
+ *
+ * Returns whether a row was written, purely so callers' own comments/tests
+ * can assert on it without a second read.
+ */
+async function writeApplyBotStatusEvent(
+  client: Pick<PoolClient, "query">,
+  applicationId: string,
+  status: ApplicationStatus,
+  eligibleFrom: (current: ApplicationStatus | null) => boolean,
+): Promise<boolean> {
+  await client.query("SELECT 1 FROM applications WHERE id = $1 FOR UPDATE", [applicationId]);
+  const latest = await client.query<{ status: string }>(
+    `SELECT status FROM status_events WHERE application_id = $1 ORDER BY detected_at DESC, id DESC LIMIT 1`,
+    [applicationId],
+  );
+  const current = (latest.rows[0]?.status ?? null) as ApplicationStatus | null;
+  if (!eligibleFrom(current)) {
+    return false;
+  }
+  await client.query(
+    `INSERT INTO status_events (application_id, status, source, detected_at)
+     VALUES (
+       $1, $2, $3,
+       GREATEST(now(), (SELECT max(detected_at) FROM status_events WHERE application_id = $1))
+     )`,
+    [applicationId, status, APPLYBOT_STATUS_SOURCE],
+  );
+  return true;
+}
+
 export type PauseApplyJobOutcome = "paused" | "not-owned";
 
 /**
@@ -1004,7 +1107,7 @@ export async function pauseApplyJobForQuestions(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
-    const paused = await client.query<{ user_id: string }>(
+    const paused = await client.query<{ user_id: string; application_id: string }>(
       `UPDATE applybot_jobs
        SET status = 'needs_human',
            finished_at = now(),
@@ -1013,7 +1116,7 @@ export async function pauseApplyJobForQuestions(
            heartbeat_at = NULL
        WHERE id = $1 AND lease_id = $2 AND status = 'running'
          AND phase = ANY ($4::text[])
-       RETURNING user_id`,
+       RETURNING user_id, application_id`,
       [jobId, leaseId, summary.slice(0, 2000), [...PRE_SUBMIT_PHASES]],
     );
     if (paused.rows.length === 0) {
@@ -1021,6 +1124,22 @@ export async function pauseApplyJobForQuestions(
       return "not-owned";
     }
     const userId = paused.rows[0].user_id;
+    const applicationId = paused.rows[0].application_id;
+    // Ticket 483bb56: move the application to 'needs_action' so the
+    // dashboard's own status column says what is actually blocking the
+    // user, not just the needs-input card further down the page. See
+    // writeApplyBotStatusEvent's and APPLYBOT_PAUSE_ELIGIBLE_STATUS's doc
+    // comments for the guard and why it is narrower than the three
+    // statuses the ticket names. Written in THIS transaction, same as the
+    // job-row update above: a pause that records on the job but not on the
+    // application (or vice versa) would be the exact "half the state"
+    // defect this ticket exists to fix.
+    await writeApplyBotStatusEvent(
+      client,
+      applicationId,
+      "needs_action",
+      (current) => current === null || current === APPLYBOT_PAUSE_ELIGIBLE_STATUS,
+    );
     // One statement for every question, through jsonb_to_recordset rather
     // than parallel unnest() arrays: an array OF jsonb has to be encoded as
     // a Postgres array literal containing escaped JSON, which is a second
@@ -1472,34 +1591,94 @@ export type ResumeApplyJobOutcome =
  * rounds still has the whole crash-retry budget. `greatest(..., 0)` keeps
  * applybot_jobs_attempts_non_negative satisfied if this is ever reached
  * with attempts already 0.
+ *
+ * THE APPLICATION-STATUS SIDE OF A RESUME (ticket 483bb56), and why it
+ * restores to `backlog` specifically. `needs_action` must not strand
+ * forever -- Nicole's status column has to say what is actually true once
+ * the question is answered, same as it does once the question is asked.
+ * `backlog` is not a guess: `pauseApplyJobForQuestions`'s own guard (see
+ * `APPLYBOT_PAUSE_ELIGIBLE_STATUS`) is the ONLY writer of an
+ * `applybot`-sourced `needs_action` row, and it only ever writes one when
+ * the status immediately before it was `backlog` (or, for a status-less
+ * test fixture, nothing at all -- treated the same way the rest of this
+ * codebase treats a null current status, as "below the funnel"). So the
+ * status this function is restoring TO is always `backlog` by
+ * construction, not by assumption: there is no OTHER status a
+ * pause-authored `needs_action` could have superseded. Restoring to it
+ * does not need a second column to remember the prior value -- the
+ * history already proves what it was, because this codebase has exactly
+ * one producer of the row being replaced.
+ *
+ * GUARDED THE SAME WAY THE PAUSE WRITE IS: this only fires if the
+ * application's CURRENT status is still `needs_action` at the moment of
+ * resume. Two reasons that matters, not one:
+ *
+ *   1. Idempotency. `resumeApplyJob`'s own predicate (`status =
+ *      'needs_human'`) already makes a second call on the SAME job a no-op
+ *      before this code ever runs -- the UPDATE above matches zero rows
+ *      and the function returns early. This guard covers the case that
+ *      isn't: a DIFFERENT job on the same application (abandon, then
+ *      re-enqueue, then pause again without an intervening resume) could
+ *      find the application already at `needs_action` from the first
+ *      pause: nothing here duplicates that.
+ *   2. Something else may have legitimately moved the application OFF
+ *      `needs_action` while the job sat paused -- an email import
+ *      advancing it to `applied` (`needs_action` is non-terminal in that
+ *      ranking), or the user dismissing it to `not_interested` via the
+ *      same DISMISSIBLE_STATUSES path markApplicationNotInterested uses.
+ *      Resume must not regress either of those back to `backlog` just
+ *      because the job it was watching is now unblocked.
+ *
+ * Wrapped in a transaction with the job-row UPDATE for the same reason
+ * pauseApplyJobForQuestions's two writes share one: a resume that moves
+ * the job but not the application (or the reverse) is exactly the
+ * half-written state this ticket exists to rule out.
  */
 export async function resumeApplyJob(
   userId: string,
   jobId: string,
 ): Promise<ResumeApplyJobOutcome> {
-  const result = await getPool().query<ApplyJobRow>(
-    `UPDATE applybot_jobs
-     SET status = 'queued',
-         phase = 'queued',
-         attempts = greatest(attempts - 1, 0),
-         started_at = NULL,
-         finished_at = NULL,
-         error = NULL,
-         result = NULL,
-         lease_id = NULL,
-         heartbeat_at = NULL
-     WHERE id = $1
-       AND user_id = $2
-       AND status = 'needs_human'
-       AND phase = ANY ($3::text[])
-       AND submit_attempted_at IS NULL
-     RETURNING ${JOB_COLUMNS}`,
-    [jobId, userId, [...PRE_SUBMIT_PHASES]],
-  );
-  if (result.rows.length === 0) {
-    return { kind: "not-resumable" };
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<ApplyJobRow>(
+      `UPDATE applybot_jobs
+       SET status = 'queued',
+           phase = 'queued',
+           attempts = greatest(attempts - 1, 0),
+           started_at = NULL,
+           finished_at = NULL,
+           error = NULL,
+           result = NULL,
+           lease_id = NULL,
+           heartbeat_at = NULL
+       WHERE id = $1
+         AND user_id = $2
+         AND status = 'needs_human'
+         AND phase = ANY ($3::text[])
+         AND submit_attempted_at IS NULL
+       RETURNING ${JOB_COLUMNS}`,
+      [jobId, userId, [...PRE_SUBMIT_PHASES]],
+    );
+    if (result.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { kind: "not-resumable" };
+    }
+    const job = mapJobRow(result.rows[0]);
+    await writeApplyBotStatusEvent(
+      client,
+      job.applicationId,
+      APPLYBOT_PAUSE_ELIGIBLE_STATUS,
+      (current) => current === "needs_action",
+    );
+    await client.query("COMMIT");
+    return { kind: "resumed", job };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
   }
-  return { kind: "resumed", job: mapJobRow(result.rows[0]) };
 }
 
 // --------------------------------------------------------------------------
