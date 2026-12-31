@@ -3391,22 +3391,65 @@ export default function DashboardPage() {
           this page, now covering the paused count too. Showing "empty"
           while the paused list is still in flight would flash the exact
           false sentence this ticket exists to delete.
+
+          TICKET 774e67a: HIDE THE WHOLE STRIP -- border, text, container --
+          WHEN THERE IS NOTHING TO SHOW. Nicole, 2026-12-31: "Whenever
+          ApplyBot queue is empty, let's hide the whole red panel and the
+          text. It's unnecessary clutter ... especially if people aren't
+          using ApplyBot." A user who has never touched ApplyBot otherwise
+          sees this strip, reading "ApplyBot queue is empty.", on every
+          dashboard load.
+
+          "Empty" is ambiguous with three counts on the line, and the
+          ambiguity matters: `running + queued` can be zero while a job
+          still sits in `applyBotPausedCount` waiting on an answer, and
+          that count is deliberately NOT part of the queue proper (b3235ef,
+          78a59aa -- see those tickets' own comments above for why). Hiding
+          on `running + queued === 0` alone would hide the panel exactly
+          while a job is waiting on her input -- removing the one line that
+          says something needs her, which contradicts 439cdbb and 483bb56,
+          both of which exist to make a waiting job MORE visible, not less.
+
+          So this hides only when ALL THREE are zero -- nothing running,
+          nothing queued, nothing waiting. If she ever wants the narrower
+          reading instead (hide whenever the bot itself is idle, even with
+          something waiting on her), that is this one line:
+          `applyBotQueue.queuedCount + applyBotQueue.runningCount === 0`
+          in place of the sum below.
+
+          LOADING AND FAILURE ARE UNCHANGED BY THIS TICKET, not re-decided
+          by it. `applyBotQueue !== null && applyBotPausedCount !== null`
+          (pre-existing, tri-state) already renders nothing until both
+          numbers are known -- so this ticket's "hide when there's nothing
+          to show" instinct already applied to the loading state before
+          this change; a flash of "ApplyBot queue is empty." for one frame
+          on every load was never possible. The alternative (render
+          immediately, then correct once loaded) was rejected before this
+          ticket for exactly that flash, and nothing here revisits it. A
+          failed read (`refreshApplyBotQueue`'s `!result.ok` branch above)
+          leaves the prior state untouched rather than resetting to null or
+          to zero -- so a strip already showing real counts HOLDS them
+          through a failed poll rather than disappearing on a hiccup, and a
+          page that has never once loaded successfully stays hidden (null)
+          rather than guessing empty. Hold, not hide, because a transient
+          500 is not evidence the queue drained.
         */}
-        {APPLYBOT_UI_ENABLED && applyBotQueue !== null && applyBotPausedCount !== null && (
-          <div
-            data-testid="applybot-queue"
-            className="mb-4 rounded-lg border border-border bg-card px-4 py-3"
-          >
-            <p
-              data-testid="applybot-queue-status"
-              className="text-right text-sm text-muted-foreground"
+        {APPLYBOT_UI_ENABLED &&
+          applyBotQueue !== null &&
+          applyBotPausedCount !== null &&
+          applyBotQueue.queuedCount + applyBotQueue.runningCount + applyBotPausedCount > 0 && (
+            <div
+              data-testid="applybot-queue"
+              className="mb-4 rounded-lg border border-border bg-card px-4 py-3"
             >
-              {applyBotQueue.queuedCount + applyBotQueue.runningCount + applyBotPausedCount === 0
-                ? "ApplyBot queue is empty."
-                : `ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued, ${applyBotPausedCount} waiting on you.`}
-            </p>
-          </div>
-        )}
+              <p
+                data-testid="applybot-queue-status"
+                className="text-right text-sm text-muted-foreground"
+              >
+                {`ApplyBot: ${applyBotQueue.runningCount} running, ${applyBotQueue.queuedCount} queued, ${applyBotPausedCount} waiting on you.`}
+              </p>
+            </div>
+          )}
 
         {/*
           "Needs your input" (ticket b1f1a40, ApplyBot child #6): every
