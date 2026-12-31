@@ -981,6 +981,21 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(screen.getByTestId("score-projection-within-noise")).not.toHaveTextContent(
       "up to 5 points",
     );
+    // THE WITHDRAWAL CLAUSE, pinned by the opus review of 19c60be -- and it
+    // was NOT pinned before that review, which is the point. Until this
+    // ticket the claim-withdrawal lived in the HEADLINE ("No measurable
+    // change: 71% before, 68% after.") and was asserted verbatim there.
+    // 19c60be moved it into this caption's trailing clause and deleted the
+    // pinned headline, so net coverage of the honesty property went DOWN --
+    // measured: dropping this clause, or replacing it with "so these edits
+    // are clearly an improvement", or with "Ignore the numbers above.",
+    // each left all 33 tests GREEN. The middle one renders the precise
+    // dishonest claim ff3402d exists to prevent. The first half of this
+    // sentence carries the measurement; THIS half is the only thing that
+    // tells the user what the measurement means.
+    expect(screen.getByTestId("score-projection-within-noise")).toHaveTextContent(
+      "doesn't tell us which way these edits went",
+    );
     // -3 on each component is inside every per-component span too, so no
     // dimension is listed as having moved either.
     expect(screen.queryByTestId("score-projection-component")).not.toBeInTheDocument();
