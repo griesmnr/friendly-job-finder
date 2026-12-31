@@ -1452,4 +1452,49 @@ describe("a pause moves the application to needs_action, and a resume moves it b
     const after = await getApplicationStatusHistory(applicationId);
     expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action", "applied"]);
   });
+
+  // --------------------------------------------------------------------------
+  // `opus` review round 1 (ticket 483bb56) found this one: `needs_action`
+  // the STATUS is not exclusive to this module.
+  // scripts/import-tracker.ts maps Claude Duet's `need` stage to
+  // `status: "needs_action", source: "manual"` -- roughly 126 of Nicole's
+  // real tracker rows -- and enqueueApplyJob has no status precondition, so
+  // one of those rows can sit under a live ApplyBot job. The first version
+  // of resumeApplyJob's guard checked only `current === "needs_action"` and
+  // demoted exactly this shape of row to `backlog`, attributing the change
+  // to `applybot`, indistinguishable from doing that to one of Nicole's
+  // real rows. Reproduced against the pre-fix code (confirmed failing with
+  // `expected 'backlog' to be 'needs_action'`) before the source check was
+  // added to writeApplyBotStatusEvent's predicate.
+  // --------------------------------------------------------------------------
+  it("resume does not touch a 'needs_action' row it did not write (a manual/tracker-import one)", async () => {
+    const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
+    // Simulates scripts/import-tracker.ts's 'need' -> needs_action mapping:
+    // a status Nicole set by hand (well, by re-running her importer), not
+    // one ApplyBot wrote.
+    await addStatusEvent({ applicationId, status: "needs_action", source: "manual" });
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(jobId);
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+    // Pause correctly declines to write: the application is already
+    // 'needs_action' (source 'manual'), so writeApplyBotStatusEvent's
+    // eligibility check (current === null || current === 'backlog') is
+    // false regardless of source. Still exactly the two pre-existing rows.
+    expect((await getApplicationStatusHistory(applicationId)).map((event) => event.status)).toEqual(
+      ["backlog", "needs_action"],
+    );
+
+    expect((await resumeApplyJob(userId, jobId)).kind).toBe("resumed");
+
+    // THE FIX: resume must not clear a 'needs_action' row it did not write.
+    // No new history row, and the status is still 'needs_action' (manual).
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action"]);
+    expect(after[after.length - 1].source).toBe("manual");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+  });
 });

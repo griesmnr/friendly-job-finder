@@ -1028,20 +1028,35 @@ const APPLYBOT_STATUS_SOURCE: StatusEventSource = "applybot";
  *
  * Returns whether a row was written, purely so callers' own comments/tests
  * can assert on it without a second read.
+ *
+ * `eligibleFrom` is handed both the current STATUS and the current SOURCE
+ * (ticket 483bb56, `opus` review round 1) -- not status alone. The status
+ * `needs_action` is not unique to this module: `scripts/import-tracker.ts`
+ * maps Claude Duet's `need` stage to `status: "needs_action", source:
+ * "manual"` on roughly 126 of Nicole's real rows, and `enqueueApplyJob` has
+ * no status precondition, so one of those rows can sit under a live
+ * ApplyBot job. A predicate that reads only `current === "needs_action"`
+ * cannot tell her hand-imported "needs my action" apart from this module's
+ * own pause -- resumeApplyJob's guard needs the source too, specifically so
+ * it only ever clears a row IT wrote.
  */
 async function writeApplyBotStatusEvent(
   client: Pick<PoolClient, "query">,
   applicationId: string,
   status: ApplicationStatus,
-  eligibleFrom: (current: ApplicationStatus | null) => boolean,
+  eligibleFrom: (
+    current: ApplicationStatus | null,
+    currentSource: StatusEventSource | null,
+  ) => boolean,
 ): Promise<boolean> {
   await client.query("SELECT 1 FROM applications WHERE id = $1 FOR UPDATE", [applicationId]);
-  const latest = await client.query<{ status: string }>(
-    "SELECT status FROM status_events WHERE application_id = $1 ORDER BY detected_at DESC, id DESC LIMIT 1",
+  const latest = await client.query<{ status: string; source: string }>(
+    "SELECT status, source FROM status_events WHERE application_id = $1 ORDER BY detected_at DESC, id DESC LIMIT 1",
     [applicationId],
   );
   const current = (latest.rows[0]?.status ?? null) as ApplicationStatus | null;
-  if (!eligibleFrom(current)) {
+  const currentSource = (latest.rows[0]?.source ?? null) as StatusEventSource | null;
+  if (!eligibleFrom(current, currentSource)) {
     return false;
   }
   await client.query(
@@ -1138,6 +1153,11 @@ export async function pauseApplyJobForQuestions(
       client,
       applicationId,
       "needs_action",
+      // Source does not matter here: a 'backlog' row is eligible to become
+      // 'needs_action' whoever wrote it (search, email, manual, or an
+      // earlier applybot resume) -- the allowlist is on STATUS alone. See
+      // resumeApplyJob's own guard for why ITS predicate cannot make the
+      // same simplification.
       (current) => current === null || current === APPLYBOT_PAUSE_ELIGIBLE_STATUS,
     );
     // One statement for every question, through jsonb_to_recordset rather
@@ -1601,17 +1621,34 @@ export type ResumeApplyJobOutcome =
  * `applybot`-sourced `needs_action` row, and it only ever writes one when
  * the status immediately before it was `backlog` (or, for a status-less
  * test fixture, nothing at all -- treated the same way the rest of this
- * codebase treats a null current status, as "below the funnel"). So the
- * status this function is restoring TO is always `backlog` by
- * construction, not by assumption: there is no OTHER status a
- * pause-authored `needs_action` could have superseded. Restoring to it
- * does not need a second column to remember the prior value -- the
- * history already proves what it was, because this codebase has exactly
- * one producer of the row being replaced.
+ * codebase treats a null current status, as "below the funnel"). So IF the
+ * row this function is about to clear is one THIS module wrote, the status
+ * it superseded was always `backlog` -- that part of the argument is sound
+ * and needs no correction.
  *
- * GUARDED THE SAME WAY THE PAUSE WRITE IS: this only fires if the
- * application's CURRENT status is still `needs_action` at the moment of
- * resume. Two reasons that matters, not one:
+ * WHAT THAT ARGUMENT DOES NOT PROVE, CORRECTED after `opus` review round 1
+ * reproduced the gap: "the only writer of an applybot-sourced needs_action
+ * row" says nothing about whether THIS row, right now, IS one.
+ * `needs_action` the STATUS is not exclusive to this module --
+ * `scripts/import-tracker.ts` maps Claude Duet's `need` stage to
+ * `status: "needs_action", source: "manual"` on roughly 126 of Nicole's
+ * real tracker rows, and `enqueueApplyJob` has no status precondition, so
+ * one of those rows can sit under a live ApplyBot job. A guard that reads
+ * only `current === "needs_action"` cannot tell her hand-imported "needs my
+ * action" apart from this module's own pause, and the first version of
+ * this function demonstrated exactly that: it resumed cleanly and then
+ * silently demoted a `manual`-sourced `needs_action` row to `backlog`,
+ * attributed to `applybot`, on a row indistinguishable in shape from one of
+ * her real rows. The premise the guard actually needs is narrower --
+ * **this row's `source` is `applybot`** -- which is what
+ * `writeApplyBotStatusEvent`'s `eligibleFrom` predicate below checks
+ * alongside the status. Checking status alone was the bug; checking source
+ * is the fix.
+ *
+ * GUARDED THE SAME WAY THE PAUSE WRITE IS (status), PLUS A SOURCE CHECK
+ * PAUSE DOES NOT NEED: this only fires if the application's CURRENT status
+ * is still `needs_action` AND its source is `applybot`, at the moment of
+ * resume. Three reasons that matters, not one:
  *
  *   1. Idempotency. `resumeApplyJob`'s own predicate (`status =
  *      'needs_human'`) already makes a second call on the SAME job a no-op
@@ -1628,6 +1665,11 @@ export type ResumeApplyJobOutcome =
  *      same DISMISSIBLE_STATUSES path markApplicationNotInterested uses.
  *      Resume must not regress either of those back to `backlog` just
  *      because the job it was watching is now unblocked.
+ *   3. THE SOURCE CHECK, specifically: a `needs_action` row this module
+ *      never wrote (the tracker import, above) must never be touched by a
+ *      resume -- there is no prior status to "restore" for a row ApplyBot
+ *      did not put there, and clearing it would misrepresent a status
+ *      Nicole set by hand as something ApplyBot undid.
  *
  * Wrapped in a transaction with the job-row UPDATE for the same reason
  * pauseApplyJobForQuestions's two writes share one: a resume that moves
@@ -1669,7 +1711,20 @@ export async function resumeApplyJob(
       client,
       job.applicationId,
       APPLYBOT_PAUSE_ELIGIBLE_STATUS,
-      (current) => current === "needs_action",
+      // SOURCE IS LOAD-BEARING HERE, unlike the pause write above: a
+      // 'needs_action' row is not unique to this module.
+      // scripts/import-tracker.ts writes status='needs_action',
+      // source='manual' for Claude Duet's 'need' stage (roughly 126 of
+      // Nicole's real rows), and enqueueApplyJob has no status
+      // precondition, so one of those rows can sit under a live ApplyBot
+      // job. Checking status alone would let a resume silently demote her
+      // own hand-imported "needs my action" to 'backlog' and attribute the
+      // change to 'applybot' -- on her real rows, not a fixture. Requiring
+      // BOTH conditions restricts this write to "a row THIS module wrote
+      // and is now undoing", never "a needs_action row of unknown origin
+      // that happens to still be there."
+      (current, currentSource) =>
+        current === "needs_action" && currentSource === APPLYBOT_STATUS_SOURCE,
     );
     await client.query("COMMIT");
     return { kind: "resumed", job };
