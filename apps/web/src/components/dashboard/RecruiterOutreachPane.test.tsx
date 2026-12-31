@@ -176,6 +176,21 @@ describe("RecruiterOutreachPane", () => {
     // matters here specifically because this epic deliberately sequences
     // the real send last, making this exactly the file an accidental wire-
     // up would land in.
+    // FIVE SHAPES THIS LIST DOES NOT CATCH, RECORDED HERE RATHER THAN LOST
+    // (ticket `ca53c77`, 2026-12-31). `ApplyBotPresenceControl.test.tsx`
+    // copied this instrument for the per-job presence prototype and its
+    // `opus` review then DEFEATED the copied list 5 times out of 9 attempts,
+    // each a realistic way an inert component goes live without naming any
+    // token above: a RELATIVE import of the api client (`../../lib/api`,
+    // which `@/lib/api` never matches), an `<img src=...>` beacon,
+    // `window.open`, a dynamic `import()`, and a form `action=`. That file
+    // was deleted with its subject when Nicole removed the prototype, so
+    // this is the only surviving home for the measurement.
+    //
+    // THE LIST BELOW IS DELIBERATELY NOT EXTENDED HERE -- it belongs to
+    // ticket faa49d9 and widening it is that epic's call, not this comment's
+    // -- so read the five above as "what a green result here still does not
+    // prove", which is the same honest limit the paragraph above states.
     const source = readFileSync(join(import.meta.dirname, "RecruiterOutreachPane.tsx"), "utf8");
     for (const forbidden of ["fetch(", "@/lib/api", "gmail", "Gmail", "node:fs", "node:http"]) {
       expect(source, `RecruiterOutreachPane.tsx references ${forbidden}`).not.toContain(forbidden);
