@@ -1656,10 +1656,11 @@ record as a decision rather than a risk:**
   whatever, for legal reasons."* So submit-on-behalf means *fill everything
   fillable, pause at the attestation, the user clears it, then submit* — not
   unattended end-to-end submission, and on most real postings it never will
-  be. **Corrected 2026-12-30 (`3d38caf`): "the user clears it, then submit"
-  reads as one continuous flow, with ApplyBot resuming once the user
-  clears it. It does not — see §7.4's own correction for what actually
-  happens, so it is not repeated here.**
+  be. **Corrected 2026-12-30 (`3d38caf`): the whole clause — "fill
+  everything fillable, pause at the attestation, the user clears it, then
+  submit" — overstates both ends, not only how clearing and submitting
+  relate. See §7.4's own correction for what actually happens on such a
+  posting; it is not repeated here.**
 - **The write-once `submit_attempted_at` trigger (migration
   `1798700000000`, `ENABLE ALWAYS`) stays.** At most ONE submit attempt per
   application. **This decision makes that guarantee more important, not
@@ -1864,13 +1865,46 @@ stored answer. `fields/plan.ts`'s attestation check always returns
 `unanswered("never_attestation", ...)` for a label matching
 `ATTESTATION_PHRASES`, with the one carve-out
 (an unbundled `backgroundCheckConsent`, resolved `agreed`) excluded from
-that check rather than answered by it (§6.7's ordering). And the pause does
-not hold a session open for the user to step into: `pauseApplyJobForQuestions`
-ends the job (`finished_at = now()`), consistent with §5.0's own reasoning
-for why a filled, unsubmittable form is thrown away rather than kept —
-*"throw all of it away when the context closes."* **What actually happens:
-the job stops there, and the user finishes that application themselves, in
-their own browser — not a continuation of anything ApplyBot held open.**
+that check rather than answered by it (§6.7's ordering).
+
+**CORRECTED AGAIN the same day, by `opus` review: the paragraph above got
+the pause mechanism and the "fills everything else" half both wrong.**
+`pauseApplyJobForQuestions` does not end the job — its own docstring calls
+this "the only kind of stop that is resumable," and sets `status =
+'needs_human'` with the phase UNCHANGED (`jobs.ts:919-922`); `resumeApplyJob`
+(`jobs.ts:1326`) then REQUEUES the same row (`status = 'queued'`,
+`finished_at = NULL`), it does not start a new one. That is exactly §6.8's
+and §11.5's own point, not a contradiction of it: *resumability is a fact
+about the row, not about whether resuming helps.* What stays true, and is
+the part that actually matters here, is narrower: resuming re-plans from a
+fresh `BrowserContext` — the run that paused is over either way, per §5.0's
+*"throw all of it away when the context closes"* — and because the
+never-attest check in `fields/plan.ts` is unconditional (it does not read
+back whatever the user just stored), a replan hits `never_attestation`
+again every time. There is no session to step into **because there was
+never anything to type**, not because the row is somehow unresumable.
+Second: "fill everything fillable" overstates it too.
+`submission/fill.ts`'s step 6 pauses on ANY unanswered question before
+step 7's first write — *"ANY ask pauses, and pauses BEFORE anything is
+typed"* — so a posting with a required attestation gets **nothing** typed
+or attached, outcome-identical to `prep_only` for that one posting, not
+"does everything else, minus a click." **What actually happens: the job
+pauses there, re-planning cannot get past it, and the user finishes that
+application themselves, in their own browser — not a continuation of
+anything ApplyBot held open, and not because the pause is a dead end at
+the row level.**
+
+One more thing worth naming here rather than leaving to inference: this
+exact question renders on the dashboard as an ordinary, answerable field
+question with Resume as the primary action (§6.8's field-question kind),
+which invites exactly the conclusion this note argues against — that
+answering it and resuming will get past it. It never will, for a
+`never_attestation` pause specifically. That rendering is a real, live
+defect, filed separately as `439cdbb` (owner `nicole`) rather than fixed
+here. So: the question is reachable on the dashboard — not "unreachable" —
+and what is wrong is that resuming it is always futile, which its
+rendering as an ordinary, answerable field question gives no hint of.
+
 Consistent with the never-attest decision above; the defect was in the
 sentence, not the behaviour. Found by the `fable` reviewer of `fbf4c11` and
 filed separately rather than fixed in that pass.
