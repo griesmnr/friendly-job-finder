@@ -249,8 +249,18 @@ function mapJobRow(row: ApplyJobRow): ApplyJob {
  * is unknown must stop the user from queuing that application again, which
  * is the same double-application this ticket exists to prevent -- just with
  * the user, rather than a retry, pressing the button.
+ *
+ * EXPORTED as of ticket 3aa8f47, for two readers: this module's own
+ * findActiveApplyBotJobsForApplications (which reports to the dashboard
+ * exactly what would be refused here, so the two must be scoped by one
+ * constant and not two), and the drift guard in test/applications.test.ts
+ * that compares this list against the live index definition read out of
+ * pg_indexes. The guard reads the type from this array rather than
+ * restating the three values, so a status added here with the migration
+ * left alone fails too -- the same posture as APPLY_JOB_STATUSES above and
+ * its CHECK-constraint guard.
  */
-const ACTIVE_STATUSES = ["queued", "running", "needs_human"] as const;
+export const ACTIVE_STATUSES = ["queued", "running", "needs_human"] as const;
 const ACTIVE_STATUS_SQL = ACTIVE_STATUSES.map((status) => `'${status}'`).join(", ");
 
 export type EnqueueOutcome =

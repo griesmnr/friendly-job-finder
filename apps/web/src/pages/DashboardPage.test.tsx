@@ -6329,12 +6329,20 @@ describe("DashboardPage", () => {
       if (!queuedRow || !otherRow) throw new Error("expected both rows to render");
 
       const queuedButton = within(queuedRow as HTMLElement).getByTestId("apply-for-me-button");
-      expect(queuedButton).toHaveTextContent("Added to ApplyBot queue.");
+      // Ticket 3aa8f47 replaced this label's wording ("Added to ApplyBot
+      // queue.") with the reason the button is disabled. The queue
+      // endpoint is now the FASTER of two sources rather than the only one
+      // -- it still cannot say more than "queued or running" -- and
+      // "Already queued" is true for a row queued an hour ago as well as
+      // one queued a second ago, which the old past-tense sentence was
+      // not: Nicole's report was about rows queued long before the page
+      // loaded. See applyBotRowBlockedReason on DashboardPage.
+      expect(queuedButton).toHaveTextContent("Already queued");
       expect(queuedButton).toBeDisabled();
 
       // The courtesy label is per-application; the OTHER row still reads
       // the global busy label (b3235ef's own rule), not disabled, and NOT
-      // the "Added to ApplyBot queue." sentence -- it was never queued.
+      // the already-queued sentence -- it was never queued.
       const otherButton = within(otherRow as HTMLElement).getByTestId("apply-for-me-button");
       expect(otherButton).toHaveTextContent(/^Add to ApplyBot queue$/);
       expect(otherButton).not.toBeDisabled();
@@ -6499,6 +6507,255 @@ describe("DashboardPage", () => {
       // together. (Nothing is paused in this test, so only the ordering
       // against the list is checked here; the paired case is pinned in
       // the paused-job describe below.)
+    });
+  });
+
+  /**
+   * TICKET 3aa8f47: a row ApplyBot already has does not offer to apply.
+   *
+   * Nicole, dogfooding with three jobs queued: "the other 3 are still
+   * allowing me to apply with apply bot... those should be disabled
+   * whenever any of them are involved in the apply bot." The press answered
+   * 409 and looked like nothing happening.
+   *
+   * These read the state off `application.activeApplyBotJob` -- the field
+   * GET /applications now carries -- with the QUEUE endpoint reporting an
+   * empty queue throughout, deliberately: the queue endpoint can only ever
+   * report `queued`/`running`, so leaving it empty here is what proves the
+   * row's own field is doing the work rather than c7b29e1's older,
+   * narrower source.
+   *
+   * GET /applybot/jobs/needs-input is scripted to an empty list in every
+   * case, including the paused ones. The cards that section renders are
+   * explicitly out of this ticket's scope; what is being pinned is the ROW.
+   */
+  describe("the row stops offering ApplyBot once ApplyBot has it (ticket 3aa8f47)", () => {
+    type ActiveJob = NonNullable<ApplicationResponse["activeApplyBotJob"]>;
+
+    function mockFetchForRows(
+      applications: readonly ApplicationResponse[],
+    ): ReturnType<typeof vi.fn> {
+      const body: ListApplicationsResponse = {
+        applications: [...applications],
+        pagination: { limit: 20, offset: 0, total: applications.length },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(
+            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+          );
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          return Promise.resolve(jsonResponse({ jobs: [] }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function rowWithJob(activeApplyBotJob: ActiveJob | null): ApplicationResponse {
+      return makeApplication({
+        id: "held-app",
+        company: "Held Co",
+        role: "Engineer",
+        // backlog, so the button is RENDERED at all -- `showApplyForMe` is
+        // still gated on the application's status, which this ticket does
+        // not change.
+        currentStatus: "backlog",
+        activeApplyBotJob,
+      });
+    }
+
+    async function renderAndReadButton(activeApplyBotJob: ActiveJob | null): Promise<HTMLElement> {
+      mockFetchForRows([rowWithJob(activeApplyBotJob)]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      // The queue read resolves asynchronously and feeds the same button;
+      // wait for it so no assertion below races a pending first read.
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+      });
+      return screen.getByTestId("apply-for-me-button");
+    }
+
+    it("QUEUED: disabled, and says it is already queued", async () => {
+      const button = await renderAndReadButton({ status: "queued", pastSubmitBoundary: false });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("Already queued");
+      // Not the idle offer, which is the thing Nicole was being shown.
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("RUNNING: disabled, and says ApplyBot is working on it", async () => {
+      const button = await renderAndReadButton({ status: "running", pastSubmitBoundary: false });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot is working on this");
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("NEEDS_HUMAN pre-submit: disabled, and points at the input it is waiting for", async () => {
+      const button = await renderAndReadButton({
+        status: "needs_human",
+        pastSubmitBoundary: false,
+      });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot needs your input");
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("NEEDS_HUMAN past the submit boundary: disabled, and does NOT claim it is waiting on an answer", async () => {
+      // The two needs_human cases are the same `status` and differ only in
+      // `pastSubmitBoundary`. This one appears in no list anywhere -- there
+      // is nothing to answer -- so copy that sent the user to "Needs your
+      // input" would be a dead end, which is exactly the bug b3235ef's
+      // review caught at the enqueue route's error codes. What this state
+      // should SAY and OFFER is ticket 8d6db9b's subject (Nicole has
+      // written that copy); all this ticket owes it is that the row stop
+      // offering an action whose only outcome is a 409.
+      const button = await renderAndReadButton({
+        status: "needs_human",
+        pastSubmitBoundary: true,
+      });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot stopped on this one");
+      expect(button).not.toHaveTextContent("needs your input");
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("NO active job: enabled, and reads exactly as it did before this ticket -- the regression a naive gate causes", async () => {
+      // A terminal job (failed/cancelled/succeeded) arrives here as `null`
+      // for the same reason: it is outside the one-active-per-application
+      // index, so the application is genuinely re-enqueueable. That the
+      // server really does send null for those is pinned in apps/api's
+      // test/applications.test.ts against the live index definition.
+      const button = await renderAndReadButton(null);
+
+      expect(button).not.toBeDisabled();
+      expect(button).toHaveTextContent(/^Apply with ApplyBot$/);
+    });
+
+    it("disables, never HIDES -- the button is still on the row", async () => {
+      // Nicole said "disabled", and bfd1536 is the precedent: a button that
+      // VANISHES from a row she queued thirty seconds ago reads as the row
+      // losing a capability rather than as the state it is in.
+      const button = await renderAndReadButton({ status: "queued", pastSubmitBoundary: false });
+
+      expect(button).toBeInTheDocument();
+      expect(screen.getAllByTestId("apply-for-me-button")).toHaveLength(1);
+    });
+
+    it("pressing it is not merely discouraged but impossible: no enqueue request is sent", async () => {
+      const fetchMock = mockFetchForRows([
+        rowWithJob({ status: "queued", pastSubmitBoundary: false }),
+      ]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+      });
+
+      const button = screen.getByTestId("apply-for-me-button");
+      fireEvent.click(button);
+      await act(async () => {});
+
+      expect(
+        fetchMock.mock.calls.filter((call) => String(call[0]).includes("/applybot-jobs")),
+      ).toHaveLength(0);
+    });
+
+    it("ONLY the row ApplyBot has: a sibling row with no job keeps its enabled button", async () => {
+      // The regression a page-wide gate would cause. Nicole was adding a
+      // FOURTH application to the queue when she noticed this -- the row
+      // she wanted must stay pressable.
+      mockFetchForRows([
+        makeApplication({
+          id: "held-app",
+          company: "Held Co",
+          role: "Engineer",
+          currentStatus: "backlog",
+          activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+        }),
+        makeApplication({
+          id: "free-app",
+          company: "Free Co",
+          role: "Designer",
+          currentStatus: "backlog",
+          activeApplyBotJob: null,
+        }),
+      ]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const heldRow = screen.getByText("Held Co").closest('[data-testid="application-row"]');
+      const freeRow = screen.getByText("Free Co").closest('[data-testid="application-row"]');
+      if (!heldRow || !freeRow) throw new Error("expected both rows to render");
+
+      expect(within(heldRow as HTMLElement).getByTestId("apply-for-me-button")).toBeDisabled();
+      const freeButton = within(freeRow as HTMLElement).getByTestId("apply-for-me-button");
+      expect(freeButton).not.toBeDisabled();
+      expect(freeButton).toHaveTextContent(/^Apply with ApplyBot$/);
+    });
+
+    it("NO N+1: the ApplyBot request count is the same for five held rows as for one", async () => {
+      // The client half of this ticket's hard constraint. The state rides
+      // the list response every row already came from, so a page of held
+      // rows costs the same number of requests as a page with one -- which
+      // is the defect ticket de88709 exists to undo for the tailored-resume
+      // pill, not to repeat here.
+      const oneHeldRow = mockFetchForRows([
+        rowWithJob({ status: "queued", pastSubmitBoundary: false }),
+      ]);
+      const { unmount } = render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+      });
+      const requestsForOneRow = oneHeldRow.mock.calls.filter((call) =>
+        String(call[0]).includes("applybot"),
+      ).length;
+      unmount();
+
+      const fiveHeldRows = mockFetchForRows(
+        ["a", "b", "c", "d", "e"].map((id) =>
+          makeApplication({
+            id: `held-${id}`,
+            company: `Held ${id.toUpperCase()} Co`,
+            role: "Engineer",
+            currentStatus: "backlog",
+            activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+          }),
+        ),
+      );
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getAllByTestId("apply-for-me-button")).toHaveLength(5);
+      });
+      await waitFor(() => {
+        for (const button of screen.getAllByTestId("apply-for-me-button")) {
+          expect(button).toBeDisabled();
+        }
+      });
+      const requestsForFiveRows = fiveHeldRows.mock.calls.filter((call) =>
+        String(call[0]).includes("applybot"),
+      ).length;
+
+      expect(requestsForFiveRows).toBe(requestsForOneRow);
+      // And no request names an individual application: that is the shape a
+      // per-row read would have.
+      for (const call of fiveHeldRows.mock.calls) {
+        expect(String(call[0])).not.toMatch(/\/applications\/[^/]+\/applybot/);
+      }
     });
   });
 
