@@ -10,7 +10,7 @@ import {
   listResumesForUser,
 } from "../../db/queries.js";
 import type { FieldMapper } from "../fields/mapper.js";
-import type { ClaimedApplyJob } from "../jobs.js";
+import { type ClaimedApplyJob, RESUME_CHOICE_QUESTION_TEXT } from "../jobs.js";
 import { createFillStep } from "./fill.js";
 import { type PlanStepOptions, createPlanStep } from "./plan.js";
 import { recordApplyJobPlan, recordApplyJobSubmitObservation } from "./store.js";
@@ -307,8 +307,15 @@ export async function chooseResume(userId: string, applicationId: string): Promi
  */
 export const TAILORED_RESUME_OPTION_VALUE_PREFIX = "tailored:";
 
-/** Verbatim as the user reads it (ApplyJobQuestionDraft.questionText). */
-const RESUME_CHOICE_QUESTION_TEXT = "Which resume should ApplyBot send with this application?";
+/*
+ * RESUME_CHOICE_QUESTION_TEXT -- verbatim as the user reads it
+ * (ApplyJobQuestionDraft.questionText) -- moved to ../jobs.ts by ticket
+ * 6dbe783 and imported above. It is still THIS file that writes it (see
+ * `askWith` below); the constant moved because the dashboard now has to
+ * recognise the row again on the way back out
+ * (`isNotYetActionableQuestion`), and two string literals agreeing is not
+ * the same thing as one constant.
+ */
 
 /**
  * NICOLE'S PRE-SELECTION, AS FAR AS THE SERVER CAN EXPRESS IT (ticket

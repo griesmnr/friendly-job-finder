@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import {
   type ApplyJobQuestionDraft,
+  RESUME_CHOICE_QUESTION_TEXT,
   STRUCTURAL_PAUSE_OPTIONS,
   abandonApplyJob,
   answerApplyJobQuestions,
@@ -10,6 +11,7 @@ import {
   claimNextApplyJob,
   enqueueApplyJob,
   findApplyJob,
+  isNotYetActionableQuestion,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
   listApplyJobsNeedingInputForUser,
@@ -19,6 +21,7 @@ import {
   recordApplyJobError,
   resumeApplyJob,
 } from "../src/applybot/jobs.js";
+import { resumeChoiceFor } from "../src/applybot/submission/index.js";
 import { recordApplyJobPlan } from "../src/applybot/submission/store.js";
 import { questionDraftFor } from "../src/applybot/submission/types.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
@@ -279,6 +282,97 @@ describe("isStructuralPauseQuestion -- telling a form's SHAPE apart from one of 
       options: [],
     };
     expect(isStructuralPauseQuestion(disagreeing)).toBe(false);
+  });
+});
+
+/**
+ * TICKET 6dbe783 -- `isNotYetActionableQuestion`, the THIRD pause
+ * category: *answerable, but not yet actionable*.
+ *
+ * WHY IT IS NOT A THIRD VALUE OF `kind`, in one line each (jobs.ts's own
+ * comment carries the argument): the resume-choice row is honestly
+ * `field` -- the user really does pick a resume -- and "nothing consumes
+ * the answer yet" is a fact about OUR code at this moment, which a
+ * CHECK-constrained column would outlive.
+ *
+ * THE PRODUCER IS RUN, NOT RE-TYPED. The predicate recognises a sentence
+ * ApplyBot writes, so the one thing that could rot silently is the two
+ * sides drifting apart. These tests take the question from the REAL
+ * producer (`resumeChoiceFor`, submission/index.ts) and put it through
+ * the REAL predicate, so re-wording the question without re-wording the
+ * constant cannot pass.
+ */
+describe("isNotYetActionableQuestion -- answerable, but with nothing yet reading the answer (ticket 6dbe783)", () => {
+  const base = (id: string, name: string) => ({
+    id,
+    name,
+    fileName: `${name}.pdf`,
+    contentType: "application/pdf",
+  });
+
+  it("is TRUE for the question the real producer builds -- not for a re-typed copy of it", () => {
+    const choice = resumeChoiceFor({
+      resumes: [base("r1", "First"), base("r2", "Second")],
+      scores: undefined,
+      tailored: null,
+    });
+    expect(choice.kind).toBe("ask");
+    if (choice.kind !== "ask") throw new Error("unreachable");
+    // The producer's own question, straight into the predicate.
+    expect(isNotYetActionableQuestion(choice.question)).toBe(true);
+    // ...and it is a FIELD question at the same time. Both facts at once
+    // is the whole reason this is a separate category: a structural
+    // rendering would delete the option list, which is the one thing the
+    // user can actually act on here.
+    expect(isStructuralPauseQuestion(choice.question)).toBe(false);
+    expect(choice.question.options?.length).toBe(2);
+    expect(choice.question.questionText).toBe(RESUME_CHOICE_QUESTION_TEXT);
+  });
+
+  it("is FALSE for an employer's own field question -- the pauses a user CAN resolve stay resolvable", () => {
+    expect(
+      isNotYetActionableQuestion({ kind: "field", questionText: EMPLOYER_QUESTION_TEXT }),
+    ).toBe(false);
+  });
+
+  it("is FALSE for a structural notice -- the two categories are independent, not ranked", () => {
+    expect(
+      isNotYetActionableQuestion({
+        kind: "structural",
+        questionText: "This application has more than one page.",
+      }),
+    ).toBe(false);
+  });
+
+  /**
+   * The narrowness, asserted from the other side: `kind` is checked too,
+   * so a hypothetical structural row carrying the same sentence does not
+   * read as not-yet-actionable. Dropping the `kind === "field"` clause
+   * from the predicate passes every test above and fails this one.
+   */
+  it("is FALSE for a STRUCTURAL row that happens to carry the resume-choice sentence", () => {
+    expect(
+      isNotYetActionableQuestion({
+        kind: "structural",
+        questionText: RESUME_CHOICE_QUESTION_TEXT,
+      }),
+    ).toBe(false);
+  });
+
+  /**
+   * And a near miss: one character off is a different question. This is
+   * the cost of a text match, stated rather than hidden -- it is
+   * acceptable only because both sides read the same exported constant
+   * and the first test in this block runs the producer through the
+   * predicate.
+   */
+  it("is FALSE for a sentence that merely resembles it", () => {
+    expect(
+      isNotYetActionableQuestion({
+        kind: "field",
+        questionText: "Which resume should ApplyBot send with this application",
+      }),
+    ).toBe(false);
   });
 });
 
@@ -573,6 +667,48 @@ describe("GET /applybot/jobs/needs-input", () => {
     expect(booleanQ?.options).toBeNull();
     expect(structuralQ?.structural).toBe(true);
     expect(structuralQ?.options).toEqual([]);
+  });
+
+  /**
+   * TICKET 6dbe783, end to end: the dashboard learns the third category
+   * the same way it learns `structural` -- from the wire, computed by the
+   * server, never re-derived in apps/web. Both questions are written by
+   * the real producer's own text through the real pause path and read
+   * back over HTTP, so a row that exists in the database is classified by
+   * exactly the code the live dashboard reads.
+   */
+  it("reports notYetActionable on a resume-choice row and not on an employer's field question", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    const produced = resumeChoiceFor({
+      resumes: [
+        { id: "r1", name: "First", fileName: "first.pdf", contentType: "application/pdf" },
+        { id: "r2", name: "Second", fileName: "second.pdf", contentType: "application/pdf" },
+      ],
+      scores: undefined,
+      tailored: null,
+    });
+    if (produced.kind !== "ask") throw new Error("expected an ask");
+    await pauseFixture(fixture, leaseId, [produced.question, ...fieldQuestion()]);
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+    const questions = body.jobs[0].questions;
+    expect(questions).toHaveLength(2);
+    const resumeQ = questions.find((q) => q.questionText === RESUME_CHOICE_QUESTION_TEXT);
+    const employerQ = questions.find((q) => q.questionText === EMPLOYER_QUESTION_TEXT);
+    expect(resumeQ?.notYetActionable).toBe(true);
+    // Answerable AND not actionable at the same time -- the options are
+    // still on the wire, because picking one is the only thing the user
+    // can do here and the dashboard still has to render it.
+    expect(resumeQ?.structural).toBe(false);
+    expect(resumeQ?.options).toHaveLength(2);
+    // The pauses a user CAN resolve are untouched by the new field.
+    expect(employerQ?.notYetActionable).toBe(false);
+    expect(employerQ?.structural).toBe(false);
   });
 
   /**
