@@ -406,12 +406,32 @@ export function questionDraftFor(question: ApplyBotQuestion): ApplyJobQuestionDr
     // paraphrase and never the accessible name.
     questionText: question.text,
     controlKind,
-    // Every question this function builds is a FIELD question -- it maps
-    // one of the form's own controls, from the plan's `questions` list
-    // (design §4.4 item 2's "one rule, two renderings"). A structural
-    // notice is never a plan question; see submission/plan.ts's
-    // submitRefusalQuestion for the only structural writer.
-    kind: "field",
+    // Every question this function builds maps one of the form's own
+    // controls, from the plan's `questions` list (design §4.4 item 2's "one
+    // rule, two renderings"). A structural notice is never a plan question;
+    // see submission/plan.ts's submitRefusalQuestion for the only
+    // structural writer.
+    //
+    // TICKET 439cdbb: ...but "one of the form's own controls" is not the
+    // same claim as "the user can answer it here", and this line used to
+    // say `kind: "field"` unconditionally, which made it that claim.
+    // `never_attestation` is refused on EVERY plan, on the label alone
+    // (fields/plan.ts:503-509, design §1 item 2), so the answer a `field`
+    // question invites is one the server never reads: the dashboard
+    // rendered the attestation as a Yes/No with Resume as its primary
+    // action, and each press re-planned, re-refused, appended a duplicate
+    // question and spent another $0.22-$0.24. The kind is what tells the
+    // dashboard which of those two things this row is; see
+    // jobs.ts's APPLY_JOB_QUESTION_KINDS.
+    //
+    // DELIBERATELY ONLY `never_attestation`, and that is a scope decision
+    // rather than a finding. Every reason in `fields/plan.ts`'s
+    // NEVER_ANSWER_REASONS re-fires on a re-plan the same way, so the
+    // futility is not attestation-specific -- but WHICH of them should stop
+    // offering an answer box is a product call, and 439cdbb's is scoped to
+    // the one Nicole has seen. A later ticket widening this set changes
+    // this expression and nothing else.
+    kind: question.reason === "never_attestation" ? "attestation" : "field",
   };
   if (kindTakesOptions(controlKind) && question.options.length > 0) {
     draft.options = question.options.map((option) => ({

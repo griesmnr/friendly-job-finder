@@ -71,6 +71,37 @@ type LoadState = { phase: "loading" } | { phase: "loaded"; jobs: ApplyBotPausedJ
 const INPUT_CLASS =
   "w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
+/**
+ * THE ATTESTATION COPY (ticket 439cdbb). Collected here rather than inlined
+ * because these three sentences ARE the fix -- the rest of this ticket is
+ * plumbing that gets them on screen.
+ *
+ * WHAT THEY DELIBERATELY DO NOT SAY. Nicole's position on attestations is
+ * open -- *"I don't know what the implications of attesting on my website
+ * that you're over 18 and attesting on another site"* (2026-12-30) -- so
+ * this copy describes what ApplyBot DOES, in the present tense, and never
+ * promises what it will always do. "ApplyBot doesn't tick a box that
+ * certifies something on your behalf" stays true if she later decides it
+ * may; "never will" would have to be retracted. Nothing here decides that
+ * question, and nothing here should read as though it had.
+ *
+ * "attestation" is her own word for these, so it is not jargon smuggled in
+ * from the design doc.
+ *
+ * NO COST FIGURE ON SCREEN, though the loop this fixes cost $0.22-$0.24 a
+ * press. "would only ask you the same thing again" is the part she can act
+ * on; a price tag reads as an alarm, and this section has already had one
+ * announcement-shaped prototype rejected as "pretty unsettling" (633c31a).
+ */
+const ATTESTATION_NOTICE =
+  "ApplyBot doesn't tick a box that certifies something on your behalf, so there's nothing to answer here. This one is yours to tick, on the employer's own form.";
+
+const RESUME_BLOCKED_BY_ATTESTATION =
+  "ApplyBot stops at an attestation every time it reads this form, so resuming would only ask you the same thing again. Open the application and finish it yourself.";
+
+/** Appended to the line above only when there is in fact a plan on screen to copy from. */
+const RESUME_BLOCKED_PLAN_SUFFIX = " Everything ApplyBot worked out is listed above.";
+
 /** What this job's company/role label should read, falling back honestly when the application isn't in the list this render has. */
 function applicationLabel(
   applicationId: string,
@@ -155,6 +186,15 @@ function renderFillValue(value: ApplyBotFillValue): string {
  * the same list, which was false on exactly the two pause kinds this
  * ticket was told to make render sensibly.
  */
+function planRowsToShow(
+  entries: readonly ApplyBotPlanEntry[],
+  questionTexts: ReadonlySet<string>,
+): ApplyBotPlanEntry[] {
+  return entries.filter(
+    (entry) => entry.action !== "ask" || !questionTexts.has(entry.question.text),
+  );
+}
+
 function PlanSummary({
   jobId,
   entries,
@@ -164,9 +204,7 @@ function PlanSummary({
   entries: ApplyBotPlanEntry[];
   questionTexts: ReadonlySet<string>;
 }) {
-  const rows = entries.filter(
-    (entry) => entry.action !== "ask" || !questionTexts.has(entry.question.text),
-  );
+  const rows = planRowsToShow(entries, questionTexts);
   if (rows.length === 0) return null;
   return (
     <ul data-testid={`applybot-plan-entries-${jobId}`} className="flex flex-col gap-1 text-sm">
@@ -830,6 +868,54 @@ export function ApplyBotNeedsInputSection({
           // summary's "already shown as a question" set is computed from the
           // same list the user sees.
           const questions = collapseRepeatedQuestions(job.questions);
+          /**
+           * TICKET 439cdbb -- is Resume futile on this job?
+           *
+           * ANY attestation row makes it futile, not only a job whose ONLY
+           * question is one. Re-planning re-reads every label on the form,
+           * so the unconditional refusal fires again however many of the
+           * OTHER questions she answered correctly -- and the mixed case is
+           * the likely one on a real posting (the Greenhouse form
+           * docs/applybot-form-filling.md §7.4 cites has two attestation
+           * boxes alongside ordinary fields). A gate written as "the only
+           * open question is an attestation" would leave the $0.22-$0.24
+           * loop live on exactly that form.
+           *
+           * READ FROM `job.questions`, NOT the collapsed list: the gate
+           * should see every row the job carries, including the duplicate
+           * attestations earlier futile resumes already appended, so it
+           * cannot depend on which row collapsing happens to keep.
+           *
+           * ANSWERED ROWS STILL COUNT, and the reason is the MECHANISM, not
+           * an observed population: an earlier draft of this comment claimed
+           * "Nicole's own database has answered question rows in it", which
+           * is false. MEASURED on 2026-12-30: 6 question rows across 4 jobs,
+           * and 0 of them answered (`answered_at IS NOT NULL` returns zero,
+           * and so does `answer IS NOT NULL`).
+           *
+           * What makes an answered attestation still count is that
+           * `loadAnswers` (api submission/index.ts) reads preferences and
+           * voluntary disclosures and NOTHING from
+           * `applybot_job_questions`, so a stored answer is never consumed
+           * and the next plan reaches the identical refusal. A gate written
+           * as "outstanding AND attestation" would therefore hand the whole
+           * loop back the moment she answered one -- which, before this
+           * ticket, the card invited her to do.
+           */
+          const blockedByAttestation = job.questions.some((question) => question.attestation);
+          const planRowsShown =
+            job.plan === null
+              ? 0
+              : planRowsToShow(
+                  job.plan.plan.entries,
+                  new Set(questions.map((question) => question.questionText)),
+                ).length;
+          const resumeBlockedReason = blockedByAttestation
+            ? planRowsShown > 0
+              ? RESUME_BLOCKED_BY_ATTESTATION + RESUME_BLOCKED_PLAN_SUFFIX
+              : RESUME_BLOCKED_BY_ATTESTATION
+            : null;
+          const resumeReasonId = `applybot-resume-blocked-${job.jobId}`;
           return (
             <div
               key={job.jobId}
@@ -941,6 +1027,35 @@ export function ApplyBotNeedsInputSection({
                     />
                   ))}
 
+                  {/*
+                    TICKET 439cdbb -- the disabled Resume's reason, shown
+                    rather than hidden.
+
+                    WHY A VISIBLE REASON AND A DISABLED BUTTON, instead of
+                    removing Resume from this card. Nicole's precedent is
+                    bfd1536, where she chose a disabled button carrying its
+                    own done-ness over a separate pill, and 3aa8f47 applied
+                    the same rule to the row button with her approval. A
+                    Resume that vanishes reads as the card losing a
+                    capability; a disabled one with a reason beside it reads
+                    as the state the job is actually in.
+
+                    ABOVE the buttons, not beside them: it is the reason the
+                    next control is inert, so it has to be read first. It
+                    sits above `actionError` for the same reason -- an error
+                    is about a press that just happened, and a press cannot
+                    happen here.
+                  */}
+                  {resumeBlockedReason !== null ? (
+                    <p
+                      id={resumeReasonId}
+                      data-testid={`applybot-resume-blocked-${job.jobId}`}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {resumeBlockedReason}
+                    </p>
+                  ) : null}
+
                   {actionError[job.jobId] ? (
                     <p
                       data-testid={`applybot-action-error-${job.jobId}`}
@@ -1010,13 +1125,33 @@ export function ApplyBotNeedsInputSection({
                       itself instead, so there is nothing left for a disable
                       to guard against and no state in which this button is
                       present but inert.
+
+                      TICKET 439cdbb ADDS ONE BACK, and the distinction
+                      matters because this button's history is two tickets
+                      of deleting exactly this. 988c9c9 and 17f7bf2 both
+                      removed a disable that guarded against a press which
+                      WOULD HAVE WORKED once the real defect was fixed --
+                      the answer was readable, or storable, and withholding
+                      Resume was a second step wearing a guard's clothes.
+                      This one guards against a press that cannot work at
+                      any point in the future: `fields/plan.ts` refuses an
+                      attestation on every plan, on the label alone, so
+                      re-planning reaches the identical refusal. There is no
+                      fix on the other side of it that would make the press
+                      productive -- only Nicole deciding ApplyBot may tick
+                      the box, which is hers and undecided.
+
+                      `aria-describedby` points at the reason paragraph
+                      above, so the explanation is attached to the control
+                      rather than merely near it.
                     */}
                     <Button
                       type="button"
                       size="sm"
                       variant="default"
                       data-testid={`applybot-resume-${job.jobId}`}
-                      disabled={resuming[job.jobId] === true}
+                      disabled={resuming[job.jobId] === true || blockedByAttestation}
+                      aria-describedby={resumeBlockedReason !== null ? resumeReasonId : undefined}
                       onClick={() => handleResume(job.jobId)}
                     >
                       {resuming[job.jobId] === true ? "Resuming…" : "Resume"}
@@ -1061,6 +1196,32 @@ function QuestionField({
   onChange: (value: string | string[]) => void;
 }) {
   const testIdBase = `applybot-question-${jobId}-${question.id}`;
+
+  /**
+   * TICKET 439cdbb -- an attestation renders as a NOTICE, not a control.
+   *
+   * Checked BEFORE `structural` only because it is the newer branch; the
+   * two are mutually exclusive by construction (one `kind` column, see
+   * `attestation`'s comment in shared). The copy differs because the
+   * situations differ: a structural pause has no question to answer
+   * anywhere, while this one is a real question the user CAN answer --
+   * on the employer's form, where it will actually be read.
+   *
+   * The employer's wording is still shown verbatim, and that is the whole
+   * point of showing it at all: the user has to recognise which box they
+   * are being told to tick themselves.
+   */
+  if (question.attestation) {
+    return (
+      <div
+        data-testid={`${testIdBase}-attestation`}
+        className="rounded-md border border-dashed border-border bg-muted/50 px-3 py-2 text-sm"
+      >
+        <p className="font-medium text-foreground">{question.questionText}</p>
+        <p className="mt-1 text-xs text-muted-foreground">{ATTESTATION_NOTICE}</p>
+      </div>
+    );
+  }
 
   if (question.structural) {
     return (

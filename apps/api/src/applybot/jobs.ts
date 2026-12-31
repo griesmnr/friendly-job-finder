@@ -834,23 +834,51 @@ export const APPLY_JOB_QUESTION_CONTROL_KINDS = [
 export type ApplyJobQuestionControlKind = (typeof APPLY_JOB_QUESTION_CONTROL_KINDS)[number];
 
 /**
- * The real discriminant between the two things this table stores (ticket
+ * The real discriminant between the things this table stores (ticket
  * fa0a422, replacing the `options.length === 0` convention -- see
  * `isStructuralPauseQuestion` below and migration
- * 1798900000000_applybot-question-kind.ts):
+ * 1798900000000_applybot-question-kind.ts; extended with `attestation` by
+ * ticket 439cdbb and migration
+ * 1799500000000_applybot-question-kind-attestation.ts):
  *
- *   - `field`      -- a question with a control shape and (where relevant)
+ *   - `field`       -- a question with a control shape and (where relevant)
  *                      options, which the user answers and ApplyBot
  *                      resumes with.
- *   - `structural` -- a notice about the FORM, not one of its fields (a
+ *   - `structural`  -- a notice about the FORM, not one of its fields (a
  *                      multi-page flow, an unresolvable submit control):
  *                      no answer exists for it at all.
+ *   - `attestation` -- one of the form's OWN controls, with a real visible
+ *                      label like any `field` question, that
+ *                      `fields/plan.ts` refuses unconditionally on every
+ *                      plan (`never_attestation`, design §1 item 2). The
+ *                      user may well answer it on the employer's form; what
+ *                      makes it its own kind is that ANSWERING IT HERE CAN
+ *                      NEVER HELP -- re-planning re-reads the same label and
+ *                      refuses again, so a resume buys an identical
+ *                      duplicate question and another field-mapping call
+ *                      ($0.22-$0.24), forever, until the job is abandoned.
+ *
+ * WHY NOT JUST `structural` (ticket 439cdbb, the reviewer's own suggestion,
+ * argued and declined). Routing an attestation to `structural` gets the
+ * no-input rendering for free, but `structural` means "there is no form
+ * field this came from at all" -- it is what licenses the dashboard to say
+ * "this is about how the application itself is built". An attestation came
+ * off a real control and carries that control's verbatim label, so the
+ * sentence would be false exactly where the user is reading it, and the
+ * dashboard would still need a second signal to tell the two notices apart.
+ * One more value in the column that already IS the discriminant is smaller
+ * than a convention layered on top of it.
+ *
+ * AND WHY `isStructuralPauseQuestion` STILL ANSWERS FALSE FOR IT: a
+ * structural pause's Resume behaviour is not being changed by that ticket.
+ * The two kinds are each unanswerable for their own reason and only one of
+ * them is in that ticket's scope.
  *
  * Every caller of `pauseApplyJobForQuestions` must say which one a
  * question is; there is no default, in code or in the schema (the column
  * is NOT NULL with no default past this migration).
  */
-export const APPLY_JOB_QUESTION_KINDS = ["field", "structural"] as const;
+export const APPLY_JOB_QUESTION_KINDS = ["field", "structural", "attestation"] as const;
 
 export type ApplyJobQuestionKind = (typeof APPLY_JOB_QUESTION_KINDS)[number];
 
@@ -1278,6 +1306,28 @@ export const STRUCTURAL_PAUSE_OPTIONS: readonly ApplyJobQuestionOption[] = [];
  */
 export function isStructuralPauseQuestion(question: Pick<ApplyJobQuestionDraft, "kind">): boolean {
   return question.kind === "structural";
+}
+
+/**
+ * True for a pause question that came off one of the form's OWN controls
+ * but which this product refuses unconditionally on every plan -- an
+ * accuracy attestation, a privacy-notice acknowledgement, a pre-approval
+ * (design §1 item 2; `fields/plan.ts`'s `never_attestation`). Ticket
+ * 439cdbb.
+ *
+ * Reads `kind` ONLY, for the same reason `isStructuralPauseQuestion` does:
+ * the label is matched ONCE, by the planner, and nothing downstream gets to
+ * re-decide it from the question text. A second reading of
+ * `ATTESTATION_PHRASES` -- in this file, in the route, or in the dashboard
+ * -- is the convention fa0a422 removed, re-introduced one layer up.
+ *
+ * WHAT IT IS FOR, which is NOT "hide the question": the dashboard still
+ * shows the employer's wording verbatim. It is for not offering the user a
+ * control whose answer the server will never read, and not offering Resume
+ * as though pressing it could get past it.
+ */
+export function isAttestationPauseQuestion(question: Pick<ApplyJobQuestionDraft, "kind">): boolean {
+  return question.kind === "attestation";
 }
 
 /**
