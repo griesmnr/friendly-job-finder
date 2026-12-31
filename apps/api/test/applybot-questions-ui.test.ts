@@ -11,6 +11,7 @@ import {
   claimNextApplyJob,
   enqueueApplyJob,
   findApplyJob,
+  isAttestationPauseQuestion,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
   listApplyJobsNeedingInputForUser,
@@ -282,6 +283,43 @@ describe("isStructuralPauseQuestion -- telling a form's SHAPE apart from one of 
     };
     expect(isStructuralPauseQuestion(disagreeing)).toBe(false);
   });
+
+  /** TICKET 439cdbb: the third kind is NOT structural, deliberately. */
+  it("is false for kind: 'attestation' -- that pause keeps its own rendering and its own Resume behaviour", () => {
+    expect(isStructuralPauseQuestion({ kind: "attestation" })).toBe(false);
+  });
+});
+
+/**
+ * TICKET 439cdbb -- `isAttestationPauseQuestion`, the one place the
+ * "nothing to answer HERE" rule lives for an attestation.
+ *
+ * Same posture as `isStructuralPauseQuestion`: `kind` only. The label is
+ * matched ONCE, by `fields/plan.ts`, and nothing downstream re-decides it
+ * from the question text -- a second reading of `ATTESTATION_PHRASES` in
+ * the route or the dashboard is the convention fa0a422 removed, rebuilt
+ * one layer up.
+ */
+describe("isAttestationPauseQuestion -- a real control the product refuses on every plan", () => {
+  it("is true for kind: 'attestation'", () => {
+    expect(isAttestationPauseQuestion({ kind: "attestation" })).toBe(true);
+  });
+
+  it("is false for 'field' and for 'structural'", () => {
+    expect(isAttestationPauseQuestion({ kind: "field" })).toBe(false);
+    expect(isAttestationPauseQuestion({ kind: "structural" })).toBe(false);
+  });
+
+  it("reads `kind` alone -- a question whose TEXT reads like an attestation but whose kind is 'field' is not one", () => {
+    // This is the case that would be wrong if any layer below the planner
+    // re-matched the phrase list for itself.
+    const looksLikeOne: ApplyJobQuestionDraft = {
+      questionText: "I certify that the information provided is accurate and complete.",
+      kind: "field",
+      controlKind: "choice",
+    };
+    expect(isAttestationPauseQuestion(looksLikeOne)).toBe(false);
+  });
 });
 
 /**
@@ -392,6 +430,50 @@ describe("questionDraftFor (submission/types.ts) -- the boundary a boolean quest
     expect(draft.options).toEqual([{ value: "yes", label: "Yes" }]);
     expect(draft.kind).toBe("field");
   });
+
+  /**
+   * TICKET 439cdbb -- the line above USED to read `kind: "field"`
+   * unconditionally, and these two tests are what make the revert visible.
+   *
+   * The defect was not in the never-attest rule (`fields/plan.ts` refuses
+   * an attestation on every plan, which two reviewers verified) -- it was
+   * that the refusal reached the dashboard wearing a FIELD question's
+   * clothes, so the dashboard offered a Yes/No and Resume for an answer no
+   * part of the server ever reads. Each press re-planned, re-refused,
+   * appended a duplicate question and spent another $0.22-$0.24.
+   */
+  it("marks a `never_attestation` question `attestation`, not `field`", () => {
+    const draft = questionDraftFor(
+      booleanPlanQuestion({
+        controlId: "c-certify",
+        text: "I certify that the information provided is accurate and complete.",
+        reason: "never_attestation",
+        preferenceKey: null,
+      }),
+    );
+    expect(draft.kind).toBe("attestation");
+    expect(isAttestationPauseQuestion({ kind: draft.kind })).toBe(true);
+    // Still NOT structural: it came off one of the form's own controls and
+    // carries that control's verbatim label, which is the one thing
+    // `structural` promises is not the case.
+    expect(isStructuralPauseQuestion({ kind: draft.kind })).toBe(false);
+    // And the label is still verbatim (§6.8) -- a notice is not a paraphrase.
+    expect(draft.questionText).toBe(
+      "I certify that the information provided is accurate and complete.",
+    );
+  });
+
+  it("leaves every OTHER ask reason a `field` question -- including the other never-answer ones", () => {
+    // 439cdbb's scope line, pinned: the whole NEVER_ANSWER_REASONS family
+    // re-fires on a re-plan the same way an attestation does, but widening
+    // this mapping is a product call nobody has made. If a later ticket
+    // widens it, this test is the one that says so out loud.
+    for (const reason of ["never_own_words", "bundled_consent", "no_stored_answer"] as const) {
+      const draft = questionDraftFor(booleanPlanQuestion({ reason }));
+      expect(draft.kind).toBe("field");
+      expect(isAttestationPauseQuestion({ kind: draft.kind })).toBe(false);
+    }
+  });
 });
 
 /**
@@ -405,7 +487,7 @@ describe("questionDraftFor (submission/types.ts) -- the boundary a boolean quest
  * rejection, don't assume it" means hitting Postgres with the bad value,
  * not trusting the type checker.
  */
-describe("applybot_job_questions.kind -- NOT NULL with a two-value CHECK", () => {
+describe("applybot_job_questions.kind -- NOT NULL with a three-value CHECK", () => {
   async function insertRawQuestion(
     fixture: Fixture,
     kind: string | null,
@@ -424,7 +506,7 @@ describe("applybot_job_questions.kind -- NOT NULL with a two-value CHECK", () =>
     }
   }
 
-  it("rejects a kind outside 'field' | 'structural' with a CHECK violation (23514)", async () => {
+  it("rejects a kind outside 'field' | 'structural' | 'attestation' with a CHECK violation (23514)", async () => {
     const fixture = await makeJob();
     const result = await insertRawQuestion(fixture, "bogus");
     expect(result.code).toBe("23514");
@@ -437,12 +519,22 @@ describe("applybot_job_questions.kind -- NOT NULL with a two-value CHECK", () =>
     expect(result.code).toBe("23502");
   });
 
-  it("accepts both legal values, 'field' and 'structural'", async () => {
+  /**
+   * WIDENED BY TICKET 439cdbb, not rewritten: this test used to read
+   * "accepts both legal values, 'field' and 'structural'" and asserted
+   * exactly those two. `'attestation'` is the third
+   * (1799500000000_applybot-question-kind-attestation.ts), and it is
+   * asserted HERE, against Postgres, for the reason this whole describe
+   * exists -- `ApplyJobQuestionDraft["kind"]` refusing a bad value at
+   * compile time proves nothing about a write that bypasses TypeScript.
+   */
+  it("accepts all three legal values, 'field', 'structural' and 'attestation'", async () => {
     const fixture = await makeJob();
     expect(await insertRawQuestion(fixture, "field", 1)).toEqual({});
     expect(await insertRawQuestion(fixture, "structural", 2)).toEqual({});
+    expect(await insertRawQuestion(fixture, "attestation", 3)).toEqual({});
     const questions = await listApplyJobQuestions(fixture.userId, fixture.jobId);
-    expect(questions.map((q) => q.kind)).toEqual(["field", "structural"]);
+    expect(questions.map((q) => q.kind)).toEqual(["field", "structural", "attestation"]);
   });
 });
 
@@ -720,6 +812,50 @@ describe("GET /applybot/jobs/needs-input", () => {
     expect(structuralWithOptions?.structural).toBe(true);
     expect(fieldWithEmptyOptions?.options).toEqual([]);
     expect(fieldWithEmptyOptions?.structural).toBe(false);
+  });
+
+  /**
+   * TICKET 439cdbb -- `attestation` on the wire, from the row's own `kind`.
+   *
+   * Asserted over HTTP rather than on `toQuestionResponse` directly because
+   * the dashboard reads the FIELD, not the predicate, and because both read
+   * paths funnel through that one mapper (this list route and the answers
+   * route's echo) -- a plan-join alternative would have got the second one
+   * wrong, since that route never loads the plan.
+   */
+  it("marks an attestation row `attestation` and not `structural`, with an ordinary field question as the control", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, [
+      ...booleanFieldQuestion("Are you willing to relocate?"),
+      {
+        questionText: "I certify that the information provided is accurate and complete.",
+        controlKind: "choice",
+        kind: "attestation",
+      },
+    ]);
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+    const questions = body.jobs[0].questions;
+    expect(questions).toHaveLength(2);
+    const relocate = questions.find((q) => q.questionText === "Are you willing to relocate?");
+    const certify = questions.find((q) => (q.questionText as string).startsWith("I certify"));
+
+    expect(certify?.attestation).toBe(true);
+    expect(certify?.structural).toBe(false);
+    // The employer's wording survives the trip verbatim -- the notice shows
+    // it, so the user can recognise which box is theirs to tick.
+    expect(certify?.questionText).toBe(
+      "I certify that the information provided is accurate and complete.",
+    );
+
+    // THE CONTROL, in the same response: an ordinary question is untouched.
+    expect(relocate?.attestation).toBe(false);
+    expect(relocate?.structural).toBe(false);
   });
 
   it("returns an empty list for a user with nothing paused", async () => {

@@ -2249,4 +2249,272 @@ describe("ApplyBotNeedsInputSection", () => {
       expect((again[1] as HTMLInputElement).checked).toBe(true);
     });
   });
+
+  /**
+   * TICKET 439cdbb -- the attestation ApplyBot can never tick.
+   *
+   * THE FIXTURE IS THE POINT OF THESE TESTS, so it is worth saying what it
+   * is: `controlKind: "choice"` with `options: null` is EXACTLY the shape
+   * that renders as a Yes/No everywhere else in this file (see "renders an
+   * ordinary yes/no field question with Yes/No buttons"). The only thing
+   * separating the two is `attestation`, which is what makes these tests
+   * redden when `questionDraftFor`'s kind reverts rather than merely
+   * asserting that a notice can be rendered at all.
+   */
+  describe("an attestation ask (ticket 439cdbb)", () => {
+    const ATTESTATION_LABEL = "I certify that the information provided is accurate and complete.";
+
+    function attestationQuestion(
+      overrides: Partial<ApplyBotPausedQuestionResponse> = {},
+    ): ApplyBotPausedQuestionResponse {
+      return makeQuestion({
+        id: "q-attest",
+        questionText: ATTESTATION_LABEL,
+        controlKind: "choice",
+        options: null,
+        attestation: true,
+        ...overrides,
+      });
+    }
+
+    function yearsQuestion(
+      overrides: Partial<ApplyBotPausedQuestionResponse> = {},
+    ): ApplyBotPausedQuestionResponse {
+      return makeQuestion({
+        id: "q-years",
+        questionText: "How many years of Postgres experience do you have?",
+        controlKind: "text",
+        ...overrides,
+      });
+    }
+
+    it("renders as a notice carrying the employer's own wording, not as an answerable yes/no", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [attestationQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const notice = await screen.findByTestId("applybot-question-job-1-q-attest-attestation");
+      // VERBATIM, still: the user has to recognise which box is theirs.
+      expect(notice).toHaveTextContent(ATTESTATION_LABEL);
+      expect(notice).toHaveTextContent("This one is yours to tick, on the employer's own form.");
+
+      // And NOT as any of the answerable renderings. The yes/no pair is the
+      // one this fixture would otherwise have produced.
+      expect(
+        screen.queryByTestId("applybot-question-job-1-q-attest-boolean"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("applybot-question-job-1-q-attest-boolean-yes"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("applybot-question-job-1-q-attest-boolean-no"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("applybot-question-job-1-q-attest-choice"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-question-job-1-q-attest")).not.toBeInTheDocument();
+      // Not the OTHER notice either -- a structural pause says "this is
+      // about how the application itself is built", which is false of a
+      // real control with a real label.
+      expect(
+        screen.queryByTestId("applybot-question-job-1-q-attest-structural"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("disables Resume, says why, and attaches the reason to the button", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [attestationQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const resume = await screen.findByTestId("applybot-resume-job-1");
+      expect(resume).toBeDisabled();
+
+      // SHOWN, not hidden (bfd1536's precedent: the disabled control
+      // carries its own reason rather than a pill carrying it elsewhere).
+      const reason = screen.getByTestId("applybot-resume-blocked-job-1");
+      expect(reason).toHaveTextContent("resuming would only ask you the same thing again");
+      expect(reason).toHaveTextContent("Open the application and finish it yourself.");
+      expect(resume.getAttribute("aria-describedby")).toBe("applybot-resume-blocked-job-1");
+
+      // And the card does NOT lose a capability silently: Resume is still
+      // on screen, and so are the other two actions.
+      expect(screen.getByTestId("applybot-save-answers-job-1")).toBeInTheDocument();
+      expect(screen.getByTestId("applybot-abandon-job-1")).toBeInTheDocument();
+    });
+
+    it("spends nothing when Resume is pressed: no resume call, no answers call, no duplicate question", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [attestationQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const resume = await screen.findByTestId("applybot-resume-job-1");
+
+      // Three presses, which is what the loop looked like: each one used to
+      // re-plan, re-refuse, append an ordinal-continuing copy of this same
+      // question and spend another $0.22-$0.24 of field mapping.
+      fireEvent.click(resume);
+      fireEvent.click(resume);
+      fireEvent.click(resume);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // THE CALL COUNT, not a reading of the code: `resumeApplyBotJob` is
+      // what queues the run that makes the field-mapping call, and
+      // `answerApplyBotJobQuestions` is what would store an answer the
+      // server never reads.
+      expect(mockResume).toHaveBeenCalledTimes(0);
+      expect(mockAnswer).toHaveBeenCalledTimes(0);
+
+      // Still exactly one notice on screen, and the card is still there --
+      // nothing was appended and nothing vanished as though it had worked.
+      expect(screen.getAllByTestId("applybot-question-job-1-q-attest-attestation")).toHaveLength(1);
+      expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+    });
+
+    it("stays blocked when the attestation is one question among several, and still saves the others", async () => {
+      // THE LIKELY REAL CASE: the Greenhouse form docs §7.4 cites has two
+      // attestation boxes ALONGSIDE ordinary fields. A gate written as "the
+      // only open question is an attestation" leaves the loop live here.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                yearsQuestion(),
+                attestationQuestion(),
+                attestationQuestion({ id: "q-attest-2", questionText: "I agree to the terms." }),
+              ],
+            }),
+          ],
+        },
+      });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: {
+          questions: [yearsQuestion({ answer: "6", answeredAt: "2026-12-30T00:00:00.000Z" })],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      expect(await screen.findByTestId("applybot-resume-job-1")).toBeDisabled();
+      expect(screen.getByTestId("applybot-resume-blocked-job-1")).toBeInTheDocument();
+
+      // The ordinary question is STILL an ordinary question -- answerable.
+      const input = screen.getByTestId("applybot-question-job-1-q-years");
+      fireEvent.change(input, { target: { value: "6" } });
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      // HER ANSWER STILL SAVES (17f7bf2 made that work; this must not
+      // regress it). Only the answerable one is sent: the attestation has
+      // no control to draft an answer into.
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-years", answer: "6" }]),
+      );
+      expect(mockAnswer).toHaveBeenCalledTimes(1);
+      // Saving is independent of resuming: no run was queued by it.
+      expect(mockResume).toHaveBeenCalledTimes(0);
+    });
+
+    it("leaves a job with no attestation exactly as it was -- Resume enabled, pressed, and it runs", async () => {
+      // THE REGRESSION A NAIVE GATE CAUSES. Nothing about this job changed.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [yearsQuestion()] })] },
+      });
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [yearsQuestion()] } });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const resume = await screen.findByTestId("applybot-resume-job-1");
+      expect(resume).not.toBeDisabled();
+      expect(resume.getAttribute("aria-describedby")).toBeNull();
+      expect(screen.queryByTestId("applybot-resume-blocked-job-1")).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId("applybot-question-job-1-q-years"), {
+        target: { value: "6" },
+      });
+      fireEvent.click(resume);
+      await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-years", answer: "6" }]);
+    });
+
+    it("leaves a STRUCTURAL pause's Resume enabled too -- that pause is not this ticket's", async () => {
+      // The two kinds are both unanswerable and only one of them is in
+      // scope; broadening the gate to `structural` would change a shipped
+      // behaviour nobody asked to change.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  id: "q-structural",
+                  questionText: "This application has more than one page.",
+                  controlKind: "choice",
+                  options: [],
+                  structural: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      expect(await screen.findByTestId("applybot-resume-job-1")).not.toBeDisabled();
+      expect(screen.queryByTestId("applybot-resume-blocked-job-1")).not.toBeInTheDocument();
+    });
+
+    it("still renders the plan's would-be answers beside the notice, and points her at them", async () => {
+      // §7.2's "every answer it would have given" is the useful half of this
+      // pause: on an attestation posting ApplyBot types NOTHING into the
+      // form, so this list is the whole of what she gets from the run.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [makeJob({ questions: [attestationQuestion()], plan: makePlan() })],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const entries = await screen.findByTestId("applybot-plan-entries-job-1");
+      expect(entries).toHaveTextContent("First name");
+      expect(screen.getByTestId("applybot-plan-entry-fill-job-1-c-first-name")).toBeInTheDocument();
+      // ...and the reason line sends her to them, since they are there.
+      expect(screen.getByTestId("applybot-resume-blocked-job-1")).toHaveTextContent(
+        "Everything ApplyBot worked out is listed above.",
+      );
+    });
+
+    it("does not promise a plan she has not got", async () => {
+      // `plan` is nullable on the wire, and PlanSummary renders nothing when
+      // there are no rows. The copy must not point above at an empty space.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [attestationQuestion()], plan: null })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const reason = await screen.findByTestId("applybot-resume-blocked-job-1");
+      expect(reason).toHaveTextContent("Open the application and finish it yourself.");
+      expect(reason).not.toHaveTextContent("listed above");
+    });
+  });
 });
