@@ -1493,7 +1493,7 @@ vendor, not a theoretical one.
 | **Pay expectation ApplyBot cannot derive** | compensation vocabulary in the label, and either `salaryAsk IS NULL` or (`salaryAsk` is range-relative and no range was parsed from the posting) | Three of `a2830b9`'s four options are range-relative, and the fourth is NULL-able with no "don't ask" choice. Two different uncertainties with two different fixes — worked through in §4.4. |
 | **Page content contradicts stored preferences** | the plan builder finds a required answer that contradicts a stored preference (e.g. computed ask < `minAnnualSalaryUsd`; posting requires on-site and `officeDaysOk` is false) | The epic's "default to pause rather than guess whenever page content and stored preferences appear to conflict". |
 | **Prompt-injection attempt** | page text that reads as an instruction never reaches the model (§3) — but if layer 4 returns a `preferenceKey` the rule table forbids for that control, record it and pause | Makes an attempted injection a visible event rather than a silent one. |
-| **Posting gone / closed / no form** | HTTP status, or no form found after resolution | `failed`, **not** `needs_human` — there is no form to pause on at all, not even a structural notice. Same reasoning as `SsrfBlockedError` being a hard failure. **Corrected 2026-12-29: the original reasoning said "there is nothing the user can answer," which reads as though `needs_human` always means something answerable — §6.8 (`17f5e3d`) distinguishes field questions from structural notices precisely because it does not. This row's rule is unaffected; a gone posting has nothing to pause on, of either kind.** |
+| **Posting gone / closed / no form** | HTTP status, or no form found after resolution | `failed`, **not** `needs_human` — there is no form to pause on at all, not even a structural notice. Same reasoning as `SsrfBlockedError` being a hard failure. **Corrected 2026-12-29: the original reasoning said "there is nothing the user can answer," which reads as though `needs_human` always means something answerable — §6.8 (`17f5e3d`) distinguishes field questions from structural notices precisely because it does not. This row's rule is unaffected; a gone posting has nothing to pause on, of any kind.** **Corrected 2026-12-31 (`dc30e68`): §6.8 now distinguishes three kinds, not two — `439cdbb` added `attestation` — so "of either kind" above is corrected to "of any kind." The row's rule is unaffected by the third kind, not threatened by it: a gone posting has nothing to pause on regardless of how many kinds exist.** |
 
 **The attestation carve-out, and why it is needed.** The attestation
 vocabulary above contains *consent*, which would match the one consent
@@ -1522,6 +1522,10 @@ version. The parts that misled are marked where they stood, not deleted.
 **One correction to that sentence, 2026-12-29: the second bullet's `error`
 rationale was condensed on the first pass, which read as the same thing as
 deleting it and was reported that way in review. Restored below.***
+**Corrected 2026-12-31 (ticket `dc30e68`): "it is two" was true when
+written and is not true now. `439cdbb` (merged `32e8a8df`) added a third
+kind, `attestation` — this section went un-amended for it, which is what
+`dc30e68` exists to fix. See the second bullet below for all three.**
 
 - Status `needs_human`, phase pre-submit, `submit_attempted_at IS NULL` →
   structurally resumable (§5.3). **Corrected 2026-12-28: that is true of
@@ -1533,18 +1537,39 @@ deleting it and was reported that way in review. Restored below.***
   does not, because the row's resumability and the user's ability to make
   progress are not the same fact. See the second bullet for the split, and
   §5.3 for the row-level guarantee itself, which this amendment does not
-  change.
+  change. **Corrected 2026-12-31 (`dc30e68`): "the two kinds below" is now
+  three. An attestation row is resumable in exactly the §5.3 row-level
+  sense the other two are — the schema does not distinguish it — but
+  resuming it does not get the user anywhere either, for the same reason a
+  structural notice doesn't: the dashboard disables Resume on any job
+  carrying one (`blockedByAttestation`,
+  `ApplyBotNeedsInputSection.tsx`), so the user is never offered the
+  attempt in the first place. See the second bullet's third item.**
 - A durable, structured reason — and, as of `fa0a422` (merged), the reason
   comes in one of **two kinds**, carried by the explicit, CHECK-constrained
   `applybot_job_questions.kind` column (`'field' | 'structural'`, NOT NULL
   — migration `1798900000000_applybot-question-kind.ts`), not by a
   convention over an empty `options` array:
+  **Corrected 2026-12-31 (`dc30e68`): "two kinds" and the two-value CHECK
+  were both true of `fa0a422` and are not true of `main` now. `439cdbb`
+  (merged `32e8a8df`) added a third, `attestation`, and migration
+  `1799500000000_applybot-question-kind-attestation.ts` widened the CHECK
+  to `'field' | 'structural' | 'attestation'`. `APPLY_JOB_QUESTION_KINDS`
+  in `apps/api/src/applybot/jobs.ts` is the authority on the live list.
+  The two bullets below are unchanged; a third is added after them.**
   - **A field question** — "Years of experience with Python?" — is what
     this bullet originally described, and every clause of the original
     text is true of this kind only: the question text **exactly as the
     user would read it on the form**, the control shape (text / choice /
     multi-choice / file / date), and the option list where there is one.
     The user answers it, and the answer is what resuming consumes.
+    **Corrected 2026-12-31 (`dc30e68`): "the answer is what resuming
+    consumes" is the design intent, not the measured behaviour. `551ddf0`
+    (open) found that `loadAnswers` reads preferences and voluntary
+    disclosures only — a stored answer is read back into planning for
+    exactly one field question, the résumé choice
+    (`findAnsweredResumeChoice`, `submission/index.ts`), and for no other.
+    Not solved or explained here; see that ticket.**
   - **A structural notice** — a multi-page form (§6.5) or a submit control
     that submit-control resolution, using the adapter's declared probe,
     could not resolve — has none of that. There is no control shape, no
@@ -1568,13 +1593,36 @@ deleting it and was reported that way in review. Restored below.***
     yet.** Until it lands, a structural pause's only other exit is
     finishing the application outside ApplyBot, on the apply link the plan
     recorded.
+  - **An attestation** — **added 2026-12-31 (`dc30e68`), `439cdbb`'s own
+    kind, missing here since it shipped.** Off a real control with a real,
+    visible label, like a field question — not off the form's shape, like
+    a structural notice — but one `fields/plan.ts` refuses unconditionally
+    on every plan (`never_attestation`, §7.4, design §1 item 2), because
+    answering it here cannot help while that refusal stands: re-planning
+    re-reads the same label and refuses again. The dashboard renders it
+    as a notice, not a control — `QuestionField` in
+    `ApplyBotNeedsInputSection.tsx` checks
+    `question.attestation` before `question.structural` — showing the
+    employer's wording verbatim beside a line saying ApplyBot does not tick
+    it and there is nothing to answer here. **Resume is disabled on any
+    job carrying one of these rows** (`blockedByAttestation`, read from
+    every question on the job, not only an unresolved one — re-planning
+    reaches the same refusal whether or not the user already answered the
+    others), with its own reason shown beside the disabled button rather
+    than the button simply vanishing. Whether ApplyBot should ever tick
+    one is a live, undecided question — `a4fd1a7` — and nothing in this
+    bullet answers it; the present tense above ("refuses", "doesn't tick")
+    describes the current build, not a permanent commitment either way.
 
-  The existing `error` text column is the wrong home for either kind of
-  reason — it is a human sentence, and `applybot_jobs_error_explains_status`
-  requires one. `error` stays the one-line summary; the questions — of
-  either kind — live in their own table (`applybot_job_questions`, one row
-  per question, FK to the job), which is also the shape a later answer
-  bank can read (§4.3).
+  The existing `error` text column is the wrong home for any of these three
+  kinds of reason — it is a human sentence, and
+  `applybot_jobs_error_explains_status` requires one. `error` stays the
+  one-line summary; the questions — of any kind — live in their own table
+  (`applybot_job_questions`, one row per question, FK to the job), which
+  is also the shape a later answer bank can read (§4.3). **"either kind"
+  corrected to "any of these three kinds" 2026-12-31 (`dc30e68`); the
+  claim itself (wrong table for the reason, one row per question
+  regardless of kind) needed no change.**
 - The fill plan is recorded alongside, so the user sees what ApplyBot *did*
   decide, not only what it got stuck on. That is the reviewable artifact
   `prep_only` needs (§7.2) and it is also the best possible debugging
@@ -1582,8 +1630,11 @@ deleting it and was reported that way in review. Restored below.***
   unmet when `b1f1a40` was first submitted — the plan was fetched and only
   its apply URL rendered — and the ticket's own review caught the gap
   before merge; the dashboard now renders the plan's fill and skip entries
-  alongside the questions, of either kind, so this bullet reads correctly
-  against what is on `main` and needs no further change.
+  alongside the questions, of any kind, so this bullet reads correctly
+  against what is on `main` and needs no further change. **"either kind"
+  corrected to "any kind" 2026-12-31 (`dc30e68`); the claim itself (the
+  plan renders alongside the questions regardless of kind) needed no
+  change.**
 
 ---
 
