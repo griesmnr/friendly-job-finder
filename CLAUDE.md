@@ -474,6 +474,13 @@ default.
   legal reasons."* So submit-on-behalf means *fill everything fillable, pause
   at the attestation, the user clears it, then submit*. Not unattended
   end-to-end submission, and on most real postings it never will be.
+  **Corrected 2026-12-30 (`3d38caf`): "the user clears it, then submit"
+  reads as one continuous flow — pause, user clears, ApplyBot resumes and
+  submits.** It is not: the pause ENDS the job and nothing stays open to
+  step into, so the user finishes that application themselves, in their
+  own browser. Her decision to let ApplyBot submit is unchanged — only this
+  sentence's mechanics were wrong. See `docs/applybot-form-filling.md`
+  §7.4 for the code.
 - **The write-once `submit_attempted_at` trigger** (migration
   `1798700000000`, `ENABLE ALWAYS`) guarantees at most ONE submit attempt per
   application. **This decision makes that guarantee more important, not less.
