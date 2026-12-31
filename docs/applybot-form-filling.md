@@ -1848,6 +1848,30 @@ The right way to say that to a friend is not an apology:
 > haven't read it. On a lot of applications that is the last box, so
 > ApplyBot does everything else and hands it to you finished.*
 
+**CORRECTED 2026-12-30 (`3d38caf`): "hand the last click back to the user"
+and "hands it to you finished" read as though ApplyBot fills a live session
+and the user taps one remaining button in it, or as though a dashboard
+answer could resolve the attestation and leave only the click. Neither is
+what happens, and the gap got more dangerous to leave uncorrected once
+`fbf4c11` shipped fill-and-submit, because now there IS a dashboard answer
+for nearly everything else on the form.** `loadAnswers`
+(`submission/index.ts`) loads the user's preferences and voluntary
+disclosures only; nothing in `plan` or `fill` resolves an attestation from a
+stored answer. `fields/plan.ts`'s attestation check always returns
+`unanswered("never_attestation", ...)` for a label matching
+`ATTESTATION_PHRASES`, with the one carve-out
+(an unbundled `backgroundCheckConsent`, resolved `agreed`) excluded from
+that check rather than answered by it (§6.7's ordering). And the pause does
+not hold a session open for the user to step into: `pauseApplyJobForQuestions`
+ends the job (`finished_at = now()`), consistent with §5.0's own reasoning
+for why a filled, unsubmittable form is thrown away rather than kept —
+*"throw all of it away when the context closes."* **What actually happens:
+the job stops there, and the user finishes that application themselves, in
+their own browser — not a continuation of anything ApplyBot held open.**
+Consistent with the never-attest decision above; the defect was in the
+sentence, not the behaviour. Found by the `fable` reviewer of `fbf4c11` and
+filed separately rather than fixed in that pass.
+
 Which is, usefully, the same shape as §1's closing paragraph and the same
 shape as `prep_only` (§7.2). The three independent reasons ApplyBot stops
 short of submitting — a user's chosen mode, a destination policy default,
