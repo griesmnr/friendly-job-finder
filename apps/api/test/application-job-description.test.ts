@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type Anthropic from "@anthropic-ai/sdk";
 import type { ApplicationJobDescriptionResponse } from "@friendly-job-finder/shared";
 import type { FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -17,8 +18,10 @@ import {
   findTailoringJobDescriptionForUser,
   findUnscoredScorePairsForUser,
   linkResumeToUser,
+  saveApplicationJobDescriptionForUser,
   setSelectedResumesForScoring,
 } from "../src/db/queries.js";
+import type { AnthropicMessagesClient } from "../src/integrations/anthropic/client.js";
 import { buildJobSuffix } from "../src/matching/scoring.js";
 import type { ScorableJob, ScoredJobFields } from "../src/matching/scoring.js";
 import { createScoringClaims } from "../src/matching/scoringClaims.js";
@@ -1139,3 +1142,576 @@ async function scoreRowCount(applicationId: string): Promise<number> {
   );
   return result.rows[0].n;
 }
+
+// ---------------------------------------------------------------------------
+// TICKET 8c8a3f8: THE SAVE NOW SCHEDULES THE SCORING.
+//
+// Everything above this line proves the tier change -- the text saves, the
+// pair becomes visible to findUnscoredScorePairsForUser, and a sweep run BY
+// HAND against it writes a real score row. Every one of those is true and not
+// one of them asks whether anything TRIGGERS. It did not: sweepMissingScores
+// had exactly one caller (the end of a search run), so Nicole pasted a
+// recruiter-sent description onto a row whose account had not searched for a
+// week and reported "I think it might have hung". Nothing hung and nothing
+// started.
+//
+// So the criterion these tests exist for is "a score row appears WITHOUT ANY
+// SEARCH RUN" -- no createSearchScheduler.trigger(), no runJobSearch, no
+// hand-called sweepMissingScores anywhere below. The only thing that happens
+// is a PUT.
+//
+// STILL NOT ONE LIVE ANTHROPIC CALL. Every client below is a hand-written
+// AnthropicMessagesClient fake (same pattern as test/search-scheduler.ts's
+// fakeAnthropicClient); test/setup/no-live-anthropic.ts is the backstop. The
+// fakes here count and gate calls, which is what makes "no call the save did
+// not ask for" an assertion rather than an intention.
+// ---------------------------------------------------------------------------
+
+type BetaMessage = Anthropic.Beta.Messages.BetaMessage;
+
+/** A well-formed scoring reply -- the shape parseScoringResponse expects.
+ * Same payload shape as test/search-scheduler.test.ts's GOOD_SCORE_REPLY. */
+function scoringReply(): BetaMessage {
+  return {
+    id: "msg_8c8a3f8",
+    type: "message",
+    role: "assistant",
+    model: "claude-sonnet-5-5",
+    content: [
+      {
+        type: "text",
+        citations: null,
+        text: JSON.stringify({
+          components: {
+            skillsMatch: 64,
+            experienceDepth: 64,
+            domainFit: 64,
+            keywordCoverage: 64,
+          },
+          rationale: "Keeps widgets upright for a living.",
+          levelFit: "well_matched",
+          levelFitNote: "",
+          strengths: ["Runbooks"],
+          gaps: [],
+        }),
+      },
+    ],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    stop_details: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  } as unknown as BetaMessage;
+}
+
+/**
+ * A fake client that records every request and can be made to HOLD each one
+ * until `open()` -- which is what makes "the 200 did not wait for scoring" a
+ * measurement: with the gate shut, a response that arrives while a call is
+ * provably still in flight cannot have waited for it.
+ *
+ * `gated: false` resolves immediately and is the plain counting client.
+ */
+function fakeScoringClient(gated: boolean) {
+  const requests: Anthropic.Beta.Messages.MessageCreateParamsNonStreaming[] = [];
+  let active = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create(params) {
+          requests.push(params);
+          active += 1;
+          if (gated) await gate;
+          active -= 1;
+          return scoringReply();
+        },
+      },
+    },
+  };
+  return {
+    client,
+    requests,
+    callCount: () => requests.length,
+    active: () => active,
+    open: () => release(),
+  };
+}
+
+/** A fake client whose every call rejects, for the "a failing scorer must
+ * not fail the save" criterion. */
+function rejectingScoringClient() {
+  let calls = 0;
+  const client: AnthropicMessagesClient = {
+    beta: {
+      messages: {
+        async create() {
+          calls += 1;
+          // Named, not anonymous: describeError logs only the class name, so
+          // this is what a reader of the log would see.
+          const err = new Error("fake scorer refuses");
+          err.name = "FakeScorerError";
+          throw err;
+        },
+      },
+    },
+  };
+  return { client, callCount: () => calls };
+}
+
+/** buildApp with scoring WIRED -- the production shape, minus the network.
+ * `newApp()` above deliberately leaves anthropicClient null (scoring off),
+ * which is why every test in this block builds its own. */
+function newScoringApp(client: AnthropicMessagesClient): FastifyInstance {
+  const app = buildApp({ logger: false, anthropicClient: client });
+  activeApps.push(app);
+  return app;
+}
+
+/**
+ * Polls `predicate` until it is true. Scoring on save is fire-and-forget by
+ * design, so there is no promise for a test to await -- the only honest way
+ * to observe it is to watch for its effect, which is also the only way the
+ * user observes it.
+ *
+ * Fails with `label` rather than a bare timeout, because "the row never
+ * appeared" and "the call was never made" are different defects.
+ */
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for: ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** Links a SECOND (and third) resume to a user `signIn` has already set up,
+ * and checks the given set for scoring. Returns the checked ids. */
+async function checkResumes(userId: string, extraNames: string[]): Promise<string[]> {
+  for (const [index, name] of extraNames.entries()) {
+    const hash = `jd-extra-resume-${userId}-${index}`;
+    await createAnonymousResumeUpload({
+      correlationTokenHash: hash,
+      fileName: `${name}.pdf`,
+      contentType: "application/pdf",
+      fileBytes: Buffer.from(`%PDF-1.4 ${name}`),
+      name,
+    });
+    expect(await linkResumeToUser(hash, userId)).toBe(true);
+  }
+  const all = await pool.query<{ id: string }>(
+    "SELECT id::text AS id FROM resumes WHERE user_id = $1 ORDER BY created_at, id",
+    [userId],
+  );
+  const ids = all.rows.map((row) => row.id);
+  expect((await setSelectedResumesForScoring(userId, ids)).ok).toBe(true);
+  return ids;
+}
+
+/** A second INVENTED description, so a request's payload can be attributed to
+ * one application rather than the other. */
+const OTHER_FIXTURE_JD = [
+  "Sprocket Calibration Lead",
+  "",
+  "You will own the calibration bench and the queue in front of it.",
+].join("\n");
+
+/** Every score row for one application, as (resume id, match score). */
+async function scoreRows(applicationId: string): Promise<Array<[string, number]>> {
+  const result = await pool.query<{ resume_id: string; match_score: number }>(
+    "SELECT resume_id::text AS resume_id, match_score FROM application_resume_scores WHERE application_id = $1 ORDER BY resume_id",
+    [applicationId],
+  );
+  return result.rows.map((row) => [row.resume_id, row.match_score]);
+}
+
+describe("PUT /applications/:id/job-description -- IT SCHEDULES THE SCORING (ticket 8c8a3f8)", () => {
+  it("writes a REAL score row with NO SEARCH RUN ANYWHERE -- the one criterion b42b56b's otherwise-thorough proof left open", async () => {
+    const fake = fakeScoringClient(false);
+    const app = newScoringApp(fake.client);
+    const user = await createUser("on-save-e2e@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+    const resumeId = await checkTheResume(user.id);
+
+    // The premise, asserted rather than assumed: nothing has scored this,
+    // nothing has run a search, and there is no search run row at all.
+    expect(await scoreRowCount(applicationId)).toBe(0);
+    const runs = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM search_runs WHERE user_id = $1",
+      [user.id],
+    );
+    expect(runs.rows[0].n).toBe(0);
+
+    const response = await putDescription(app, cookie, applicationId, FIXTURE_JD);
+    expect(response.statusCode).toBe(200);
+
+    await waitUntil(async () => (await scoreRowCount(applicationId)) === 1, "the score row");
+
+    // The row the dashboard renders as a filled-in bar, keyed to the resume
+    // that was checked.
+    expect(await scoreRows(applicationId)).toEqual([[resumeId, 64]]);
+    // And still no search run: the trigger was the PUT, nothing else.
+    const runsAfter = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM search_runs WHERE user_id = $1",
+      [user.id],
+    );
+    expect(runsAfter.rows[0].n).toBe(0);
+    // Exactly one Anthropic call, carrying the user's own text.
+    expect(fake.callCount()).toBe(1);
+    expect(JSON.stringify(fake.requests[0])).toContain("keep the widget fleet upright");
+  });
+
+  it("answers 200 while the scoring call is STILL IN FLIGHT -- the response provably does not wait for it", async () => {
+    // The gate is the whole test: every scoring call blocks until open(), so
+    // a 200 that arrives first cannot have waited for one.
+    const fake = fakeScoringClient(true);
+    const app = newScoringApp(fake.client);
+    const user = await createUser("on-save-nowait@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+    await checkTheResume(user.id);
+
+    const response = await putDescription(app, cookie, applicationId, FIXTURE_JD);
+    expect(response.statusCode).toBe(200);
+    // The saved text came back on the response that did not wait.
+    expect((response.json() as ApplicationJobDescriptionResponse).description).toBe(FIXTURE_JD);
+
+    // At the instant the response landed, scoring cannot have finished --
+    // nothing has released the gate.
+    expect(await scoreRowCount(applicationId)).toBe(0);
+
+    // Now show it genuinely STARTED behind the response, rather than not
+    // having been scheduled at all: the call reaches the client and sits
+    // there, held, with the 200 already delivered.
+    await waitUntil(() => fake.active() === 1, "the scoring call to reach the held client");
+    expect(await scoreRowCount(applicationId)).toBe(0);
+
+    fake.open();
+    await waitUntil(async () => (await scoreRowCount(applicationId)) === 1, "the score row");
+  });
+
+  it("makes ONE call per CHECKED RESUME and not one more -- and cannot reach the user's other unscored applications", async () => {
+    const fake = fakeScoringClient(false);
+    const app = newScoringApp(fake.client);
+    const user = await createUser("on-save-budget@example.com");
+    const cookie = await signIn(user.id);
+    const [resumeA, resumeB] = await checkResumes(user.id, ["Resume 2"]);
+    expect([resumeA, resumeB]).toHaveLength(2);
+
+    const saved = await importedApplication(user.id, "Widgetworks");
+    // A SECOND application of the same user's, equally unscored and equally
+    // scorable -- its description is written straight to the database rather
+    // than through the route, so nothing has ever scheduled scoring for it.
+    // This is the "back door to a full sweep" guard: Nicole has objected to
+    // unrequested spend by name, and a save must not pay for this row.
+    const bystander = await importedApplication(user.id, "Sprocketworks");
+    expect(
+      (await saveApplicationJobDescriptionForUser(user.id, bystander, OTHER_FIXTURE_JD)).ok,
+    ).toBe(true);
+    // The bystander is genuinely eligible RIGHT NOW -- two pairs sitting in
+    // this user's USER-scoped backlog before the save is even made. Asserted,
+    // so "the save did not score it" cannot be confused with "it was never
+    // scorable".
+    const before = await findUnscoredScorePairsForUser(user.id, {
+      createdBefore: AFTER_EVERYTHING,
+      limit: 100,
+    });
+    expect(before.totalPairs).toBe(2);
+    expect(new Set(before.pairs.map((pair) => pair.applicationId))).toEqual(new Set([bystander]));
+
+    expect((await putDescription(app, cookie, saved, FIXTURE_JD)).statusCode).toBe(200);
+    await waitUntil(async () => (await scoreRowCount(saved)) === 2, "both score rows");
+
+    // TWO calls: one per checked resume on the row that was saved.
+    expect(fake.callCount()).toBe(2);
+    expect((await scoreRows(saved)).map(([id]) => id).sort()).toEqual([resumeA, resumeB].sort());
+    // And nothing at all for the bystander -- no row, and no request
+    // carrying its description.
+    expect(await scoreRowCount(bystander)).toBe(0);
+    expect(JSON.stringify(fake.requests)).not.toContain("Sprocket Calibration Lead");
+
+    // Settled, not merely "not yet": give the fire-and-forget path room to
+    // make a third and fourth call if it were ever going to, then re-assert.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(fake.callCount()).toBe(2);
+    expect(await scoreRowCount(bystander)).toBe(0);
+    // The bystander's two pairs are STILL missing -- which is the shape of
+    // the bound: a user-wide sweep at this moment would find four pairs and
+    // pay for two more, and the save did not.
+    const after = await findUnscoredScorePairsForUser(user.id, {
+      createdBefore: AFTER_EVERYTHING,
+      limit: 100,
+    });
+    expect(after.totalPairs).toBe(2);
+    expect(new Set(after.pairs.map((pair) => pair.applicationId))).toEqual(new Set([bystander]));
+  });
+
+  it("a scorer that REJECTS leaves the save at 200, writes no row, and raises no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fake = rejectingScoringClient();
+      const app = newScoringApp(fake.client);
+      const user = await createUser("on-save-failing@example.com");
+      const cookie = await signIn(user.id);
+      const applicationId = await importedApplication(user.id);
+      await checkTheResume(user.id);
+
+      const response = await putDescription(app, cookie, applicationId, FIXTURE_JD);
+      // The save succeeded, because it HAD succeeded before scoring was ever
+      // attempted -- scoring is dispatched after the write and cannot
+      // retract it.
+      expect(response.statusCode).toBe(200);
+      expect((response.json() as ApplicationJobDescriptionResponse).hasPosting).toBe(true);
+
+      await waitUntil(() => fake.callCount() === 1, "the failing scoring call");
+      // The description is still stored: a failed score does not roll the
+      // save back.
+      expect(
+        (await findTailoringJobDescriptionForUser(user.id, applicationId))?.jobDescription,
+      ).toBe(FIXTURE_JD);
+      // No row -- the pair stays missing, which is exactly the state a later
+      // attempt looks for.
+      expect(await scoreRowCount(applicationId)).toBe(0);
+
+      // Let the rejection propagate as far as it is ever going to. Node
+      // reports an unhandled rejection after the microtask queue drains, so a
+      // real timer here is what gives it the chance to fire.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("does NOT serialize per user: a second save dispatches while the first save's scoring is still in flight", async () => {
+    // Why this is pinned rather than assumed -- see
+    // scoreApplicationOnSave's own comment. The post-run sweep is guarded by
+    // a per-user `sweepInFlight` Set that makes a second sweep SKIP ENTIRELY,
+    // and the save path deliberately does not consult it. If it ever did,
+    // this test is what would fail: the second save would score nothing.
+    const fake = fakeScoringClient(true);
+    const app = newScoringApp(fake.client);
+    const user = await createUser("on-save-concurrent@example.com");
+    const cookie = await signIn(user.id);
+    await checkTheResume(user.id);
+    const first = await importedApplication(user.id, "Widgetworks");
+    const second = await importedApplication(user.id, "Sprocketworks");
+
+    expect((await putDescription(app, cookie, first, FIXTURE_JD)).statusCode).toBe(200);
+    await waitUntil(() => fake.active() === 1, "the first save's call to be in flight");
+
+    // The first save's scoring is held open RIGHT NOW. Save the second.
+    expect((await putDescription(app, cookie, second, OTHER_FIXTURE_JD)).statusCode).toBe(200);
+    await waitUntil(() => fake.active() === 2, "the second save's call to be in flight TOO");
+
+    fake.open();
+    await waitUntil(
+      async () => (await scoreRowCount(first)) === 1 && (await scoreRowCount(second)) === 1,
+      "both applications' score rows",
+    );
+    expect(fake.callCount()).toBe(2);
+  });
+
+  /**
+   * THE REASON THE SAVE PATH DOES NOT SHARE `sweepInFlight`, measured.
+   *
+   * That Set makes a second post-run sweep skip entirely rather than queue,
+   * and its own comment argues that is safe because "the sweep is driven by a
+   * query over current state, so the in-flight one will already pick up
+   * anything the skipped one would have". THE TICKET ASKED WHETHER THAT HOLDS
+   * FOR A ROW THAT BECOMES ELIGIBLE MID-SWEEP. It does not, and this is the
+   * measurement: a sweep queries ONCE, at its start, and then awaits the
+   * pairs that query returned. "Current state" means current as of that one
+   * query, not continuously.
+   *
+   * For the post-run sweep the consequence is bounded -- the NEXT run's sweep
+   * finds the row. A save has no next run, which is this whole ticket. So
+   * sharing the guard would have reproduced the defect inside its own fix, in
+   * the window hardest to notice.
+   *
+   * No route is involved here: this is the sweep's own behaviour, driven by
+   * hand, which is the only way to hold a sweep open across a save.
+   */
+  it("a row that becomes eligible DURING a sweep is invisible to that sweep -- so 'the in-flight sweep will pick it up' is FALSE for a save", async () => {
+    const app = newApp();
+    const user = await createUser("on-save-midsweep@example.com");
+    // signIn only to get the resume linked; no request is made in this test.
+    await signIn(user.id);
+    const resumeId = await checkTheResume(user.id);
+    const early = await importedApplication(user.id, "Widgetworks");
+    const late = await importedApplication(user.id, "Sprocketworks");
+    expect((await saveApplicationJobDescriptionForUser(user.id, early, FIXTURE_JD)).ok).toBe(true);
+
+    // A scorer that blocks, so the sweep can be held between its query and
+    // its completion.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const scored: ScorableJob[] = [];
+    const sweepPromise = sweepMissingScores(app, user.id, {
+      scoring: [
+        {
+          resumeId,
+          scoreJob: async (job: ScorableJob): Promise<ScoredJobFields> => {
+            scored.push(job);
+            await gate;
+            return FULL_SCORE;
+          },
+        },
+      ],
+      claims: createScoringClaims(),
+      createdBefore: AFTER_EVERYTHING,
+    });
+
+    // The sweep has queried and dispatched: its one pair is at the scorer.
+    await waitUntil(() => scored.length === 1, "the sweep's first pair to reach the scorer");
+
+    // NOW the second application becomes eligible -- exactly what a save
+    // does. It is eligible by the query's own standard, asserted here so the
+    // claim below cannot be confused with "it was never eligible".
+    expect((await saveApplicationJobDescriptionForUser(user.id, late, OTHER_FIXTURE_JD)).ok).toBe(
+      true,
+    );
+    const nowEligible = await findUnscoredScorePairsForUser(user.id, {
+      applicationId: late,
+      limit: 100,
+    });
+    expect(nowEligible.totalPairs).toBe(1);
+
+    release();
+    const outcome = await sweepPromise;
+
+    // THE FINDING: the in-flight sweep scored one pair and never saw the
+    // other, because its query had already run. Its own totals say so.
+    expect(outcome.totalMissingPairs).toBe(1);
+    expect(outcome.attempted).toBe(1);
+    expect(outcome.scored).toBe(1);
+    expect(scored).toHaveLength(1);
+    expect(scored[0].description).toBe(FIXTURE_JD);
+    expect(await scoreRowCount(early)).toBe(1);
+    expect(await scoreRowCount(late)).toBe(0);
+  });
+
+  it("scores NOTHING when scoring is not configured -- the save still succeeds, which is what every other test in this file has been relying on", async () => {
+    // buildApp's anthropicClient default is null, so buildScoringTargets
+    // returns an empty list and the sweep is a no-op that runs no query at
+    // all. Stated as its own assertion because "no LLM call the save did not
+    // ask for" has to include the case where there is no LLM.
+    const app = newApp();
+    const user = await createUser("on-save-no-client@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+    await checkTheResume(user.id);
+
+    expect((await putDescription(app, cookie, applicationId, FIXTURE_JD)).statusCode).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(await scoreRowCount(applicationId)).toBe(0);
+    // The pair IS eligible -- it just has nothing to score it with.
+    expect(
+      (await findUnscoredScorePairsForUser(user.id, { applicationId, limit: 100 })).totalPairs,
+    ).toBe(1);
+  });
+
+  it("the application scope is still OWNERSHIP-scoped: another account's id returns no pairs and the PUT 404s without scoring anything", async () => {
+    const fake = fakeScoringClient(false);
+    const app = newScoringApp(fake.client);
+    const owner = await createUser("on-save-owner@example.com");
+    const intruder = await createUser("on-save-intruder@example.com");
+    const ownerCookie = await signIn(owner.id);
+    await checkTheResume(owner.id);
+    const intruderCookie = await signIn(intruder.id);
+    await checkTheResume(intruder.id);
+    const applicationId = await importedApplication(owner.id);
+    expect(
+      (await saveApplicationJobDescriptionForUser(owner.id, applicationId, FIXTURE_JD)).ok,
+    ).toBe(true);
+
+    // The query narrows an owner's own set; it does not replace `user_id`.
+    expect(
+      (await findUnscoredScorePairsForUser(owner.id, { applicationId, limit: 100 })).totalPairs,
+    ).toBe(1);
+    expect(
+      (await findUnscoredScorePairsForUser(intruder.id, { applicationId, limit: 100 })).totalPairs,
+    ).toBe(0);
+
+    // And the route never gets as far as scheduling: the 404 is returned
+    // before the save, so there is nothing to score.
+    expect((await putDescription(app, intruderCookie, applicationId, FIXTURE_JD)).statusCode).toBe(
+      404,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.callCount()).toBe(0);
+    expect(await scoreRowCount(applicationId)).toBe(0);
+    // The owner's own save still works, so the 404 above was about ownership
+    // and not about the row being unsaveable.
+    expect((await putDescription(app, ownerCookie, applicationId, FIXTURE_JD)).statusCode).toBe(
+      200,
+    );
+    await waitUntil(
+      async () => (await scoreRowCount(applicationId)) === 1,
+      "the owner's score row",
+    );
+    expect(fake.callCount()).toBe(1);
+  });
+
+  /**
+   * WHAT AN EDIT OF AN ALREADY-SCORED DESCRIPTION DOES TODAY -- RAISED FOR
+   * NICOLE, NOT DECIDED.
+   *
+   * It spends NOTHING and changes no score. The pair already has a row, the
+   * query's `NOT EXISTS` therefore excludes it, and re-scoring something that
+   * already has a score is explicitly out of this ticket's scope.
+   *
+   * THE CONSEQUENCE, STATED PLAINLY SO IT IS A DECISION RATHER THAN A
+   * DISCOVERY: after an edit, the stored score was computed against the OLD
+   * text, and nothing anywhere says so. The honest answer is probably that an
+   * edit SHOULD re-score -- the thing the number describes has changed -- but
+   * that spends one call per checked resume per edit, and the fix for a typo
+   * in a pasted posting would cost the same as the original paste. That is
+   * Nicole's call.
+   *
+   * This test pins today's behaviour either way, so whichever way she decides
+   * it is a deliberate change to a known state.
+   */
+  it("spends NOTHING on an EDIT of an already-scored description -- the old score stands, computed against the old text (raised for Nicole, not decided)", async () => {
+    const fake = fakeScoringClient(false);
+    const app = newScoringApp(fake.client);
+    const user = await createUser("on-save-edit@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+    await checkTheResume(user.id);
+
+    expect((await putDescription(app, cookie, applicationId, FIXTURE_JD)).statusCode).toBe(200);
+    await waitUntil(async () => (await scoreRowCount(applicationId)) === 1, "the first score row");
+    expect(fake.callCount()).toBe(1);
+    const firstRows = await scoreRows(applicationId);
+
+    // The user fixes a typo, or pastes a fuller version of the posting.
+    const edited = `${FIXTURE_JD}\n\nAlso: you will be on call one week in four.`;
+    expect((await putDescription(app, cookie, applicationId, edited)).statusCode).toBe(200);
+    // Give the fire-and-forget path every chance to spend a second call.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    // The NEW text is stored...
+    expect((await findTailoringJobDescriptionForUser(user.id, applicationId))?.jobDescription).toBe(
+      edited,
+    );
+    // ...and the score is the OLD one, with no second call made.
+    expect(fake.callCount()).toBe(1);
+    expect(await scoreRows(applicationId)).toEqual(firstRows);
+    expect(JSON.stringify(fake.requests)).not.toContain("on call one week in four");
+  });
+});

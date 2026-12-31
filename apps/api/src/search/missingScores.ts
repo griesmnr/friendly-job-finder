@@ -382,7 +382,7 @@ export type MissingScoreSweepDeps = MissingScoreSweepScope & {
    * which is cause (1) in this file's header.
    */
   onScoringDispatched?: (task: Promise<void>) => void;
-}
+};
 
 /** What one sweep did. Every count is exact; the two dollar figures are
  * estimates and are named so. */

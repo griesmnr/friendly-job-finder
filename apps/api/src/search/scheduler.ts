@@ -1,7 +1,6 @@
 import type { DataSourceId } from "@friendly-job-finder/shared";
 import type { FastifyInstance } from "fastify";
 import { findSelectedResumeFilesForUser } from "../db/queries.js";
-import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
 import type { SearchRunTrigger } from "../db/types.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import {
@@ -11,6 +10,7 @@ import {
 } from "../matching/scoreBatch.js";
 import { createScoreJob } from "../matching/scoring.js";
 import { type ScoringClaims, createScoringClaims } from "../matching/scoringClaims.js";
+import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
 import { drainWithTimeout } from "../shutdown-drain.js";
 import type { JobSource } from "../sources/types.js";
 import { sweepMissingScores } from "./missingScores.js";
