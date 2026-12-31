@@ -479,6 +479,7 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
           // ApplicationResponse's own doc comment in packages/shared for
           // why they existed at all and why they're gone).
           const winner = bestScore(resumeScores);
+          const activeApplyBotJob = activeApplyBotJobs.get(application.id) ?? null;
           return {
             id: application.id,
             company: application.company,
@@ -501,11 +502,16 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
             // is re-enqueueable. The batched read above filters to exactly
             // that index's predicate, so this cannot disagree with what
             // POST /applications/:id/applybot-jobs would do.
-            activeApplyBotJob: (() => {
-              const active = activeApplyBotJobs.get(application.id);
-              if (active === undefined) return null;
-              return { status: active.status, pastSubmitBoundary: active.pastSubmitBoundary };
-            })(),
+            // Mapped field by field rather than spread: the summary also
+            // carries `applicationId`, which is not part of the wire type
+            // (the row it belongs to already is the application).
+            activeApplyBotJob:
+              activeApplyBotJob === null
+                ? null
+                : {
+                    status: activeApplyBotJob.status,
+                    pastSubmitBoundary: activeApplyBotJob.pastSubmitBoundary,
+                  },
             resumeScores: resumeScores.map(toResumeScoreResponse),
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({
               id: event.id,
