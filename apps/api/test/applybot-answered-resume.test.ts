@@ -421,13 +421,18 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
   }, 180_000);
 
   it("consumes an answer naming the TAILORED option, keeping the `tailored:` prefix in the recorded plan", async () => {
-    // Nicole's own preference (`a98738f` option 4). ApplyBot still cannot
-    // ATTACH that file -- `loadResumeFile` reads the `resumes` table and a
-    // `tailored_resumes.id` is not in it, which is an open disclosure
-    // question on `a98738f` and explicitly out of this ticket's scope. What
-    // IS in scope is that choosing it is no longer the same as never
-    // answering: the job gets past the question, and the plan says which file
-    // it would send, prefix intact so no reader can mistake the id space.
+    // Nicole's own preference (`a98738f` option 4). What IS in scope here is
+    // that choosing it is no longer the same as never answering: the job gets
+    // past the question, and the plan says which file it would send, prefix
+    // intact so no reader can mistake the id space.
+    //
+    // CORRECTED 2026-12-31 (`a15cda7`): this comment used to go on to say
+    // "ApplyBot still cannot ATTACH that file -- `loadResumeFile` reads the
+    // `resumes` table and a `tailored_resumes.id` is not in it". It can now;
+    // the loader knows both id spaces. This test is still only about the
+    // ANSWER reaching the plan, because this user is `prep_only` and never
+    // reaches `fill` at all -- the attachment is pinned end to end in
+    // test/applybot-tailored-resume-attach.test.ts.
     const jobUrl = `${server.origin}/apply-form`;
     const { userId, applicationId, jobId, resumeIds } = await makeUser({
       jobUrl,

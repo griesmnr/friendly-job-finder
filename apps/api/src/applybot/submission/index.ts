@@ -396,17 +396,24 @@ export function buildSubmissionDependencies(options: {
  * the tailored one scores higher. "Exactly one resume" now means "exactly
  * one option", and a tailored attempt is an option.
  *
- * WHY `kind: "chosen"` IS STILL ALWAYS A BASE RESUME. An
- * `ApplyBotPlannedResumeChoice.resumeId` is consumed by `loadResumeFile`
- * (above), which reads the `resumes` table; handing it a
- * `tailored_resumes.id` would resolve to no file at all. ApplyBot therefore
- * never AUTO-attaches a tailored resume -- it offers it and waits for an
- * answer. Attaching the answered file is a later ticket's work (§4.3: there
- * is no answer bank yet, and nothing reads these answers back today), which
- * is also why a tailored option's value carries
- * `TAILORED_RESUME_OPTION_VALUE_PREFIX`: a future consumer that forgets the
- * two id spaces are different then gets an unparseable value rather than a
- * silent `findResumeFileForUser` miss.
+ * WHY ApplyBot NEVER AUTO-ATTACHES A TAILORED RESUME -- and it is no longer
+ * because it CANNOT. What stood here said `kind: "chosen"` is "STILL ALWAYS
+ * A BASE RESUME", because `loadResumeFile` read only the `resumes` table and
+ * "handing it a `tailored_resumes.id` would resolve to no file at all".
+ * **Ticket `a15cda7` made that false**: the loader knows both id spaces, and
+ * a tailored choice attaches. The rule above survives for the reason it
+ * always should have rested on -- a tailored file is one Nicole chose to
+ * have made for one posting, so ApplyBot OFFERS it and waits for an answer
+ * rather than deciding for her. Which option is RECOMMENDED, and the
+ * tailored-first display order, are `0329400`/`17cb833`'s, not this
+ * function's.
+ *
+ * A tailored option's value still carries
+ * `TAILORED_RESUME_OPTION_VALUE_PREFIX`, and that is now a ROUTE rather than
+ * only a tripwire: ./index.ts's `loadResumeFile` reads it to decide which
+ * table to ask. A consumer that forgets the two id spaces are different
+ * still gets an unresolvable value rather than a silent
+ * `findResumeFileForUser` miss.
  *
  * `resumeUploadConsent` is NOT read here. It gates the ATTACHMENT and
  * fields/plan.ts owns that gate (§4.1's row); choosing which resume a plan
@@ -690,13 +697,16 @@ function recommendedOptionValue(rankingOrder: readonly RankableOption[]): string
  *     TAILORED_RESUME_OPTION_VALUE_PREFIX's own comment), and the whole
  *     point of the marker is that a consumer which confuses them fails
  *     visibly. So a tailored answer's `resumeId` carries the prefix all the
- *     way into the recorded plan, where `fill` recognises it and refuses by
- *     name (./fill.ts) instead of asking `findResumeFileForUser` for a row
- *     that cannot be in that table. **ApplyBot still cannot ATTACH a
- *     tailored file -- that is `a98738f`'s open disclosure question and
- *     explicitly not this ticket's work.** What this ticket does is stop
- *     pretending the answer was never given: the choice is consumed,
- *     recorded, and named.
+ *     way into the recorded plan, where the loader routes on it and asks
+ *     `findTailoredResumeFileForUser` for the other table -- rather than
+ *     asking `findResumeFileForUser` for a row that cannot be in it.
+ *     **CORRECTED BY `a15cda7`: what stood here said `fill` "recognises it
+ *     and refuses by name", and that ApplyBot "still cannot ATTACH a
+ *     tailored file".** Both were true when written and are not now; the
+ *     refusal is deleted and the attachment is built. What is unchanged is
+ *     the thing this bullet is actually about: the prefix is KEPT, all the
+ *     way into the recorded plan, so no reader of a stored choice can
+ *     mistake which table its id is in.
  *
  *   - AN ANSWER THAT NAMES NOTHING CURRENT IS NOT AN ANSWER. The user's
  *     resume may have been deleted and the tailored attempt superseded

@@ -160,11 +160,17 @@ export interface StoredAnswers {
  * "wrong table". Prefixed, a consumer that has not been taught about
  * tailored resumes fails visibly instead.
  *
- * LIVES HERE SINCE TICKET 988c9c9 (it was in ./index.ts) for one reason:
- * ./fill.ts is now a consumer of it -- it refuses a tailored choice by name
- * -- and ./index.ts imports ./fill.ts, so a constant in ./index.ts would
- * have made that a cycle. Still re-exported from ./index.ts by its
- * `export * from "./types.js"`, so every existing importer is unaffected.
+ * LIVES HERE SINCE TICKET 988c9c9 (it was in ./index.ts). The reason given
+ * then was that ./fill.ts had become a consumer -- it refused a tailored
+ * choice by name -- and ./index.ts imports ./fill.ts, so the constant could
+ * not live in ./index.ts without a cycle. **`a15cda7` deleted that refusal,
+ * so that particular cycle is gone**, and this constant stays here anyway:
+ * ./index.ts is the consumer now (its `loadResumeFile` routes on the
+ * prefix), ./types.ts is where the submission module's shared vocabulary
+ * belongs, and moving it back would make an id-space marker live in the same
+ * file as one of the two things it keeps apart. Still re-exported from
+ * ./index.ts by its `export * from "./types.js"`, so every importer is
+ * unaffected either way.
  */
 export const TAILORED_RESUME_OPTION_VALUE_PREFIX = "tailored:";
 
