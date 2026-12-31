@@ -1073,7 +1073,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // WEAKER THAN IT READS (noted by 17f7bf2's review, pre-existing --
       // not introduced by this ticket). The stale write this test guards
       // against is `setSaving((prev) => ({ ...prev, [jobId]: false }))`
-      // (persistAnswers' own post-await line, line 596 as of this ticket),
+      // (persistAnswers' own post-await line),
       // so the arrival clear being mutated away still leaves the stale
       // entry at `false`, never `true` -- `.not.toBeDisabled()` cannot tell
       // "cleared correctly" from "never would have been true anyway". A
