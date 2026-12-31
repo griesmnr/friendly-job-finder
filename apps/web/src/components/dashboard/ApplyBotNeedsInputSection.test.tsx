@@ -1686,4 +1686,325 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(screen.getByTestId("applybot-question-job-1-q-b")).toBeInTheDocument();
     });
   });
+  /**
+   * TICKET 17f7bf2: RESUME CARRIES THE ANSWERS.
+   *
+   * The defect this block exists for: `handleResume` called
+   * `resumeApplyBotJob(jobId)` and nothing else, while the answers API had
+   * its own separate button. Select an option, press Resume -- the primary
+   * action, the one that reads as "I've looked at this, here's my answer,
+   * carry on" -- and the selection died in React state. Nicole's live
+   * database showed zero stored answers across five question rows and one
+   * job carrying three identical copies of the same question, which is what
+   * that costs: every lap re-asks and re-charges.
+   *
+   * THE ORDER IS THE WHOLE POINT, not an implementation detail. Saving
+   * AFTER the resume, or resuming regardless of whether the save succeeded,
+   * stores the answer and still re-asks -- and now the UI claims success
+   * while it happens. So: the answers call must land first, and a failed
+   * save must stop the resume dead. Two of the tests below pin exactly that,
+   * because a save-and-resume that ignores the save's outcome passes the
+   * headline test above them.
+   *
+   * WHY ONE BUTTON RATHER THAN DISABLING RESUME UNTIL SAVED -- the choice
+   * the ticket deliberately left open. Nicole's model is that Resume is the
+   * single gesture ("I think resume is the presence signal, and we should
+   * have it queue and run again when somebody hits resume"). A Resume that
+   * sits disabled until you press something else is a second step wearing a
+   * guard's clothes, and it is the shape 988c9c9 just finished deleting.
+   * The second button survives as what it now actually is -- bank an answer
+   * WITHOUT spending a run on it -- and says so on its face; see its own
+   * comment in the component.
+   */
+  describe("Resume carries the answers (ticket 17f7bf2)", () => {
+    /** An invented picker, in the shape the resume-choice pause produces. */
+    function pickerQuestion(
+      overrides: Partial<ApplyBotPausedQuestionResponse> = {},
+    ): ApplyBotPausedQuestionResponse {
+      return makeQuestion({
+        id: "q-picker",
+        questionText: "Which invented resume should ApplyBot send?",
+        controlKind: "choice",
+        options: [
+          { value: "option-one", label: "The first invented option" },
+          { value: "option-two", label: "The second invented option" },
+        ],
+        ...overrides,
+      });
+    }
+
+    /**
+     * THE REPRODUCTION, and the deliverable this ticket names: on today's
+     * `main` this fails at the very first assertion, because
+     * `answerApplyBotJobQuestions` is never called at all.
+     */
+    it("persists the selected option when Resume is pressed, and persists it BEFORE resuming", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [pickerQuestion()] })] },
+      });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [pickerQuestion({ answer: "option-two" })] },
+      });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId("applybot-question-job-1-q-picker-choice");
+      const radios = choice.querySelectorAll("input[type=radio]");
+      expect(radios).toHaveLength(2);
+      fireEvent.click(radios[1]);
+      expect((radios[1] as HTMLInputElement).checked).toBe(true);
+
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-picker", answer: "option-two" },
+        ]),
+      );
+      await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
+      expect(mockAnswer).toHaveBeenCalledTimes(1);
+      expect(mockResume).toHaveBeenCalledTimes(1);
+      // The answer reaches the server BEFORE the worker is told to carry on.
+      // Reversed, the worker re-reads the row it is about to be re-asked
+      // about and the lap starts again -- see this block's own comment.
+      expect(mockAnswer.mock.invocationCallOrder[0]).toBeLessThan(
+        mockResume.mock.invocationCallOrder[0],
+      );
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+    });
+
+    /** The same for a typed field, which is the other control she will hit. */
+    it("persists a typed answer when Resume is pressed", async () => {
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [makeQuestion({ answer: "Four invented years" })] },
+      });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.change(await screen.findByTestId("applybot-question-job-1-q-1"), {
+        target: { value: "Four invented years" },
+      });
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-1", answer: "Four invented years" },
+        ]),
+      );
+      await waitFor(() => expect(mockResume).toHaveBeenCalledTimes(1));
+    });
+
+    /**
+     * THE ORDERING CONSTRAINT, as a test. A save-then-resume that ignores
+     * the save's outcome passes the headline test above and reintroduces
+     * the exact failure this ticket was blocked on: the answer does not
+     * store, the worker runs anyway, it re-asks, it charges, and the card
+     * disappears as though it had all worked.
+     */
+    it("does NOT resume when the save fails -- a confident false success is worse than the bug", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [pickerQuestion()] })] },
+      });
+      mockAnswer.mockResolvedValue({ ok: false, status: 500 });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId("applybot-question-job-1-q-picker-choice");
+      fireEvent.click(choice.querySelectorAll("input[type=radio]")[1]);
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      expect(await screen.findByTestId("applybot-action-error-job-1")).toBeInTheDocument();
+      expect(mockResume).toHaveBeenCalledTimes(0);
+      // Still on screen, with her selection still selected, so she can retry
+      // rather than lose it a second time.
+      expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+      const after = screen
+        .getByTestId("applybot-question-job-1-q-picker-choice")
+        .querySelectorAll("input[type=radio]");
+      expect((after[1] as HTMLInputElement).checked).toBe(true);
+      // And Resume is pressable again, not stuck mid-flight.
+      expect(screen.getByTestId("applybot-resume-job-1")).not.toBeDisabled();
+    });
+
+    /**
+     * A 404 on the save means the job moved on in another tab (b26ada9), so
+     * there is nothing to resume either. Drop the card, exactly as the save
+     * path already did -- and do not go on to resume a job that is not there.
+     */
+    it("does NOT resume when the save 404s -- the job already moved on", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [pickerQuestion()] })] },
+      });
+      mockAnswer.mockResolvedValue({ ok: false, status: 404 });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId("applybot-question-job-1-q-picker-choice");
+      fireEvent.click(choice.querySelectorAll("input[type=radio]")[1]);
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+      expect(mockResume).toHaveBeenCalledTimes(0);
+      expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
+    });
+
+    /**
+     * Pressing the second button must still NOT queue anything -- that is
+     * the whole reason it survives. If saving and resuming were collapsed
+     * into one handler behind both buttons, this is what would catch it.
+     */
+    it("the save-only button still saves without resuming", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [pickerQuestion()] })] },
+      });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [pickerQuestion({ answer: "option-one" })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId("applybot-question-job-1-q-picker-choice");
+      fireEvent.click(choice.querySelectorAll("input[type=radio]")[0]);
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-picker", answer: "option-one" },
+        ]),
+      );
+      expect(mockResume).toHaveBeenCalledTimes(0);
+      // The card stays, because nothing has been queued and there is still
+      // something here to act on.
+      expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+    });
+
+    /**
+     * NICOLE'S SECOND REPORT, same breath as the first: *"as I go back into
+     * the application, it still didn't save. I would expect that whatever
+     * that thing is, the picker button or whatever the fuck, would still be
+     * selected."*
+     *
+     * This is the confirmation that the save above worked, and without it
+     * she cannot tell "saved" from "not saved" -- which is exactly the
+     * confusion that produced this ticket. A fresh mount is the reload:
+     * `seedDrafts` reads `question.answer` off the server's list and the
+     * control reads the draft, so a stored answer arrives pre-selected.
+     *
+     * MEASURED, NOT ASSUMED: this one PASSES on today's `main`. The
+     * machinery landed with 988c9c9's `seedDrafts` rework and nothing ever
+     * pinned it for a PICKER -- only for a text box (see "reseeds a
+     * returning job's draft..." above). So this is a regression pin on
+     * behaviour that already works, and the reason Nicole saw nothing
+     * selected was simply that there was never an answer to seed from.
+     */
+    it("shows a stored answer as the selected option when the card is reopened", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [pickerQuestion({ answer: "option-two" })] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const radios = (
+        await screen.findByTestId("applybot-question-job-1-q-picker-choice")
+      ).querySelectorAll("input[type=radio]");
+      expect((radios[0] as HTMLInputElement).checked).toBe(false);
+      expect((radios[1] as HTMLInputElement).checked).toBe(true);
+    });
+
+    /** The same for a multi-select, whose stored answer is a list. */
+    it("shows every stored answer as checked on a multi-select", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                pickerQuestion({
+                  controlKind: "multi_choice",
+                  options: [
+                    { value: "invented-a", label: "Invented A" },
+                    { value: "invented-b", label: "Invented B" },
+                    { value: "invented-c", label: "Invented C" },
+                  ],
+                  answer: ["invented-a", "invented-c"],
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const boxes = (
+        await screen.findByTestId("applybot-question-job-1-q-picker-choice")
+      ).querySelectorAll("input[type=checkbox]");
+      expect(boxes).toHaveLength(3);
+      expect((boxes[0] as HTMLInputElement).checked).toBe(true);
+      expect((boxes[1] as HTMLInputElement).checked).toBe(false);
+      expect((boxes[2] as HTMLInputElement).checked).toBe(true);
+    });
+
+    /**
+     * END TO END THROUGH THE COMPONENT, which is the sequence Nicole
+     * actually performed: choose, Resume, and then come back to the job
+     * later and find the choice still showing. Nothing here is a reload --
+     * the job leaves on the resume and returns on a refetch, which is the
+     * path that clears per-job state and reseeds from the server.
+     */
+    it("a job that comes back after an answered Resume shows the answer it was given", async () => {
+      mockList
+        .mockResolvedValueOnce({
+          ok: true,
+          data: { jobs: [makeJob({ questions: [pickerQuestion()] })] },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          data: { jobs: [makeJob({ questions: [pickerQuestion({ answer: "option-two" })] })] },
+        });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [pickerQuestion({ answer: "option-two" })] },
+      });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId("applybot-question-job-1-q-picker-choice");
+      fireEvent.click(choice.querySelectorAll("input[type=radio]")[1]);
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const again = (
+        await screen.findByTestId("applybot-question-job-1-q-picker-choice")
+      ).querySelectorAll("input[type=radio]");
+      expect((again[1] as HTMLInputElement).checked).toBe(true);
+    });
+  });
 });
