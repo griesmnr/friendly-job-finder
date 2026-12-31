@@ -920,6 +920,25 @@ better the PM behaves — multiple agents in flight, verdicts recorded promptly.
 Until that comment exists the reviewer's reasoning lives only in the PM's session
 context, and that context does not survive a container recreate.
 
+**ADDED 2026-12-31, after this failed TWICE IN ONE SESSION on two different
+tickets (`9e93d4b` and `f4caf89`), both caught by the NEXT reviewer rather than
+by the PM: when a review returns MERGE WITH FIXES, DISPATCHING THE FIX FEELS
+LIKE ACTING ON THE VERDICT, so the recording step gets skipped.** That is the
+mechanism, and it is specific to the MERGE WITH FIXES case -- a plain MERGE gets
+recorded because the merge itself is the next action and the comment is written
+beside it, while MERGE WITH FIXES hands the PM something urgent to do instead.
+Both times the durable record showed a branch with fixes applied and no recorded
+reason for them, and both times a later reviewer opened the ticket, found no
+verdict, and said so in its report (`git-bug bug show <id> --format json` and
+count the comments: it is cheap for a reviewer to check, which is why they
+catch it).
+
+**So: write the verdict comment BEFORE dispatching the fix, not after.** Not as
+a matter of tidiness -- the fix prompt is itself written from the verdict, so
+the material is already in hand at exactly that moment, and five minutes later
+it is spread across a dispatch prompt and a session that will not survive a
+recreate.
+
 Ticket 16bc82a now persists the transcript across a rebuild, which weakens
 that last sentence without weakening the rule. **Do not relax it.** The
 transcript is still gone on the first recreate after 16bc82a, on any fresh
