@@ -1418,7 +1418,12 @@ describe("a pause moves the application to needs_action, and a resume moves it b
       const claimed = await claimOne();
       expect(claimed.id).toBe(jobId);
       expect(
-        await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+        await pauseApplyJobForQuestions(
+          claimed.id,
+          claimed.leaseId,
+          "Needs an answer",
+          ONE_QUESTION,
+        ),
       ).toBe("paused");
 
       const after = await getApplicationStatusHistory(applicationId);

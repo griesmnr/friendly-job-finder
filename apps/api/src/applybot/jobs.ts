@@ -1037,7 +1037,7 @@ async function writeApplyBotStatusEvent(
 ): Promise<boolean> {
   await client.query("SELECT 1 FROM applications WHERE id = $1 FOR UPDATE", [applicationId]);
   const latest = await client.query<{ status: string }>(
-    `SELECT status FROM status_events WHERE application_id = $1 ORDER BY detected_at DESC, id DESC LIMIT 1`,
+    "SELECT status FROM status_events WHERE application_id = $1 ORDER BY detected_at DESC, id DESC LIMIT 1",
     [applicationId],
   );
   const current = (latest.rows[0]?.status ?? null) as ApplicationStatus | null;
