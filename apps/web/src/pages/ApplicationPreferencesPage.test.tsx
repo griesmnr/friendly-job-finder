@@ -348,6 +348,37 @@ describe("ApplicationPreferencesPage", () => {
         // and the write-once submit boundary from migration
         // 1798700000000).
         expect(text).toContain('It will never tick "I have read and agree"');
+
+        // 3a. THE ONE EXCEPTION, AND ITS THREE CONDITIONS -- pinned because
+        // the sentence above over-claimed until the `fable` review of
+        // `fbf4c11` caught it, and because a denylist cannot express "the
+        // general rule is only true when the exception is stated next to
+        // it". These positive assertions ARE that pin: drop the exception
+        // clause and the over-claim is restored silently, and this fails.
+        //
+        // Read against `apps/api/src/applybot/fields/plan.ts:489-509` and
+        // `fields/vocabulary.ts:274-286`, not against a paraphrase. All
+        // three conditions must reach the user:
+        //   (i)   the box asks ONLY about a background check -- bundling is
+        //         checked FIRST (`consentBoxIsBundled`), so a stored `true`
+        //         cannot unlock a bundled box;
+        //   (ii)  the user already answered YES to the preference, which is
+        //         the "I consent to background checks" checkbox on this
+        //         same page; `false` or unset is an `ask`
+        //         (`consent_not_given`) -- never auto-true, never
+        //         auto-false;
+        //   (iii) everything else where the user confirms something is
+        //         still handed back.
+        expect(text).toContain("exactly one exception");
+        expect(text).toContain("asks only whether you consent to a background check");
+        expect(text).toContain('already ticked "I consent to background checks"');
+        // The bundling vocabulary, named so the user can recognise the box
+        // that will NOT be ticked for them.
+        expect(text).toContain("a drug screen, a credit check, contacting your current employer");
+        expect(text).toContain("your references");
+        // Condition (ii)'s unanswered half, which is an ask and not a "no".
+        expect(text).toContain("left that question unanswered");
+
         expect(text).toContain('stops if a "prove you\'re human" check appears');
         expect(text).toContain("won't act on USAJOBS at all");
         expect(text).toContain("presses Submit at most once per application, ever");

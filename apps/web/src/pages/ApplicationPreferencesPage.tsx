@@ -547,11 +547,16 @@ export default function ApplicationPreferencesPage() {
                   What it will not do, whichever you pick.
                 </strong>{" "}
                 It will never tick "I have read and agree", or any other box where you confirm
-                something -- you haven't read it, so it stops and hands you that last click. It
-                stops if a "prove you're human" check appears on screen. It won't act on USAJOBS at
-                all, which needs a signed-in account before an application can even be started. And
-                it presses Submit at most once per application, ever: if it can't tell whether a
-                submission went through, it asks you instead of trying again.
+                something -- you haven't read it, so it stops and hands you that last click. There
+                is exactly one exception: a box that asks only whether you consent to a background
+                check, and only when you have already ticked "I consent to background checks"
+                further down this page. If that box bundles anything else into the same sentence --
+                a drug screen, a credit check, contacting your current employer or your references
+                -- or if you have left that question unanswered, ApplyBot stops and asks you
+                instead. It also stops if a "prove you're human" check appears on screen. It won't
+                act on USAJOBS at all, which needs a signed-in account before an application can
+                even be started. And it presses Submit at most once per application, ever: if it
+                can't tell whether a submission went through, it asks you instead of trying again.
               </p>
             </div>
           </Section>
