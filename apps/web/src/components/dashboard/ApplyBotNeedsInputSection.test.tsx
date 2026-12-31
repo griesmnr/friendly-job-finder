@@ -1229,4 +1229,92 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(await screen.findByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
     });
   });
+
+  /**
+   * Ticket ab799e1 (child of 8452607, Nicole's decision): the per-job
+   * "I'm here, go ahead" prototype. These tests pin the integration point
+   * -- that it appears on every real paused job, is independent per job,
+   * and that pressing it reaches none of this section's own API calls --
+   * on top of ApplyBotPresenceControl.test.tsx's own component-level
+   * guarantees (no network import at all, no job-state mutation).
+   */
+  describe("the presence clearance control (ticket ab799e1)", () => {
+    it("appears on a real paused job without needing the card expanded", async () => {
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      // Found WITHOUT clicking the "Review" toggle -- she should be able
+      // to feel "one press per job" by scanning the collapsed list.
+      expect(await screen.findByTestId("applybot-presence-button-job-1")).toHaveTextContent(
+        "I'm here, go ahead",
+      );
+    });
+
+    it("renders one independent control per paused job", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({ jobId: "job-1", applicationId: "app-1" }),
+            makeJob({ jobId: "job-2", applicationId: "app-2" }),
+          ],
+        },
+      });
+      render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication({ id: "app-1" }), makeApplication({ id: "app-2" })]}
+        />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-presence-button-job-1"));
+
+      expect(screen.getByTestId("applybot-presence-button-job-1")).toHaveTextContent(
+        "Not connected yet (prototype)",
+      );
+      // Pressing job-1's control must not touch job-2's.
+      expect(screen.getByTestId("applybot-presence-button-job-2")).toHaveTextContent(
+        "I'm here, go ahead",
+      );
+    });
+
+    /**
+     * The acceptance criterion this pins: "pressing it changes nothing
+     * outside the component -- no request, no mutation, no job state
+     * change." ApplyBotPresenceControl.test.tsx already proves no `fetch`
+     * happens; this proves the integration didn't accidentally wire the
+     * button to one of THIS section's own real actions (save/resume/
+     * abandon/refetch), which would be invisible to a test scoped only to
+     * the control's own file.
+     */
+    it("pressing it calls none of this section's own API functions and changes no other job state", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({ jobId: "job-1", applicationId: "app-1" }),
+            makeJob({ jobId: "job-2", applicationId: "app-2" }),
+          ],
+        },
+      });
+      render(
+        <ApplyBotNeedsInputSection
+          applications={[makeApplication({ id: "app-1" }), makeApplication({ id: "app-2" })]}
+        />,
+      );
+      await screen.findByTestId("applybot-presence-button-job-1");
+      mockList.mockClear();
+
+      fireEvent.click(screen.getByTestId("applybot-presence-button-job-1"));
+
+      expect(mockAnswer).not.toHaveBeenCalled();
+      expect(mockResume).not.toHaveBeenCalled();
+      expect(mockAbandon).not.toHaveBeenCalled();
+      expect(mockList).not.toHaveBeenCalled();
+      // Both jobs are still exactly where they were -- no card removed,
+      // none newly expanded.
+      expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+      expect(screen.getByTestId("applybot-paused-job-job-2")).toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-question-job-1-q-1")).not.toBeInTheDocument();
+    });
+  });
 });

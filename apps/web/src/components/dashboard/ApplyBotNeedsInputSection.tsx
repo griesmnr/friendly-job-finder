@@ -9,6 +9,7 @@ import type {
 } from "@friendly-job-finder/shared";
 import { useEffect, useRef, useState } from "react";
 
+import { ApplyBotPresenceControl } from "@/components/dashboard/ApplyBotPresenceControl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -614,6 +615,20 @@ export function ApplyBotNeedsInputSection({
                   {isOpen ? "Hide" : "Review"}
                 </span>
               </button>
+
+              {/*
+                Ticket ab799e1 (child of 8452607, Nicole's decision):
+                always visible, independent of `isOpen` -- she has three
+                of these paused jobs and the point of this prototype is
+                for her to feel "one press per job" by scanning this list,
+                not by expanding each card's Q&A detail first. See
+                ApplyBotPresenceControl's own doc comment for why this is
+                safe to render unconditionally: it has no network import
+                and nothing behind it to reach.
+              */}
+              <div className="mt-2">
+                <ApplyBotPresenceControl jobId={job.jobId} />
+              </div>
 
               {isOpen ? (
                 <div className="mt-3 flex flex-col gap-3">
