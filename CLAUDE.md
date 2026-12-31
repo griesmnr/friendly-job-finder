@@ -121,9 +121,11 @@ progress, where getting the tone wrong costs more than a cold opener does.
 **friendly-job-finder**: a job-application tracker and manager. Not a job
 board — it tracks application status via a connected email account, surfaces
 it on a dashboard, and runs application-assistant bots (branded "ApplyBot",
-one word) that navigate to a job posting and fill out the application,
-pausing and surfacing to the user on anything uncertain or explicitly
-disallowed by their preferences.
+one word) that navigate to a job posting, fill out the application, **and
+submit it when the user has asked for that** — pausing and surfacing to the
+user on anything uncertain or explicitly disallowed by their preferences.
+(The "and submit it" half was added 2026-12-30; see **ApplyBot submits**
+below, which is the decision and the risk Nicole accepted, in her words.)
 
 Decided 2026-12-08/09: v1 (core tracker + live search + match scoring) is
 done and considered past. ApplyBot work has started — this was explicitly
@@ -420,6 +422,72 @@ and that assumption is expensive to unwind later if built single-user-first.
   used to search history; a RED suite must be re-run with plain `pnpm` to be
   diagnosable; and the single-test `exec vitest` form in this bullet is
   deliberately written without `rtk`.
+
+## ApplyBot submits: decided by Nicole 2026-12-27, recorded 2026-12-30
+
+**ApplyBot fills the form, and submits when the user selected
+submit-on-behalf.** Her reversal, in her own words (ticket `fbf4c11`):
+
+> "I know this is kind of going to go back on some stuff that I said before,
+> because when you said before, I thought there was an issue with IPs, not
+> PII, so I got confused. **I know it's a little risky, but I still want them
+> to apply and fill stuff out for me.** I wanted to fill the form out, and if
+> they've selected that I want it to submit, I'm hoping that it could still
+> submit."
+
+**THE RISK SHE ACCEPTED, recorded once so it is not re-litigated.** Every job
+site this project has measured runs a check for automated traffic; there is
+no way to know in advance whether a given visit gets flagged; and a flagged
+submission may mean a real employer treats that application differently from
+everyone else's. She heard exactly that and chose it. **The risk is now
+DISCLOSED to the user on the preferences page rather than decided on their
+behalf by a policy table.**
+
+**DO NOT RE-DERIVE THE OLD POSTURE FROM THE OLD REASONING.** The destination
+table used to answer `prepare_only` for every destination and
+`AUTOMATE_ALLOWLIST` was deliberately empty, with a long, well-argued comment
+saying so — and the evidence behind it (§2.2's bot-check measurement) is not
+wrong. **What was wrong was who priced the risk.** The PM read that evidence
+as "therefore never submit", presented the *PII* argument to her as the
+primary reason when the shipped disclosure gave *bot detection*, and offered
+her an option labelled **"Prepare, don't submit"** whose plain-English reading
+("fills the form, stops before submit") is not what `prep_only` does. She
+chose it reasonably and believed she had decided something she had not; the
+PM then repeated that wrong description back to her three more times. **This
+is rule 1 of "Working With Nicole" with a name and a date.** Re-adding a
+blanket `prepare_only` row would be overturning her decision, not restoring a
+default.
+
+**What this did NOT change, and these are load-bearing:**
+
+- **`submission_mode` stays genuinely two-valued.** A `prep_only` user still
+  receives `{ plan }` — no `fill`, no `submit`, not even a property to call.
+  Her decision is *"respect what the user selected"*, not "always submit",
+  and she intends to test both: *"I am going to test both ways, like submit
+  for me and then also the other way."*
+- **`never` stays for USAJOBS** (login wall) and for anything unparseable or
+  non-http(s). Never in question.
+- **The visible-CAPTCHA pause stays unconditional**, and so does the
+  **legal-attestation pause** — she declined both escape hatches on
+  2026-12-10 and re-derived the rule herself on 2026-12-27: *"it's a
+  liability to answer, like, I confirm that I'm 18 or older or whatever, for
+  legal reasons."* So submit-on-behalf means *fill everything fillable, pause
+  at the attestation, the user clears it, then submit*. Not unattended
+  end-to-end submission, and on most real postings it never will be.
+- **The write-once `submit_attempted_at` trigger** (migration
+  `1798700000000`, `ENABLE ALWAYS`) guarantees at most ONE submit attempt per
+  application. **This decision makes that guarantee more important, not less.
+  Do not route around it.**
+
+**AND THE COPY RULE THIS TICKET EXISTS TO ENFORCE, because it is the part
+most likely to go wrong again.** The preferences-page disclosure stated as
+FACT that ApplyBot *"does not type anything into the page"* and that
+*"ApplyBot doesn't do it"*. Both became false on one policy edit. **A
+user-facing claim must describe what the user's own setting DOES, never a
+build state.** "Right now ApplyBot never submits" was a build state dressed
+as a product fact, and it outlived the behaviour it described. A test now
+bans the retired sentences across `apps/web/src` and requires the true ones;
+when a gate opens next, check that no copy anywhere has just become a lie.
 
 ## Feature Flags: only when Nicole asks
 

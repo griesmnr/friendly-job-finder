@@ -59,12 +59,14 @@ import {
 //      structurally, instead of submitting -- driven against the committed
 //      `required-attestation.html`.
 //
-// WHAT IS DELIBERATELY NOT HERE: nothing in this file changes the
-// destination policy. `AUTOMATE_ALLOWLIST` stays empty, every vendor stays
-// `prepare_only`, and the one test that needs the worker to REACH `submit`
-// uses the test-only policy override (../src/applybot/ats/read.ts's
-// `DestinationPolicyFn`) -- which is this ticket's own acceptance
-// criterion, in those words. The worker/database half lives in
+// WHAT IS DELIBERATELY NOT HERE: nothing in this file reads the SHIPPED
+// destination policy. (It used to say "`AUTOMATE_ALLOWLIST` stays empty,
+// every vendor stays `prepare_only`"; `fbf4c11` retired that table on
+// 2026-12-30.) The tests that need the worker to REACH `submit` use the
+// test-only policy override (../src/applybot/ats/read.ts's
+// `DestinationPolicyFn`), which was 98c9697's own acceptance criterion in
+// those words and which now serves only to keep this file independent of
+// the table. The worker/database half lives in
 // test/applybot-submit-worker.test.ts; the SIGKILL half, with a real
 // detached process and a real click, in test/applybot-crash-retry.test.ts.
 //
@@ -1162,8 +1164,12 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
   // decision -- and because that decision is the ONLY thing that makes a
   // `prep_only` job different from a `submit_on_behalf` one, a prep_only
   // job on an invisible-reCAPTCHA page came back `needs_human` instead of
-  // succeeding `prepared-only`. Every destination is prep_only today, so
-  // that was the live path. §7's table does make a prep_only pause right
+  // succeeding `prepared-only`. (That was written when every destination
+  // answered `prepare_only`, which made it the live path for everyone;
+  // `fbf4c11` has since retired that table, so it is now the live path for
+  // a user who has actually CHOSEN `prep_only` -- which Nicole intends to
+  // do while testing, so it is no less live.) §7's table does make a
+  // prep_only pause right
   // on a real WIDGET; a badge is not a widget.
   //
   // THE TWO CONTROLS ARE AS IMPORTANT AS THE FIX: the challenge overlay
@@ -1335,11 +1341,13 @@ describe("the rows that stop a submission before it starts (design §6.3, §6.7)
    * A policy that says `automate`, so these tests exercise the rules
    * rather than stopping at the destination policy.
    *
-   * TEST-ONLY, AND THE SHIPPED TABLE IS UNTOUCHED -- this ticket's own
-   * acceptance criterion in its own words: "prove reachability with a
-   * test-only policy override rather than by changing the shipped table".
-   * `AUTOMATE_ALLOWLIST` is still empty and test/applybot-ats-resolution.
-   * test.ts still pins it empty.
+   * TEST-ONLY, written under 98c9697's acceptance criterion in its own
+   * words: "prove reachability with a test-only policy override rather than
+   * by changing the shipped table". `fbf4c11` (2026-12-30) then changed the
+   * shipped table deliberately -- it now answers `automate` for every
+   * destination that is not `never` -- so this override no longer
+   * LOOSENS anything; it just keeps these tests independent of the table,
+   * which is still worth having.
    */
   const permissive = () => ({ policy: "automate" as const, reason: "test-only override" });
 
@@ -1411,8 +1419,10 @@ describe("the rows that stop a submission before it starts (design §6.3, §6.7)
 
   it("does NOT pause a form whose bot check is invisible -- that is the policy's call", async () => {
     // §6.3 splits the two deliberately: an invisible check present is
-    // handed to the destination policy (which answers `prepare_only` for
-    // every destination), NOT to the unconditional pause. A rule that
+    // handed to the destination policy -- which answered `prepare_only` for
+    // every destination until `fbf4c11` and now answers `automate`, with
+    // the risk disclosed to the user instead -- NOT to the unconditional
+    // pause. A rule that
     // paused on presence alone would make autonomous submission impossible
     // on every major ATS by accident rather than by decision.
     const page = await browser.newPage();

@@ -1,3 +1,5 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import type {
   ApplicationPreferences,
   ApplicationPreferencesResponse,
@@ -285,42 +287,204 @@ describe("ApplicationPreferencesPage", () => {
       expect(screen.getByTestId("back-to-dashboard-link")).toHaveAttribute("href", "/");
     });
 
-    // Ticket 4d41276 / design §7.3: the destination policy's product fact,
-    // disclosed plainly, regardless of which submission mode is selected.
+    // ======================================================================
+    // THE DISCLOSURE, REWRITTEN BY TICKET `fbf4c11` (2026-12-30).
+    //
+    // What this test asserted until then was that the page said "Right now,
+    // ApplyBot never submits an application for you, whichever option you
+    // pick above" and "it does not type anything into the page". Nicole
+    // reversed the prepare-only posture on 2026-12-27 -- "I know it's a
+    // little risky, but I still want them to apply and fill stuff out for
+    // me ... if they've selected that I want it to submit, I'm hoping that
+    // it could still submit" -- so both sentences became false and are now
+    // BANNED rather than required (see the tripwire below this block).
+    //
+    // WHY THE SHAPE OF THIS TEST CHANGED TOO. The old version asserted the
+    // SAME copy for both modes, because the copy was unconditional. The
+    // replacement is unconditional in a different way: it describes what
+    // each mode does, so the same text is correct whichever mode is
+    // stored -- which is the property that keeps it from going stale when
+    // Nicole flips the control, and she has said she will flip it ("I am
+    // going to test both ways").
+    // ======================================================================
     it.each(["prep_only", "submit_on_behalf"] as const)(
-      "discloses that ApplyBot never submits for you yet, even with submissionMode=%s",
+      "says what each mode does, and names the risk Nicole accepted, with submissionMode=%s",
       async (submissionMode) => {
         stubApi({ prefs: { ...DEFAULTS, submissionMode } });
         await renderReady();
 
         const disclosure = screen.getByTestId("submission-mode-disclosure");
-        expect(disclosure.textContent).toContain(
-          "Right now, ApplyBot never submits an application for you, whichever option you pick above.",
+        const text = disclosure.textContent ?? "";
+
+        // 1. THE SETTING IS THE BEHAVIOUR, both halves named on screen.
+        expect(text).toContain("What you pick above is what ApplyBot does.");
+        expect(text).toContain(
+          "types your answers into the real form, attaches your resume and presses Submit for you",
         );
-        // Design §6.3's own correction, pinned so it cannot regress a
-        // second time: `prepare_only` means ApplyBot produces the plan and
-        // the user applies themselves (§7.2) -- NOT "ApplyBot fills and the
-        // user submits", which an earlier draft said and which the §5.0
-        // split (each job's BrowserContext closes with the job; there is no
-        // filled form left to review) made false.
-        expect(disclosure.textContent).toContain("it does not type anything into the page");
-        expect(disclosure.textContent).toContain(
-          "It writes down every answer it would have given, plus every question it couldn't answer",
+        expect(text).toContain(
+          "writes down every answer it would have given plus every question it couldn't answer",
         );
-        expect(disclosure.textContent).toContain("you apply yourself, in your own browser");
-        // §2.2 measured three ATSes, not every job site -- the disclosure
-        // must not overstate what was actually checked.
-        expect(disclosure.textContent).toContain("every job site we've checked");
-        expect(disclosure.textContent).not.toContain("fills in what it can");
-        // "review what it filled in", NOT "press Submit yourself" -- the
-        // latter is TRUE under the corrected framing (the user does press
-        // submit, in their own browser), so banning it would block accurate
-        // copy a future author could legitimately write. The falsehood
-        // section 6.3 retired is the claim that ApplyBot FILLED something.
-        // Narrowed at merge after review.
-        expect(disclosure.textContent).not.toContain("review what it filled in");
+        expect(text).toContain("types nothing into the page at all");
+        expect(text).toContain("you apply yourself, in your own browser");
+
+        // 2. THE RISK SHE ACCEPTED, in terms a user can act on, drawn from
+        // 4d41276's own wording. §2.2 measured three ATSes, not every job
+        // site, so the copy must not overstate what was actually checked --
+        // "every job site we've checked" is the honest form and is kept
+        // verbatim from the old disclosure.
+        expect(text).toContain("job site we've checked");
+        expect(text).toContain("runs a check for automated traffic");
+        expect(text).toContain("no way to know in advance whether a given visit will get flagged");
+        expect(text).toContain(
+          "a real employer may treat that application differently from everyone else's",
+        );
+        // Neither hidden nor inflated into a warning that contradicts her
+        // choice: it is presented as a trade she is making, with the other
+        // option named.
+        expect(text).toContain("That is the trade you are making");
+
+        // 3. THE LIMITS THAT ARE STILL TRUE AND STILL MATTER (§7.4's
+        // attestation, §6.3's visible CAPTCHA, §6.4's USAJOBS login wall,
+        // and the write-once submit boundary from migration
+        // 1798700000000).
+        expect(text).toContain('It will never tick "I have read and agree"');
+
+        // 3a. THE ONE EXCEPTION, AND ITS THREE CONDITIONS -- pinned because
+        // the sentence above over-claimed until the `fable` review of
+        // `fbf4c11` caught it, and because a denylist cannot express "the
+        // general rule is only true when the exception is stated next to
+        // it". These positive assertions ARE that pin: drop the exception
+        // clause and the over-claim is restored silently, and this fails.
+        //
+        // Read against `apps/api/src/applybot/fields/plan.ts:489-509` and
+        // `fields/vocabulary.ts:274-286`, not against a paraphrase. All
+        // three conditions must reach the user:
+        //   (i)   the box asks ONLY about a background check -- bundling is
+        //         checked FIRST (`consentBoxIsBundled`), so a stored `true`
+        //         cannot unlock a bundled box;
+        //   (ii)  the user already answered YES to the preference, which is
+        //         the "I consent to background checks" checkbox on this
+        //         same page; `false` or unset is an `ask`
+        //         (`consent_not_given`) -- never auto-true, never
+        //         auto-false;
+        //   (iii) everything else where the user confirms something is
+        //         still handed back.
+        expect(text).toContain("exactly one exception");
+        expect(text).toContain("asks only whether you consent to a background check");
+        expect(text).toContain('already ticked "I consent to background checks"');
+        // The bundling vocabulary, named so the user can recognise the box
+        // that will NOT be ticked for them.
+        expect(text).toContain("a drug screen, a credit check, contacting your current employer");
+        expect(text).toContain("your references");
+        // Condition (ii)'s unanswered half, which is an ask and not a "no".
+        expect(text).toContain("left that question unanswered");
+
+        expect(text).toContain('stops if a "prove you\'re human" check appears');
+        expect(text).toContain("won't act on USAJOBS at all");
+        expect(text).toContain("presses Submit at most once per application, ever");
       },
     );
+
+    // ======================================================================
+    // THE TRIPWIRE: the retired claims must not come back, anywhere a user
+    // can read them.
+    //
+    // Scanned over the SOURCE TEXT of every shipped file under apps/web/src
+    // rather than over one rendered page, because the acceptance criterion
+    // is about user-facing text in general: "no user-facing text claims
+    // ApplyBot does not type or does not submit, once it does either."
+    // Same instrument as ApplyBotPresenceControl.test.tsx's own source scan,
+    // and the same honest limit -- a denylist catches the shapes it names,
+    // which here are the exact sentences that were true until 2026-12-30
+    // and are false now. It is a regression tripwire, not a proof.
+    //
+    // NOTE WHAT IS *NOT* BANNED: "types nothing into the page at all" and
+    // "nothing is ever typed into the page" are in the new copy and are
+    // TRUE -- of `prep_only`, which is a mode a user can still choose and
+    // which Nicole intends to test. The falsehood is the UNCONDITIONAL
+    // claim, so the needles below are unconditional sentences, not the word
+    // "type".
+    // ======================================================================
+    it("no shipped web source claims ApplyBot never types or never submits", () => {
+      const srcRoot = join(import.meta.dirname, "..");
+      const files: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+          } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+            files.push(full);
+          }
+        }
+      };
+      walk(srcRoot);
+
+      /**
+       * The text a user could read, approximately: comment lines dropped,
+       * JSX whitespace tokens and curly quotes folded to their plain
+       * equivalents, then all whitespace collapsed.
+       *
+       * EVERY STEP EARNS ITS PLACE, and two of the four were added by the
+       * `fable` review of `fbf4c11`, which defeated the first version of
+       * this scanner with two mutants that a human would never notice:
+       *
+       * 1. COMMENT LINES DROPPED. Comments are not user-facing, and this
+       *    file's own module comment QUOTES the retired claims in order to
+       *    explain them -- a raw scan would flag that and teach the next
+       *    author to stop writing the explanation.
+       * 2. `{" "}` FOLDED TO A SPACE (review mutant M7b). JSX's whitespace
+       *    token is how Biome preserves a space at a line break, so a
+       *    REFORMAT alone can turn `ApplyBot never submits` into
+       *    `ApplyBot never{" "}submits` and silently defeat the needle. No
+       *    author action required; the formatter does it.
+       * 3. CURLY QUOTES FOLDED (review mutant M8). A sentence pasted from
+       *    a document or a chat arrives with U+2019 instead of `'`, so
+       *    `doesn’t` never matches a needle written `doesn't`. This is the
+       *    likeliest of the two to happen by accident, because the copy
+       *    here is exactly the kind of text that gets drafted elsewhere
+       *    and pasted in.
+       * 4. WHITESPACE COLLAPSED. The old claim lived on one JSX line, and
+       *    a reformat that split it across two would defeat an
+       *    un-normalised search.
+       *
+       * All four are the same instrument trap `CLAUDE.md` documents under
+       * "Anchor a comparison on a string that occurs ONCE": a search that
+       * cannot tell "not there" from "the instrument could not see it".
+       * Both mutants were measured surviving before this normalisation and
+       * dying after it -- a hardening that was never shown killing
+       * something is not a hardening.
+       */
+      const readable = (file: string): string =>
+        readFileSync(file, "utf8")
+          .split("\n")
+          .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+          .join(" ")
+          // Before the whitespace collapse, or `{" "}` still reads as a
+          // token with a quoted space inside it rather than as a space.
+          .replace(/\{\s*["']\s*["']\s*\}/g, " ")
+          .replace(/[\u2018\u2019]/g, "'")
+          .replace(/[\u201c\u201d]/g, '"')
+          .replace(/\s+/g, " ");
+
+      // Positive control, scoped to what is actually being scanned: the new
+      // copy must be FOUND by this exact reader before a zero from it means
+      // anything.
+      expect(files.length).toBeGreaterThan(20);
+      expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
+
+      for (const retired of [
+        "never submits an application for you",
+        "ApplyBot doesn't do it",
+        "it does not type anything into the page",
+        "never types anything into a page",
+        "ApplyBot never submits",
+        "does not submit anything to anyone",
+      ]) {
+        const offenders = files.filter((file) => readable(file).includes(retired));
+        expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
+      }
+    });
 
     it("renders every saved field from the API", async () => {
       stubApi({

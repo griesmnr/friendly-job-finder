@@ -61,17 +61,23 @@ export interface PlanStepOptions {
   submissionMode: SubmissionMode;
   /**
    * Whether the capability this `plan` belongs to actually has a `fill` on
-   * it. PASSED IN RATHER THAN INFERRED from the mode: today child #8's
-   * `submit` does not exist, so the factory builds `{ plan }` even for a
-   * `submit_on_behalf` user, and a `plan` that inferred "they are
-   * submit_on_behalf, so filling is permitted" would hand the worker a
-   * `fill` outcome against a capability that cannot fill.
+   * it. PASSED IN RATHER THAN INFERRED from the mode: a `plan` that
+   * inferred "they are submit_on_behalf, so filling is permitted" would
+   * hand the worker a `fill` outcome against a capability that cannot
+   * fill. (Child #8's `submit` DOES exist as of 98c9697 and production
+   * passes one, so in production this is `"present"` for every
+   * `submit_on_behalf` job -- but the factory still builds `{ plan }`
+   * whenever no `submit` is supplied, which is the shape the tests build.)
    */
   fillCapability: "present" | "absent";
   /**
    * TEST-ONLY, and never passed in production -- see
-   * ../ats/read.ts's `DestinationPolicyFn` for why it exists at all and
-   * why loosening `AUTOMATE_ALLOWLIST` instead would have been worse.
+   * ../ats/read.ts's `DestinationPolicyFn` for why it exists at all.
+   * (It was written when `AUTOMATE_ALLOWLIST` was empty, so that proving
+   * fill-phase reachability did not require loosening the shipped table.
+   * `fbf4c11` has since loosened the table deliberately; the override now
+   * serves the opposite purpose -- pinning what a refused destination
+   * does.)
    */
   destinationPolicy?: DestinationPolicyFn;
   /**
@@ -317,14 +323,25 @@ export function permissionFor(
   if (capability.fillCapability === "absent") {
     // `submission_mode` is §6.3's name for the STRUCTURAL row -- "worker
     // holds { plan }", "the capability is absent" -- and that is exactly
-    // this case, whatever put the worker there. Today what puts it there is
-    // that child #8 has not built `submit`, and filling a form nothing can
-    // submit is the §5.0 exposure.
+    // this case, whatever put the worker there. NOTHING PUTS PRODUCTION
+    // HERE ANY MORE: child #8 (98c9697) built `submit` and
+    // scripts/applybot-worker.ts passes one, so a `submit_on_behalf` job
+    // always has a `fill`. The branch stays because the factory's `submit`
+    // is still optional by design (./index.ts says why) and because
+    // filling a form nothing can submit is the §5.0 exposure -- a
+    // capability built without one must still refuse rather than fill.
+    //
+    // THE WORD "yet" CAME OUT OF THIS SENTENCE ON 2026-12-30 (`fbf4c11`).
+    // It read "ApplyBot cannot send applications on your behalf YET",
+    // which is a build-state claim -- the exact kind this ticket exists to
+    // stop shipping -- and it was false the moment 98c9697 landed. The
+    // sentence now says something true of THIS RUN, which is all a
+    // permission reason is ever entitled to say.
     return {
       permitted: false,
       source: "submission_mode",
       reason:
-        "ApplyBot cannot send applications on your behalf yet, so it prepared this one and left the submit to you.",
+        "ApplyBot isn't able to send this one on your behalf, so it prepared the application and left the submit to you.",
     };
   }
   if (policy.policy !== "automate") {
@@ -335,13 +352,15 @@ export function permissionFor(
     // ./types.ts for the full decision and for why an absent user means
     // "do not start the fill phase" rather than "pause and wait".
     //
-    // ORDERED AFTER THE DESTINATION POLICY, which is the whole of why this
-    // ticket changes nothing a user can see: every destination is
-    // `prepare_only` today, so the policy declines first and the recorded
-    // reason is the same sentence it has always been. This branch becomes
-    // the operative one on the day a destination is allowlisted -- which
-    // is the day it matters, and the day it would otherwise have been
-    // forgotten.
+    // ORDERED AFTER THE DESTINATION POLICY -- and as of 2026-12-30 THIS IS
+    // THE OPERATIVE BRANCH for a `submit_on_behalf` job. When this was
+    // written every destination was `prepare_only`, so the policy declined
+    // first and this branch was unreachable; ticket `fbf4c11` retired that
+    // table (../ats/policy.ts) on Nicole's reversal, so the policy now
+    // permits and the recorded reason a user sees flipped from
+    // `destination_policy` to `user_not_present` on that commit. This is
+    // the day it matters and the day it would otherwise have been
+    // forgotten. `ca53c77` replaces the `"absent"` constant behind it.
     return {
       permitted: false,
       source: "user_not_present",

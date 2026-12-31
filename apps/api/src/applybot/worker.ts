@@ -93,12 +93,14 @@ export interface WorkerLogger {
  *
  * Production DOES pass a `submit` as of ticket 98c9697 (child #8), so the
  * third function exists and this file's ordering is live rather than
- * hypothetical. What keeps ApplyBot from sending anything to an employer
- * is now the destination policy alone: `AUTOMATE_ALLOWLIST` is empty,
- * every vendor is `prepare_only`, `plan` therefore returns
- * `prepared-only`, and the branch below never reaches `fill` -- let alone
- * the boundary. That is deliberate sequencing: the capability lands first,
- * and enabling it is a separate, deliberate decision of Nicole's.
+ * hypothetical. **And as of ticket `fbf4c11` (2026-12-30) the destination
+ * policy no longer withholds the fill phase either** -- Nicole reversed the
+ * prepare-only posture, so every destination that is not `never` answers
+ * `automate` (src/applybot/ats/policy.ts). The one gate left in front of
+ * the branch below is `userPresence`, still the hard-coded constant
+ * `"absent"` in `buildSubmissionDependencies`; `ca53c77` is the ticket that
+ * dissolves it, and after that ticket this file's ordering runs end to end
+ * on a real employer's form.
  */
 export interface ApplyBotPlanOnly<P> {
   plan(page: Page, job: ClaimedApplyJob): Promise<ApplyBotPlanOutcome<P>>;

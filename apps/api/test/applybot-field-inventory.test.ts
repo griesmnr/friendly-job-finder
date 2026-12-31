@@ -396,10 +396,14 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
       // The apply form is the page we are already on for all three
       // fixtures -- child #1 captured the apply pages, not the postings.
       expect(context.applyForm, name).toEqual({ kind: "already-here" });
-      // Design §7.3's cautious default, with nothing on the allowlist:
-      // every measured ATS ships an invisible bot check, so ApplyBot
-      // prepares and hands the submit back, whatever the user's mode.
-      expect(context.policy.policy, name).toBe("prepare_only");
+      // THE TABLE AFTER `fbf4c11` (2026-12-30). This asserted
+      // `prepare_only` until then -- §7.3's cautious default, "every
+      // measured ATS ships an invisible bot check, so ApplyBot prepares
+      // and hands the submit back, whatever the user's mode". Nicole
+      // reversed that posture, so a recognised vendor answers `automate`
+      // and what a job actually does is decided by the user's own
+      // submission mode and by `userPresence`, not here.
+      expect(context.policy.policy, name).toBe("automate");
       expect(context.probe.fieldCount, name).toBeGreaterThan(5);
     }
   });

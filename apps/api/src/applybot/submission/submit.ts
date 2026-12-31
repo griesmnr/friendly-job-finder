@@ -225,13 +225,18 @@ export interface SubmitStepOptions {
 }
 
 /**
- * Builds §5.5's third function. Absent in production until this ticket,
+ * Builds §5.5's third function. Absent in production until ticket 98c9697,
  * which is what made "ApplyBot cannot submit an application yet" a
- * structural claim rather than a policy one; from here the structural claim
- * is gone and `AUTOMATE_ALLOWLIST` being empty is what keeps ApplyBot from
- * sending anything to anyone (../ats/policy.ts). That is deliberate
- * sequencing, not a gap: the capability lands first, and enabling it is a
- * separate, deliberate decision of Nicole's.
+ * structural claim rather than a policy one. That claim is gone, and as of
+ * ticket `fbf4c11` (2026-12-30) so is the policy one: the destination table
+ * answers `automate` for every destination that is not `never`
+ * (../ats/policy.ts), because Nicole reversed the prepare-only posture and
+ * accepted the flagging risk in her own words. What stands between this
+ * function and a real employer is now `userPresence` (../submission/
+ * index.ts, still the constant `"absent"`; `ca53c77` dissolves it) and the
+ * pauses -- §6.3's visible CAPTCHA and §7.4's legal attestation -- plus the
+ * write-once `submit_attempted_at` trigger, which allows at most ONE
+ * attempt per application and matters MORE now, not less.
  */
 export function createSubmitStep(
   options: SubmitStepOptions,

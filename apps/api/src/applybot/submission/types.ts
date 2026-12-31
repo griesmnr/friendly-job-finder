@@ -285,11 +285,19 @@ export interface SubmissionDependencies {
    * THERE IS NO PRESENCE SIGNAL IN THIS SYSTEM YET, so production passes a
    * documented constant `"absent"` (./index.ts) and the fill phase
    * therefore never starts in the unattended queue. That is the fail-closed
-   * direction and it changes nothing today -- every destination is
-   * `prepare_only`, so the destination policy declines first anyway (see
-   * `permissionFor`'s ordering in ./plan.ts). It becomes load-bearing the
-   * moment a destination is allowlisted, which is exactly the ticket where
-   * forgetting it would have mattered.
+   * direction.
+   *
+   * **AND AS OF 2026-12-30 IT IS THE ONLY GATE LEFT, which is exactly the
+   * ticket where forgetting it would have mattered.** The sentence that
+   * stood here said this "changes nothing today -- every destination is
+   * `prepare_only`, so the destination policy declines first anyway".
+   * Ticket `fbf4c11` retired that table (../ats/policy.ts: every
+   * destination that is not `never` now answers `automate`), so the
+   * destination policy declines nothing and THIS is what a
+   * `submit_on_behalf` job now stops on. The recorded reason a user sees
+   * flipped from `destination_policy` to `user_not_present` on that same
+   * commit. `ca53c77` is the ticket that replaces the constant with
+   * Nicole's real signal (`8452607`: Resume is the presence signal).
    */
   userPresence(job: ClaimedApplyJob): Promise<ApplyBotUserPresence>;
 }

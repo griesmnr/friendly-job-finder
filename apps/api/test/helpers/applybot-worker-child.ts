@@ -83,11 +83,12 @@ export interface WorkerChildConfig {
    * arrives is made against the server's own record.
    *
    * It is the production wiring with exactly two test-only substitutions,
-   * both of them the ones this ticket's acceptance criteria name: the
-   * destination policy (so the job is permitted to fill at all --
-   * `AUTOMATE_ALLOWLIST` is empty and stays empty) and `userPresence` (so
-   * Nicole's "only when you're there" gate is not the thing under test
-   * here).
+   * both of them the ones that ticket's acceptance criteria name: the
+   * destination policy and `userPresence` (so Nicole's "only when you're
+   * there" gate is not the thing under test here). The policy substitution
+   * was load-bearing when `AUTOMATE_ALLOWLIST` was empty; since `fbf4c11`
+   * the shipped table would permit this destination anyway, and it is kept
+   * so this helper does not depend on the shipped table at all.
    */
   realSubmission?: {
     /**

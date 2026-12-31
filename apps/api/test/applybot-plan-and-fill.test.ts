@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { genericAdapter } from "../src/applybot/ats/adapters/generic.js";
 import type { SubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
+import { destinationPolicy } from "../src/applybot/ats/policy.js";
 import { readAtsContext } from "../src/applybot/ats/read.js";
 import { readFieldInventory } from "../src/applybot/fields/inventory.js";
 import type { FieldMapper } from "../src/applybot/fields/mapper.js";
@@ -369,16 +370,17 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
  * than through `createPlanStep`.
  *
  * WHY NOT THROUGH `plan`: `plan` refuses to permit filling unless the
- * destination policy says `automate`, and `AUTOMATE_ALLOWLIST` is
- * deliberately EMPTY until child #9 (a test in
- * test/applybot-ats-resolution.test.ts pins it empty). So there is no
- * destination in this repo that `plan` will hand a prepared application
- * for, and there must not be -- design §7.3's product fact is that
- * "until e8ee08b is decided, ApplyBot never submits anything to anyone".
- * The permission decision is unit-tested on its own below
+ * destination policy says `automate` AND the user is present. This helper
+ * predates `fbf4c11` (2026-12-30), when the first of those was the hard
+ * one -- `AUTOMATE_ALLOWLIST` was empty and no destination in this repo
+ * would ever be handed a prepared application. That table is retired and
+ * the policy now permits; what `plan` would still decline on is
+ * `userPresence`, the constant `"absent"` in production (`ca53c77` owns
+ * it). The permission decision is unit-tested on its own below
  * (`permissionFor`), and the worker's structural gate is tested in
  * test/applybot-plan-worker.test.ts; this helper exists so that `fill`'s
- * own behaviour can be tested against a real page without loosening either.
+ * own behaviour can be tested against a real page without depending on
+ * either.
  */
 async function prepare(
   page: Page,
@@ -501,8 +503,99 @@ describe("prep_only's incapacity is structural (design §5.5)", () => {
   });
 });
 
+// ==========================================================================
+// BOTH SIDES OF THE TOGGLE, AGAINST THE SHIPPED TABLE (ticket `fbf4c11`).
+//
+// Nicole: "I am going to test both ways, like submit for me and then also
+// the other way. We're going to have to test both ways." So the thing
+// under test here is not a hypothetical guard -- it is the control she is
+// about to flip between runs, read against the REAL `destinationPolicy`
+// rather than this file's overrides, because the override is exactly what
+// would hide a wrong table.
+// ==========================================================================
+
+describe("the shipped table after fbf4c11, decided by `permissionFor` for each mode", () => {
+  // A real Lever posting host -- the vendor her worker actually navigated.
+  const shipped = destinationPolicy("https://jobs.lever.co/exampleco/abc", "lever");
+
+  it("the table itself permits, which is the whole of what this ticket changed", () => {
+    expect(shipped.policy).toBe("automate");
+  });
+
+  it("submit_on_behalf: permitted, once the mode, the capability, the table and presence all agree", () => {
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
+        shipped,
+        true,
+      ),
+    ).toEqual({ permitted: true });
+  });
+
+  it("prep_only: STILL refused, by the user's own setting, with everything else permissive", () => {
+    // Her decision is "respect what the user selected", not "always
+    // submit". Every other input here is the permissive one -- the shipped
+    // table says automate, the user is present, the submit control
+    // resolved -- so the ONLY thing refusing is the mode, and the reason
+    // the dashboard shows names the setting rather than the site.
+    const permission = permissionFor(
+      { submissionMode: "prep_only", fillCapability: "absent", userPresence: "present" },
+      shipped,
+      true,
+    );
+    expect(permission).toMatchObject({ permitted: false, source: "submission_mode" });
+    expect(permission.permitted === false && permission.reason).toContain(
+      "prepare applications and let you submit them yourself",
+    );
+    // And it is refused even if a `fill` were somehow handed to it: the
+    // mode is checked FIRST, so a capability built wrong still cannot fill
+    // for a prep_only user.
+    expect(
+      permissionFor(
+        { submissionMode: "prep_only", fillCapability: "present", userPresence: "present" },
+        shipped,
+        true,
+      ),
+    ).toMatchObject({ permitted: false, source: "submission_mode" });
+  });
+
+  it("submit_on_behalf in PRODUCTION today: refused by userPresence, not by the table", () => {
+    // What a run against a real posting records right now. Pinned because
+    // it is the sentence a reader needs when they ask "did fbf4c11 switch
+    // submission on?" -- it did not; `ca53c77` does.
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "absent" },
+        shipped,
+        true,
+      ),
+    ).toMatchObject({ permitted: false, source: "user_not_present" });
+  });
+
+  it("USAJOBS is refused by the table whatever the mode, and that was never in question", () => {
+    const usajobs = destinationPolicy("https://www.usajobs.gov/job/1", null);
+    expect(usajobs.policy).toBe("never");
+    // `never` does not even reach `permissionFor` -- `plan` throws
+    // DestinationNotAutomatableError on it (tested in this file's plan
+    // section) -- but if it ever did, the permission must still refuse.
+    expect(
+      permissionFor(
+        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
+        usajobs,
+        true,
+      ),
+    ).toMatchObject({ permitted: false, source: "destination_policy" });
+  });
+});
+
 describe("which prepare_only applied (design §6.3's record)", () => {
-  const automate = { policy: "automate", reason: "on the allowlist" };
+  // `prepareOnly` is no longer a value the SHIPPED table ever returns
+  // (`fbf4c11`, 2026-12-30), but `permissionFor` must still refuse on a
+  // non-`automate` policy: `never` reaches it from the shipped table, and
+  // `applybot_jobs.plan` rows written before that date carry
+  // `prepare_only`. So these stay, and they are now a pin on the DECISION
+  // FUNCTION rather than a restatement of the table.
+  const automate = { policy: "automate", reason: "nothing about this destination refuses" };
   const prepareOnly = { policy: "prepare_only", reason: "invisible bot check" };
 
   it("names the user's own setting first, even when the policy would also refuse", () => {

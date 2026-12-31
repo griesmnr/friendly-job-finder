@@ -26,6 +26,6 @@ export const genericAdapter: AtsAdapter = {
   submit: {
     kind: "uncalibrated",
     reason:
-      "no adapter: an unrecognised destination has no declared submit endpoint, so §5.4's positive verdict is unreachable for it. destinationPolicy() independently returns prepare_only for a vendor-less destination.",
+      "no adapter: an unrecognised destination has no declared submit endpoint, so §5.4's positive verdict is unreachable for it and a submit there always ends by asking the user whether the application went through. (Until 2026-12-30 destinationPolicy() also refused such a destination outright; ticket fbf4c11 retired that, so this reason is now the whole of what is special about an unrecognised system.)",
   },
 };
