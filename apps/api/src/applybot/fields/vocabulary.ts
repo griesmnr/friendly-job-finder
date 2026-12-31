@@ -428,12 +428,71 @@ export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
   // currently employed?" (no "here"), and "Are you a member of a professional
   // organization?" (no "this"/"our"), all still reusable.
 
-  // "the company" IS DELIBERATELY ABSENT, for the same reason as "about us"
-  // below but on evidence rather than on her table: measured, it fires on
-  // "Describe the company culture you thrive in", which is a REUSABLE
-  // question -- the answer is about the candidate's preferences, not about
-  // one employer. The pronoun entries above all mean *this* company;
-  // "the company" does not have to.
+  // THE ADJECTIVE-PAIR FAMILY, added by the `fable` confirmation review of
+  // this same ticket. "current employee" and "former employee" above anchor
+  // on the NOUN; the stable part of THIS family is the adjective pair, and
+  // it is the more common shape on real forms. Every entry below was
+  // measured `reusable` / `no_company_signal` against the shipped module
+  // before being added: "current or past employee", "current or previous
+  // employee", "present employee", "existing employee", and -- the retail
+  // and hospitality standard phrasing of the same pre-screen question --
+  // "current or former team member" / "associate" / "intern". The two
+  // existing noun entries stay ABOVE this block on purpose, so
+  // `firstMatchingPhrase`'s list order still reports the more specific noun
+  // match ("former employee") on a question that contains both.
+  "current or former",
+  "former or current",
+  "current or previous",
+  "current or past",
+  // The same pre-screen question, worded as a status rather than a tenure.
+  "internal candidate",
+  "internal applicant",
+
+  // THE PREPOSITIONAL COMPANY FORMS. Bare "the company" stays OUT (see
+  // below) -- these six are narrower: each pins the company as the OBJECT
+  // of a specific preposition, which a question about company culture in
+  // the abstract never is. Measured reusable before being added: "employed
+  // by the company", "working for the company", "applied to the company",
+  // "know about the company". The bound test for bare "the company" was
+  // trialled against all six and survives.
+  "by the company",
+  "for the company",
+  "at the company",
+  "with the company",
+  "to the company",
+  "about the company",
+
+  // Bare "our" -- the principled catch-all for the pronoun family this list
+  // exists to cover (this file's own header, above: "our" resolves only to
+  // the form's owner). Measured reusable before being added: "Have you ever
+  // worked at any of our locations?", "Which of our locations are you
+  // applying to?", "Have you used our products?", "Have you applied to any
+  // of our other openings?", "Do you know anyone on our staff?". Placed
+  // LAST among the "our"-family entries (above and here) so the more
+  // specific ones -- "our team", "our mission", "our company", "our
+  // organization", "our organisation" -- still win `firstMatchingPhrase`'s
+  // list-order tie-break on a question that contains both.
+  //
+  // Bare "us" is NOT added: it is barred by "How did you hear about us?",
+  // which her own table calls reusable. Bare "here" and bare "this" are too
+  // noisy -- see the per-verb "here" entries and per-noun "this" entries
+  // above instead.
+  //
+  // THE TWO NEW CHEAP FALSE POSITIVES bare "our" creates, recorded beside
+  // the accepted one above rather than left to be found: "How did you hear
+  // about our job posting?" and "Have you read our privacy policy?" -- one
+  // extra click each, the cheap direction.
+  "our",
+  // The same family's commonest noun for "office" or "branch".
+  "this location",
+
+  // "the company" IS DELIBERATELY ABSENT (the BARE form -- the six
+  // prepositional forms above are different and are present), for the same
+  // reason as "about us" below but on evidence rather than on her table:
+  // measured, it fires on "Describe the company culture you thrive in",
+  // which is a REUSABLE question -- the answer is about the candidate's
+  // preferences, not about one employer. The pronoun entries above all mean
+  // *this* company; "the company" does not have to.
   //
   // "about us" IS DELIBERATELY ABSENT AND MUST STAY ABSENT. Her own table
   // calls "How did you hear about us?" REUSABLE -- the answer ("LinkedIn")

@@ -284,6 +284,32 @@ describe("layer 2: the generically-phrased company question layer 1 cannot see",
     ["Have you ever interviewed here?", "interviewed here", "radio_group"],
     ["Are you a current employee?", "current employee", "radio_group"],
     ["Are you a former employee?", "former employee", "radio_group"],
+
+    // THE ADJECTIVE-PAIR FAMILY: "current employee" / "former employee"
+    // above anchor on the noun, and these are the same pre-screen question
+    // in the phrasings that anchor on the adjective pair instead. All
+    // measured `reusable` / `no_company_signal` before being added.
+    ["Are you a current or former team member?", "current or former", "radio_group"],
+    ["Are you a former or current intern here?", "former or current", "radio_group"],
+    ["Are you a current or previous contractor?", "current or previous", "radio_group"],
+    ["Are you a current or past vendor?", "current or past", "radio_group"],
+    ["Are you applying as an internal candidate?", "internal candidate", "radio_group"],
+    ["Is this an internal applicant posting?", "internal applicant", "radio_group"],
+
+    // THE PREPOSITIONAL COMPANY FORMS, narrower than bare "the company"
+    // (which stays out -- see the bound test below). All measured
+    // `reusable` / `no_company_signal` before being added.
+    ["Were you terminated by the company?", "by the company", "radio_group"],
+    ["How long have you worked for the company?", "for the company", "text"],
+    ["How long have you been at the company?", "at the company", "text"],
+    ["What is your tenure with the company?", "with the company", "text"],
+    ["Have you ever applied to the company before?", "to the company", "radio_group"],
+    ["What do you know about the company?", "about the company", "text"],
+
+    // Bare "our", the catch-all this list's header promises, and the one
+    // sibling noun ("location") worth its own entry.
+    ["Have you ever worked at any of our locations?", "our", "radio_group"],
+    ["Is this location convenient for your commute?", "this location", "radio_group"],
   ];
 
   for (const [label, phrase, kind] of cases) {

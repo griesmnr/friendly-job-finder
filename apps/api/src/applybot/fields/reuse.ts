@@ -60,9 +60,15 @@ import { COMPANY_SPECIFIC_ANSWER_PHRASES, labelMatches, normalizeLabel } from ".
  * that question is now `company_specific` / `company_specific_phrase` --
  * measured, not inferred. The old sentence was true when written and the
  * rule it described never changed; only a phrase list two files away did.
- * Pick an example a phrase list cannot reach, and re-check it when the
- * list grows: a question with no pronoun, no "this", and no "our" in it at
- * all is the only kind that stays an example of layer 3's job.
+ * Pick an example with no word pointing at the employer (this/our/us/here)
+ * -- the current one, "What would your first ninety days look like?", does
+ * contain a pronoun ("your"), which does not disqualify it: "your" never
+ * resolves to the EMPLOYER the way "this"/"our"/"us"/"here" do, so it is
+ * not one of the words this rule has to stay clear of. The free-prose test
+ * in `test/applybot-question-reuse.test.ts` ("is undecided on free prose
+ * with no company signal") already pins this example against list growth;
+ * that test is what to check when the list grows, not a re-reading of this
+ * comment.
  *
  * `textarea` ONLY, deliberately. The longer structural tests
  * `isOwnWordsControl` applies (a `maxLength` over the essay threshold, an
@@ -78,7 +84,9 @@ import { COMPANY_SPECIFIC_ANSWER_PHRASES, labelMatches, normalizeLabel } from ".
  * comes back `reusable`. Every other claim in this block was re-checked
  * against the code when the example above was replaced -- `textarea` is
  * still the only member, and neither `MAX_NON_ESSAY_TEXT_MAXLENGTH` nor
- * `MAX_NON_ESSAY_LABEL_LENGTH` is referenced anywhere in this file.)
+ * `MAX_NON_ESSAY_LABEL_LENGTH` is imported or used in this file -- both
+ * constants exist, at `vocabulary.ts:704-705`, but neither is reached from
+ * here.)
  */
 const FREE_PROSE_CONTROL_KINDS: ReadonlySet<ControlKind> = new Set<ControlKind>(["textarea"]);
 
