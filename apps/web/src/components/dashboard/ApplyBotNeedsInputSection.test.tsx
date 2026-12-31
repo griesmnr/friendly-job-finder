@@ -1368,7 +1368,7 @@ describe("ApplyBotNeedsInputSection", () => {
      * test fails on the thrown error as well as on the count -- a second,
      * noisier way for the same regression to be caught.
      */
-    it("PRESSING RESUME CANNOT SPEND: the button is disabled and a press reaches the resume API zero times", async () => {
+    it("PRESSING RESUME CANNOT SPEND: a press reaches the resume API zero times", async () => {
       mockList.mockResolvedValue({
         ok: true,
         data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
