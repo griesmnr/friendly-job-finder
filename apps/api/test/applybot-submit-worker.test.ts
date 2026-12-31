@@ -472,7 +472,6 @@ describe("nothing in production can submit anything today", () => {
     expect(destinationPolicy("https://www.usajobs.gov/job/1", null).policy).toBe("never");
   });
 
-
   it("feeds the plan step the shared salary cap, not a locally invented value", () => {
     // Ticket 5284798's review-fix pass. `fields/plan.ts`'s enforcement site
     // (`if (amount < 0 || amount > input.maxAnnualSalaryUsd)`) is fed by

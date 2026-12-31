@@ -413,9 +413,7 @@ describe("ApplicationPreferencesPage", () => {
       // copy must be FOUND by this exact reader before a zero from it means
       // anything.
       expect(files.length).toBeGreaterThan(20);
-      expect(files.map(readable).join(" ")).toContain(
-        "What you pick above is what ApplyBot does.",
-      );
+      expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
       for (const retired of [
         "never submits an application for you",

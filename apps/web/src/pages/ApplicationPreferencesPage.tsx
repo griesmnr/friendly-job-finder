@@ -543,7 +543,9 @@ export default function ApplicationPreferencesPage() {
                 because nothing is ever typed into the page.
               </p>
               <p>
-                <strong className="text-foreground">What it will not do, whichever you pick.</strong>{" "}
+                <strong className="text-foreground">
+                  What it will not do, whichever you pick.
+                </strong>{" "}
                 It will never tick "I have read and agree", or any other box where you confirm
                 something -- you haven't read it, so it stops and hands you that last click. It
                 stops if a "prove you're human" check appears on screen. It won't act on USAJOBS at
