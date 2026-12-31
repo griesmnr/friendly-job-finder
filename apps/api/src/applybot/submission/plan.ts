@@ -369,11 +369,25 @@ export function permissionFor(
     // and it is the branch a future presence rule (presence at the moment
     // of SUBMIT -- `8452607`'s open question) switches back on by changing
     // one dependency and no logic here.
+    //
+    // THE SENTENCE BELOW WAS REWRITTEN WITH THE GATE, and it had to be.
+    // It read: "ApplyBot only types into an application while you're there
+    // to see it happen, so this first pass read the form and wrote down
+    // what it would answer without touching it." That is a claim about the
+    // PRODUCT, and `ca53c77` made it false -- ApplyBot now types for a
+    // `submit_on_behalf` user without anyone watching, by her own decision.
+    // Unreachable in production is not a reason to leave it: it renders the
+    // day any dependency answers `"absent"`, it is the exact class of copy
+    // `fbf4c11` exists to stop shipping, and a false sentence waiting in a
+    // branch is harder to find than one on screen. What replaces it says
+    // only what is true of THIS RUN, which is all a permission reason is
+    // ever entitled to say (the same correction `fbf4c11` made two branches
+    // up, where "yet" came out).
     return {
       permitted: false,
       source: "user_not_present",
       reason:
-        "ApplyBot only types into an application while you're there to see it happen, so this first pass read the form and wrote down what it would answer without touching it.",
+        "ApplyBot could not confirm you asked for this particular run, so it read the form and wrote down what it would answer without typing anything into it.",
     };
   }
   if (!submitControlResolved) {

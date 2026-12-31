@@ -520,11 +520,16 @@ describe("what production's own dependencies permit", () => {
     // Nicole's reason is not that presence stopped mattering, it is that
     // she defined it: "I think resume is the presence signal, and we should
     // have it queue and run again when somebody hits resume" (`8452607`).
-    // Every row this worker can claim was put on the queue by a signed-in
-    // user pressing "Apply with ApplyBot" or Resume -- `applybot_jobs` has
-    // one INSERT and two production callers, both authenticated routes --
-    // so "the user asked for this run" is a property of the row, not an
-    // observation of a human.
+    // Every row this worker can claim exists because somebody asked for
+    // it: `applybot_jobs` has ONE `INSERT` (`enqueueApplyJob`) with two
+    // callers -- the authenticated "Apply with ApplyBot" route and the
+    // operator CLI `scripts/applybot-enqueue.ts` -- while Resume
+    // (`resumeApplyJob`) and the lease sweep only UPDATE an existing row
+    // back to `queued`, inserting nothing. So "the user asked for this run"
+    // is a property of how the row came to exist, not an observation of a
+    // human at a screen. See `userPresence` in src/applybot/submission/
+    // index.ts for the full enumeration, which the `fable` review of this
+    // ticket corrected: Resume does not enqueue.
     //
     // WHAT A FAILURE HERE MEANS, IN EITHER DIRECTION. Flipping this back to
     // `"absent"` silently restores the state in which a `submit_on_behalf`

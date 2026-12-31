@@ -224,17 +224,40 @@ export function buildSubmissionDependencies(options: {
      * presence is a GESTURE THE USER HAS ALREADY MADE, not a fact about a
      * browser tab.
      *
-     * That is checkable rather than hopeful, because of how a row gets onto
-     * this queue. `applybot_jobs` has exactly ONE `INSERT` in this codebase
-     * (../jobs.ts, `enqueueApplyJob`), and its only production callers are
-     * two authenticated routes the user presses: POST
-     * /applications/:id/applybot ("Apply with ApplyBot",
-     * src/applications/routes.ts) and POST /applybot/jobs/:id/resume
-     * ("Resume", src/applybot/routes.ts, via `resumeApplyJob`). There is no
-     * scheduler, no auto-apply and no path that enqueues work the user did
-     * not ask for. So for a CLAIMED job, "the user asked for this run" is
-     * not an inference about a human -- it is a property of how the row
-     * exists at all.
+     * That is checkable rather than hopeful, and the check is worth stating
+     * exactly, because the obvious version of it is wrong -- an earlier
+     * draft of this comment said Resume calls `enqueueApplyJob`, and the
+     * `fable` review of this ticket measured that it does not. HOW A ROW
+     * REACHES THIS WORKER, in full:
+     *
+     *   1. ONE `INSERT INTO applybot_jobs` exists in this codebase
+     *      (`enqueueApplyJob`, ../jobs.ts). It has exactly two callers:
+     *      POST /applications/:id/applybot -- "Apply with ApplyBot", the
+     *      authenticated route behind the button (src/applications/
+     *      routes.ts) -- and `scripts/applybot-enqueue.ts`, an OPERATOR CLI
+     *      (`pnpm applybot:enqueue <userId> <applicationId>`) with no user
+     *      press behind it at all.
+     *   2. RESUME DOES NOT INSERT. `resumeApplyJob` (../jobs.ts) is an
+     *      `UPDATE ... SET status='queued', phase='queued'` on the row that
+     *      already exists, guarded on `submit_attempted_at IS NULL` and a
+     *      pre-submit phase. So a resumed run is the SAME row returning to
+     *      the queue, which is if anything a stronger version of the
+     *      claim -- the user has now looked at this specific job and
+     *      answered its questions.
+     *   3. THE LEASE SWEEP RE-QUEUES TOO (../jobs.ts's recovery sweep): a
+     *      pre-submit `running` row whose heartbeat went stale, with
+     *      attempts left, goes back to `queued`. So a claimed run can be a
+     *      RETRY of an earlier press rather than a press of its own.
+     *
+     * None of those three is a path that invents work out of nothing, which
+     * is what the gate is about: a row exists because a signed-in user
+     * pressed something, or because an operator deliberately typed that
+     * user's id, and (2) and (3) only move a row that already exists. So
+     * for a CLAIMED job, "the user asked for this run" is a property of how
+     * the row came to exist rather than an inference about a human at a
+     * screen -- with the operator CLI as the one caller where "the user"
+     * and "whoever pressed" can differ, which is a property of that script
+     * and not of this value.
      *
      * WHAT THIS TURNS ON, SAID PLAINLY BECAUSE IT IS THE LARGEST STATE
      * CHANGE IN THIS PROJECT. This was the last of `permissionFor`'s four

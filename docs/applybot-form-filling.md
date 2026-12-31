@@ -1680,10 +1680,17 @@ Nicole redefined it, having pressed the prototype `ab799e1` put on her real
 dashboard: *"I think resume is the presence signal, and we should have it
 queue and run again when somebody hits resume."* **Presence is a gesture the
 user has already made, not a fact about a browser tab**, and that is
-checkable rather than hopeful: `applybot_jobs` has a single `INSERT`
-(`applybot/jobs.ts`) whose only production callers are two authenticated
-routes the user presses — "Apply with ApplyBot" and "Resume". So for a
-claimed job, `buildSubmissionDependencies` answers `"present"`.
+checkable rather than hopeful, once stated accurately. `applybot_jobs` has a
+single `INSERT` (`enqueueApplyJob`, `applybot/jobs.ts`) with **two** callers:
+the authenticated "Apply with ApplyBot" route, and `scripts/applybot-
+enqueue.ts`, an operator CLI with no user press behind it. **Resume does not
+enqueue** — `resumeApplyJob` is an `UPDATE` putting the existing row back to
+`queued`, guarded on `submit_attempted_at IS NULL` — and the lease sweep
+likewise re-queues a stale pre-submit row, so a claimed run may be a retry
+rather than a press. What all of that preserves is the thing the gate is
+about: no path invents work, so a row exists because a signed-in user pressed
+something or an operator typed that user's id. For a claimed job,
+`buildSubmissionDependencies` therefore answers `"present"`.
 
 She also declined, in the same message and with an argument rather than a
 preference, any warning or confirmation in front of it: *"they've already
