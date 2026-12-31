@@ -86,20 +86,25 @@ export function isLevelFit(value: string): value is LevelFit {
 
 /**
  * Provenance of a status event: did a person log it by hand ("manual"), did
- * it come from parsing an email ("email"), or did the app's own live job
+ * it come from parsing an email ("email"), did the app's own live job
  * search find the posting and record it ("search" -- ticket 615f83c; always
- * a "backlog" event, the first one on an application that search created).
- * Lives here rather than local to apps/api because it is part of GET
- * /applications's public response shape (see ApplicationStatusEventResponse
- * below) -- apps/web depends only on this package, not on apps/api, so a
- * type the web app needs to consume the API's response has to live where
- * apps/web can actually import it.
+ * a "backlog" event, the first one on an application that search created),
+ * or did ApplyBot itself write it ("applybot" -- ticket 483bb56, a pause
+ * moving the application to "needs_action" and a resume moving it back off
+ * that; see src/applybot/jobs.ts's pauseApplyJobForQuestions and
+ * resumeApplyJob). Lives here rather than local to apps/api because it is
+ * part of GET /applications's public response shape (see
+ * ApplicationStatusEventResponse below) -- apps/web depends only on this
+ * package, not on apps/api, so a type the web app needs to consume the
+ * API's response has to live where apps/web can actually import it.
  *
  * Mirrors the status_events.source CHECK constraint (see apps/api's
- * add-search-to-status-events-source migration). Adding a value here does
- * NOT widen that constraint -- it needs its own migration, as "search" did.
+ * add-search-to-status-events-source and
+ * add-applybot-to-status-events-source migrations). Adding a value here
+ * does NOT widen that constraint -- it needs its own migration, as
+ * "search" and "applybot" both did.
  */
-export type StatusEventSource = "manual" | "email" | "search";
+export type StatusEventSource = "manual" | "email" | "search" | "applybot";
 
 /**
  * The wire contract for GET /applications (apps/api/src/applications/routes.ts).
