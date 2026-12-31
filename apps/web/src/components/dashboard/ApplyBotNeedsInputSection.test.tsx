@@ -1806,10 +1806,25 @@ describe("ApplyBotNeedsInputSection", () => {
         ok: true,
         data: { jobs: [makeJob({ questions: [pickerQuestion()] })] },
       });
-      mockAnswer.mockResolvedValue({
-        ok: true,
-        data: { questions: [pickerQuestion({ answer: "option-two" })] },
-      });
+      // A DEFERRED promise, not mockResolvedValue, and deliberately so.
+      // `invocationCallOrder` (the old form of this assertion) only proves
+      // the save was CALLED first -- `persistAnswers` runs synchronously up
+      // to its first `await`, so `answerApplyBotJobQuestions` is invoked
+      // before `resumeApplyBotJob` even if handleResume's `await` on
+      // `persistAnswers` were dropped entirely. Holding the save open and
+      // asserting Resume has not been called while it is still pending
+      // proves the thing the comment below claims: the answer reaches the
+      // server BEFORE the worker is told to carry on, not merely that the
+      // call was issued first.
+      let resolveAnswer: (
+        result: Awaited<ReturnType<typeof answerApplyBotJobQuestions>>,
+      ) => void;
+      const answerPromise = new Promise<Awaited<ReturnType<typeof answerApplyBotJobQuestions>>>(
+        (resolve) => {
+          resolveAnswer = resolve;
+        },
+      );
+      mockAnswer.mockReturnValue(answerPromise);
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
@@ -1827,15 +1842,27 @@ describe("ApplyBotNeedsInputSection", () => {
           { questionId: "q-picker", answer: "option-two" },
         ]),
       );
-      await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
-      expect(mockAnswer).toHaveBeenCalledTimes(1);
-      expect(mockResume).toHaveBeenCalledTimes(1);
+      // The save is in flight and not yet resolved -- Resume must not have
+      // been told to carry on yet.
+      expect(mockResume).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveAnswer({
+          ok: true,
+          data: { questions: [pickerQuestion({ answer: "option-two" })] },
+        });
+        // Let the resolved promise's continuation (handleResume's own code
+        // after its `await persistAnswers(jobId)`) run before we assert on
+        // it.
+        await Promise.resolve();
+      });
+
       // The answer reaches the server BEFORE the worker is told to carry on.
       // Reversed, the worker re-reads the row it is about to be re-asked
       // about and the lap starts again -- see this block's own comment.
-      expect(mockAnswer.mock.invocationCallOrder[0]).toBeLessThan(
-        mockResume.mock.invocationCallOrder[0],
-      );
+      await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
+      expect(mockAnswer).toHaveBeenCalledTimes(1);
+      expect(mockResume).toHaveBeenCalledTimes(1);
       await waitFor(() =>
         expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
       );
