@@ -340,7 +340,29 @@ function parseJobDescriptionBody(
   return { ok: true, description };
 }
 
-export function registerApplicationRoutes(app: FastifyInstance): void {
+/**
+ * What this module needs from outside it. One entry today (ticket
+ * 8c8a3f8).
+ */
+export interface ApplicationRoutesDeps {
+  /**
+   * Starts scoring for ONE application's missing (application, checked
+   * resume) pairs and returns immediately -- src/search/scheduler.ts's
+   * SearchScheduler.scoreApplicationOnSave, which is where the contract
+   * (void, never throws, at most one call per checked resume, cannot reach
+   * another application) is documented. Called by PUT
+   * /applications/:id/job-description after a successful save.
+   *
+   * REQUIRED, NOT OPTIONAL, AND WITH NO DEFAULT. A no-op default would
+   * make "nothing schedules the scoring" -- the exact defect 8c8a3f8
+   * exists to fix -- the quiet behaviour of any caller that forgot to wire
+   * it, which is how this feature was unreachable the first time. src/app.ts
+   * is the one caller and it passes the real scheduler's method.
+   */
+  scoreApplicationOnSave: (userId: string, applicationId: string) => void;
+}
+
+export function registerApplicationRoutes(app: FastifyInstance, deps: ApplicationRoutesDeps): void {
   /**
    * The authenticated user's applications, newest-created first (or
    * best-match first with `?sort=best_match` -- epic 2876bb5 decision 3,
@@ -872,8 +894,19 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
    * split is about 130 imported rows against 14 from search, so roughly
    * nine in ten of her applications sit in the tier that cannot use the two
    * most valuable features in the product. One successful call to this
-   * route moves one of them across -- `hasPosting` flips true, the re-score
-   * sweep starts seeing its pairs, and the tailoring route stops 409ing.
+   * route moves one of them across -- `hasPosting` flips true, the tailoring
+   * route stops 409ing, and the pairs get SCORED (ticket 8c8a3f8).
+   *
+   * THAT LAST CLAUSE USED TO READ "the re-score sweep starts seeing its
+   * pairs", and the passive voice was the bug. Seeing them is all that
+   * happened: the sweep's only caller was the end of a search run, so a
+   * save made the row eligible and scheduled nothing. Nicole pasted a
+   * recruiter-sent description onto a row whose account had not run a
+   * search for a week, waited, and said "I think it might have hung" --
+   * nothing had hung and nothing had started. The save now calls
+   * `deps.scoreApplicationOnSave` (src/search/scheduler.ts) at the bottom of
+   * this handler: fire-and-forget, after the write has succeeded, never
+   * awaited, and incapable of changing this route's status code.
    *
    * PUT, NOT PATCH, and not POST. The body carries the COMPLETE new value
    * of a single named sub-resource and the operation is idempotent --
@@ -961,6 +994,29 @@ export function registerApplicationRoutes(app: FastifyInstance): void {
         { applicationId: request.params.id, descriptionChars: parsed.description.length },
         "job description saved",
       );
+
+      // SCORE IT (ticket 8c8a3f8). Synchronous call, void return, nothing
+      // awaited and nothing to catch: the scheduler's own
+      // scoreApplicationOnSave documents why, and src/search/scheduler.ts's
+      // sweep() documents the underlying discipline. The two properties
+      // that matter at THIS call site:
+      //  - the `reply.code(200)` below is reached without waiting for any
+      //    part of scoring, because there is no `await` between here and
+      //    it; and
+      //  - a scorer that fails, or a scheduler that throws synchronously,
+      //    must not turn a save that already succeeded into a 500. The
+      //    try/catch is that second property, and it is not theatre: this
+      //    is the last statement before the response, so an exception here
+      //    would be reported to the user as a failed save of a description
+      //    that is, in fact, saved.
+      try {
+        deps.scoreApplicationOnSave(user.id, request.params.id);
+      } catch (err) {
+        request.log.warn(
+          { applicationId: request.params.id, errorName: (err as Error)?.name },
+          "job description saved, but scheduling its scoring threw",
+        );
+      }
 
       return reply.code(200).send({
         applicationId: request.params.id,

@@ -521,7 +521,36 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // and giving any applications route per-route config for it, wrap this
   // call in its own app.register(async (instance) => {...}) too: see the
   // trap documented on registerAuthRoutes's wrapper above.
-  registerApplicationRoutes(app);
+  // Live search (ticket 395fabc, epic c8d2314). Created on the root
+  // instance, same reasoning as resumeAnalysis above: its onClose hook
+  // (draining any in-flight search) must run on app.close().
+  //
+  // CONSTRUCTED HERE, ABOVE registerApplicationRoutes, RATHER THAN BESIDE
+  // registerSearchRoutes BELOW -- moved up by ticket 8c8a3f8, which gave
+  // the applications routes a dependency on it (PUT
+  // /applications/:id/job-description scores the row it just saved, via
+  // scoreApplicationOnSave). Only the CONSTRUCTION moved; registerSearchRoutes
+  // is still called in its original position, so no route's registration
+  // order changed. It stays BELOW createResumeAnalysisScheduler, which is
+  // load-bearing and not alphabetical: Fastify runs onClose hooks in
+  // REVERSE registration order, and src/shutdown.ts's SIGKILL BUDGET
+  // comment documents the resulting sequence (search-run drain, then
+  // scoring drain, then resume-analysis drain) and budgets 8s to each.
+  const searchScheduler = createSearchScheduler(app, {
+    sources: options.searchSources ?? {},
+    anthropicClient: options.anthropicClient ?? null,
+  });
+  registerApplicationRoutes(app, {
+    // Ticket 8c8a3f8: the saved description's own scoring. The SAME
+    // scheduler instance registerSearchRoutes gets below, not a second one
+    // -- the process-wide concurrency limiter, the shared per-pair claim
+    // set and the shutdown drain all live in that closure, and a second
+    // instance would quietly double the first two (see
+    // createScoringConcurrencyLimiter's and createScoringClaims's own doc
+    // comments).
+    scoreApplicationOnSave: (userId, applicationId) =>
+      searchScheduler.scoreApplicationOnSave(userId, applicationId),
+  });
   // Same reasoning, same lack of per-route plugin config today.
   registerPreferencesRoutes(app, { resumeAnalysis });
   // Same reasoning, same lack of per-route plugin config today.
@@ -543,14 +572,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   // in-flight map that backs GET /preferences/suggested-titles' `pending`
   // flag and app.close()'s drain has to cover resumes from both paths.
   registerResumeRoutes(app, { resumeAnalysis });
-  // Live search (ticket 395fabc, epic c8d2314). Created on the root
-  // instance, same reasoning as resumeAnalysis above: its onClose hook
-  // (draining any in-flight search) must run on app.close(). Same lack of
-  // per-route plugin config today as every registration above.
-  const searchScheduler = createSearchScheduler(app, {
-    sources: options.searchSources ?? {},
-    anthropicClient: options.anthropicClient ?? null,
-  });
+  // Same lack of per-route plugin config today as every registration
+  // above. `searchScheduler` itself is constructed further up, next to
+  // registerApplicationRoutes -- see the comment there for why.
   registerSearchRoutes(app, { searchScheduler });
   // Tailored resumes (ticket e974eb6, epic 491aaa0). Same reasoning as
   // every registration above about per-route plugin config; these routes
