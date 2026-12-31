@@ -100,11 +100,14 @@ import type { AtsVendor } from "./types.js";
  * **(4) IS OPEN AS OF 2026-12-31 (`ca53c77`) AND THIS COMMENT NO LONGER
  * WITHHOLDS ANYTHING.** What stood here said a `submit_on_behalf` job "gets
  * past (1), (2) and (3) and stops at (4)", because `userPresence`'s
- * production value was the hard-coded constant `"absent"`. It is now
- * `"present"`: Nicole decided presence is the user's own gesture -- every
- * row on this queue was put there by a press of "Apply with ApplyBot" or of
- * Resume -- so a job that clears (1), (2) and (3) clears (4) too and
- * ApplyBot fills the form and presses Submit. Read `NEVER_HOST_SUFFIXES`
+ * production value was the hard-coded constant `"absent"`. It is now read
+ * per job from the row's own `origin` (ticket `a492791`): Nicole decided
+ * presence is the user's own gesture, and a row put on this queue by a
+ * press of "Apply with ApplyBot" clears (4) too, so ApplyBot fills the form
+ * and presses Submit. **A row put there by `scripts/applybot-enqueue.ts`,
+ * the operator CLI, still stops at (4)** -- this comment said "every row on
+ * this queue was put there by a press", which was one row-class too
+ * generous and is what `a492791` exists to have fixed. Read `NEVER_HOST_SUFFIXES`
  * below as the live refusal it now is rather than as one of several things
  * standing in the way. §6.3's visible-CAPTCHA pause
  * and §7.4's legal-attestation pause then still apply on top, and the

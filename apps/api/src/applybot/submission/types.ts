@@ -339,12 +339,20 @@ export interface SubmissionDependencies {
    *
    * **Nicole closed the question by changing what presence means**: "I think
    * resume is the presence signal, and we should have it queue and run again
-   * when somebody hits resume" (`8452607`, 2026-12-31). A row reaches this
-   * queue only because a signed-in user pressed "Apply with ApplyBot" or
-   * "Resume", so production now answers `"present"` for a claimed job and
-   * the honest basis for that is the single `INSERT` in ../jobs.ts, not an
+   * when somebody hits resume" (`8452607`, 2026-12-31). So production
+   * answers `"present"` for a claimed job the user pressed for, and the
+   * honest basis for that is the single `INSERT` in ../jobs.ts, not an
    * observation of anybody's screen. ./index.ts's `userPresence` carries
    * the full argument, what it does not change, and why the name stayed.
+   *
+   * **ONE CLAUSE CORRECTED 2026-12-31 (ticket `a492791`).** This said "a
+   * row reaches this queue only because a signed-in user pressed 'Apply
+   * with ApplyBot' or 'Resume'". That single `INSERT` has a SECOND caller
+   * -- `scripts/applybot-enqueue.ts`, an operator CLI with no press behind
+   * it -- which `ca53c77` named elsewhere and this sentence did not, and
+   * once this gate opened such a row submitted for somebody who pressed
+   * nothing. The value is therefore no longer a constant: it is read per
+   * job from `applybot_jobs.origin`, `"absent"` for anything but `'user'`.
    *
    * THE PARAMETER AND THE TYPE ARE NOT VESTIGIAL. `permissionFor` still
    * refuses on `"absent"` with `source: "user_not_present"`, and the

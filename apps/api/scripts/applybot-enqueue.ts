@@ -8,11 +8,22 @@
 // the entry point that WOULD one day exist, and this script as the way in
 // meanwhile. That button has existed for a long time, so the sentence
 // described a build state that had already ended -- the exact class of claim
-// `fbf4c11` took the word "yet" out of a user-facing refusal for. The
-// retired sentence is quoted in full in `a492791`'s record and deliberately
-// NOT reproduced here: test/applybot-enqueue-script.test.ts bans both of its
+// `fbf4c11` took the word "yet" out of a user-facing refusal for.
+//
+// THE RETIRED SENTENCE IS DELIBERATELY NOT REPRODUCED HERE, and here is
+// where to read it: `git show a6a72b2b:apps/api/scripts/applybot-enqueue.ts`
+// (this file as `a492791` found it -- the full text, in place), or the
+// comment on the third test in test/applybot-enqueue-script.test.ts, which
+// quotes it beside the two assertions that ban it. That test bans both
 // halves outright and cannot tell a quotation from a claim, which is the
-// right trade for a file whose self-description is the thing being pinned.
+// right trade for a file whose
+// self-description is the thing being pinned -- but it does mean the quote
+// has to live somewhere, and "somewhere" has to be a place a reader can
+// actually reach. An earlier draft of this paragraph said the sentence was
+// "quoted in full in `a492791`'s record", which was a POINTER TO A
+// QUOTATION THAT WAS NEVER WRITTEN: the review grepped the commit messages
+// and the ticket for "real entry point" and "until then" and found neither.
+// The two references above were checked by running them.
 //
 // What this script IS, permanently, is an operator debugging affordance: it
 // reproduces plan behaviour against a real posting without starting a

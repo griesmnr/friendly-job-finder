@@ -1633,6 +1633,29 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
     expect(job?.applicationId).toBe(application.id);
     expect(job?.userId).toBe(user.id);
     expect(job?.status).toBe("queued");
+
+    // AND THE ROW IS MARKED `origin = 'user'` (ticket `a492791`), read
+    // straight out of the column because `ApplyJob` deliberately does not
+    // carry it. This is the ONE thing that lets the worker fill this form
+    // and press a real employer's submit button: `buildSubmissionDependencies`'s
+    // `userPresence` answers `"absent"` for any other value, so a row that
+    // came out `'operator'` here would prepare-only and Nicole's press would
+    // silently do nothing.
+    //
+    // WHY HERE, when test/applybot-submit-worker.test.ts already pins the
+    // same thing end to end: that test is a 180-second Chromium run against
+    // a fixture server, and it was the only thing in the suite that failed
+    // when the route's argument was mutated to `"operator"`. This is a
+    // one-second SQL assertion that catches the identical mutant through a
+    // completely different path -- no browser, no worker, no fixture
+    // server. The ticket's second acceptance criterion ("the authenticated
+    // route still works exactly as today") is the regression a blunt guard
+    // causes, and one pin for it was one too few.
+    const origin = await pool.query<{ origin: string }>(
+      "SELECT origin FROM applybot_jobs WHERE id = $1",
+      [body.jobId],
+    );
+    expect(origin.rows[0]?.origin).toBe("user");
   });
 
   it("pressing the button twice does not create a second job -- the SAME jobId comes back, and exactly one row exists", async () => {

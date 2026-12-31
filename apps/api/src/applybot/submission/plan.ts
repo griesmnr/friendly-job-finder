@@ -352,23 +352,37 @@ export function permissionFor(
     // ./types.ts for the full decision and for why an absent user means
     // "do not start the fill phase" rather than "pause and wait".
     //
-    // PRODUCTION NO LONGER REACHES THIS BRANCH (2026-12-31, `ca53c77`):
-    // `buildSubmissionDependencies` answers `"present"` for every claimed
-    // job, because Nicole decided presence is the user's own gesture --
-    // every row on this queue was put there by a press of "Apply with
-    // ApplyBot" or of Resume -- rather than something to observe. For one
-    // day between `fbf4c11` and that ticket this WAS the operative branch
-    // and the reason a user saw flipped from `destination_policy` to
-    // `user_not_present`; before `fbf4c11` the policy declined first and
-    // this was unreachable.
+    // PRODUCTION REACHES THIS BRANCH FOR OPERATOR-ENQUEUED ROWS
+    // (2026-12-31, ticket `a492791`), AND THIS PARAGRAPH SAID THE OPPOSITE
+    // UNTIL IT DID. What stood here was: "PRODUCTION NO LONGER REACHES THIS
+    // BRANCH (2026-12-31, `ca53c77`): `buildSubmissionDependencies` answers
+    // `"present"` for every claimed job ... every row on this queue was put
+    // there by a press of 'Apply with ApplyBot' or of Resume." That was
+    // true of `ca53c77`'s constant and ONE ROW-CLASS TOO GENEROUS about the
+    // queue: `enqueueApplyJob`'s second caller is `scripts/applybot-
+    // enqueue.ts`, an operator CLI with no press behind it, and once this
+    // gate opened such a row became indistinguishable from a pressed one --
+    // filled and SUBMITTED to a real employer for somebody who pressed
+    // nothing. `a492791` closed that by giving the row an `origin` and
+    // having `buildSubmissionDependencies` answer `"absent"` for anything
+    // that is not `'user'`, so THIS IS THE REFUSAL AN OPERATOR ROW NOW
+    // GETS, in production, today. Nothing in this function changed to make
+    // that happen -- its input did.
     //
-    // IT STAYS, AND IT IS NOT DEAD CODE. It is one of the four refusals
+    // For one day between `fbf4c11` and `ca53c77` this was also the
+    // operative branch for EVERY job, and the reason a user saw flipped
+    // from `destination_policy` to `user_not_present`; before `fbf4c11` the
+    // policy declined first and this was unreachable.
+    //
+    // IT STAYS, AND IT WAS NEVER DEAD CODE. It is one of the four refusals
     // `permissionFor` is: a capability constructed with `"absent"` must
     // still fill nothing, which is what makes "the user's own gesture is
-    // the only thing that starts a fill" checkable rather than asserted,
-    // and it is the branch a future presence rule (presence at the moment
-    // of SUBMIT -- `8452607`'s open question) switches back on by changing
-    // one dependency and no logic here.
+    // the only thing that starts a fill" checkable rather than asserted.
+    // The sentence that used to end this paragraph -- "the branch a future
+    // presence rule (presence at the moment of SUBMIT -- `8452607`'s open
+    // question) switches back on by changing one dependency and no logic
+    // here" -- predicted `a492791` exactly, and `a492791` took it up on the
+    // mechanism while leaving `8452607`'s narrower question open.
     //
     // THE SENTENCE BELOW WAS REWRITTEN WITH THE GATE, and it had to be.
     // It read: "ApplyBot only types into an application while you're there

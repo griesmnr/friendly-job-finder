@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { runner } from "node-pg-migrate";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ACTIVE_STATUSES } from "../src/applybot/jobs.js";
 import { closePool, getPool } from "../src/db/client.js";
 import { readPostgresConfig } from "../src/db/config.js";
 
@@ -156,7 +157,32 @@ describe("applybot_jobs.origin (ticket a492791)", () => {
       // DOWN, WITH AN ACTIVE OPERATOR ROW STILL THERE: refuses. Rolling back
       // would make `unspecifiedApp`'s job -- which currently cannot reach
       // the fill phase -- submittable on this user's behalf.
-      await expect(migrate("down", { count: 1 })).rejects.toThrow();
+      //
+      // ASSERTED ONCE PER STATUS IN `ACTIVE_STATUSES`, not once for
+      // whichever status the fixture happened to be in. The `down` guard
+      // hard-codes the list `('queued', 'running', 'needs_human')`, and a
+      // fixture that is only ever `queued` pins only the first entry --
+      // measured, not assumed: this test's review mutated `'needs_human'`
+      // out of that list and the test stayed green. Driving the loop from
+      // the real exported constant means a status added to
+      // `ACTIVE_STATUSES` later fails here until the migration's list is
+      // widened too, which is the direction that matters: a status missing
+      // from the guard is a live operator row the rollback would silently
+      // make submittable.
+      for (const status of ACTIVE_STATUSES) {
+        await pool.query(
+          `UPDATE ${s}.applybot_jobs
+              SET status = $1,
+                  phase = 'queued',
+                  started_at = CASE WHEN $1 = 'queued' THEN NULL ELSE now() END,
+                  finished_at = CASE WHEN $1 = 'needs_human' THEN now() ELSE NULL END,
+                  lease_id = CASE WHEN $1 = 'running' THEN gen_random_uuid() ELSE NULL END,
+                  error = CASE WHEN $1 = 'needs_human' THEN 'fixture pause' ELSE NULL END
+            WHERE origin = 'operator'`,
+          [status],
+        );
+        await expect(migrate("down", { count: 1 }), status).rejects.toThrow();
+      }
 
       // ...and refuses because of THAT ROW, not on principle. Finishing it
       // (terminal, so it can never be claimed again) lets the identical

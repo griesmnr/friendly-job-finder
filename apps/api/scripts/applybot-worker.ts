@@ -93,12 +93,20 @@ async function main(): Promise<void> {
   // said `deps.userPresence` was the constant "absent" here "because no
   // presence signal exists yet", and that THIS WORKER, RUN AGAINST A REAL
   // POSTING, "still types nothing". Both are retired, not merely stale:
-  // Nicole decided presence is the gesture the user already made (every row
-  // on this queue came from a press of "Apply with ApplyBot" or of Resume),
-  // so `buildSubmissionDependencies` answers "present" and a
-  // `submit_on_behalf` job no longer records `fillPermission.source =
-  // "user_not_present"` and no longer ends `succeeded` at phase
-  // `navigating` having typed nothing.
+  // Nicole decided presence is the gesture the user already made, so
+  // `buildSubmissionDependencies` answers "present" for a row she pressed
+  // for and a `submit_on_behalf` job no longer records
+  // `fillPermission.source = "user_not_present"` or ends `succeeded` at
+  // phase `navigating` having typed nothing.
+  //
+  // **ONE CLAUSE CORRECTED by ticket `a492791`:** the parenthesis here read
+  // "(every row on this queue came from a press of 'Apply with ApplyBot' or
+  // of Resume)", which left out `pnpm applybot:enqueue` -- the operator CLI
+  // next to this script, with no press behind it. Presence is now read per
+  // job from `applybot_jobs.origin`, so a row THAT script created still
+  // records `user_not_present` and still ends `succeeded` having typed
+  // nothing. That is the one row-class this paragraph used to promise would
+  // submit and must not.
   //
   // **SO THIS WORKER, RUN AGAINST A REAL POSTING, CAN NOW FILL THE FORM AND
   // PRESS SUBMIT.** What remains in front of that is §6.3's CAPTCHA pause,

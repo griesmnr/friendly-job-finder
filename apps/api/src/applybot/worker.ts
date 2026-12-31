@@ -98,9 +98,12 @@ export interface WorkerLogger {
  * prepare-only posture, so every destination that is not `never` answers
  * `automate` (src/applybot/ats/policy.ts). **AND THE LAST GATE OPENED ON
  * 2026-12-31 (ticket `ca53c77`): `userPresence` was the hard-coded constant
- * `"absent"` in `buildSubmissionDependencies` and is now `"present"`,
- * because Nicole decided presence is the user's own press -- every row this
- * worker claims was queued by "Apply with ApplyBot" or by Resume.** So the
+ * `"absent"` in `buildSubmissionDependencies` and is now read per job from
+ * the row's own `origin` (ticket `a492791` -- `"present"` for a row the
+ * authenticated route inserted, `"absent"` for one `scripts/applybot-
+ * enqueue.ts` did, which is the clause this sentence was missing when it
+ * said every row this worker claims was queued by "Apply with ApplyBot" or
+ * by Resume).** So the
  * ordering below is not hypothetical in any part: for a `submit_on_behalf`
  * user it runs plan -> fill -> submit end to end on a real employer's form.
  * The branch that stops short is `"fill" in step`, which is §5.5's
