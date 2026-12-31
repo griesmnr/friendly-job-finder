@@ -2219,6 +2219,53 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     });
   });
 
+  it("is RUNNING with pastSubmitBoundary TRUE mid-submission -- the flag is about PHASE, and is only meaningful next to the status", async () => {
+    // Added by this ticket's third review, which measured a documented
+    // invariant and found it false. Both this field's doc comments used to
+    // say "always false for `queued` and `running`", citing
+    // applybot_jobs_queued_is_pre_submit -- but that CHECK is
+    // `status <> 'queued' OR phase = 'queued'`, so it constrains `queued`
+    // and NOTHING else. A worker that has crossed beginApplyJobSubmit is
+    // still `running`, with phase 'submitting', and isPastSubmitBoundary
+    // says true of that phase.
+    //
+    // The RUNNING fixture above cannot catch this: claimNextApplyJob leaves
+    // the job at 'navigating', so it only ever exercises the false case.
+    // This one advances through the real transitions to the boundary and
+    // stops there, without recording an error -- which is exactly the state
+    // a worker occupies while the submit click is in flight.
+    //
+    // No copy depends on this today (DashboardPage's switch answers on
+    // `running` before it reads the flag, pinned in DashboardPage.test.tsx),
+    // and the flag is deliberately NOT zeroed for non-needs_human statuses:
+    // it is true information about a real state. This test exists so the
+    // comment cannot quietly go back to claiming otherwise.
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-mid-submit@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Mid Submit Fixture Co",
+      role: "Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    const filling = await markApplyJobFilling(job.id, job.leaseId);
+    if (!filling) throw new Error("expected to advance to filling");
+    const submitting = await beginApplyJobSubmit(job.id, job.leaseId);
+    if (!submitting) throw new Error("expected to cross the submit boundary");
+
+    // The premise, read off the row rather than assumed: still running, and
+    // past the boundary by phase.
+    const row = await findApplyJob(job.id);
+    expect(row?.status).toBe("running");
+    expect(row?.phase).toBe("submitting");
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toEqual({
+      status: "running",
+      pastSubmitBoundary: true,
+    });
+  });
+
   it("is NEEDS_HUMAN with pastSubmitBoundary FALSE for a pre-submit pause -- the answerable kind", async () => {
     const app = buildApp({ logger: false });
     const user = await createUser("active-job-paused@example.com");

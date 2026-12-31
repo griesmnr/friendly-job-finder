@@ -1194,7 +1194,14 @@ export interface ActiveApplyBotJobSummary {
   applicationId: string;
   /** Always one of ACTIVE_STATUSES -- the query filters to exactly those. */
   status: (typeof ACTIVE_STATUSES)[number];
-  /** See isPastSubmitBoundary. Always false for 'queued'/'running'. */
+  /**
+   * See isPastSubmitBoundary. MEANINGFUL ONLY WITH `status` -- always false
+   * for 'queued' (the applybot_jobs_queued_is_pre_submit CHECK constrains
+   * exactly that status), but TRUE for a 'running' job past
+   * beginApplyJobSubmit, whose phase is 'submitting'. Corrected after this
+   * ticket's third review measured it; the full reasoning, and what it means
+   * for a reader, is on ApplicationApplyBotJobResponse in packages/shared.
+   */
   pastSubmitBoundary: boolean;
 }
 

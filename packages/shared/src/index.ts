@@ -606,11 +606,30 @@ export interface ApplicationApplyBotJobResponse {
    * `phase` in ('submitting', 'submitted'), i.e. isPastSubmitBoundary() in
    * apps/api/src/applybot/jobs.ts.
    *
-   * Always false for `queued` and `running` (a claimable job cannot be past
-   * the boundary -- the `applybot_jobs_queued_is_pre_submit` CHECK and
-   * claimNextApplyJob's own predicate both enforce that), so it only ever
-   * distinguishes the TWO different real situations that collapse into
-   * `needs_human`:
+   * MEANINGFUL ONLY FOR `needs_human`. READ IT WITH THE STATUS, NEVER ON ITS
+   * OWN -- corrected after this ticket's third review measured the claim this
+   * comment used to make ("always false for `queued` and `running`, because
+   * the `applybot_jobs_queued_is_pre_submit` CHECK and claimNextApplyJob's
+   * predicate enforce it") and found it FALSE for `running`:
+   *
+   *  - `queued`: always false, and that part was right. The CHECK is
+   *    `status <> 'queued' OR phase = 'queued'`, which constrains exactly
+   *    this status and no other.
+   *  - `running`: CAN BE TRUE. A worker that has called beginApplyJobSubmit
+   *    is still `running` with `phase = 'submitting'`, and
+   *    isPastSubmitBoundary('submitting') is true. Measured through the real
+   *    transitions, the wire value is
+   *    `{"status":"running","pastSubmitBoundary":true}` -- pinned by
+   *    apps/api/test/applications.test.ts so this comment cannot rot back.
+   *    It means "this attempt is mid-submission", not "it stopped there".
+   *
+   * The flag is NOT zeroed for the other statuses, which was the considered
+   * alternative: a true value for a running job is real information about a
+   * real state, and hiding it would make the field lie to keep a comment
+   * simple. Ticket 8d6db9b, which needs this flag, must therefore branch on
+   * `status === "needs_human"` FIRST -- it is only there that the flag
+   * distinguishes the two different real situations that collapse into one
+   * status:
    *
    *  - false: a PAUSE. ApplyBot stopped to ask the user something, the job
    *    is in "Needs your input", and answering or abandoning it there is

@@ -6602,6 +6602,23 @@ describe("DashboardPage", () => {
       expect(button).not.toHaveTextContent("Apply with ApplyBot");
     });
 
+    it("RUNNING mid-submission still reads as working on it: the boundary flag is not consulted for a running job", async () => {
+      // `pastSubmitBoundary` is about PHASE, and a `running` job past
+      // beginApplyJobSubmit really does carry `true` -- measured on the wire
+      // and pinned in apps/api/test/applications.test.ts, after this
+      // ticket's third review found both of the field's doc comments
+      // claiming it could not happen. The copy is unaffected because the
+      // switch answers on `running` before it ever reads the flag, and this
+      // is what keeps that true: a reader that branched on the flag first
+      // would say "stopped on this one" about a job that is mid-submit and
+      // going fine.
+      const button = await renderAndReadButton({ status: "running", pastSubmitBoundary: true });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot is working on this");
+      expect(button).not.toHaveTextContent("stopped");
+    });
+
     it("NEEDS_HUMAN pre-submit: disabled, and points at the input it is waiting for", async () => {
       const button = await renderAndReadButton({
         status: "needs_human",
@@ -7283,6 +7300,120 @@ describe("DashboardPage", () => {
           expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
             /^Apply with ApplyBot$/,
           );
+        });
+
+        it("RESUMING restarts the dead queue poll, so the job's later ending is still seen -- and the queue line stops saying 'empty'", async () => {
+          /*
+            THE FOURTH EXIT, and it is a hook-DEATH rather than a new exit.
+            Resume is the one resolution that puts the job back INTO the
+            queue, and at that moment the poll is almost certainly dead: a
+            `needs_human` job is in neither count, so the queue the page last
+            read was empty, and `refreshApplyBotQueue` reschedules itself
+            only while non-empty. Its only other callers are the mount effect
+            and a press on the row's own button -- neither of which happens
+            here. So without this fix the resumed job runs, fails (her common
+            ending: 3 of 7 jobs failed at `navigating`), and NO queue read
+            ever observes the departure: the hook two describes up goes
+            blind and the row sits on "Already queued" until a reload.
+
+            Pinned here as the thing that makes that impossible -- a SECOND
+            queue read -- rather than by simulating the whole later failure,
+            because the departure half is already pinned on its own. The
+            second read is also what fixes a pre-existing defect for free:
+            the queue line went on reporting the PAUSED reading after a
+            resume had just put a job into the queue. Measured here rather
+            than taken from the brief, which called that reading "ApplyBot
+            queue is empty.": with a card on screen the line actually says
+            "0 running, 0 queued, 1 waiting on you" (ticket 78a59aa's third
+            element), and it is THAT which went stale -- still claiming
+            nothing queued and one waiting, when the truth had become one
+            queued and none waiting. The defect is the same; the sentence it
+            wears is not.
+          */
+          let queueRead = 0;
+          let listRead = 0;
+          let needsInputRead = 0;
+          const bodies = [
+            bodyWith({ status: "needs_human", pastSubmitBoundary: false }),
+            bodyWith({ status: "queued", pastSubmitBoundary: false }),
+          ];
+          const queue = [
+            // Empty while the job is paused -- which is why the poll is dead.
+            { queuedCount: 0, runningCount: 0, applicationIds: [] as string[] },
+            // The resumed job, back in the queue.
+            { queuedCount: 1, runningCount: 0, applicationIds: ["held-app"] },
+          ];
+          const needsInput = [{ jobs: [pausedJob] }, { jobs: [] as unknown[] }];
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/application-preferences")) {
+              return Promise.resolve(jsonResponse({ configured: true }));
+            }
+            if (url.includes("/applybot/jobs/queue")) {
+              const next = queue[Math.min(queueRead, queue.length - 1)];
+              queueRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applybot/jobs/needs-input")) {
+              const next = needsInput[Math.min(needsInputRead, needsInput.length - 1)];
+              needsInputRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/resume")) {
+              return Promise.resolve(jsonResponse({ status: "resumed" }));
+            }
+            if (url === "/api/applications?limit=1000") {
+              const next = bodies[Math.min(listRead, bodies.length - 1)];
+              listRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            return Promise.resolve(jsonResponse({}, 404));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+          });
+          // The premise: ONE queue read so far, and it found nothing -- so
+          // no further poll is scheduled and nothing but this fix can cause
+          // another read.
+          expect(queueRead).toBe(1);
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 0 running, 0 queued, 1 waiting on you.",
+          );
+
+          fireEvent.click(screen.getByTestId("applybot-paused-job-toggle-job-1"));
+          const resumeButton = screen.getByTestId("applybot-resume-job-1");
+          expect(resumeButton).toHaveTextContent("Resume");
+
+          await act(async () => {
+            fireEvent.click(resumeButton);
+          });
+
+          expect(
+            fetchMock.mock.calls.filter((call) =>
+              String(call[0]).includes("/applybot/jobs/job-1/resume"),
+            ),
+          ).toHaveLength(1);
+
+          // THE FIX: a second queue read, which is what keeps the departure
+          // hook alive for this job's real ending.
+          await waitFor(() => {
+            expect(queueRead).toBeGreaterThanOrEqual(2);
+          });
+          // And the line tells the truth again.
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+          // The row went from the pause's words to the queue's, never to
+          // "enabled" -- a resumed job is still ApplyBot's.
+          const button = screen.getByTestId("apply-for-me-button");
+          expect(button).toBeDisabled();
+          expect(button).toHaveTextContent("Already queued");
         });
 
         it("THE FIRST REPORT is not a decrease: a load with nothing paused does not double-fetch the list", async () => {

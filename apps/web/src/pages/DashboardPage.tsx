@@ -1747,6 +1747,30 @@ export default function DashboardPage() {
     setApplyBotPausedCount(pausedCount);
     if (previous !== null && pausedCount !== null && pausedCount < previous) {
       void refetchApplicationsRef.current();
+      // AND RESTART THE QUEUE POLL (third review fix). A RESUME is the one
+      // resolution that puts the job back INTO the queue, and the poll is
+      // very likely dead at that moment: a `needs_human` job is counted as
+      // neither queued nor running, so the queue the page last read was
+      // empty, and `refreshApplyBotQueue` only reschedules itself while
+      // non-empty. Nothing else restarts it -- its other two callers are the
+      // mount effect and a press on the row's own button. So the resumed job
+      // would run, finish or fail, and NO queue read would ever observe that
+      // departure: the hook above goes blind and the row sits on "Already
+      // queued" until a reload. Her own data says that ending is the common
+      // one (3 of 7 jobs failed at `navigating`).
+      //
+      // THIS CANNOT LOOP, and the bound is tighter than "it terminates": a
+      // non-first queue read bumps `applyBotPausedRefreshToken`, the section
+      // refetches and reports a count again, and only a LOWER count re-enters
+      // this branch. Each pass therefore needs a strictly smaller count than
+      // the last, and the count is a non-negative card total -- so at most
+      // one pass per card, and in practice exactly one followed by an
+      // unchanged count that stops it.
+      //
+      // It also fixes a PRE-EXISTING defect for free: without a second read
+      // the queue line went on saying "ApplyBot queue is empty." after a
+      // resume had just put a job in it.
+      void refreshApplyBotQueue();
     }
   }
 
