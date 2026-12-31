@@ -125,6 +125,25 @@ async function tailoredAttempt(options: {
   return row;
 }
 
+/**
+ * A `ResumeChoiceContext` for a user/application pair, with a job id that
+ * matches no applybot_jobs row -- which is the point. TICKET 988c9c9 gave
+ * `chooseResume` the JOB rather than the pair, so every case in this file
+ * now has to say which job it is asking about; a random uuid means "a job
+ * with no answered questions", i.e. exactly the behaviour every assertion
+ * below was written against. The answered cases build real rows instead.
+ */
+function jobFor(userId: string, applicationId: string) {
+  return { id: randomUUID(), userId, applicationId };
+}
+
+/** Invented. The bytes, name and type of a tailored fixture never come from
+ * a real document (this file's PRIVACY note). */
+const TAILORED_FILE = {
+  fileName: "tailored.docx",
+  contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
 function optionsOf(choice: Awaited<ReturnType<typeof chooseResume>>) {
   if (choice.kind !== "ask") throw new Error(`expected an ask, got ${choice.kind}`);
   return (choice.question.options ?? []).map((option) => option.label);
@@ -140,7 +159,7 @@ describe("chooseResume with no tailored resume -- PINNED (recommendation added b
       role: "Engineer",
     });
 
-    const choice = await chooseResume(user.id, application.id);
+    const choice = await chooseResume(jobFor(user.id, application.id));
     expect(choice.kind).toBe("chosen");
     expect(choice.kind === "chosen" && choice.resume.resumeId).toBe(only.id);
     expect(choice.kind === "chosen" && choice.resume.fileName).toBe("Only Resume.pdf");
@@ -160,7 +179,7 @@ describe("chooseResume with no tailored resume -- PINNED (recommendation added b
     await saveJobScore(application.id, first.id, scoreOf(71));
     await saveJobScore(application.id, second.id, scoreOf(35));
 
-    const choice = await chooseResume(user.id, application.id);
+    const choice = await chooseResume(jobFor(user.id, application.id));
     expect(choice.kind).toBe("ask");
     // Before f895ad5 this pinned the OPPOSITE: the whole option list with
     // NOTHING marked, because a recommendation appeared only once a
@@ -183,7 +202,7 @@ describe("chooseResume with no tailored resume -- PINNED (recommendation added b
       company: "Invented Co",
       role: "Engineer",
     });
-    expect(await chooseResume(user.id, application.id)).toEqual({ kind: "none" });
+    expect(await chooseResume(jobFor(user.id, application.id))).toEqual({ kind: "none" });
   });
 
   it("f895ad5: marks nothing when neither base resume carries a score -- a null is still never a candidate, with no tailored option in the mix to compare against", async () => {
@@ -203,7 +222,7 @@ describe("chooseResume with no tailored resume -- PINNED (recommendation added b
       role: "Engineer",
     });
 
-    const choice = await chooseResume(user.id, application.id);
+    const choice = await chooseResume(jobFor(user.id, application.id));
     expect(choice.kind).toBe("ask");
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       { value: second.id, label: "Second Upload" },
@@ -233,7 +252,7 @@ describe("chooseResume with a tailored resume (ticket 0c08b43)", () => {
       ceiling: 88,
     });
 
-    const choice = await chooseResume(user.id, application.id);
+    const choice = await chooseResume(jobFor(user.id, application.id));
     expect(choice.kind).toBe("ask");
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       {
@@ -261,7 +280,7 @@ describe("chooseResume with a tailored resume (ticket 0c08b43)", () => {
       ceiling: 90,
     });
 
-    const labels = optionsOf(await chooseResume(user.id, application.id));
+    const labels = optionsOf(await chooseResume(jobFor(user.id, application.id)));
     const tailoredLabel = labels.find((label) => label.startsWith("Tailored"));
     expect(tailoredLabel).toContain("projected match 90");
     // `(match 90)` is the label shape a MEASURED score gets. The ceiling
@@ -289,7 +308,7 @@ describe("chooseResume with a tailored resume (ticket 0c08b43)", () => {
       ceiling: 65,
     });
 
-    const choice = await chooseResume(user.id, application.id);
+    const choice = await chooseResume(jobFor(user.id, application.id));
     // Before 0c08b43 this was `{ kind: "chosen" }` on the generic file, with
     // no question asked at all.
     expect(choice.kind).toBe("ask");
@@ -326,7 +345,7 @@ describe("chooseResume with a tailored resume (ticket 0c08b43)", () => {
     });
 
     expect(superseded.id).not.toBe(current.id);
-    const labels = optionsOf(await chooseResume(user.id, application.id));
+    const labels = optionsOf(await chooseResume(jobFor(user.id, application.id)));
     // The superseded attempt is not an option at all -- neither its ceiling
     // nor its provenance appears.
     expect(labels).toEqual([
@@ -356,7 +375,7 @@ describe("chooseResume with a tailored resume (ticket 0c08b43)", () => {
 
     // Bob asking about Alice's application sees only his own files and no
     // tailored option at all.
-    const labels = optionsOf(await chooseResume(bob.id, aliceApplication.id));
+    const labels = optionsOf(await chooseResume(jobFor(bob.id, aliceApplication.id)));
     expect(labels).toEqual(["Bob Second", "Bob Base"]);
   });
 });
@@ -383,7 +402,7 @@ describe("the null ceiling and the tie rule -- named requirements on ticket 0c08
       ceiling: null,
     });
 
-    const choice = await chooseResume(user.id, application.id);
+    const choice = await chooseResume(jobFor(user.id, application.id));
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       {
         value: `${TAILORED_RESUME_OPTION_VALUE_PREFIX}${tailored.id}`,
@@ -414,7 +433,7 @@ describe("the null ceiling and the tie rule -- named requirements on ticket 0c08
       ceiling: null,
     });
 
-    const labels = optionsOf(await chooseResume(user.id, application.id));
+    const labels = optionsOf(await chooseResume(jobFor(user.id, application.id)));
     expect(labels).toEqual([
       'Tailored for this job, from "First" (projected match not recorded)',
       "Second",
@@ -440,7 +459,7 @@ describe("the null ceiling and the tie rule -- named requirements on ticket 0c08
       ceiling: 77,
     });
 
-    const labels = optionsOf(await chooseResume(user.id, application.id));
+    const labels = optionsOf(await chooseResume(jobFor(user.id, application.id)));
     expect(labels).toEqual([
       'Tailored for this job, from "Base" (projected match 77)',
       "Base (match 77) -- highest score, recommended",
@@ -464,7 +483,7 @@ describe("the null ceiling and the tie rule -- named requirements on ticket 0c08
       ceiling: 78,
     });
 
-    const labels = optionsOf(await chooseResume(user.id, application.id));
+    const labels = optionsOf(await chooseResume(jobFor(user.id, application.id)));
     expect(labels[0]).toBe(
       'Tailored for this job, from "Base" (projected match 78) -- highest score, recommended',
     );
@@ -487,7 +506,7 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
         { resumeId: "newer", matchScore: 60 },
         { resumeId: "older", matchScore: 60 },
       ],
-      tailored: { id: "t1", resumeId: "newer", offeredEditsCeilingScore: 10 },
+      tailored: { id: "t1", resumeId: "newer", ...TAILORED_FILE, offeredEditsCeilingScore: 10 },
     });
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       { value: "tailored:t1", label: 'Tailored for this job, from "Newer" (projected match 10)' },
@@ -503,7 +522,7 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
     const choice = resumeChoiceFor({
       resumes: [base("scored", "Scored Zero"), base("unscored", "Unscored")],
       scores: [{ resumeId: "scored", matchScore: 0 }],
-      tailored: { id: "t1", resumeId: "scored", offeredEditsCeilingScore: null },
+      tailored: { id: "t1", resumeId: "scored", ...TAILORED_FILE, offeredEditsCeilingScore: null },
     });
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       {
@@ -519,7 +538,7 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
     const choice = resumeChoiceFor({
       resumes: [base("present", "Present")],
       scores: undefined,
-      tailored: { id: "t1", resumeId: "absent", offeredEditsCeilingScore: 42 },
+      tailored: { id: "t1", resumeId: "absent", ...TAILORED_FILE, offeredEditsCeilingScore: 42 },
     });
     expect(choice.kind === "ask" && choice.question.options?.[0]).toEqual({
       value: "tailored:t1",
@@ -602,7 +621,7 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
     const choice = resumeChoiceFor({
       resumes: [base("a", "A"), base("b", "B"), base("c", "C")],
       scores: [],
-      tailored: { id: "t1", resumeId: "b", offeredEditsCeilingScore: null },
+      tailored: { id: "t1", resumeId: "b", ...TAILORED_FILE, offeredEditsCeilingScore: null },
     });
     expect(choice.kind === "ask" && choice.question.options).toEqual([
       {

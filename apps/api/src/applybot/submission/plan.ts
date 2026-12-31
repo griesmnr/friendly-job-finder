@@ -185,7 +185,12 @@ export function createPlanStep(
     // integrations/anthropic/wiring.ts documents the resulting
     // fills-nothing plan as the intended behaviour.
     const semantic = await deps.fieldMapper.map({ inventory });
-    const resumeChoice = await deps.chooseResume(job.userId, job.applicationId);
+    // TICKET 988c9c9: the JOB, not `(job.userId, job.applicationId)`. That
+    // pair could not find the user's stored answer, so a resumed job
+    // reached the identical `ask` and paused again, forever. The resume
+    // decision stays entirely inside `chooseResume`/`resumeChoiceFor` --
+    // this file deliberately knows no rule about it, only the call.
+    const resumeChoice = await deps.chooseResume(job);
     const fillPlan = buildFillPlan({
       inventory,
       preferences: answers.preferences,

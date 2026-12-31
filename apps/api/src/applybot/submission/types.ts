@@ -152,6 +152,44 @@ export interface StoredAnswers {
   disclosures: VoluntaryDisclosures | null;
 }
 
+/**
+ * Marks a `tailored_resumes.id` apart from a `resumes.id` in an option's
+ * `value`. The two are both uuids and cannot collide, which is exactly the
+ * hazard: a reader of a stored answer has no way to tell which table to look
+ * in, and `findResumeFileForUser` would answer "no such resume" rather than
+ * "wrong table". Prefixed, a consumer that has not been taught about
+ * tailored resumes fails visibly instead.
+ *
+ * LIVES HERE SINCE TICKET 988c9c9 (it was in ./index.ts) for one reason:
+ * ./fill.ts is now a consumer of it -- it refuses a tailored choice by name
+ * -- and ./index.ts imports ./fill.ts, so a constant in ./index.ts would
+ * have made that a cycle. Still re-exported from ./index.ts by its
+ * `export * from "./types.js"`, so every existing importer is unaffected.
+ */
+export const TAILORED_RESUME_OPTION_VALUE_PREFIX = "tailored:";
+
+/**
+ * THE THREE FACTS CHOOSING A RESUME NEEDS (widened by ticket 988c9c9).
+ *
+ * `userId` and `applicationId` were the whole argument list until this
+ * ticket, and the missing third one is why a resumed job re-asked the
+ * identical question forever: `chooseResume` was a pure function of the
+ * resume rows, so a re-plan could only ever reach the same `ask`. The
+ * user's answer is stored against the JOB (applybot_job_questions.job_id),
+ * so without `id` there was nothing to read it back by.
+ *
+ * Structurally a subset of `ClaimedApplyJob`, which is what production
+ * passes (./plan.ts). Narrow on purpose: nothing about choosing a resume
+ * depends on the lease, the attempt or the URL, and a test should not have
+ * to invent them.
+ */
+export interface ResumeChoiceContext {
+  /** The applybot_jobs row whose stored answers are read back. */
+  id: string;
+  userId: string;
+  applicationId: string;
+}
+
 /** §8's seam, with §8's placeholder behaviour until `a98738f` is decided. */
 export type ResumeChoice =
   | { kind: "chosen"; resume: ApplyBotPlannedResumeChoice }
@@ -185,7 +223,12 @@ export interface SubmissionDependencies {
    */
   maxAnnualSalaryUsd: number;
   loadAnswers(userId: string): Promise<StoredAnswers>;
-  chooseResume(userId: string, applicationId: string): Promise<ResumeChoice>;
+  /**
+   * Which resume to attach. Takes the JOB, not a (user, application) pair,
+   * because the user's stored answer to a previous pause's resume question
+   * lives on the job -- see `ResumeChoiceContext`.
+   */
+  chooseResume(job: ResumeChoiceContext): Promise<ResumeChoice>;
   loadResumeFile(userId: string, resumeId: string): Promise<ResumeFile | null>;
   /**
    * The pay range stored for THIS posting (design §4.4), or null when none
