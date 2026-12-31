@@ -65,6 +65,7 @@ function makeQuestion(
     controlKind: "text",
     options: null,
     structural: false,
+    notYetActionable: false,
     answer: null,
     answeredAt: null,
     ...overrides,
@@ -198,6 +199,7 @@ describe("ApplyBotNeedsInputSection", () => {
       controlKind: "choice",
       options: [],
       structural: true,
+      notYetActionable: false,
     });
     mockList.mockResolvedValue({
       ok: true,
@@ -224,6 +226,7 @@ describe("ApplyBotNeedsInputSection", () => {
       controlKind: "choice",
       options: null,
       structural: false,
+      notYetActionable: false,
     });
     mockList.mockResolvedValue({
       ok: true,
@@ -529,6 +532,7 @@ describe("ApplyBotNeedsInputSection", () => {
                 controlKind: "choice",
                 options: [],
                 structural: true,
+                notYetActionable: false,
               }),
             ],
             plan: makePlan({

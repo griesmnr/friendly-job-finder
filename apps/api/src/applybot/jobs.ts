@@ -1180,6 +1180,82 @@ export function isStructuralPauseQuestion(question: Pick<ApplyJobQuestionDraft, 
   return question.kind === "structural";
 }
 
+/**
+ * THE RESUME-CHOICE QUESTION'S TEXT, and the reason it lives in this file
+ * rather than beside its producer (ticket 6dbe783).
+ *
+ * `submission/index.ts`'s `askWith` writes this as the `questionText` of
+ * the one `field` question ApplyBot AUTHORS ITSELF -- every other `field`
+ * question is an employer's own wording, copied off their form (§6.8). Two
+ * layers need to agree on it now: the producer, which writes the row, and
+ * `isNotYetActionableQuestion` below, which has to recognise the row again
+ * when the dashboard reads it back. One exported constant is what makes
+ * that agreement a fact rather than a coincidence between two string
+ * literals; `test/applybot-questions-ui.test.ts` pins it by running the
+ * real producer through the real predicate, so re-wording the question
+ * cannot silently un-classify it.
+ */
+export const RESUME_CHOICE_QUESTION_TEXT =
+  "Which resume should ApplyBot send with this application?";
+
+/**
+ * THE THIRD PAUSE CATEGORY: *answerable, but not yet actionable* (ticket
+ * 6dbe783). True for a question the user really can answer and whose
+ * answer NOTHING CONSUMES YET -- so pressing Resume cannot change what the
+ * next run does, it can only pay for the same plan again.
+ *
+ * NOT `structural`, deliberately, and this is the whole point of naming a
+ * third thing. The two existing categories answer "is there something here
+ * for the user to answer?":
+ *
+ *   - `structural`  -- no. It is a fact about the FORM's shape, there is
+ *                      no field behind it, and the user cannot answer it
+ *                      at all.
+ *   - `field`       -- yes. A control on the employer's form that ApplyBot
+ *                      could not fill in.
+ *
+ * This category answers a DIFFERENT question -- "will answering it change
+ * anything?" -- and the resume choice is `field` and `true` at the same
+ * time: she genuinely picks a resume (so it is not structural; rendering
+ * it as a notice with nothing to click would be a lie), and nothing reads
+ * that pick back (ticket 988c9c9: `chooseResume` takes no job id and no
+ * answers, so a re-plan reaches the identical `ask` every time, measured
+ * byte-identical on two live rows). Overloading `structural` would have
+ * had to delete the option list to stay self-consistent, which destroys
+ * the one thing the user CAN do here.
+ *
+ * WHY THIS IS A TEXT MATCH AND WHY THAT IS SAFE HERE, when `fa0a422`
+ * deliberately replaced the old `options.length === 0` convention with a
+ * real column. That convention inferred a question's kind from the SHAPE
+ * of data an employer's form produced, which we do not control and cannot
+ * pin. This reads a sentence ApplyBot WROTE, from the one constant both
+ * sides import (above) -- the two cannot drift apart without the test that
+ * runs the producer through this predicate going red. A third `kind`
+ * value would be the tidier home for it, and is deliberately not taken:
+ * `applybot_job_questions.kind` is CHECK-constrained to `field |
+ * structural` (migration 1798900000000) so a third value needs a
+ * migration, AND the row is honestly `field` -- "has a consumer yet" is a
+ * fact about OUR code at this moment, not about the question, and it stops
+ * being true the day `988c9c9` lands. A column would outlive its own
+ * truth; a predicate is deleted with the condition it describes.
+ *
+ * SCOPED TO THE ONE QUESTION WE CAN PROVE, not to "every field question".
+ * Nothing reads ANY answer back today, so the blunt version of this is
+ * literally true -- and it would demote Resume on every pause in the
+ * product, including the employer-field pauses where a user CAN change the
+ * next run's outcome by filling in the preference the question is about
+ * (`buildFillPlan` reads `loadAnswers`'s preferences and disclosures on
+ * every re-plan, so those pauses have a real resolution path that does not
+ * go through an answer row). The resume choice has no such path: `ask`
+ * follows from "more than one option exists", which no user action
+ * changes.
+ */
+export function isNotYetActionableQuestion(
+  question: Pick<ApplyJobQuestionDraft, "kind" | "questionText">,
+): boolean {
+  return question.kind === "field" && question.questionText === RESUME_CHOICE_QUESTION_TEXT;
+}
+
 export interface ApplyJobQuestionAnswerInput {
   questionId: string;
   /** Whatever the user gave, stored faithfully (design §4.3) -- never normalised, bucketed or validated against a vocabulary this layer invents. */

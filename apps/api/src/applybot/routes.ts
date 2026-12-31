@@ -17,6 +17,7 @@ import {
   abandonApplyJob,
   answerApplyJobQuestions,
   getApplyBotQueueStatusForUser,
+  isNotYetActionableQuestion,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
   listApplyJobsNeedingInputForUser,
@@ -79,6 +80,11 @@ function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionR
     // Computed from the row's own `kind` column (ticket fa0a422), not
     // from `options` -- see isStructuralPauseQuestion's own comment.
     structural: isStructuralPauseQuestion(question),
+    // The third pause category (ticket 6dbe783) -- answerable, but with no
+    // consumer for the answer yet, so the dashboard must not offer Resume
+    // as the way out of it. Computed here for the same reason `structural`
+    // is: the rule lives in jobs.ts and apps/web never re-derives it.
+    notYetActionable: isNotYetActionableQuestion(question),
     // `answer` is `unknown` end to end (jsonb) -- this route is the one
     // place it is asserted into the wire shape every writer here actually
     // produces (see answerApplyJobQuestions' own input type and
