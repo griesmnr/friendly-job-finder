@@ -47,12 +47,22 @@ import { COMPANY_SPECIFIC_ANSWER_PHRASES, labelMatches, normalizeLabel } from ".
  * kind this file's two label layers are NOT competent to judge.
  *
  * A phrase list can read a question; it cannot read the answer the
- * question invites. "What excites you most about this opportunity?"
- * names no employer and matches no curated phrase, and its answer is
+ * question invites. "What would your first ninety days look like?" names
+ * no employer and matches no curated phrase, and its answer is
  * nonetheless about exactly one employer -- that discrimination is what
  * layer 3 is for. Until layer 3 exists, free prose with no company signal
  * is `undecided` rather than `reusable`: one extra click against the
  * chance of forwarding an employer-specific essay.
+ *
+ * THE EXAMPLE HERE USED TO BE "What excites you most about this
+ * opportunity?", AND IT STOPPED BEING AN EXAMPLE OF THIS RULE. Layer 2
+ * grew a `this opportunity` entry, which fires BEFORE this rule runs, so
+ * that question is now `company_specific` / `company_specific_phrase` --
+ * measured, not inferred. The old sentence was true when written and the
+ * rule it described never changed; only a phrase list two files away did.
+ * Pick an example a phrase list cannot reach, and re-check it when the
+ * list grows: a question with no pronoun, no "this", and no "our" in it at
+ * all is the only kind that stays an example of layer 3's job.
  *
  * `textarea` ONLY, deliberately. The longer structural tests
  * `isOwnWordsControl` applies (a `maxLength` over the essay threshold, an
@@ -61,7 +71,14 @@ import { COMPANY_SPECIFIC_ANSWER_PHRASES, labelMatches, normalizeLabel } from ".
  * would couple a reuse decision to a refusal's tuning. The residual gap is
  * a single-line `text` box holding prose, which the extractors have not
  * seen on a real posting; when one turns up it belongs in this set, not in
- * a copy of the refusal's constants.
+ * a copy of the refusal's constants. (Layer 2's growth NARROWS that gap
+ * without closing it: a prose `text` box whose question says "this
+ * employer" or "our organization" is now caught a layer earlier, but one
+ * phrased without a pronoun is still read as a short structured answer and
+ * comes back `reusable`. Every other claim in this block was re-checked
+ * against the code when the example above was replaced -- `textarea` is
+ * still the only member, and neither `MAX_NON_ESSAY_TEXT_MAXLENGTH` nor
+ * `MAX_NON_ESSAY_LABEL_LENGTH` is referenced anywhere in this file.)
  */
 const FREE_PROSE_CONTROL_KINDS: ReadonlySet<ControlKind> = new Set<ControlKind>(["textarea"]);
 
@@ -355,5 +372,24 @@ export function classifyQuestionReuse(
   // INSIDE a token ("<name>.com" against a bare "<name>") was the same shape
   // and is NOT in this bucket: it is fixed in `employerNeedles`, because it
   // needed no outside knowledge at all.
+  //
+  // AND THE SECOND NOT-CHEAP LIMITATION, WHICH NO PHRASE WILL EVER CLOSE --
+  // THE QUESTION THAT REFERS TO THIS EMPLOYER WITHOUT REFERRING TO ANYTHING.
+  // Measured `reusable` / `no_company_signal`: "Who referred you?",
+  // "Referral name", "Are you an existing customer?", "Which location are
+  // you applying for?". There is no employer name for layer 1 and no
+  // pronoun for layer 2 -- "you" is the only pronoun in most of them, and it
+  // points at the candidate. The answer is nonetheless about exactly one
+  // employer, and a REFERRER'S NAME carried to the next employer is a real
+  // leak, not one extra click. Nothing deterministic closes this: the signal
+  // is in what the answer MEANS, not in any word of the question, which is
+  // the definition of layer 3's job.
+  //
+  // SO THE TWO DETERMINISTIC LAYERS ARE NOT COMPLETE AND ARE NOT APPROACHING
+  // COMPLETE. Adding phrases (this ticket did it twice) closes the family
+  // that names the employer by pronoun; it does nothing at all for the
+  // family that names it by nothing. Read a `reusable` from this function as
+  // "neither label layer found a company signal", never as "this answer is
+  // safe to reuse" -- the second is layer 3's sentence to say.
   return reusable();
 }

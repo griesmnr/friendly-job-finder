@@ -267,6 +267,23 @@ describe("layer 2: the generically-phrased company question layer 1 cannot see",
     ["Do you have any connection with us?", "with us", "radio_group"],
     ["Why do you want to work for us?", "for us", "text"],
     ["Have you ever been employed by us?", "by us", "radio_group"],
+
+    // THE SIBLINGS OF THE BLOCK ABOVE, and the two commonest pre-screen
+    // questions in ATS flows are in here: "Are you a current or former
+    // employee?" and "Have you worked for this employer before?". All
+    // measured `reusable` / `no_company_signal` before being added -- a
+    // saved "yes" offered default-checked and carried to the next employer.
+    ["Have you worked for this employer before?", "this employer", "radio_group"],
+    ["Have you previously been employed at this organization?", "this organization", "radio_group"],
+    ["Have you previously been employed at this organisation?", "this organisation", "radio_group"],
+    ["Have you previously been employed at this firm?", "this firm", "radio_group"],
+    ["Have you previously been employed with our organization?", "our organization", "radio_group"],
+    ["Have you previously been employed with our organisation?", "our organisation", "radio_group"],
+    ["Are you currently employed here?", "employed here", "radio_group"],
+    ["Have you applied here before?", "applied here", "radio_group"],
+    ["Have you ever interviewed here?", "interviewed here", "radio_group"],
+    ["Are you a current employee?", "current employee", "radio_group"],
+    ["Are you a former employee?", "former employee", "radio_group"],
   ];
 
   for (const [label, phrase, kind] of cases) {
@@ -287,6 +304,34 @@ describe("layer 2: the generically-phrased company question layer 1 cannot see",
     const result = classify(ctrl("How did you hear about us?", "select"));
     expect(result.verdict).toBe("reusable");
     expect(result.reusableAcrossEmployers).toBe(true);
+  });
+
+  it("keeps 'the company' OUT: a question about company culture in the abstract stays reusable", () => {
+    // The second bound on the additions, and the one that rests on
+    // measurement rather than on her table. "the company" was the obvious
+    // next entry beside "this company", and it fires on this question --
+    // whose answer is about the CANDIDATE's preferences and is perfectly
+    // reusable. "this"/"our"/"here" can only mean the employer whose form
+    // the user is standing in; "the company" can mean any company.
+    //
+    // `text`, not `textarea`, DELIBERATELY: on a textarea the free-prose
+    // rule withholds the box regardless, so a textarea case could not tell
+    // the phrase list's absence from the prose rule's presence.
+    const result = classify(ctrl("Describe the company culture you thrive in", "text"));
+    expect(result.verdict).toBe("reusable");
+    expect(result.reason).toBe("no_company_signal");
+  });
+
+  it("catches the commonest phrasing of all, where only 'former employee' is contiguous", () => {
+    // "Are you a current or former employee?" is the single most common
+    // shape in this family, and "current employee" does NOT appear in it --
+    // "or former" splits the two words. It is caught by the OTHER entry, so
+    // this pins that the pair is listed as a pair and not collapsed into
+    // one "current employee" entry that would miss this question entirely.
+    const result = classify(ctrl("Are you a current or former employee?", "radio_group"));
+    expect(result.verdict).toBe("company_specific");
+    expect(result.reason).toBe("company_specific_phrase");
+    expect(result.matched).toBe("former employee");
   });
 
   it("fires even when the employer name is unknown, because it does not need one", () => {

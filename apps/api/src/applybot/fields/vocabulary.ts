@@ -385,6 +385,56 @@ export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
   "for us",
   "by us",
 
+  // THE SAME FAMILY AGAIN, found by the re-review of the block above and
+  // MORE COMMON ON REAL FORMS THAN ANYTHING IN IT. "Are you a current or
+  // former employee?" and "Have you worked for this employer before?" are
+  // among the questions an ATS pre-screen asks most often, and every entry
+  // below was measured `reusable` / `no_company_signal` on a `radio_group`
+  // against the shipped module -- meaning a saved "yes" offered
+  // DEFAULT-CHECKED and reused at the NEXT employer, which is the precise
+  // harm this classification exists to prevent. These are FINAL verdicts,
+  // not deferrals: `reusable` never reaches layer 3, so nothing downstream
+  // was ever going to catch them.
+  //
+  // The employer referring to itself in the third person, where the block
+  // above only covered "company". British and American spellings are both
+  // listed because `labelMatches` matches literal text, not a lemma.
+  "this employer",
+  "this organization",
+  "this organisation",
+  "this firm",
+  "our organization",
+  "our organisation",
+  // Her "here", attached to the verbs a pre-screen actually uses. These are
+  // NOT covered by "work here" and its inflections above: "employed here",
+  // "applied here" and "interviewed here" share only the adverb.
+  "employed here",
+  "applied here",
+  "interviewed here",
+  // The employment-status pre-screen. Listed as two entries rather than one,
+  // because the commonest phrasing -- "Are you a current or former
+  // employee?" -- contains "former employee" CONTIGUOUSLY and "current
+  // employee" not at all (the words are split by "or former"), so an entry
+  // for only one of them catches only half the family.
+  "current employee",
+  "former employee",
+  // THE ONE NEW FALSE POSITIVE THESE ELEVEN ENTRIES CREATE, measured across a
+  // 44-question pre-screen bank and recorded rather than left to be found:
+  // "Were you a current employee of any company listed above?" matches
+  // "current employee" and goes company-specific, although it is asking about
+  // the user's OWN work history and its answer is durable. One extra click --
+  // the cheap direction, and the only hit in the bank. Note what did NOT fire:
+  // "May we contact your former employer?" (employer, not employee), "Are you
+  // currently employed?" (no "here"), and "Are you a member of a professional
+  // organization?" (no "this"/"our"), all still reusable.
+
+  // "the company" IS DELIBERATELY ABSENT, for the same reason as "about us"
+  // below but on evidence rather than on her table: measured, it fires on
+  // "Describe the company culture you thrive in", which is a REUSABLE
+  // question -- the answer is about the candidate's preferences, not about
+  // one employer. The pronoun entries above all mean *this* company;
+  // "the company" does not have to.
+  //
   // "about us" IS DELIBERATELY ABSENT AND MUST STAY ABSENT. Her own table
   // calls "How did you hear about us?" REUSABLE -- the answer ("LinkedIn")
   // is about the candidate's channel, not about the company -- and a test
