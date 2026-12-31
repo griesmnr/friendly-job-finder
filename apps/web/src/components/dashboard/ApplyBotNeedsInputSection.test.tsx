@@ -1773,6 +1773,11 @@ describe("ApplyBotNeedsInputSection", () => {
         ok: true,
         data: { jobs: [makeJob({ questions: [stale, fresh] })] },
       });
+      // Dead setup on the green path: the spy is never called because the form is
+      // untouched. This resolved value exists so that if `filterAnswerToOptions` is
+      // ever mutated to call the spy, the test fails on its actual assertion
+      // (mockAnswer not called) rather than a TypeError from an undefined result.
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [stale, fresh] } });
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
