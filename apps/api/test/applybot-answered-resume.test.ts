@@ -1,6 +1,7 @@
 import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
+import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import type { FieldMapper } from "../src/applybot/fields/mapper.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import {
@@ -165,7 +166,11 @@ async function waitForStatus(
     if (job && job.status === status) return job;
     if (Date.now() > deadline) {
       throw new Error(
-        `job ${jobId} is ${job?.status}/${job?.phase} after ${timeoutMs}ms, wanted ${status}`,
+        // `job.error` is in here on the reviewer's own measurement: without it
+        // a timeout says only "it is still navigating", while the row very
+        // often already carries the sentence that says WHY. One interpolation
+        // is the difference between a diagnosable failure and a re-run.
+        `job ${jobId} is ${job?.status}/${job?.phase} after ${timeoutMs}ms, wanted ${status}; error=${job?.error}`,
       );
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -227,6 +232,16 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
       navigationTimeoutMs: 20_000,
       chromiumSandbox: TEST_CHROMIUM_SANDBOX,
       egress: { unsafeAllowedAddresses: [new URL(server.origin).host] },
+      // A ZERO-INTERVAL LIMITER, and it is not a shortcut around a guard.
+      // Production's `DEFAULT_MIN_INTERVAL_MS` is 20 seconds per host and
+      // every test in this file makes TWO passes against the same fixture
+      // host, so the real limiter spaced each test at a uniform ~20.2s --
+      // the reviewer measured exactly that and correctly read it as
+      // politeness, not flake. The rule itself is pinned by
+      // test/applybot-rate-limit.test.ts, and that production constructs one
+      // by default is pinned by test/applybot-rate-limiter-default.test.ts;
+      // neither is this file's subject, and waiting for it costs ~60s a run.
+      rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
       // PRODUCTION'S OWN WIRING, with production's own `submit`: none.
       submissionFor: createApplyBotSubmissionFor({
         deps: buildSubmissionDependencies({ fieldMapper: mapper }),
@@ -259,17 +274,34 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
     expect(asked[0].controlKind).toBe("choice");
     expect(asked[0].kind).toBe("field");
     expect(asked[0].answeredAt).toBeNull();
-    // Both of her resumes are on offer, as values a consumer can resolve.
-    expect((asked[0].options ?? []).map((option) => option.value).sort()).toEqual(
-      [...resumeIds].sort(),
-    );
+    // Both of her resumes are on offer, as values a consumer can resolve --
+    // AND IN A PINNED ORDER, because the next assertion is about position and
+    // a test that merely sorted the list could not see position at all.
+    // `listResumesForUser` is `created_at DESC`, so Beta (uploaded second) is
+    // offered first and Alpha second.
+    const offered = (asked[0].options ?? []).map((option) => option.value);
+    expect(offered).toEqual([resumeIds[1], resumeIds[0]]);
     expect(mapper.calls).toBe(1);
 
-    // ---- She answers. The SECOND-listed resume on purpose: the first would
-    // also be what a "just take one" bug produced, so answering the other one
-    // is what makes the assertion below evidence of consumption rather than
-    // of a coincidence.
-    const chosenResumeId = resumeIds[1];
+    // ---- She answers, and WHICH option she picks is the whole discriminator
+    // of this test.
+    //
+    // THE REVIEW FIX (988c9c9, `fable`): this used to answer `resumeIds[1]`
+    // and call it "the second-listed resume, so a 'just take one' bug cannot
+    // produce it". That reasoning was BACKWARDS and the mutant proves it:
+    // `resumeIds[1]` is Beta, which `created_at DESC` puts FIRST in the option
+    // list, so an IO half reading `question.options[0].value` instead of
+    // `question.answer` produced the identical outcome and survived this
+    // test. The property the file claims to prove -- that ApplyBot consumes
+    // the ANSWER and not the first/recommended option -- was unpinned.
+    //
+    // So: answer the option that is NOT first, and ASSERT it is not first, so
+    // the discriminator cannot silently invert again if the display order or
+    // the fixture's upload order ever changes.
+    const chosenResumeId = resumeIds[0];
+    const chosenIndex = offered.indexOf(chosenResumeId);
+    expect(chosenIndex).toBe(1);
+    expect(chosenIndex).not.toBe(0);
     expect(
       await answerApplyJobQuestions(userId, jobId, [
         { questionId: asked[0].id, answer: chosenResumeId },
@@ -299,8 +331,12 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
     const record = (await findApplyJobPlan(jobId)) as ApplyBotPlanRecord;
     expect(record.resume).not.toBeNull();
     expect(record.resume?.resumeId).toBe(chosenResumeId);
-    expect(record.resume?.fileName).toBe("Invented Beta.docx");
+    expect(record.resume?.fileName).toBe("Invented Alpha.docx");
     expect(record.resume?.contentType).toBe(DOCX);
+    // And explicitly NOT the first-offered file, which is what a consumer
+    // that read `options[0]` rather than the answer would have recorded.
+    expect(record.resume?.resumeId).not.toBe(offered[0]);
+    expect(record.resume?.fileName).not.toBe("Invented Beta.docx");
 
     // CRITERION 3: the money. TWO layer-4 readings for the whole loop -- one
     // per planning pass, which is what opening a form costs whether or not
@@ -419,6 +455,14 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
     const asked = await listApplyJobQuestions(userId, jobId);
     expect(asked).toHaveLength(1);
     const tailoredValue = `tailored:${tailored.id}`;
+    // THIS ANSWER IS INDEX 0 AND HAS TO BE: the tailored option is displayed
+    // first by design (submission/index.ts's "DISPLAY ORDER" comment), so a
+    // test about choosing it cannot also be the test that discriminates
+    // answer-reading from `options[0]`-reading. That duty belongs to the
+    // first test in this file, which answers a non-first option on purpose.
+    // What this test pins instead is the PREFIX surviving into the plan,
+    // which no `options[0]` reader would get right by accident on a
+    // multi-resume fixture.
     expect((asked[0].options ?? []).map((option) => option.value)).toEqual([
       tailoredValue,
       resumeIds[0],

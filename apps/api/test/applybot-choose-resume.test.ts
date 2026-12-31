@@ -708,7 +708,7 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
 async function pausedJob(options: {
   userId: string;
   applicationId: string;
-  questions: readonly { text: string; answer?: unknown }[];
+  questions: readonly { text: string; answer?: unknown; options?: readonly string[] }[];
 }): Promise<{ id: string; userId: string; applicationId: string }> {
   const enqueued = await enqueueApplyJob(options.userId, options.applicationId);
   if (enqueued.kind !== "enqueued") throw new Error(`fixture: got ${enqueued.kind}`);
@@ -723,7 +723,15 @@ async function pausedJob(options: {
       questionText: question.text,
       controlKind: "choice" as const,
       kind: "field" as const,
-      options: [],
+      // REAL OPTIONS, since the `fable` review (988c9c9): this fixture wrote
+      // `options: []`, which made every test built on it blind to the
+      // difference between reading `question.answer` and reading
+      // `question.options[0].value` -- with an empty list the latter is
+      // `undefined` and any implementation falls back to the answer. A
+      // mutant that read the first option survived the whole suite because
+      // of it. The callers below now hand real option values AND answer one
+      // that is not the first.
+      options: (question.options ?? []).map((value) => ({ value, label: value })),
     })),
   );
   if (paused !== "paused") throw new Error(`fixture: pause returned ${paused}`);
@@ -752,19 +760,25 @@ describe("chooseResume reads this job's stored answer back (ticket 988c9c9)", ()
     return { user, alpha, beta, application };
   }
 
-  it("returns the answered resume instead of asking again", async () => {
+  it("returns the answered resume instead of asking again -- and it is NOT the first option offered", async () => {
     const { user, alpha, beta, application } = await twoResumes("answered-base@example.com");
-    // BETA, not alpha: the first-listed resume is also what a "just take the
-    // first one" bug would produce, so answering the other one is what makes
-    // this evidence of consumption.
+    // THE DISCRIMINATOR, corrected by the `fable` review. The row carries
+    // production's own option order -- `listResumesForUser` is
+    // `created_at DESC`, so beta (uploaded second) is offered FIRST -- and
+    // the answer names alpha, the one at index 1. That is what separates
+    // "consumed the answer" from "took the first option" or "took the
+    // recommendation"; the earlier version of this test answered beta, which
+    // both a correct implementation and a first-option bug produce.
+    const offered = [beta.id, alpha.id];
+    expect(offered[0]).not.toBe(alpha.id);
     const job = await pausedJob({
       userId: user.id,
       applicationId: application.id,
-      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id }],
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: alpha.id, options: offered }],
     });
     expect(await chooseResume(job)).toEqual({
       kind: "chosen",
-      resume: { resumeId: beta.id, fileName: beta.fileName, contentType: beta.contentType },
+      resume: { resumeId: alpha.id, fileName: alpha.fileName, contentType: alpha.contentType },
     });
     expect(alpha.id).not.toBe(beta.id);
   });
@@ -797,16 +811,21 @@ describe("chooseResume reads this job's stored answer back (ticket 988c9c9)", ()
     // continue across pauses, so the later answer is the user's more recent
     // word on it.
     const { user, alpha, beta, application } = await twoResumes("twice-asked@example.com");
+    // Both rows carry the same production option order (beta first), and the
+    // LAST answer names alpha -- so this discriminates the same way the test
+    // above does, and additionally fails if the FIRST row's answer wins.
+    const offered = [beta.id, alpha.id];
     const job = await pausedJob({
       userId: user.id,
       applicationId: application.id,
       questions: [
-        { text: RESUME_CHOICE_QUESTION_TEXT, answer: alpha.id },
-        { text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id },
+        { text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id, options: offered },
+        { text: RESUME_CHOICE_QUESTION_TEXT, answer: alpha.id, options: offered },
       ],
     });
     const choice = await chooseResume(job);
-    expect(choice.kind === "chosen" && choice.resume.resumeId).toBe(beta.id);
+    expect(choice.kind === "chosen" && choice.resume.resumeId).toBe(alpha.id);
+    expect(choice.kind === "chosen" && choice.resume.resumeId).not.toBe(offered[0]);
   });
 
   it("does not read another job's answer", async () => {
@@ -814,7 +833,7 @@ describe("chooseResume reads this job's stored answer back (ticket 988c9c9)", ()
     const answered = await pausedJob({
       userId: user.id,
       applicationId: application.id,
-      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id }],
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id, options: [beta.id] }],
     });
     // A second application, its own job, nothing answered on it.
     const other = await createApplication({

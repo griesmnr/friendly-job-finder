@@ -300,9 +300,20 @@ export function buildSubmissionDependencies(options: {
  *    against the options as they were when the question was written. That
  *    is what makes staleness correct for free: a resume deleted since the
  *    pause, or a tailored attempt superseded by a newer one, is not an
- *    option any more, so the answer resolves to nothing and the user is
- *    asked again -- which is the honest outcome, not a re-ask bug. A job
- *    whose answer still names a live option is never asked twice.
+ *    option any more, so the answer resolves to nothing and the choice
+ *    falls through to the rule below. A job whose answer still names a live
+ *    option is never asked twice.
+ *
+ *    CORRECTED BY THE `fable` REVIEW: "and the user is asked again" was
+ *    false for the deletion case, which is the case it named. Falling
+ *    through does not mean asking -- it means re-entering the rule from the
+ *    top, and if the deletion left ONE base resume and no tailored attempt
+ *    the single-resume early return in `chooseResume` above fires and
+ *    chooses the survivor without asking anything. That early return is a
+ *    pre-existing rule ("one file, nothing to ask about"), it is reached
+ *    BEFORE the answer is ever read, and this ticket deliberately does not
+ *    change it. Asking again is what happens when more than one option
+ *    still exists.
  *
  * 2. NO OPTION SILENTLY UPGRADES INTO ANOTHER (Nicole, 2026-12-29, on
  *    `a98738f`): "If they want to use resume A and they've tailored it,
