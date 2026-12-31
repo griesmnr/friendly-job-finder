@@ -1457,9 +1457,11 @@ describe("a pause moves the application to needs_action, and a resume moves it b
   // `opus` review round 1 (ticket 483bb56) found this one: `needs_action`
   // the STATUS is not exclusive to this module.
   // scripts/import-tracker.ts maps Claude Duet's `need` stage to
-  // `status: "needs_action", source: "manual"` -- roughly 126 of Nicole's
-  // real tracker rows -- and enqueueApplyJob has no status precondition, so
-  // one of those rows can sit under a live ApplyBot job. The first version
+  // `status: "needs_action", source: "manual"` -- somewhere in her tracker
+  // export (126 rows total; the `need`-stage subset is unknown and
+  // necessarily much smaller) -- and enqueueApplyJob has no status
+  // precondition, so one of those rows can sit under a live ApplyBot job.
+  // The first version
   // of resumeApplyJob's guard checked only `current === "needs_action"` and
   // demoted exactly this shape of row to `backlog`, attributing the change
   // to `applybot`, indistinguishable from doing that to one of Nicole's

@@ -1033,12 +1033,13 @@ const APPLYBOT_STATUS_SOURCE: StatusEventSource = "applybot";
  * (ticket 483bb56, `opus` review round 1) -- not status alone. The status
  * `needs_action` is not unique to this module: `scripts/import-tracker.ts`
  * maps Claude Duet's `need` stage to `status: "needs_action", source:
- * "manual"` on roughly 126 of Nicole's real rows, and `enqueueApplyJob` has
- * no status precondition, so one of those rows can sit under a live
- * ApplyBot job. A predicate that reads only `current === "needs_action"`
- * cannot tell her hand-imported "needs my action" apart from this module's
- * own pause -- resumeApplyJob's guard needs the source too, specifically so
- * it only ever clears a row IT wrote.
+ * "manual"` -- somewhere in her tracker export (126 rows total; the
+ * `need`-stage subset is unknown and necessarily much smaller) -- and
+ * `enqueueApplyJob` has no status precondition, so one of those rows can
+ * sit under a live ApplyBot job. A predicate that reads only
+ * `current === "needs_action"` cannot tell her hand-imported "needs my
+ * action" apart from this module's own pause -- resumeApplyJob's guard
+ * needs the source too, specifically so it only ever clears a row IT wrote.
  */
 async function writeApplyBotStatusEvent(
   client: Pick<PoolClient, "query">,
@@ -1154,10 +1155,13 @@ export async function pauseApplyJobForQuestions(
       applicationId,
       "needs_action",
       // Source does not matter here: a 'backlog' row is eligible to become
-      // 'needs_action' whoever wrote it (search, email, manual, or an
-      // earlier applybot resume) -- the allowlist is on STATUS alone. See
-      // resumeApplyJob's own guard for why ITS predicate cannot make the
-      // same simplification.
+      // 'needs_action' whoever wrote it (search, manual -- scripts/
+      // import-tracker.ts's 'backlog'/'short' mapping -- or an earlier
+      // applybot resume; 'email' never writes 'backlog' at all --
+      // statusForCategory only ever returns 'rejected' or 'applied', see
+      // src/email/import/status-category.ts) -- the allowlist is on STATUS
+      // alone. See resumeApplyJob's own guard for why ITS predicate cannot
+      // make the same simplification.
       (current) => current === null || current === APPLYBOT_PAUSE_ELIGIBLE_STATUS,
     );
     // One statement for every question, through jsonb_to_recordset rather
@@ -1631,15 +1635,16 @@ export type ResumeApplyJobOutcome =
  * row" says nothing about whether THIS row, right now, IS one.
  * `needs_action` the STATUS is not exclusive to this module --
  * `scripts/import-tracker.ts` maps Claude Duet's `need` stage to
- * `status: "needs_action", source: "manual"` on roughly 126 of Nicole's
- * real tracker rows, and `enqueueApplyJob` has no status precondition, so
- * one of those rows can sit under a live ApplyBot job. A guard that reads
- * only `current === "needs_action"` cannot tell her hand-imported "needs my
- * action" apart from this module's own pause, and the first version of
- * this function demonstrated exactly that: it resumed cleanly and then
- * silently demoted a `manual`-sourced `needs_action` row to `backlog`,
- * attributed to `applybot`, on a row indistinguishable in shape from one of
- * her real rows. The premise the guard actually needs is narrower --
+ * `status: "needs_action", source: "manual"` -- somewhere in her tracker
+ * export (126 rows total; the `need`-stage subset is unknown and
+ * necessarily much smaller) -- and `enqueueApplyJob` has no status
+ * precondition, so one of those rows can sit under a live ApplyBot job. A
+ * guard that reads only `current === "needs_action"` cannot tell her
+ * hand-imported "needs my action" apart from this module's own pause, and
+ * the first version of this function demonstrated exactly that: it resumed
+ * cleanly and then silently demoted a `manual`-sourced `needs_action` row
+ * to `backlog`, attributed to `applybot`, on a row indistinguishable in
+ * shape from one of her real rows. The premise the guard actually needs is narrower --
  * **this row's `source` is `applybot`** -- which is what
  * `writeApplyBotStatusEvent`'s `eligibleFrom` predicate below checks
  * alongside the status. Checking status alone was the bug; checking source
@@ -1714,8 +1719,9 @@ export async function resumeApplyJob(
       // SOURCE IS LOAD-BEARING HERE, unlike the pause write above: a
       // 'needs_action' row is not unique to this module.
       // scripts/import-tracker.ts writes status='needs_action',
-      // source='manual' for Claude Duet's 'need' stage (roughly 126 of
-      // Nicole's real rows), and enqueueApplyJob has no status
+      // source='manual' for Claude Duet's 'need' stage -- somewhere in her
+      // tracker export (126 rows total; the 'need'-stage subset is unknown
+      // and necessarily much smaller) -- and enqueueApplyJob has no status
       // precondition, so one of those rows can sit under a live ApplyBot
       // job. Checking status alone would let a resume silently demote her
       // own hand-imported "needs my action" to 'backlog' and attribute the
