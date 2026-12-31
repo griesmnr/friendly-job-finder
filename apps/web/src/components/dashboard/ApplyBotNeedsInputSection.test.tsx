@@ -1723,6 +1723,131 @@ describe("ApplyBotNeedsInputSection", () => {
     });
 
     /**
+     * THE SEEDED DRAFT ITSELF, PINNED (ticket 17f7bf2's review) -- not just
+     * the render. Checkbox/radio `checked` state is driven by membership in
+     * the row's OWN options, so a stale value absent from those options
+     * never shows as checked whether or not `seedDrafts` filters it --
+     * asserting on the render alone cannot tell the guard apart from no
+     * guard at all. What differs is the DRAFT itself: without the guard,
+     * `seedDrafts` still carries `tailored:t1` into `drafts["q-fresh"]`
+     * verbatim, invisible on screen, and a press of the primary button with
+     * NOTHING touched sends it. With the guard, that value is not among
+     * `q-fresh`'s options, so there is no draft to send at all -- pressing
+     * Resume with nothing re-selected costs the same empty-form re-ask as
+     * any other untouched card, not a confident, silent write of a value she
+     * never saw selected (same $0.22-ish re-ask either way; the defect was
+     * that it ALSO claimed success on a write that never reflected her
+     * choice).
+     */
+    it("drops a stale option absent from the fresh row rather than silently writing it, and nothing is shown pre-selected", async () => {
+      const staleOptions = [
+        { value: "tailored:t1", label: "Tailored for this job (projected match 61)" },
+        { value: "resume-a", label: "Resume A" },
+      ];
+      const freshOptions = [
+        { value: "tailored:t2", label: "Tailored for this job (projected match 74)" },
+        { value: "resume-a", label: "Resume A" },
+      ];
+      const stale = resumeChoiceQuestion({
+        id: "q-stale",
+        ordinal: 1,
+        options: staleOptions,
+        answer: "tailored:t1",
+        answeredAt: "2026-12-30T00:00:00.000Z",
+      });
+      const fresh = resumeChoiceQuestion({ id: "q-fresh", ordinal: 2, options: freshOptions });
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [stale, fresh] })] },
+      });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId("applybot-question-job-1-q-fresh-choice");
+      const radios = choice.querySelectorAll("input[type=radio]");
+      expect(radios).toHaveLength(2);
+      // Nothing pre-selected from the dead attempt.
+      expect((radios[0] as HTMLInputElement).checked).toBe(false);
+      expect((radios[1] as HTMLInputElement).checked).toBe(false);
+
+      // She presses Resume without touching the control at all -- exactly
+      // the reviewer's reproduction. If the stale value were still in the
+      // draft, this is the press that would silently send it.
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+
+      await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
+      expect(mockAnswer).not.toHaveBeenCalled();
+    });
+
+    /**
+     * THE SAME GUARD ON A MULTI-SELECT, where the right behaviour is
+     * different on purpose: keep the members still offered rather than drop
+     * the whole answer because ONE member went stale. A re-tailor
+     * invalidating `tailored:t1` out of a two-resume selection should not
+     * also un-check `resume-a`, which is still perfectly valid -- and
+     * pressing Save with nothing touched must write exactly that surviving
+     * member, never the dropped one.
+     */
+    it("on a multi-select, keeps the members still offered and drops only the stale one from the write", async () => {
+      const staleOptions = [
+        { value: "tailored:t1", label: "Tailored for this job (projected match 61)" },
+        { value: "resume-a", label: "Resume A" },
+        { value: "resume-b", label: "Resume B" },
+      ];
+      const freshOptions = [
+        { value: "tailored:t2", label: "Tailored for this job (projected match 74)" },
+        { value: "resume-a", label: "Resume A" },
+        { value: "resume-b", label: "Resume B" },
+      ];
+      const stale = resumeChoiceQuestion({
+        id: "q-stale",
+        ordinal: 1,
+        controlKind: "multi_choice",
+        options: staleOptions,
+        answer: ["tailored:t1", "resume-a"],
+        answeredAt: "2026-12-30T00:00:00.000Z",
+      });
+      const fresh = resumeChoiceQuestion({
+        id: "q-fresh",
+        ordinal: 2,
+        controlKind: "multi_choice",
+        options: freshOptions,
+      });
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [stale, fresh] })] },
+      });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [stale, { ...fresh, answer: ["resume-a"] }] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const boxes = (
+        await screen.findByTestId("applybot-question-job-1-q-fresh-choice")
+      ).querySelectorAll("input[type=checkbox]");
+      expect(boxes).toHaveLength(3);
+      // `tailored:t1` is gone -- not among the fresh options -- but
+      // `resume-a`, still offered, survives the carry-over unchecked-stale.
+      expect((boxes[0] as HTMLInputElement).checked).toBe(false); // tailored:t2
+      expect((boxes[1] as HTMLInputElement).checked).toBe(true); // resume-a
+      expect((boxes[2] as HTMLInputElement).checked).toBe(false); // resume-b
+
+      // Press Save without touching any checkbox -- the write must carry
+      // only the surviving member, not the one the fresh row no longer
+      // offers.
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-fresh", answer: ["resume-a"] },
+        ]),
+      );
+      expect(mockAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    /**
      * ...and does not collapse two questions that merely sit on the same
      * card. A dedupe keyed on something coarser (the job, the control kind)
      * passes the test above and fails this one.

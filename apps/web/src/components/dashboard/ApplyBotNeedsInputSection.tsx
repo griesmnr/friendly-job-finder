@@ -291,6 +291,44 @@ function isBlankDraft(value: string | string[] | undefined): boolean {
 }
 
 /**
+ * Narrows a carried-over answer to the values the KEPT row actually offers
+ * (ticket 17f7bf2's review). `seedDrafts` below carries a duplicate group's
+ * most recent answer onto the fresh row by TEXT alone -- deliberately, see
+ * that function's comment -- but the fresh row's `options` can have moved
+ * on since that answer was given (a re-tailor supersedes `tailored:t1` with
+ * `tailored:t2`), and a stale value that is not among the fresh options is
+ * not a draft at all: it renders as nothing checked, and a press of Resume
+ * or Save would write back a value the user never saw selected, silently,
+ * forever (seedDrafts would carry THAT onto the next duplicate too).
+ *
+ * `choice` and `multi_choice` are the only kinds with an option list to
+ * check an answer against -- `text` and `date` have none, and a `choice`
+ * with `options === null` is the yes/no case (QuestionField's own
+ * `-boolean` branch), where "Yes"/"No" is not drawn from a list either, so
+ * both are returned unfiltered.
+ *
+ * For `multi_choice` the stored answer may itself be a list, and the right
+ * behaviour is to keep the members still offered rather than drop the whole
+ * answer for one stale member -- a re-tailor invalidating ONE of several
+ * selected resumes should not also un-check the others.
+ */
+function filterAnswerToOptions(
+  question: ApplyBotPausedQuestionResponse,
+  answer: string | string[],
+): string | string[] | undefined {
+  if (question.controlKind !== "choice" && question.controlKind !== "multi_choice") return answer;
+  if (question.options === null) return answer;
+  const validValues = new Set(question.options.map((option) => option.value));
+  if (question.controlKind === "multi_choice") {
+    const kept = (Array.isArray(answer) ? answer : [answer]).filter((value) =>
+      validValues.has(value),
+    );
+    return kept.length > 0 ? kept : undefined;
+  }
+  return typeof answer === "string" && validValues.has(answer) ? answer : undefined;
+}
+
+/**
  * Seeds a job's drafts from whatever it has already answered, so a reopened
  * section shows the user's own prior answer rather than a blank box.
  *
@@ -301,6 +339,11 @@ function isBlankDraft(value: string | string[] | undefined): boolean {
  * above describes. Within a duplicate group the MOST RECENT non-null answer
  * wins and lands on the kept (latest) row, so she still sees what she last
  * said, on the row that now counts.
+ *
+ * CHECKED AGAINST THE KEPT ROW'S OWN OPTIONS (ticket 17f7bf2's review). The
+ * carried-over answer is resolved by `filterAnswerToOptions` above before it
+ * becomes a draft, so a stale value absent from the fresh row's options is
+ * dropped rather than silently pre-selected (and silently written back).
  */
 function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
   const latestAnswerByText = new Map<string, string | string[]>();
@@ -310,7 +353,9 @@ function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
   const drafts: AnswerDrafts = {};
   for (const question of collapseRepeatedQuestions(job.questions)) {
     const answer = latestAnswerByText.get(question.questionText);
-    if (answer !== undefined) drafts[question.id] = answer;
+    if (answer === undefined) continue;
+    const filtered = filterAnswerToOptions(question, answer);
+    if (filtered !== undefined) drafts[question.id] = filtered;
   }
   return drafts;
 }
