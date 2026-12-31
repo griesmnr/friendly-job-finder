@@ -17,6 +17,7 @@ import {
   abandonApplyJob,
   answerApplyJobQuestions,
   getApplyBotQueueStatusForUser,
+  isAttestationPauseQuestion,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
   listApplyJobsNeedingInputForUser,
@@ -79,6 +80,12 @@ function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionR
     // Computed from the row's own `kind` column (ticket fa0a422), not
     // from `options` -- see isStructuralPauseQuestion's own comment.
     structural: isStructuralPauseQuestion(question),
+    // Likewise from `kind` (ticket 439cdbb). Computed HERE, in the one
+    // response mapper both read paths go through -- the paused-jobs list
+    // AND the answers route's echo (`toQuestionResponse` is called from
+    // both) -- rather than joined from the plan, which the answers route
+    // does not load and which is nullable besides.
+    attestation: isAttestationPauseQuestion(question),
     // `answer` is `unknown` end to end (jsonb) -- this route is the one
     // place it is asserted into the wire shape every writer here actually
     // produces (see answerApplyJobQuestions' own input type and

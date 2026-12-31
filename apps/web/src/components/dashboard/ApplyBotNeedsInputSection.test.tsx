@@ -65,6 +65,10 @@ function makeQuestion(
     controlKind: "text",
     options: null,
     structural: false,
+    // Ticket 439cdbb -- the DEFAULT is "an ordinary question", so every
+    // pre-existing fixture in this file keeps describing exactly what it
+    // described before, and only a test that opts in gets the notice.
+    attestation: false,
     answer: null,
     answeredAt: null,
     ...overrides,

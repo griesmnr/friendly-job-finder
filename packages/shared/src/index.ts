@@ -1989,6 +1989,28 @@ export interface ApplyBotPausedQuestionResponse {
    */
   structural: boolean;
   /**
+   * True when this question came off one of the form's OWN controls -- it
+   * has a real visible label, like any other field question -- but
+   * ApplyBot refuses it unconditionally on every plan: an accuracy
+   * attestation, a privacy-notice acknowledgement, a pre-approval (design
+   * §1 item 2). Ticket 439cdbb.
+   *
+   * MUTUALLY EXCLUSIVE WITH `structural`, and the difference is what the
+   * dashboard tells the user. A structural notice is about the form's
+   * SHAPE and there is no question to answer anywhere. An attestation IS a
+   * question, and the user can answer it -- on the employer's form, not
+   * here. What both share is that an answer typed into this dashboard is
+   * never read: re-planning re-reads the same label and refuses again, so
+   * Resume buys a duplicate question and another field-mapping call rather
+   * than progress.
+   *
+   * Computed server-side from `applybot_job_questions.kind ===
+   * 'attestation'` (apps/api's `isAttestationPauseQuestion` is the one
+   * place the rule lives), for the same reason `structural` is: the label
+   * is matched ONCE, by the planner, and apps/web never re-derives it.
+   */
+  attestation: boolean;
+  /**
    * What the user answered, exactly as given -- never normalised. `null`
    * while the question is outstanding. A single string for `text`,
    * `date` and `choice`; a list of strings for `multi_choice`.
