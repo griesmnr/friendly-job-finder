@@ -1139,6 +1139,53 @@ unverifiable -- it is the swap BEHAVIOUR that rests on the body-phase probe
 above, and the name attached to it checks out too, independently, in under
 a second.
 
+### `git apply` from a SUBDIRECTORY says "Skipped patch" and exits 0
+
+Added 2026-12-30, after it silently dropped Nicole's working-tree edit **twice
+in one session** -- the second time during the `fbf4c11` merge, minutes after
+the first was found and the lesson supposedly learned.
+
+A patch produced by `git diff` carries repo-root-relative paths
+(`apps/web/src/lib/features.ts`). Run `git apply` from a subdirectory and git
+resolves those against the CWD, looks for `apps/api/apps/web/src/lib/...`,
+finds nothing, and prints:
+
+    Skipped patch 'apps/web/src/lib/features.ts'.
+
+**on stdout, with exit status 0.** Chain it with `&&` and the chain continues
+as though it worked. Without `--verbose` it is even quieter.
+
+**Why it bit here specifically, because the shape generalises:** the gate ritual
+is *set aside her edit -> run the suite -> restore it*, and the natural place
+to run migrations in the middle of that is `apps/api`. Once the shell is in
+`apps/api`, the restore at the end of the same command chain silently does
+nothing.
+
+**What it costs.** Nicole keeps `APPLYBOT_UI_ENABLED = true` as an uncommitted
+edit; `main` ships `false`. A failed restore means **her entire ApplyBot UI is
+gone the next time she loads the dashboard** -- the preferences page, the
+needs-input cards, the queue strip, and the only control for switching her
+submission mode back to `prep_only` while her stored mode stays
+`submit_on_behalf`. The `fbf4c11` reviewer predicted this exact failure hours
+before it happened, naming the gate-run restore ritual as one of three ways to
+lose the edit.
+
+**So: run `git apply` with an explicit `git -C <repo root> apply`, and then
+GREP THE VALUE.** Never read a silent `git apply` -- or a zero exit -- as
+success:
+
+    git -C /workspace apply /tmp/.../nicole-features.patch
+    command grep -n "APPLYBOT_UI_ENABLED =" apps/web/src/lib/features.ts
+
+Both times, what caught it was checking the value rather than trusting the
+command. This belongs to the same family as the instrument traps below: **a
+tool that reports success for doing nothing.** The only defence is asserting
+the end state, not the operation.
+
+**The real fix is to stop needing the ritual** -- `e5e0f10` asks Nicole whether
+`APPLYBOT_UI_ENABLED` should simply ship `true`, since her own test for a flag
+is schedule uncertainty and ApplyBot is now what she dogfoods daily.
+
 ### `git-bug bug comment new -F <file>` SILENTLY DELETES EVERY MARKDOWN HEADING
 
 Found 2026-12-29 while recording a review verdict, and it had already
