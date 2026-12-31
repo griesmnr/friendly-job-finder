@@ -1321,4 +1321,297 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(screen.queryByTestId("applybot-question-job-1-q-1")).not.toBeInTheDocument();
     });
   });
+  /**
+   * TICKET 6dbe783 -- the third pause category, *answerable but not yet
+   * actionable*, and the money it was costing.
+   *
+   * THE FIXTURE IS INVENTED, deliberately and under the ticket's own
+   * instruction: the live cards carry real form text from real postings.
+   * The one string that is NOT invented is the resume-choice question
+   * itself -- that sentence is ApplyBot's own, written by apps/api's
+   * `askWith` from `RESUME_CHOICE_QUESTION_TEXT`, and apps/api's
+   * applybot-questions-ui.test.ts pins the real producer against the real
+   * predicate so the two cannot drift. Here it is only decoration: the
+   * component reads `notYetActionable` off the wire and never the text.
+   */
+  describe("a pause ApplyBot cannot act on yet (ticket 6dbe783)", () => {
+    function resumeChoiceQuestion(
+      overrides: Partial<ApplyBotPausedQuestionResponse> = {},
+    ): ApplyBotPausedQuestionResponse {
+      return makeQuestion({
+        id: "q-resume-choice",
+        questionText: "Which resume should ApplyBot send with this application?",
+        controlKind: "choice",
+        options: [
+          { value: "resume-a", label: "Resume A" },
+          { value: "resume-b", label: "Resume B -- highest score, recommended" },
+        ],
+        structural: false,
+        notYetActionable: true,
+        ...overrides,
+      });
+    }
+
+    /**
+     * THE ACCEPTANCE CRITERION THE WHOLE TICKET TURNS ON: "pressing it
+     * cannot spend. Assert the call count, do not merely intend it."
+     *
+     * The flow is Nicole's own, in order: expand the card, choose a
+     * resume, press Resume. One press was measured at $0.22-$0.24 of
+     * `applybot_field_mapping` for a re-ask that came back byte-identical,
+     * so the number that matters is zero calls, not "fewer" calls --
+     * asserted as `toHaveBeenCalledTimes(0)` rather than
+     * `not.toHaveBeenCalled()` so the assertion reads as the count it is.
+     *
+     * `mockResume` is left with NO resolved value on purpose. If the
+     * guard ever regresses, the component awaits `undefined.ok` and the
+     * test fails on the thrown error as well as on the count -- a second,
+     * noisier way for the same regression to be caught.
+     */
+    it("PRESSING RESUME CANNOT SPEND: the button is disabled and a press reaches the resume API zero times", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId(
+        "applybot-question-job-1-q-resume-choice-choice",
+      );
+      const radios = choice.querySelectorAll("input[type=radio]");
+      expect(radios).toHaveLength(2);
+      fireEvent.click(radios[1]);
+      expect((radios[1] as HTMLInputElement).checked).toBe(true);
+
+      const resume = screen.getByTestId("applybot-resume-job-1");
+      expect(resume).toBeDisabled();
+      fireEvent.click(resume);
+      // Nothing is in flight to wait for, so settle the microtask queue the
+      // way a real failure would need to be observed before asserting.
+      await act(async () => {});
+
+      expect(mockResume).toHaveBeenCalledTimes(0);
+      // The card is still here: a withheld Resume must not look like a
+      // successful one.
+      expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+    });
+
+    /**
+     * "...and the card says why rather than just greying something."
+     * Asserted on the three things the sentence has to carry -- that the
+     * answer cannot be used yet, that resuming would cost again, and what
+     * to do instead -- rather than on the sentence verbatim, so rewording
+     * it is allowed and gutting it is not.
+     */
+    it("says why Resume is unavailable, instead of only greying it out", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const why = await screen.findByTestId("applybot-resume-unavailable-job-1");
+      expect(why).toHaveTextContent(/can't act on this answer yet/i);
+      expect(why).toHaveTextContent(/cost the same again/i);
+      expect(why).toHaveTextContent(/stop at this same question/i);
+      expect(why).toHaveTextContent(/finish it yourself/i);
+    });
+
+    /**
+     * "Resume must not be the primary action on a pause it cannot
+     * resolve." The variant classes are button.tsx's own signatures for
+     * `default` and `outline` -- `bg-primary` belongs to exactly one
+     * variant there -- which is the only place the emphasis is expressed,
+     * so it is the only place it can be asserted.
+     */
+    it("swaps the emphasis: Save answers takes the primary styling and Resume the outline", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const save = await screen.findByTestId("applybot-save-answers-job-1");
+      const resume = screen.getByTestId("applybot-resume-job-1");
+
+      expect(save.className).toContain("bg-primary");
+      expect(resume.className).not.toContain("bg-primary");
+      expect(resume.className).toContain("border");
+    });
+
+    /** Saving still works here -- this is the action that is NOT futile. */
+    it("still saves the answer, which is the one thing on this card that is not futile", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
+      });
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [resumeChoiceQuestion({ answer: "resume-b" })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const choice = await screen.findByTestId(
+        "applybot-question-job-1-q-resume-choice-choice",
+      );
+      fireEvent.click(choice.querySelectorAll("input[type=radio]")[1]);
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-resume-choice", answer: "resume-b" },
+        ]),
+      );
+      expect(mockResume).toHaveBeenCalledTimes(0);
+    });
+
+    /**
+     * THE REGRESSION A BLUNT GATE WOULD CAUSE, pinned. A pause whose
+     * question the user CAN resolve is completely unchanged: Resume keeps
+     * the primary styling, stays enabled, resumes exactly once, and no
+     * "why not" sentence appears on the card. A gate written as "withhold
+     * Resume on any pause" passes every test above and fails this one,
+     * which is the only reason this test exists.
+     */
+    it("leaves a RESOLVABLE field pause exactly as it was -- Resume primary, enabled, and one press resumes once", async () => {
+      mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+      mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const resume = await screen.findByTestId("applybot-resume-job-1");
+      expect(resume).not.toBeDisabled();
+      expect(resume.className).toContain("bg-primary");
+      expect(screen.getByTestId("applybot-save-answers-job-1").className).not.toContain(
+        "bg-primary",
+      );
+      expect(
+        screen.queryByTestId("applybot-resume-unavailable-job-1"),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(resume);
+
+      await waitFor(() => expect(mockResume).toHaveBeenCalledTimes(1));
+      expect(mockResume).toHaveBeenCalledWith("job-1");
+    });
+
+    /**
+     * A STRUCTURAL pause is not this category and must not be swept into
+     * it (`c378554` is the live argument about what a structural pause
+     * should offer, and this ticket was told not to decide it). Resume is
+     * futile there too, for a different and already-documented reason --
+     * but changing that is that ticket's call, not this one's, so the
+     * card is pinned unchanged.
+     */
+    it("does not withhold Resume on a structural pause -- that is c378554's decision, not this one's", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  id: "q-structural",
+                  questionText: "This application has more than one page.",
+                  controlKind: "choice",
+                  options: [],
+                  structural: true,
+                  notYetActionable: false,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      expect(await screen.findByTestId("applybot-resume-job-1")).not.toBeDisabled();
+      expect(
+        screen.queryByTestId("applybot-resume-unavailable-job-1"),
+      ).not.toBeInTheDocument();
+      // And the exit the structural pause does have is untouched.
+      expect(screen.getByTestId("applybot-abandon-job-1")).toBeInTheDocument();
+    });
+
+    /**
+     * Withholding Resume must not withhold the pause's OTHER exit: a
+     * not-yet-actionable pause would otherwise have no way out at all,
+     * which is the `5774682` dead end this project has already paid for
+     * once.
+     */
+    it("still offers a way out -- End this application is unaffected", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
+      });
+      mockAbandon.mockResolvedValue({ ok: true, data: { status: "abandoned" } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      fireEvent.click(await screen.findByTestId("applybot-abandon-job-1"));
+
+      await waitFor(() => expect(mockAbandon).toHaveBeenCalledWith("job-1"));
+    });
+
+    /**
+     * THE DUPLICATE QUESTION. Two rows, byte-identical text, different
+     * ids -- exactly the pair measured by hash on a live job -- render as
+     * ONE question. The kept row is the EARLIER ordinal, which is what
+     * keeps the draft (and what "Save answers" writes to) on a stable
+     * question id as later pauses append more duplicates.
+     */
+    it("collapses a repeated ask to one question, keeping the earliest row", async () => {
+      const first = resumeChoiceQuestion({ id: "q-first", ordinal: 1 });
+      const second = resumeChoiceQuestion({ id: "q-second", ordinal: 2 });
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [first, second] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      expect(await screen.findByTestId("applybot-question-job-1-q-first-choice")).
+        toBeInTheDocument();
+      expect(
+        screen.queryByTestId("applybot-question-job-1-q-second-choice"),
+      ).not.toBeInTheDocument();
+      // One rendering of the sentence, not two.
+      expect(
+        screen.getAllByText("Which resume should ApplyBot send with this application?"),
+      ).toHaveLength(1);
+    });
+
+    /**
+     * ...and does not collapse two questions that merely sit on the same
+     * card. A dedupe keyed on something coarser (the job, the control
+     * kind, `notYetActionable`) passes the test above and fails this one.
+     */
+    it("does not collapse two DIFFERENT questions", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({ id: "q-a", questionText: "First invented question?" }),
+                makeQuestion({ id: "q-b", questionText: "Second invented question?" }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      expect(await screen.findByTestId("applybot-question-job-1-q-a")).toBeInTheDocument();
+      expect(screen.getByTestId("applybot-question-job-1-q-b")).toBeInTheDocument();
+    });
+  });
 });
