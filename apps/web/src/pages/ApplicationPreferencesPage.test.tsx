@@ -422,22 +422,49 @@ describe("ApplicationPreferencesPage", () => {
 
       /**
        * The text a user could read, approximately: comment lines dropped,
-       * then all whitespace collapsed.
+       * JSX whitespace tokens and curly quotes folded to their plain
+       * equivalents, then all whitespace collapsed.
        *
-       * BOTH STEPS EARN THEIR PLACE. Comments are not user-facing, and this
-       * file's own module comment QUOTES the retired claims in order to
-       * explain them -- a raw scan would flag that and teach the next
-       * author to stop writing the explanation. And collapsing whitespace
-       * is what makes the needles survive re-wrapping: the old claim lived
-       * on one JSX line, and a reformat that split it across two would
-       * silently defeat an un-normalised search. That is this project's
-       * documented anchor trap, applied before it bites.
+       * EVERY STEP EARNS ITS PLACE, and two of the four were added by the
+       * `fable` review of `fbf4c11`, which defeated the first version of
+       * this scanner with two mutants that a human would never notice:
+       *
+       * 1. COMMENT LINES DROPPED. Comments are not user-facing, and this
+       *    file's own module comment QUOTES the retired claims in order to
+       *    explain them -- a raw scan would flag that and teach the next
+       *    author to stop writing the explanation.
+       * 2. `{" "}` FOLDED TO A SPACE (review mutant M7b). JSX's whitespace
+       *    token is how Biome preserves a space at a line break, so a
+       *    REFORMAT alone can turn `ApplyBot never submits` into
+       *    `ApplyBot never{" "}submits` and silently defeat the needle. No
+       *    author action required; the formatter does it.
+       * 3. CURLY QUOTES FOLDED (review mutant M8). A sentence pasted from
+       *    a document or a chat arrives with U+2019 instead of `'`, so
+       *    `doesn’t` never matches a needle written `doesn't`. This is the
+       *    likeliest of the two to happen by accident, because the copy
+       *    here is exactly the kind of text that gets drafted elsewhere
+       *    and pasted in.
+       * 4. WHITESPACE COLLAPSED. The old claim lived on one JSX line, and
+       *    a reformat that split it across two would defeat an
+       *    un-normalised search.
+       *
+       * All four are the same instrument trap `CLAUDE.md` documents under
+       * "Anchor a comparison on a string that occurs ONCE": a search that
+       * cannot tell "not there" from "the instrument could not see it".
+       * Both mutants were measured surviving before this normalisation and
+       * dying after it -- a hardening that was never shown killing
+       * something is not a hardening.
        */
       const readable = (file: string): string =>
         readFileSync(file, "utf8")
           .split("\n")
           .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
           .join(" ")
+          // Before the whitespace collapse, or `{" "}` still reads as a
+          // token with a quoted space inside it rather than as a space.
+          .replace(/\{\s*["']\s*["']\s*\}/g, " ")
+          .replace(/[\u2018\u2019]/g, "'")
+          .replace(/[\u201c\u201d]/g, '"')
           .replace(/\s+/g, " ");
 
       // Positive control, scoped to what is actually being scanned: the new
