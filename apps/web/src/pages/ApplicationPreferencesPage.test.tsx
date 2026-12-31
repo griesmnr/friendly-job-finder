@@ -1,3 +1,5 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import type {
   ApplicationPreferences,
   ApplicationPreferencesResponse,
@@ -285,42 +287,126 @@ describe("ApplicationPreferencesPage", () => {
       expect(screen.getByTestId("back-to-dashboard-link")).toHaveAttribute("href", "/");
     });
 
-    // Ticket 4d41276 / design §7.3: the destination policy's product fact,
-    // disclosed plainly, regardless of which submission mode is selected.
+    // ======================================================================
+    // THE DISCLOSURE, REWRITTEN BY TICKET `fbf4c11` (2026-12-30).
+    //
+    // What this test asserted until then was that the page said "Right now,
+    // ApplyBot never submits an application for you, whichever option you
+    // pick above" and "it does not type anything into the page". Nicole
+    // reversed the prepare-only posture on 2026-12-27 -- "I know it's a
+    // little risky, but I still want them to apply and fill stuff out for
+    // me ... if they've selected that I want it to submit, I'm hoping that
+    // it could still submit" -- so both sentences became false and are now
+    // BANNED rather than required (see the tripwire below this block).
+    //
+    // WHY THE SHAPE OF THIS TEST CHANGED TOO. The old version asserted the
+    // SAME copy for both modes, because the copy was unconditional. The
+    // replacement is unconditional in a different way: it describes what
+    // each mode does, so the same text is correct whichever mode is
+    // stored -- which is the property that keeps it from going stale when
+    // Nicole flips the control, and she has said she will flip it ("I am
+    // going to test both ways").
+    // ======================================================================
     it.each(["prep_only", "submit_on_behalf"] as const)(
-      "discloses that ApplyBot never submits for you yet, even with submissionMode=%s",
+      "says what each mode does, and names the risk Nicole accepted, with submissionMode=%s",
       async (submissionMode) => {
         stubApi({ prefs: { ...DEFAULTS, submissionMode } });
         await renderReady();
 
         const disclosure = screen.getByTestId("submission-mode-disclosure");
-        expect(disclosure.textContent).toContain(
-          "Right now, ApplyBot never submits an application for you, whichever option you pick above.",
+        const text = disclosure.textContent ?? "";
+
+        // 1. THE SETTING IS THE BEHAVIOUR, both halves named on screen.
+        expect(text).toContain("What you pick above is what ApplyBot does.");
+        expect(text).toContain(
+          "types your answers into the real form, attaches your resume and presses Submit for you",
         );
-        // Design §6.3's own correction, pinned so it cannot regress a
-        // second time: `prepare_only` means ApplyBot produces the plan and
-        // the user applies themselves (§7.2) -- NOT "ApplyBot fills and the
-        // user submits", which an earlier draft said and which the §5.0
-        // split (each job's BrowserContext closes with the job; there is no
-        // filled form left to review) made false.
-        expect(disclosure.textContent).toContain("it does not type anything into the page");
-        expect(disclosure.textContent).toContain(
-          "It writes down every answer it would have given, plus every question it couldn't answer",
+        expect(text).toContain(
+          "writes down every answer it would have given plus every question it couldn't answer",
         );
-        expect(disclosure.textContent).toContain("you apply yourself, in your own browser");
-        // §2.2 measured three ATSes, not every job site -- the disclosure
-        // must not overstate what was actually checked.
-        expect(disclosure.textContent).toContain("every job site we've checked");
-        expect(disclosure.textContent).not.toContain("fills in what it can");
-        // "review what it filled in", NOT "press Submit yourself" -- the
-        // latter is TRUE under the corrected framing (the user does press
-        // submit, in their own browser), so banning it would block accurate
-        // copy a future author could legitimately write. The falsehood
-        // section 6.3 retired is the claim that ApplyBot FILLED something.
-        // Narrowed at merge after review.
-        expect(disclosure.textContent).not.toContain("review what it filled in");
+        expect(text).toContain("types nothing into the page at all");
+        expect(text).toContain("you apply yourself, in your own browser");
+
+        // 2. THE RISK SHE ACCEPTED, in terms a user can act on, drawn from
+        // 4d41276's own wording. §2.2 measured three ATSes, not every job
+        // site, so the copy must not overstate what was actually checked --
+        // "every job site we've checked" is the honest form and is kept
+        // verbatim from the old disclosure.
+        expect(text).toContain("every job site we've checked");
+        expect(text).toContain("runs a check for automated traffic");
+        expect(text).toContain("no way to know in advance whether a given visit will get flagged");
+        expect(text).toContain(
+          "a real employer may treat that application differently from everyone else's",
+        );
+        // Neither hidden nor inflated into a warning that contradicts her
+        // choice: it is presented as a trade she is making, with the other
+        // option named.
+        expect(text).toContain("That is the trade you are making");
+
+        // 3. THE LIMITS THAT ARE STILL TRUE AND STILL MATTER (§7.4's
+        // attestation, §6.3's visible CAPTCHA, §6.4's USAJOBS login wall,
+        // and the write-once submit boundary from migration
+        // 1798700000000).
+        expect(text).toContain('It will never tick "I have read and agree"');
+        expect(text).toContain('stops if a "prove you\'re human" check appears');
+        expect(text).toContain("won't act on USAJOBS at all");
+        expect(text).toContain("presses Submit at most once per application, ever");
       },
     );
+
+    // ======================================================================
+    // THE TRIPWIRE: the retired claims must not come back, anywhere a user
+    // can read them.
+    //
+    // Scanned over the SOURCE TEXT of every shipped file under apps/web/src
+    // rather than over one rendered page, because the acceptance criterion
+    // is about user-facing text in general: "no user-facing text claims
+    // ApplyBot does not type or does not submit, once it does either."
+    // Same instrument as ApplyBotPresenceControl.test.tsx's own source scan,
+    // and the same honest limit -- a denylist catches the shapes it names,
+    // which here are the exact sentences that were true until 2026-12-30
+    // and are false now. It is a regression tripwire, not a proof.
+    //
+    // NOTE WHAT IS *NOT* BANNED: "types nothing into the page at all" and
+    // "nothing is ever typed into the page" are in the new copy and are
+    // TRUE -- of `prep_only`, which is a mode a user can still choose and
+    // which Nicole intends to test. The falsehood is the UNCONDITIONAL
+    // claim, so the needles below are unconditional sentences, not the word
+    // "type".
+    // ======================================================================
+    it("no shipped web source claims ApplyBot never types or never submits", () => {
+      const srcRoot = join(import.meta.dirname, "..");
+      const files: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+          } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+            files.push(full);
+          }
+        }
+      };
+      walk(srcRoot);
+      // Positive control: the scan must actually be reading the page this
+      // ticket rewrote. A zero needle count beside a blind scan proves
+      // nothing.
+      const corpus = files.map((file) => readFileSync(file, "utf8")).join("\u0000");
+      expect(files.length).toBeGreaterThan(20);
+      expect(corpus).toContain("What you pick above is what ApplyBot does.");
+
+      for (const retired of [
+        "never submits an application for you",
+        "ApplyBot doesn't do it",
+        "but it does not type anything into the page",
+        "it never types anything into a page",
+        "ApplyBot never submits",
+        "does not submit anything to anyone",
+      ]) {
+        const offenders = files.filter((file) => readFileSync(file, "utf8").includes(retired));
+        expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
+      }
+    });
 
     it("renders every saved field from the API", async () => {
       stubApi({
