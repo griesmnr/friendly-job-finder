@@ -1069,6 +1069,19 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
       // And the save button is usable, not stuck "Saving…" from the flag
       // that in-flight handler wrote back after the removal.
+      //
+      // WEAKER THAN IT READS (noted by 17f7bf2's review, pre-existing --
+      // not introduced by this ticket). The stale write this test guards
+      // against is `setSaving((prev) => ({ ...prev, [jobId]: false }))`
+      // (persistAnswers' own post-await line, line 596 as of this ticket),
+      // so the arrival clear being mutated away still leaves the stale
+      // entry at `false`, never `true` -- `.not.toBeDisabled()` cannot tell
+      // "cleared correctly" from "never would have been true anyway". A
+      // mutant dropping the `saving` arrival-clear (c348eaa's `setSaving
+      // ((prev) => withoutJobIds(prev, arrived));`) survives this
+      // assertion on both this branch and on `main`. Left as-is: the
+      // fix belongs to whichever ticket next touches that clear, not this
+      // one.
       expect(screen.getByTestId("applybot-save-answers-job-1")).not.toBeDisabled();
       // "Save for later" since ticket 17f7bf2 -- see the button's own
       // comment. What this line is really checking is that it is not stuck
