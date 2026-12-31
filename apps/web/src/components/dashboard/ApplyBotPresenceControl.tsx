@@ -17,22 +17,30 @@ import { Button } from "@/components/ui/button";
  * see `8452607`'s "friction is the one property that cannot be judged from
  * a description" reasoning.
  *
- * THIS COMPONENT HAS NO NETWORK IMPORT OF ANY KIND -- no import of this
- * app's own API client module, no network fetch, no browser request
- * object, no streaming-socket connection, no third-party HTTP client, no
- * server-sent-events source, no background analytics beacon. `jobId` is
- * accepted only so each button's `data-testid` and the inline note can
+ * AS OF TODAY, THIS FILE IMPORTS ONLY `react` AND `Button` -- no app API
+ * client, no network fetch, no browser request object, no streaming-socket
+ * connection, no third-party HTTP client, no server-sent-events source.
+ * `ApplyBotPresenceControl.test.tsx` pins that with a source-text scan
+ * against a list of known-dangerous tokens, the same way
+ * `RecruiterOutreachPane.test.tsx` pins its send button (ticket `faa49d9`,
+ * whose convention this matches rather than invents a second one). **That
+ * scan is a regression tripwire, not a proof**: a denylist can only catch
+ * the shapes it names, and this ticket's own review defeated an earlier
+ * version of it (a relative import of the api client under a name the
+ * list didn't match, an image-beacon pixel, opening a new browser window,
+ * and a runtime module load) -- see the test file for the current list and
+ * why each entry is there. `jobId` is accepted only so each button's
+ * `data-testid` can
  * name which job it belongs to -- it is never read, sent, or stored
- * anywhere. Clicking the button touches
+ * anywhere; the visible copy does not name the job. Clicking the button
+ * touches
  * ONLY this component's own `useState`, which is why rendering one
  * instance per job (keyed by `job.jobId` at the call site) is enough to
  * keep every job's clearance independent: there is no shared Set, no
- * context, and nothing written outside this function's own closure.
- * `ApplyBotPresenceControl.test.tsx` pins both halves, the same way
- * `RecruiterOutreachPane.test.tsx` pins its send button (ticket `faa49d9`,
- * whose convention this matches rather than invents a second one): no
- * outbound call of any kind happens, and the UI never claims the press was
- * read by anything outside the browser tab it happened in.
+ * context, and nothing written outside this function's own closure. The
+ * runtime `fetch` spy in the test file catches what actually fires during
+ * a render-plus-click; the UI never claims the press was read by anything
+ * outside the browser tab it happened in.
  *
  * NOT DISABLED, ON PURPOSE. A `disabled` button reads as broken or not-yet-
  * available; this button has the exact weight, color and placement a real

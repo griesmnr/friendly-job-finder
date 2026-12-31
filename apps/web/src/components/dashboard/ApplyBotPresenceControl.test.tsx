@@ -85,14 +85,26 @@ describe("ApplyBotPresenceControl", () => {
     expect(screen.queryByTestId("applybot-presence-acknowledgement-job-b")).not.toBeInTheDocument();
   });
 
-  it("cannot be wired to anything real: the source has no network path, no api import, and no reference to userPresence/the allowlist/worker internals", () => {
+  it("today's source matches none of a known-dangerous-token denylist (regression tripwire, not proof)", () => {
+    // NOT a proof that this file cannot be wired to anything real -- a
+    // denylist can only catch the shapes it names. The opus review of
+    // this ticket defeated an earlier version of this list 5 ways out of
+    // 9 attempts, including via this file's own alias (`@/lib/api` never
+    // matches the relative path `../../lib/api` the bundler actually
+    // resolves it to) and via an `<img src=...>` pixel, neither of which
+    // a token list can rule out in general. What this test DOES establish
+    // is narrower and real: as of today this file imports only `react`
+    // and `Button`, and this test is a tripwire that reddens on the
+    // specific known-dangerous shapes below -- a signal to look hard at a
+    // future diff, not a guarantee about what that diff could do.
+    //
     // Same pattern as RecruiterOutreachPane.tsx's "cannot be wired to a
     // real send" test (ticket faa49d9's adversarial review, applied
     // generally in that ticket's own fix comment to
-    // `fetch(|XMLHttpRequest|WebSocket|axios|EventSource|sendBeacon|@/lib/api`).
-    // This fails the moment the file GAINS a network path or starts
-    // reaching toward the real presence design (8452607), rather than
-    // only when a specific call happens to fire during one test's clicks.
+    // `fetch(|XMLHttpRequest|WebSocket|axios|EventSource|sendBeacon|@/lib/api`,
+    // extended here per this ticket's own review for the shapes that
+    // list could not catch: a relative-path api import, an `<img src>`
+    // beacon, `window.open`, a dynamic `import()`, and a form `action=`).
     const source = readFileSync(join(import.meta.dirname, "ApplyBotPresenceControl.tsx"), "utf8");
     for (const forbidden of [
       "fetch(",
@@ -101,12 +113,20 @@ describe("ApplyBotPresenceControl", () => {
       "axios",
       "EventSource",
       "sendBeacon",
-      "@/lib/api",
+      "lib/api",
+      "node:fs",
       "node:http",
       "userPresence",
       "AUTOMATE_ALLOWLIST",
       "applybot_jobs",
       "submit_attempted_at",
+      "Image",
+      "src=",
+      ".src",
+      "window.open",
+      "import(",
+      "action=",
+      "navigator",
     ]) {
       expect(source, `ApplyBotPresenceControl.tsx references ${forbidden}`).not.toContain(
         forbidden,
