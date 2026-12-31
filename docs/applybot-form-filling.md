@@ -1493,7 +1493,7 @@ vendor, not a theoretical one.
 | **Pay expectation ApplyBot cannot derive** | compensation vocabulary in the label, and either `salaryAsk IS NULL` or (`salaryAsk` is range-relative and no range was parsed from the posting) | Three of `a2830b9`'s four options are range-relative, and the fourth is NULL-able with no "don't ask" choice. Two different uncertainties with two different fixes — worked through in §4.4. |
 | **Page content contradicts stored preferences** | the plan builder finds a required answer that contradicts a stored preference (e.g. computed ask < `minAnnualSalaryUsd`; posting requires on-site and `officeDaysOk` is false) | The epic's "default to pause rather than guess whenever page content and stored preferences appear to conflict". |
 | **Prompt-injection attempt** | page text that reads as an instruction never reaches the model (§3) — but if layer 4 returns a `preferenceKey` the rule table forbids for that control, record it and pause | Makes an attempted injection a visible event rather than a silent one. |
-| **Posting gone / closed / no form** | HTTP status, or no form found after resolution | `failed`, **not** `needs_human` — there is no form to pause on at all, not even a structural notice. Same reasoning as `SsrfBlockedError` being a hard failure. **Corrected 2026-12-29: the original reasoning said "there is nothing the user can answer," which reads as though `needs_human` always means something answerable — §6.8 (`17f5e3d`) distinguishes field questions from structural notices precisely because it does not. This row's rule is unaffected; a gone posting has nothing to pause on, of either kind.** |
+| **Posting gone / closed / no form** | HTTP status, or no form found after resolution | `failed`, **not** `needs_human` — there is no form to pause on at all, not even a structural notice. Same reasoning as `SsrfBlockedError` being a hard failure. **Corrected 2026-12-29: the original reasoning said "there is nothing the user can answer," which reads as though `needs_human` always means something answerable — §6.8 (`17f5e3d`) distinguishes field questions from structural notices precisely because it does not. This row's rule is unaffected; a gone posting has nothing to pause on, of any kind.** **Corrected 2026-12-31 (`dc30e68`): §6.8 now distinguishes three kinds, not two — `439cdbb` added `attestation` — so "of either kind" above is corrected to "of any kind." The row's rule is strengthened by the third kind, not threatened by it: a gone posting has nothing to pause on regardless of how many kinds exist.** |
 
 **The attestation carve-out, and why it is needed.** The attestation
 vocabulary above contains *consent*, which would match the one consent
@@ -1598,9 +1598,10 @@ kind, `attestation` — this section went un-amended for it, which is what
     visible label, like a field question — not off the form's shape, like
     a structural notice — but one `fields/plan.ts` refuses unconditionally
     on every plan (`never_attestation`, §7.4, design §1 item 2), because
-    answering it here can never help: re-planning re-reads the same label
-    and refuses again. The dashboard renders it as a notice, not a
-    control — `QuestionField` in `ApplyBotNeedsInputSection.tsx` checks
+    answering it here cannot help while that refusal stands: re-planning
+    re-reads the same label and refuses again. The dashboard renders it
+    as a notice, not a control — `QuestionField` in
+    `ApplyBotNeedsInputSection.tsx` checks
     `question.attestation` before `question.structural` — showing the
     employer's wording verbatim beside a line saying ApplyBot does not tick
     it and there is nothing to answer here. **Resume is disabled on any
@@ -1629,8 +1630,11 @@ kind, `attestation` — this section went un-amended for it, which is what
   unmet when `b1f1a40` was first submitted — the plan was fetched and only
   its apply URL rendered — and the ticket's own review caught the gap
   before merge; the dashboard now renders the plan's fill and skip entries
-  alongside the questions, of either kind, so this bullet reads correctly
-  against what is on `main` and needs no further change.
+  alongside the questions, of any kind, so this bullet reads correctly
+  against what is on `main` and needs no further change. **"either kind"
+  corrected to "any kind" 2026-12-31 (`dc30e68`); the claim itself (the
+  plan renders alongside the questions regardless of kind) needed no
+  change.**
 
 ---
 
