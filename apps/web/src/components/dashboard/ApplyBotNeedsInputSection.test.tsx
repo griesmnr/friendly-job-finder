@@ -772,7 +772,27 @@ describe("ApplyBotNeedsInputSection", () => {
     expect(screen.queryByTestId("applybot-action-error-job-1")).not.toBeInTheDocument();
   });
 
-  it("resumes a job and removes it from the list", async () => {
+  /**
+   * SUPERSEDED AS THE HEADLINE CLAIM BY TICKET 17f7bf2, and narrowed rather
+   * than deleted.
+   *
+   * This was the ONLY test of pressing Resume with an answer in the form --
+   * except that it has nothing typed at all, which is why it passed while
+   * the component threw the user's selection away. "Resume was called with
+   * the job id" was the whole assertion, and the component did exactly
+   * that and nothing else. The answer-then-resume case it reads as covering
+   * is in the "Resume carries the answers" block at the bottom of this file.
+   *
+   * WHAT IT STILL PINS, honestly stated: a press with an EMPTY form resumes
+   * and writes nothing. That remains correct behaviour and is now a real
+   * claim rather than an accident of the fixture -- `persistAnswers`
+   * returns `nothing-to-store` and `handleResume` carries on, so a
+   * structural pause, a file question or an untouched form still resumes in
+   * one press without a pointless empty write. The `mockAnswer` assertion
+   * below is the half that was missing: without it, a save-and-resume that
+   * fired a zero-answer request would pass this test.
+   */
+  it("resumes a job with nothing typed, writing no answers, and removes it from the list", async () => {
     mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
     mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
     render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
@@ -781,6 +801,7 @@ describe("ApplyBotNeedsInputSection", () => {
     fireEvent.click(await screen.findByTestId("applybot-resume-job-1"));
 
     await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
+    expect(mockAnswer).not.toHaveBeenCalled();
     await waitFor(() =>
       expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
     );
@@ -1023,7 +1044,12 @@ describe("ApplyBotNeedsInputSection", () => {
       // And the save button is usable, not stuck "Saving…" from the flag
       // that in-flight handler wrote back after the removal.
       expect(screen.getByTestId("applybot-save-answers-job-1")).not.toBeDisabled();
-      expect(screen.getByTestId("applybot-save-answers-job-1")).toHaveTextContent("Save answers");
+      // "Save for later" since ticket 17f7bf2 -- see the button's own
+      // comment. What this line is really checking is that it is not stuck
+      // on "Saving…" from a flag written after the removal.
+      expect(screen.getByTestId("applybot-save-answers-job-1")).toHaveTextContent(
+        "Save for later",
+      );
     });
 
     it("reseeds a returning job's draft from the server instead of preserving the answer it left with", async () => {
@@ -1385,6 +1411,14 @@ describe("ApplyBotNeedsInputSection", () => {
         ok: true,
         data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
       });
+      // TICKET 17f7bf2: Resume stores the answers before it resumes, so this
+      // flow now goes through the answers API too and the mock has to answer
+      // it. The claim this test was written for -- one press, resume called
+      // exactly once -- is untouched below; the money is still a count.
+      mockAnswer.mockResolvedValue({
+        ok: true,
+        data: { questions: [resumeChoiceQuestion({ answer: "resume-b" })] },
+      });
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
@@ -1401,6 +1435,11 @@ describe("ApplyBotNeedsInputSection", () => {
 
       await waitFor(() => expect(mockResume).toHaveBeenCalledTimes(1));
       expect(mockResume).toHaveBeenCalledWith("job-1");
+      // ...and the chosen resume went WITH it, which is what makes the one
+      // press worth spending: `chooseResume` has a row to read.
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+        { questionId: "q-resume-choice", answer: "resume-b" },
+      ]);
     });
 
     /**
@@ -1997,6 +2036,13 @@ describe("ApplyBotNeedsInputSection", () => {
       await waitFor(() =>
         expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
       );
+
+      // The answer really was written on the way out -- without this the
+      // test passes on a component that never saved, because the second
+      // list response is a fixture rather than a consequence.
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+        { questionId: "q-picker", answer: "option-two" },
+      ]);
 
       rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
 
