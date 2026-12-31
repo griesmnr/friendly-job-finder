@@ -1686,6 +1686,71 @@ export default function DashboardPage() {
   const [applyBotPausedCount, setApplyBotPausedCount] = useState<number | null>(null);
 
   /**
+   * The last NON-NULL paused count this page was told about, or null before
+   * the needs-input section has resolved its first fetch -- ticket 3aa8f47's
+   * second review fix, and the sibling of the queue-departure one above.
+   *
+   * THE HOLE IT CLOSES. A job that is `needs_human` is in NEITHER the queued
+   * nor the running count, so it never appears in
+   * `applicationIds` -- which means `applyBotQueuedApplicationIdsRef` has no
+   * membership to lose and literally cannot see that job end. "End this
+   * application" (abandonApplyJob, the real control at
+   * ApplyBotNeedsInputSection.tsx's `applybot-abandon-*`) therefore removed
+   * the card while the row went on reading "ApplyBot needs your input",
+   * disabled, asserting a pause that had ended and refusing the retry until
+   * a reload. Before this ticket that row was enabled in both states, so
+   * abandoning left it correctly pressable: same regression as the queue
+   * one, reached by the one path the queue cannot observe.
+   *
+   * Answering has the milder twin -- resume re-queues the job, so the row
+   * keeps saying "needs your input" while it is actually `queued`. Disabled
+   * either way, so there only the copy is wrong; this fixes both, since both
+   * resolve a card.
+   *
+   * A DECREASE IS THE SIGNAL. The count comes from the rendered card list
+   * (`state.jobs.length`), and the only things that shorten it are the
+   * resolutions -- abandon and resume both call `removeJob`. An increase is a
+   * NEW pause, which needs no refetch: the row's list value already says
+   * `needs_human` from whatever read brought the pause to the page, and the
+   * cards' own arrival is what c348eaa's refresh token already handles.
+   *
+   * LAST NON-NULL, not literally the previous value, and never from
+   * `applyBotPausedCount` state: a ref cannot be read stale inside a batch,
+   * and holding the last non-null value means a transient null (the section
+   * does not currently produce one after its first load -- a failed refetch
+   * keeps the cards rather than blanking them -- but nothing here should
+   * depend on that) cannot silently become a new baseline and swallow the
+   * next real decrease.
+   *
+   * A FAILED needs-input READ reports 0 rather than null, by that section's
+   * documented posture, so a hiccup on its first load costs exactly one
+   * extra list read. That is the cheap direction: the alternative is a row
+   * that keeps claiming a pause that is over.
+   */
+  const applyBotLastPausedCountRef = useRef<number | null>(null);
+
+  /**
+   * Applies a paused count from ApplyBotNeedsInputSection, and refetches the
+   * applications list when that count has GONE DOWN -- see
+   * applyBotLastPausedCountRef above for why a decrease is the signal and
+   * why this is the only hook that can see an abandon at all.
+   *
+   * Same three rules as the queue-departure hook: only on a loss, never on a
+   * gain, and never on the first report (there is no previous count to have
+   * lost anything from, and the list was just fetched).
+   */
+  function handleApplyBotPausedCountChange(pausedCount: number | null) {
+    const previous = applyBotLastPausedCountRef.current;
+    if (pausedCount !== null) {
+      applyBotLastPausedCountRef.current = pausedCount;
+    }
+    setApplyBotPausedCount(pausedCount);
+    if (previous !== null && pausedCount !== null && pausedCount < previous) {
+      void refetchApplicationsRef.current();
+    }
+  }
+
+  /**
    * ApplyBot's own queue (ticket b3235ef, child #7): fetches
    * GET /applybot/jobs/queue, applies the result, and reschedules ITSELF
    * on a fixed timer ONLY WHILE NON-EMPTY -- the acceptance criterion's
@@ -3334,7 +3399,12 @@ export default function DashboardPage() {
             // upward from here because this section is the only thing that
             // fetches the paused list -- see `applyBotPausedCount`'s own
             // comment for why the queue endpoint was left alone.
-            onPausedCountChange={setApplyBotPausedCount}
+            // Ticket 3aa8f47 review fix: was `setApplyBotPausedCount`
+            // directly. It still sets exactly that, and additionally
+            // refetches the applications list when a card RESOLVES -- the
+            // one ApplyBot state change the queue poll is structurally
+            // unable to observe. See handleApplyBotPausedCountChange.
+            onPausedCountChange={handleApplyBotPausedCountChange}
           />
         )}
 
