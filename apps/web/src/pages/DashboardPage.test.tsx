@@ -7029,6 +7029,109 @@ describe("DashboardPage", () => {
         }
       });
 
+      it("THE BASELINE ADVANCES: a job queued while the page is open, then finished, unsticks its own row too", async () => {
+        // Found by mutation, not by reading: freezing the previous-read
+        // snapshot at the FIRST read survives every other test here, because
+        // in all of them the departure happens on read 2 and so the baseline
+        // never needed to move. It fails only on a three-read sequence --
+        // and that sequence is the ordinary one for her, since she queues
+        // jobs one after another while the dashboard stays open.
+        //
+        // read 1: just "held-app" queued.
+        // read 2: "second-app" joins it (a gain -- no refetch).
+        // read 3: "second-app" is gone (a loss MEASURED AGAINST READ 2, which
+        //         a baseline stuck at read 1 cannot see at all).
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const held = makeApplication({
+            id: "held-app",
+            company: "Held Co",
+            role: "Engineer",
+            currentStatus: "backlog",
+            activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+          });
+          const secondQueued = makeApplication({
+            id: "second-app",
+            company: "Second Co",
+            role: "Designer",
+            currentStatus: "backlog",
+            activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+          });
+          const secondFinished = makeApplication({
+            id: "second-app",
+            company: "Second Co",
+            role: "Designer",
+            currentStatus: "backlog",
+            activeApplyBotJob: null,
+          });
+          const { listCalls } = mockFetchScripted(
+            [
+              {
+                applications: [held, secondQueued],
+                pagination: { limit: 20, offset: 0, total: 2 },
+              },
+              {
+                applications: [held, secondFinished],
+                pagination: { limit: 20, offset: 0, total: 2 },
+              },
+            ],
+            [
+              STILL_QUEUED,
+              { queuedCount: 2, runningCount: 0, applicationIds: ["held-app", "second-app"] },
+              STILL_QUEUED,
+            ],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+          // Read 2: the gain. Still exactly one list read.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 2 queued, 0 waiting on you.",
+            );
+          });
+          expect(listCalls()).toBe(1);
+
+          // Read 3: the loss, relative to read 2.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+          await waitFor(() => {
+            expect(listCalls()).toBe(2);
+          });
+
+          const secondRow = screen
+            .getByText("Second Co")
+            .closest('[data-testid="application-row"]');
+          if (!secondRow) throw new Error("expected the second row to render");
+          const secondButton = within(secondRow as HTMLElement).getByTestId("apply-for-me-button");
+          await waitFor(() => {
+            expect(secondButton).not.toBeDisabled();
+          });
+          // "Add to ApplyBot queue", not "Apply with ApplyBot": the OTHER
+          // row's job is still queued, so the bot is still busy and
+          // b3235ef's GLOBAL label applies to this freed row -- which is
+          // the whole asymmetry that ticket settled. What matters here is
+          // that it is enabled and no longer claims to be queued itself.
+          expect(secondButton).toHaveTextContent(/^Add to ApplyBot queue$/);
+          expect(secondButton).not.toHaveTextContent("Already queued");
+          // The row that never left the queue is untouched by any of this.
+          const heldRow = screen.getByText("Held Co").closest('[data-testid="application-row"]');
+          if (!heldRow) throw new Error("expected the held row to render");
+          expect(within(heldRow as HTMLElement).getByTestId("apply-for-me-button")).toBeDisabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("THE FIRST READ is never a departure: a fresh page load with an empty queue does not double-fetch the list", async () => {
         // There is no previous read to have lost anything from, and the list
         // was just fetched, so it cannot be stale. Treating "no previous
