@@ -1604,6 +1604,62 @@ export default function DashboardPage() {
   const applyBotQueueFirstReadRef = useRef(true);
 
   /**
+   * The application ids the PREVIOUS queue read reported as queued/running,
+   * or null before the first read has landed -- ticket 3aa8f47's review fix.
+   *
+   * WHAT IT IS FOR: noticing that a job has LEFT the queue. The row's
+   * authoritative ApplyBot state now rides GET /applications
+   * (`activeApplyBotJob`), and nothing on this page refetched that list when
+   * a job finished, failed or paused -- `refetchApplications` is driven only
+   * by the search-status poll loop and the job-description dialog. So a row
+   * whose job failed stayed disabled, reading "already queued", until a
+   * reload. That is a REGRESSION this ticket introduced: before it, the
+   * button's only per-row source was the queue read itself, which drops the
+   * id within one poll interval, so the retry path (job fails -> button
+   * comes back -> press again) worked. Her own dev data says that path is
+   * the common one, not an edge case: failure at `navigating` is her normal
+   * outcome.
+   *
+   * WHY THE ROW CANNOT JUST TRUST THE QUEUE INSTEAD, which is the obvious
+   * one-line fix and is wrong. When the queue stops naming an application
+   * while the list still says `queued`, the job became one of two things --
+   * terminal (enable the button) or `needs_human` (it must STAY disabled,
+   * since an enqueue still 409s). The queue endpoint reports
+   * `queued`/`running` only and so cannot tell those apart; a row that
+   * treated "absent from the queue" as "free" would put the 409 button back
+   * on exactly the paused rows this ticket exists to disable.
+   *
+   * So the queue read does not ANSWER the question, it only notices the
+   * question needs asking again: on a departure it refetches the list, and
+   * the list's own answer (`null` -> enabled, `{needs_human, ...}` -> still
+   * disabled with the right words) is what the row renders. Same shape as
+   * `applyBotPausedRefreshToken` above (ticket c348eaa) -- a cheap read
+   * telling an authoritative one to look again.
+   *
+   * ONLY ON A LOSS, never on a gain and never on an unchanged set: a
+   * refetch on every tick would be a 1,000-row list re-fetched every 5
+   * seconds for as long as anything is queued. A GAIN needs no refetch
+   * either -- `isApplyBotQueuedForThisApplication` already disables a
+   * freshly-queued row from this same response, which is the whole reason
+   * that second source is still read.
+   */
+  const applyBotQueuedApplicationIdsRef = useRef<readonly string[] | null>(null);
+
+  /**
+   * The CURRENT `refetchApplications`, so the queue poll can call it
+   * without `refreshApplyBotQueue` taking a dependency on a function that
+   * is redeclared every render (which would re-create the callback, and so
+   * re-run the mount effect that owns the poll timer, on every render).
+   *
+   * Safe to call a captured copy: `refetchApplications` closes over nothing
+   * reactive -- only refs, `listApplications` and the state setters -- but
+   * this keeps that fact from being load-bearing. The initial value is a
+   * no-op, which can only ever be reached before the first commit, i.e.
+   * before any queue read has happened at all.
+   */
+  const refetchApplicationsRef = useRef<() => Promise<void>>(async () => {});
+
+  /**
    * How many of this user's ApplyBot jobs are waiting on THEM right now,
    * reported back by ApplyBotNeedsInputSection (ticket 78a59aa). `null`
    * until that section has resolved its own first fetch.
@@ -1674,6 +1730,27 @@ export default function DashboardPage() {
       applyBotQueueFirstReadRef.current = false;
     } else {
       setApplyBotPausedRefreshToken((token) => token + 1);
+    }
+    // Ticket 3aa8f47 review fix: did an application LEAVE the queue since
+    // the previous read? If so the list's `activeApplyBotJob` is now stale
+    // for that row (the job finished, failed, or paused) and only a refetch
+    // can say which -- see applyBotQueuedApplicationIdsRef's doc comment for
+    // why the row must not answer that from this response itself.
+    //
+    // Compared against the PREVIOUS read rather than against the rendered
+    // rows: a loss is a transition, and only a transition should cost a
+    // request. The ref is written on every read (including the first, which
+    // has no predecessor and so can never be a departure) so a page that
+    // sits idle with a stable queue never refetches at all.
+    const previousQueuedIds = applyBotQueuedApplicationIdsRef.current;
+    const stillQueuedIds = new Set(result.data.applicationIds);
+    // `=== true`: `undefined` here means "no previous read", which is not a
+    // departure -- the same "never mistake not-yet-known for an answer"
+    // posture the rest of this page takes with its tri-state values.
+    const anyDeparted = previousQueuedIds?.some((id) => !stillQueuedIds.has(id)) === true;
+    applyBotQueuedApplicationIdsRef.current = result.data.applicationIds;
+    if (anyDeparted) {
+      void refetchApplicationsRef.current();
     }
     if (result.data.queuedCount + result.data.runningCount > 0) {
       applyBotQueuePollTimerRef.current = setTimeout(() => {
@@ -2445,6 +2522,15 @@ export default function DashboardPage() {
       lastAppliedSequenceRef.current = mySequence;
     }
   }
+
+  // Ticket 3aa8f47 review fix: keep refetchApplicationsRef pointing at this
+  // render's `refetchApplications` so the ApplyBot queue poll can trigger a
+  // list refetch on a departure (see that ref's own doc comment). No
+  // dependency array on purpose -- this must track EVERY render, and there
+  // is nothing to be exhaustive about.
+  useEffect(() => {
+    refetchApplicationsRef.current = refetchApplications;
+  });
 
   // Which data sources (if any) failed during the last completed search
   // run -- `error !== null` on a SearchRunSourceResultResponse means that
