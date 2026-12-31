@@ -1687,7 +1687,8 @@ user has already made, not a fact about a browser tab**, and that is
 checkable rather than hopeful, once stated accurately. `applybot_jobs` has a
 single `INSERT` (`enqueueApplyJob`, `applybot/jobs.ts`) with **two** callers:
 the authenticated "Apply with ApplyBot" route, and `scripts/applybot-
-enqueue.ts`, an operator CLI with no user press behind it. **Resume inserts no `applybot_jobs` row**
+enqueue.ts`, an operator CLI with no user press behind it. **Resume inserts no
+`applybot_jobs` row**
 — `resumeApplyJob` is an `UPDATE` putting the existing row back to
 `queued`, guarded on `submit_attempted_at IS NULL` — and the lease sweep
 likewise re-queues a stale pre-submit row, so a claimed run may be a retry

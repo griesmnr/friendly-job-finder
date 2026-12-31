@@ -286,7 +286,8 @@ export function buildSubmissionDependencies(options: {
      *      routes.ts) -- and `scripts/applybot-enqueue.ts`, an OPERATOR CLI
      *      (`pnpm applybot:enqueue <userId> <applicationId>`) with no user
      *      press behind it at all.
-     *   2. RESUME INSERTS NO `applybot_jobs` ROW. `resumeApplyJob` (../jobs.ts) is an
+     *   2. RESUME INSERTS NO `applybot_jobs` ROW. `resumeApplyJob`
+     *      (../jobs.ts) is an
      *      `UPDATE ... SET status='queued', phase='queued'` on the row that
      *      already exists, guarded on `submit_attempted_at IS NULL` and a
      *      pre-submit phase. So a resumed run is the SAME row returning to
