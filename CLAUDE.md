@@ -524,6 +524,17 @@ not risk, it is *schedule uncertainty* -- a flag is right when work is parked
 for an unknown length of time and its half-built UI would otherwise be
 reachable. `APPLYBOT_UI_ENABLED` stays for exactly that reason.
 
+**Corrected 2026-12-31 (ticket `e5e0f10`, merged as `9be7fa38`): that reason
+has expired, and Nicole said so.** The flag itself stays -- the constant, every
+gate site, and a one-character flip back -- but it now ships **`true`**, because
+the condition that justified `false` was schedule uncertainty and nobody is
+uncertain when we are coming back to ApplyBot: it is what she dogfoods daily.
+Asked directly, she chose "ship true". So the sentence above still describes why
+the FLAG exists; it no longer describes why its value was `false`. Note the
+shape of this correction, because the Feature Flags rule invites it: a flag's
+justification can expire while the flag is still the right mechanism, and the
+value is the part that goes stale.
+
 **A flow preference is not a feature flag.** Her distinction, same
 conversation. `lastSearchRun !== null` -- the rule that the email-tools
 section does not appear until the user has run at least one search -- reads
@@ -1199,9 +1210,14 @@ to run migrations in the middle of that is `apps/api`. Once the shell is in
 `apps/api`, the restore at the end of the same command chain silently does
 nothing.
 
-**What it costs.** Nicole keeps `APPLYBOT_UI_ENABLED = true` as an uncommitted
-edit; `main` ships `false`. A failed restore means **her entire ApplyBot UI is
-gone the next time she loads the dashboard** -- the preferences page, the
+**What it costs. (Corrected 2026-12-31: this example is now HISTORICAL --
+`e5e0f10` merged as `9be7fa38` and `main` ships `true`, so there is no
+uncommitted edit left to lose. The TRAP below is unaffected and still live; only
+its worked example died. Kept rather than deleted, because the trap was found
+through this flag and a reader who remembers it should see it was retired, not
+wonder whether they misremembered.)** Nicole keeps `APPLYBOT_UI_ENABLED = true`
+as an uncommitted edit; `main` ships `false`. A failed restore means **her
+entire ApplyBot UI is gone the next time she loads the dashboard** -- the preferences page, the
 needs-input cards, the queue strip, and the only control for switching her
 submission mode back to `prep_only` while her stored mode stays
 `submit_on_behalf`. The `fbf4c11` reviewer predicted this exact failure hours
@@ -1220,9 +1236,13 @@ command. This belongs to the same family as the instrument traps below: **a
 tool that reports success for doing nothing.** The only defence is asserting
 the end state, not the operation.
 
-**The real fix is to stop needing the ritual** -- `e5e0f10` asks Nicole whether
+**The real fix is to stop needing the ritual** -- `e5e0f10` asked Nicole whether
 `APPLYBOT_UI_ENABLED` should simply ship `true`, since her own test for a flag
 is schedule uncertainty and ApplyBot is now what she dogfoods daily.
+**She answered yes on 2026-12-31 and it merged as `9be7fa38`, so the ritual is
+gone for THIS flag.** The `git apply` trap above is not gone: it applies to any
+patch applied from a subdirectory, and the next uncommitted edit set aside for a
+gate run will meet it exactly the same way. Keep grepping the value.
 
 ### `git-bug bug comment new -F <file>` SILENTLY DELETES EVERY MARKDOWN HEADING
 
