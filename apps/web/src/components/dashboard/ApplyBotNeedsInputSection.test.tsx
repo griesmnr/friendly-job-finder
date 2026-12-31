@@ -1792,11 +1792,6 @@ describe("ApplyBotNeedsInputSection", () => {
         ok: true,
         data: { jobs: [makeJob({ questions: [stale, fresh] })] },
       });
-      // Dead setup on the green path, same reason as the `mockAnswer` default
-      // in `beforeEach` above (`023a276`) -- kept explicit here because the
-      // mutant this guards (`filterAnswerToOptions`) echoes back the stale
-      // pair, not the default's empty list.
-      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [stale, fresh] } });
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
