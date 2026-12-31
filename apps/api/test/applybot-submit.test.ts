@@ -709,6 +709,11 @@ function testDeps(recorded: Recorded, failObservationWrite = false): SubmissionD
     async chooseResume() {
       return { kind: "none" };
     },
+    // Ticket 551ddf0. Nothing in this file pauses and resumes, so every job
+    // here is on its first plan and has been asked nothing.
+    async loadPriorAnswers() {
+      return [];
+    },
     async loadResumeFile() {
       return null;
     },
@@ -744,6 +749,7 @@ async function prepare(page: Page, adapter: AtsAdapter): Promise<PreparedApplica
     maxAnnualSalaryUsd: 10_000_000,
     structuralClaims: claimStructuralAll(inventory.controls),
     semantic: await agreeingMapper().map({ inventory }),
+    priorAnswers: [],
   });
   const submit = await locateSubmitControl(page, adapter);
   if (submit.kind !== "resolved") {
@@ -1508,6 +1514,7 @@ describe("the rows that stop a submission before it starts (design §6.3, §6.7)
         maxAnnualSalaryUsd: 10_000_000,
         structuralClaims: claimStructuralAll(inventory.controls),
         semantic: await agreeingMapper().map({ inventory }),
+        priorAnswers: [],
       });
       const byLabel = (prefix: string) =>
         plan.entries.find((entry) => entry.label.startsWith(prefix));

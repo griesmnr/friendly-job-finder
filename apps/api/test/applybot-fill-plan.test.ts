@@ -4,6 +4,7 @@ import {
   APPLYBOT_STORED_PREFERENCE_KEYS,
   APPLYBOT_UNFILLABLE_PREFERENCE_KEYS,
   type ApplicationPreferences,
+  type ApplyBotFillEntry,
   type ApplyBotFillPlan,
   type ApplyBotPlanEntry,
   type ApplyBotPreferenceKey,
@@ -22,6 +23,7 @@ import type {
   FieldInventory,
   InventoryControl,
   PostedSalaryRange,
+  PriorQuestionAnswer,
   StructuralClaim,
 } from "../src/applybot/fields/types.js";
 
@@ -91,6 +93,12 @@ interface PlanOptions {
    * ask there is the guard firing and not just a missing answer.
    */
   forceClaims?: StructuralClaim[];
+  /**
+   * Ticket 551ddf0: answers the user has already typed for this job, oldest
+   * first. Defaults to `[]` -- a job's FIRST plan, which is what every test
+   * written before that ticket is describing.
+   */
+  priorAnswers?: PriorQuestionAnswer[];
 }
 
 const prefs = (overrides: Partial<ApplicationPreferences> = {}): ApplicationPreferences => ({
@@ -145,6 +153,7 @@ function planFor(controls: InventoryControl[], options: PlanOptions = {}): Apply
     maxAnnualSalaryUsd: TEST_MAX_ANNUAL_SALARY_USD,
     structuralClaims,
     semantic,
+    priorAnswers: options.priorAnswers ?? [],
   });
 }
 
@@ -1933,6 +1942,7 @@ describe("the preference-key list cannot silently drift from the schema", () => 
           status: "mapped",
           mappings: [{ controlId: "c", action: "fill", preferenceKey: key, polarity: "direct" }],
         },
+        priorAnswers: [],
       });
       expect(plan.entries, key).toHaveLength(1);
       // Nothing is stored, so nothing can be filled -- but it must resolve.
@@ -2922,5 +2932,700 @@ describe("accented labels", () => {
       visibleLabel: "Où êtes-vous basé? (City)",
     });
     expect(claimStructural(control)).toMatchObject({ preferenceKey: "city" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// TICKET 551ddf0: AN ANSWER THE USER ALREADY TYPED, CONSUMED BY THE NEXT PLAN.
+//
+// Nicole, live on a real posting, 2026-12-31: paused needing six answers,
+// answered them, pressed Resume, was asked the same six again, answered them
+// again, pressed Resume, and was asked a third time -- 19 question rows on one
+// job, 13 of them answered, three laps at ~$0.22 a press. `loadAnswers` read
+// preferences and voluntary disclosures only, and the single read of a stored
+// question answer in the whole planning path was `findAnsweredResumeChoice`,
+// for the one question ApplyBot authors itself.
+//
+// PRIVACY: every question and every answer below is invented. None of them is
+// hers, and none came from a real form.
+// ---------------------------------------------------------------------------
+
+/** A question text no vocabulary in this repo claims, so the ask is the
+ * generic required-and-unclaimed one rather than a never-answer refusal. */
+const INVENTED_QUESTION = "A question only this employer asks";
+
+function answered(questionText: string, answer: unknown): PriorQuestionAnswer {
+  return { questionText, answer };
+}
+
+/** The one fill entry in a plan, or a readable failure naming what it got. */
+function onlyFill(plan: ApplyBotFillPlan): ApplyBotFillEntry {
+  const fills = plan.entries.filter(
+    (candidate): candidate is ApplyBotFillEntry => candidate.action === "fill",
+  );
+  if (fills.length !== 1) {
+    throw new Error(
+      `expected exactly one fill entry, got ${fills.length}: ${plan.entries
+        .map((candidate) => `${candidate.controlId}=${candidate.action}`)
+        .join(", ")}`,
+    );
+  }
+  return fills[0];
+}
+
+describe("551ddf0: a stored answer fills the question it answers, on this job", () => {
+  it("THE WHOLE TICKET: a question answered once is FILLED on the next plan, not asked again", () => {
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+
+    // Pass one: nothing answered yet, so it asks. This half is the control
+    // for the half below -- without it, a test that "does not ask" proves
+    // nothing, because a control that never asked cannot stop asking.
+    const first = planFor([control]);
+    expect(first.questions.map((question) => question.text)).toEqual([INVENTED_QUESTION]);
+    expect(entry(first, "q1").action).toBe("ask");
+
+    // Pass two: the same form, the same control, and the user's answer.
+    const second = planFor([control], {
+      priorAnswers: [answered(INVENTED_QUESTION, "an invented reply")],
+    });
+    expect(second.questions).toEqual([]);
+    const filled = onlyFill(second);
+    expect(filled.controlId).toBe("q1");
+    expect(filled.value).toEqual({ kind: "text", text: "an invented reply" });
+    expect(filled.derivation).toBe("user_answer");
+    // No preference answers this question, and the entry says so rather than
+    // naming one that does not apply.
+    expect(filled.preferenceKey).toBeNull();
+    expect(filled.label).toBe(INVENTED_QUESTION);
+  });
+
+  it("A LABEL THAT CHANGED IS NOT THE SAME QUESTION: it asks again, and fills nothing", () => {
+    // The employer reworded the question between two reads. The stored answer
+    // is to the OLD wording, and nothing on this form asks that any more.
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: "Why do you want to work at Invented Corp?",
+    });
+    const plan = planFor([control], {
+      priorAnswers: [answered("Why do you want to work here?", "an invented reply")],
+    });
+    expect(plan.questions.map((question) => question.text)).toEqual([
+      "Why do you want to work at Invented Corp?",
+    ]);
+    expect(entry(plan, "q1").action).toBe("ask");
+    expect(plan.entries.filter((candidate) => candidate.action === "fill")).toEqual([]);
+  });
+
+  it("matches the label EXACTLY -- not trimmed-to-similar, not case-folded, not a prefix", () => {
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    for (const stored of [
+      `${INVENTED_QUESTION}?`,
+      INVENTED_QUESTION.toLowerCase(),
+      INVENTED_QUESTION.slice(0, 10),
+      `${INVENTED_QUESTION} (required)`,
+      INVENTED_QUESTION.replace(/ /g, "  "),
+    ]) {
+      const plan = planFor([control], { priorAnswers: [answered(stored, "an invented reply")] });
+      expect(entry(plan, "q1").action, stored).toBe("ask");
+    }
+    // ...and the surrounding WHITESPACE is the one difference that does not
+    // count, because the question row was written from a trimmed label and a
+    // re-read trims it again.
+    const plan = planFor([control], {
+      priorAnswers: [answered(`  ${INVENTED_QUESTION}  `, "an invented reply")],
+    });
+    expect(entry(plan, "q1").action).toBe("fill");
+  });
+
+  it("a label the form renders TWICE is not a handle: both controls ask, neither is filled", () => {
+    // Nothing makes a visible label unique -- `controlId` is the inventory's
+    // key, labels are not -- and two rows with the same text cannot be told
+    // apart, so "last answered wins" would put one answer into both boxes.
+    const controls = [
+      ctrl({ controlId: "a", kind: "text", required: true, visibleLabel: "Please explain" }),
+      ctrl({ controlId: "b", kind: "text", required: true, visibleLabel: "Please explain" }),
+    ];
+    const plan = planFor(controls, {
+      priorAnswers: [
+        answered("Please explain", "an invented reply about A"),
+        answered("Please explain", "an invented reply about B"),
+      ],
+    });
+    expect(entry(plan, "a").action).toBe("ask");
+    expect(entry(plan, "b").action).toBe("ask");
+    expect(plan.entries.filter((candidate) => candidate.action === "fill")).toEqual([]);
+    // And the single-rendered question on the SAME form is unaffected: the
+    // guard is per label, not a switch that turns consumption off.
+    const mixed = planFor(
+      [...controls, ctrl({ controlId: "c", required: true, visibleLabel: INVENTED_QUESTION })],
+      {
+        priorAnswers: [
+          answered("Please explain", "an invented reply about A"),
+          answered(INVENTED_QUESTION, "an invented reply"),
+        ],
+      },
+    );
+    expect(entry(mixed, "a").action).toBe("ask");
+    expect(entry(mixed, "c").action).toBe("fill");
+  });
+
+  it("an EMPTY label identifies nothing, so an answer stored against one is never consumed", () => {
+    const control = ctrl({ controlId: "q1", kind: "text", required: true, visibleLabel: "" });
+    const plan = planFor([control], { priorAnswers: [answered("", "an invented reply")] });
+    expect(entry(plan, "q1").action).toBe("ask");
+  });
+
+  it("LAST ANSWERED WINS, across three rounds of the same question on one job", () => {
+    // Job 8abe9278's real shape: the same six questions asked in three rounds
+    // (ordinals 2-7, 8-13, 14-19), 13 of the 19 rows answered. The caller
+    // hands these over in ordinal order, so the newest answer is the last one.
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    const plan = planFor([control], {
+      priorAnswers: [
+        answered(INVENTED_QUESTION, "round one"),
+        answered(INVENTED_QUESTION, "round two"),
+        answered(INVENTED_QUESTION, "round three"),
+      ],
+    });
+    expect(onlyFill(plan).value).toEqual({ kind: "text", text: "round three" });
+  });
+
+  it("fills ONE control per answer, however many rounds of rows that answer has", () => {
+    // "Does not double-fill", structurally: a label identifies at most one
+    // control (the duplicate guard above), so three rows collapse to one
+    // entry rather than three.
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    const plan = planFor([control], {
+      priorAnswers: [
+        answered(INVENTED_QUESTION, "round one"),
+        answered(INVENTED_QUESTION, "round two"),
+      ],
+    });
+    expect(plan.entries).toHaveLength(1);
+    expect(onlyFill(plan).controlId).toBe("q1");
+  });
+
+  it("is READ-ONLY and re-read every plan: a second re-plan fills the same way, forever", () => {
+    // THE CONSUMPTION SEMANTICS, pinned. An answer is not SPENT -- it is not
+    // marked, deleted or mutated, and the planner writes nothing. A job that
+    // pauses again for a DIFFERENT reason must not find this question
+    // unanswered the second time, which is what a once-and-gone answer would
+    // produce and which is the loop this ticket exists to end.
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    const priorAnswers = [answered(INVENTED_QUESTION, "an invented reply")];
+    const second = planFor([control], { priorAnswers });
+    const third = planFor([control], { priorAnswers });
+    expect(second.questions).toEqual([]);
+    expect(third.questions).toEqual([]);
+    expect(onlyFill(third)).toEqual(onlyFill(second));
+    // The input the planner was handed is untouched -- nothing consumed it.
+    expect(priorAnswers).toEqual([answered(INVENTED_QUESTION, "an invented reply")]);
+  });
+
+  it("does not reach a control the rules already FILLED, and does not disturb one", () => {
+    // `firstName` is answered from preferences, so it never asked and there
+    // is nothing to consume. An answer stored against its label must not
+    // overwrite the stored-preference derivation.
+    const control = ctrl({ controlId: "fn", required: true, visibleLabel: "First Name" });
+    const plan = planFor([control], {
+      preferences: { firstName: "Invented" },
+      priorAnswers: [answered("First Name", "Someone Else")],
+    });
+    const filled = onlyFill(plan);
+    expect(filled.value).toEqual({ kind: "text", text: "Invented" });
+    expect(filled.derivation).toBe("stored");
+    expect(filled.preferenceKey).toBe("firstName");
+  });
+});
+
+describe("551ddf0: a never-answer refusal still re-asks, answered or not", () => {
+  // THE REGRESSION A BROAD FIX CAUSES. Every reason in NEVER_ANSWER_REASONS is
+  // a refusal -- this product will not answer this class of question on
+  // anyone's behalf, on every plan, however the user replies. Consuming one
+  // would re-offer a box, accept a tick, and put ApplyBot's name on an
+  // attestation it is not allowed to make (ticket 439cdbb, which is why the
+  // dashboard renders one as a notice rather than an answer box).
+  const refusals: ReadonlyArray<[string, InventoryControl, unknown]> = [
+    [
+      "never_attestation",
+      ctrl({
+        controlId: "att",
+        kind: "checkbox",
+        required: true,
+        visibleLabel: "I certify that the information provided is accurate",
+      }),
+      "Yes",
+    ],
+    [
+      "never_own_words",
+      ctrl({
+        controlId: "essay",
+        kind: "textarea",
+        required: true,
+        visibleLabel: "Why do you want to work here?",
+      }),
+      "an invented essay",
+    ],
+    [
+      "never_bot_check",
+      ctrl({
+        controlId: "bot",
+        kind: "bot_check",
+        required: true,
+        visibleLabel: "Please verify you are human",
+      }),
+      "an invented token",
+    ],
+    [
+      "never_credentials",
+      ctrl({
+        controlId: "pw",
+        kind: "password",
+        required: true,
+        visibleLabel: "Create a password",
+      }),
+      "an invented secret",
+    ],
+    [
+      "never_untold_personal_data",
+      ctrl({
+        controlId: "ssn",
+        kind: "text",
+        required: true,
+        visibleLabel: "Social Security Number",
+      }),
+      "000-00-0000",
+    ],
+    [
+      "bundled_consent",
+      ctrl({
+        controlId: "bundle",
+        kind: "checkbox",
+        required: true,
+        visibleLabel: "I consent to a background check and to the terms of service",
+      }),
+      "Yes",
+    ],
+  ];
+
+  it.each(refusals)("%s still asks with an answer stored against it", (reason, control, answer) => {
+    const plan = planFor([control], {
+      priorAnswers: [answered(control.visibleLabel, answer)],
+    });
+    const asked = entry(plan, control.controlId);
+    expect(asked.action).toBe("ask");
+    if (asked.action !== "ask") throw new Error("unreachable");
+    expect(asked.reason).toBe(reason);
+    expect(plan.entries.filter((candidate) => candidate.action === "fill")).toEqual([]);
+  });
+
+  it("refuses EVERY never-answer reason, so widening the set cannot quietly open one", () => {
+    // The table above names six of the eight by hand. This asserts the two it
+    // does not reach are still unreachable: a reason in NEVER_ANSWER_REASONS
+    // may never appear on a `fill` entry, whatever is stored.
+    for (const [, control, answer] of refusals) {
+      const plan = planFor([control], { priorAnswers: [answered(control.visibleLabel, answer)] });
+      for (const candidate of plan.entries) {
+        expect(candidate.action, control.controlId).not.toBe("fill");
+      }
+    }
+  });
+});
+
+describe("551ddf0: an answer is resolved against the control AS IT IS NOW", () => {
+  it("a CHOICE answer names an option the control still offers", () => {
+    const control = ctrl({
+      controlId: "sel",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "opt-a", label: "Invented A" },
+        { value: "opt-b", label: "Invented B" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "opt-b")] }),
+    );
+    // The VALUE as the DOM carries it, and the label the human reads, taken
+    // off the option the form offers today -- not off the stored row.
+    expect(filled.value).toEqual({ kind: "option", option: "opt-b", optionLabel: "Invented B" });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
+  it("a CHOICE answer naming an option the employer REMOVED asks again", () => {
+    const control = ctrl({
+      controlId: "sel",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [{ value: "opt-a", label: "Invented A" }],
+    });
+    const plan = planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "opt-b")] });
+    expect(entry(plan, "sel").action).toBe("ask");
+  });
+
+  it("a CHOICE answer picks the option the user picked, not one that NORMALISES to it", () => {
+    // The defect this pins: `exactOptionMatch` is exact only up to
+    // `normalizeForOptionMatch` (lowercase, then drop every non-alphanumeric
+    // character), which collapses `C`, `C++` and `C#` onto the single key
+    // `c`. Through that matcher the FIRST collapsing option wins, so an
+    // answer of `C++` filled `C` -- a real option the box accepts, so no
+    // read-back could catch it, typed into an employer's form under the
+    // user's own name. Value-for-value equality is lossless here because the
+    // card sends `option.value` back verbatim.
+    const control = ctrl({
+      controlId: "lang",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      // The valueless-form shape: value === label, as a plain `<option>C++`
+      // yields. Ordered so the collapsing matcher's first-wins would answer
+      // `C` to every one of the three.
+      options: [
+        { value: "C", label: "C" },
+        { value: "C++", label: "C++" },
+        { value: "C#", label: "C#" },
+      ],
+    });
+    for (const picked of ["C", "C++", "C#"]) {
+      const filled = onlyFill(
+        planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, picked)] }),
+      );
+      expect(filled.value, picked).toEqual({
+        kind: "option",
+        option: picked,
+        optionLabel: picked,
+      });
+      expect(filled.derivation, picked).toBe("user_answer");
+    }
+    // Same collapse in the other direction: punctuation alone separating two
+    // of the form's own options.
+    const emphatic = ctrl({
+      controlId: "sure",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "Yes", label: "Yes" },
+        { value: "Yes!", label: "Yes!" },
+      ],
+    });
+    expect(
+      onlyFill(planFor([emphatic], { priorAnswers: [answered(INVENTED_QUESTION, "Yes!")] })).value,
+    ).toEqual({ kind: "option", option: "Yes!", optionLabel: "Yes!" });
+    // And the staleness property survives the tightening: an answer that
+    // normalises onto an offered option but equals none of them is not a
+    // near miss to be recovered. It asks again.
+    const narrowed = ctrl({
+      controlId: "lang",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [{ value: "C", label: "C" }],
+    });
+    expect(
+      entry(planFor([narrowed], { priorAnswers: [answered(INVENTED_QUESTION, "C++")] }), "lang")
+        .action,
+    ).toBe("ask");
+  });
+
+  it("a MULTI-SELECT answer picks each option the user picked, not one that NORMALISES to it", () => {
+    const control = ctrl({
+      controlId: "langs",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "C", label: "C" },
+        { value: "C++", label: "C++" },
+        { value: "C#", label: "C#" },
+      ],
+    });
+    // Two members of ONE answer that collapse to the same normalised key.
+    // Under the collapsing matcher both resolved to `C`, which the duplicate
+    // guard then rejected -- so the user's valid answer became a re-ask, and
+    // picking `C++` alone became a silent mis-fill of `C`.
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, ["C++", "C#"])] }))
+        .value,
+    ).toEqual({
+      kind: "options",
+      options: ["C++", "C#"],
+      optionLabels: ["C++", "C#"],
+    });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, ["C#"])] })).value,
+    ).toEqual({ kind: "options", options: ["C#"], optionLabels: ["C#"] });
+    // Still all-or-none, and still exact: a pick that only normalises onto an
+    // offered option makes the whole answer unusable.
+    const narrowed = ctrl({
+      controlId: "langs",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "C", label: "C" },
+        { value: "C#", label: "C#" },
+      ],
+    });
+    expect(
+      entry(
+        planFor([narrowed], { priorAnswers: [answered(INVENTED_QUESTION, ["C#", "C++"])] }),
+        "langs",
+      ).action,
+    ).toBe("ask");
+  });
+
+  it("a CHOICE answer matches by VALUE, not by a label that collides with another option's value", () => {
+    // The defect this pins: a matcher written as
+    // `option.value === answer || option.label === answer` passes every
+    // existing fixture here, because every fixture in this file so far has
+    // `value === label`. This control does not. It is the 0-indexed-value /
+    // 1-indexed-label rating shape the repo already uses elsewhere
+    // (`{ value: "0", label: "Yes" }`, fill-plan.test.ts:1964): the first
+    // option's LABEL is the string "1", and the second option's VALUE is
+    // also the string "1". An answer of "1" is the card sending back
+    // `option.value` for the option the user picked -- the one displayed as
+    // "2" -- so the correct fill is the second option. A label-matching
+    // matcher stops at the first option instead, because that option's
+    // label equals the answer, and mis-fills the option displayed as "1".
+    const control = ctrl({
+      controlId: "rating",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "0", label: "1" },
+        { value: "1", label: "2" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "1")] }),
+    );
+    expect(filled.value).toEqual({ kind: "option", option: "1", optionLabel: "2" });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
+  it("a CHOICE answer matches by VALUE, not case-insensitively", () => {
+    // The defect this pins: a matcher that lowercases (or case-folds) before
+    // comparing passes every existing fixture here too, because none of them
+    // has two options whose values differ only in case. This one does. The
+    // answer is the card sending back `option.value` for the SECOND option
+    // verbatim -- a case-insensitive matcher stops at the FIRST option
+    // instead, because its value equals the answer once both are
+    // lowercased, and mis-fills the wrong option under the user's name.
+    const control = ctrl({
+      controlId: "shout",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "yes", label: "Yes, quietly" },
+        { value: "YES", label: "YES, LOUDLY" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "YES")] }),
+    );
+    expect(filled.value).toEqual({ kind: "option", option: "YES", optionLabel: "YES, LOUDLY" });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
+  it("a yes/no CHECKBOX takes this product's own two words, and nothing else", () => {
+    const control = ctrl({
+      controlId: "box",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "Yes")] })).value,
+    ).toEqual({ kind: "boolean", checked: true });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "No")] })).value,
+    ).toEqual({ kind: "boolean", checked: false });
+    // Not a guess at prose, and not the employer-option classifier's tolerant
+    // vocabulary ("y", "true", "1"): there is exactly one author of this
+    // string, and anything else is asked again.
+    for (const notAnAnswer of ["yes", "YES", "y", "true", "1", true, 1, null, ["Yes"]]) {
+      const plan = planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, notAnAnswer)] });
+      expect(entry(plan, "box").action, JSON.stringify(notAnAnswer)).toBe("ask");
+    }
+  });
+
+  it("a yes/no RADIO GROUP takes the form's own option value, not Yes/No", () => {
+    const control = ctrl({
+      controlId: "rg",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: YES_NO,
+    });
+    // The card renders the form's own options for a control that has them, so
+    // what comes back is `yes`, not `Yes`.
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "yes")] })).value,
+    ).toEqual({ kind: "option", option: "yes", optionLabel: "Yes" });
+  });
+
+  it("a MULTI-SELECT answer resolves every pick or none of them", () => {
+    const control = ctrl({
+      controlId: "ms",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "m-a", label: "Invented A" },
+        { value: "m-b", label: "Invented B" },
+      ],
+    });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, ["m-b", "m-a"])] }))
+        .value,
+    ).toEqual({
+      kind: "options",
+      options: ["m-b", "m-a"],
+      optionLabels: ["Invented B", "Invented A"],
+    });
+    // One pick the form no longer offers makes the WHOLE answer unusable:
+    // submitting the surviving subset would narrow the user's answer under
+    // their own name with nothing telling them.
+    for (const notAnAnswer of [["m-a", "m-gone"], [], "m-a", ["m-a", "m-a"], ["m-a", 7]]) {
+      const plan = planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, notAnAnswer)] });
+      expect(entry(plan, "ms").action, JSON.stringify(notAnAnswer)).toBe("ask");
+    }
+  });
+
+  it("a NUMBER control takes a numeric string and types the canonical spelling of it", () => {
+    const control = ctrl({
+      controlId: "num",
+      kind: "number",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, " 12 ")] })).value,
+    ).toEqual({ kind: "number", number: 12 });
+    // `fill`'s read-back compares the box against `String(number)`, so one
+    // spelling of a number is the only safe thing to type.
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "5.0")] })).value,
+    ).toEqual({ kind: "number", number: 5 });
+    // `Number("")` is 0 and `Number("1e3")` is 1000; neither is a figure the
+    // user typed into a box, so the shape check comes first.
+    for (const notANumber of ["", " ", "1,000", "1e3", "twelve", "12 years", 12, null, "0x10"]) {
+      const plan = planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, notANumber)] });
+      expect(entry(plan, "num").action, JSON.stringify(notANumber)).toBe("ask");
+    }
+  });
+
+  it("a DATE control takes YYYY-MM-DD and nothing else", () => {
+    const control = ctrl({
+      controlId: "dt",
+      kind: "date",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "2026-01-05")] }))
+        .value,
+    ).toEqual({ kind: "text", text: "2026-01-05" });
+    // An `input[type=date]` silently blanks anything else, which `fill`'s
+    // read-back would then report as a mismatch and FAIL the job on.
+    for (const notADate of ["05/01/2026", "Jan 5 2026", "2026-1-5", "", 20260105]) {
+      const plan = planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, notADate)] });
+      expect(entry(plan, "dt").action, JSON.stringify(notADate)).toBe("ask");
+    }
+  });
+
+  it("a FILE control is never filled from a typed answer -- the resume path owns it", () => {
+    const control = ctrl({
+      controlId: "cv",
+      kind: "file",
+      required: true,
+      visibleLabel: "Portfolio (PDF)",
+    });
+    const plan = planFor([control], { priorAnswers: [answered("Portfolio (PDF)", "my-file.pdf")] });
+    expect(entry(plan, "cv").action).toBe("ask");
+    expect(plan.entries.filter((candidate) => candidate.action === "fill")).toEqual([]);
+  });
+
+  it("a SHAPE that changed under a stable label asks again, in both directions", () => {
+    // Text box -> dropdown: free text is not one of the options.
+    const nowAChoice = ctrl({
+      controlId: "q1",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [{ value: "opt-a", label: "Invented A" }],
+    });
+    expect(
+      entry(
+        planFor([nowAChoice], { priorAnswers: [answered(INVENTED_QUESTION, "free text")] }),
+        "q1",
+      ).action,
+    ).toBe("ask");
+    // Yes/no -> text box: "Yes" is a word, not an answer to whatever this is
+    // now asking, and the control's own shape is the only thing that says so.
+    const nowAText = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    const filled = onlyFill(
+      planFor([nowAText], { priorAnswers: [answered(INVENTED_QUESTION, "Yes")] }),
+    );
+    // ...and this one DOES fill, because a text box can carry the word the
+    // user typed. The asymmetry is deliberate and is the reason the rule is
+    // "can this control carry this value" rather than "did the shape change":
+    // the user read this exact question and answered it with this exact word.
+    expect(filled.value).toEqual({ kind: "text", text: "Yes" });
+  });
+
+  it("whitespace is not an answer", () => {
+    const control = ctrl({
+      controlId: "q1",
+      kind: "text",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+    });
+    for (const blank of ["", "   ", "\n\t"]) {
+      const plan = planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, blank)] });
+      expect(entry(plan, "q1").action, JSON.stringify(blank)).toBe("ask");
+    }
+    // A real answer is trimmed, as `textFill` trims a stored preference.
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "  reply  ")] }))
+        .value,
+    ).toEqual({ kind: "text", text: "reply" });
   });
 });

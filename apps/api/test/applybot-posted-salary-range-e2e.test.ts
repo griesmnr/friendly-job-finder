@@ -154,6 +154,7 @@ function planSalary(
     maxAnnualSalaryUsd: 5_000_000,
     structuralClaims,
     semantic,
+    priorAnswers: [],
   });
 }
 

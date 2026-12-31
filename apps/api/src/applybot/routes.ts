@@ -127,12 +127,26 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
 /**
  * Loose, generic validation: every answer is a non-empty trimmed string or
  * a non-empty array of them. NOT validated per-`controlKind` (a `choice`
- * answer matching one of that question's own option values, say) --
- * that would mean fetching each question's metadata before writing just
- * to police a shape mismatch that, today, nothing downstream reads back
- * at all (§4.3: there is no answer bank yet). What this DOES guard against
- * is garbage that could never be a faithful answer to anything: objects,
- * numbers, booleans, and blank strings.
+ * answer matching one of that question's own option values, say) -- that
+ * would mean fetching each question's metadata before writing just to
+ * police a shape mismatch here, on the write path.
+ *
+ * ANSWERS ARE READ BACK NOW (ticket 551ddf0): `buildFillPlan`'s
+ * `consumePriorAnswer` (`apps/api/src/applybot/fields/plan.ts`) matches a
+ * prior answer to a question on the next planning pass by exact label, and
+ * hands what it finds to `answeredFillValue`, which resolves it against
+ * that control AS IT IS NOW -- the form's current option list for a
+ * `choice`-shaped control, this product's own yes/no words for a boolean
+ * one. A stored answer `answeredFillValue` cannot place lands on `null`,
+ * and `consumePriorAnswer` reads that as "leave it `unanswered`" rather
+ * than filling anything -- so a required control asks again, and an
+ * optional one is skipped as `unclaimed_optional`. Either way NOTHING is
+ * filled from an answer the control cannot carry, which is what
+ * still makes the write path's looseness here safe to leave alone:
+ * tightening this function would be duplicating a check the read path
+ * already makes on every fill, not closing a gap that is open today. What
+ * this DOES guard against is garbage that could never be a faithful
+ * answer to anything: objects, numbers, booleans, and blank strings.
  */
 function isWellFormedAnswer(value: unknown): value is string | string[] {
   if (typeof value === "string") return value.trim().length > 0;

@@ -116,3 +116,48 @@ export interface StructuralClaim {
   preferenceKey: ApplyBotPreferenceKey;
   polarity: ApplyBotPolarity;
 }
+
+/**
+ * ONE ANSWER THE USER HAS ALREADY TYPED FOR THIS JOB (ticket 551ddf0), as
+ * the plan is allowed to read it back.
+ *
+ * Projected from an `applybot_job_questions` row by the IO half
+ * (submission/index.ts's `loadPriorAnswers`), deliberately down to two
+ * fields. What is dropped and why:
+ *
+ * - the row's `id`, `ordinal`, `askedAt`, `answeredAt`: ORDER is the only
+ *   thing the plan needs from them and order is carried by the array
+ *   itself, oldest first. Nothing here is written back, so the row's
+ *   identity is not needed to consume it -- see `buildFillPlan`'s
+ *   consumption note for why that is the semantics and not an omission.
+ * - the row's `controlKind` and `options`: the question is re-matched
+ *   against the control AS IT IS NOW, never against the shape it had when
+ *   it was asked. A stored `choice` whose control is now a text box, or a
+ *   stored option list the form no longer offers, must not be able to
+ *   argue for a fill; only the live control may. Carrying the old shape
+ *   here would invite exactly that comparison.
+ * - the row's `kind` (`field`/`structural`/`attestation`): a structural or
+ *   attestation row is not a candidate at all and the IO half does not
+ *   project one. The planner's own never-answer guard is the second,
+ *   independent check -- an attestation control refuses on its own label,
+ *   on every plan, whatever rows arrive here.
+ *
+ * NOTHING IN THIS TYPE MAY BE LOGGED. `answer` is the user's own words --
+ * an essay, an address, a salary -- and `questionText` is the employer's
+ * verbatim wording.
+ */
+export interface PriorQuestionAnswer {
+  /**
+   * The question text as it was ASKED -- `applybot_job_questions
+   * .question_text`, which the planner wrote from a control's visible
+   * label. The join key, and the only handle an employer-authored field
+   * has; see `buildFillPlan`'s matching note.
+   */
+  questionText: string;
+  /**
+   * Whatever the user gave, exactly as stored (design §4.3): never
+   * normalised, never validated against a vocabulary this layer invents,
+   * and therefore `unknown` rather than a string.
+   */
+  answer: unknown;
+}

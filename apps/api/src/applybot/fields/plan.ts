@@ -14,7 +14,11 @@ import type {
   ApplyBotSkipReason,
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
-import { isApplyBotPreferenceKey } from "@friendly-job-finder/shared";
+import {
+  APPLYBOT_BOOLEAN_ANSWER_NO,
+  APPLYBOT_BOOLEAN_ANSWER_YES,
+  isApplyBotPreferenceKey,
+} from "@friendly-job-finder/shared";
 import type { FieldMapperOutcome, FieldMapping } from "./mapper.js";
 import { BOOLEAN_PREFERENCE_KEYS } from "./structural.js";
 import type {
@@ -22,6 +26,7 @@ import type {
   InventoryControl,
   InventoryOption,
   PostedSalaryRange,
+  PriorQuestionAnswer,
   StructuralClaim,
 } from "./types.js";
 import {
@@ -109,6 +114,20 @@ export interface FillPlanInput {
   /** Layer 3's claims (see structural.ts). */
   structuralClaims: readonly StructuralClaim[];
   /**
+   * THE ANSWERS THE USER HAS ALREADY TYPED FOR THIS JOB (ticket 551ddf0),
+   * oldest first, as `submission/index.ts`'s `loadPriorAnswers` projected
+   * them. `[]` is the normal state: a job's first plan has been asked
+   * nothing yet.
+   *
+   * REQUIRED, AND DELIBERATELY SO, for the same reason
+   * `maxAnnualSalaryUsd` is: an absent field would default to "no answers",
+   * which is indistinguishable from the bug this ticket fixes. A caller
+   * that forgets it would re-ask every question forever and look exactly
+   * like a caller that has none -- which is how the defect survived from
+   * `988c9c9` to now. TypeScript makes every caller say which it is.
+   */
+  priorAnswers: readonly PriorQuestionAnswer[];
+  /**
    * Layer 4's reply, exactly as the `FieldMapper` returned it -- or `null`
    * when there was no call (a caller that has no mapper at all).
    *
@@ -183,7 +202,8 @@ export const SINGLE_READING_FORBIDDEN_KEYS: ReadonlySet<ApplyBotPreferenceKey> =
 
 interface FillOutcome {
   kind: "fill";
-  preferenceKey: ApplyBotPreferenceKey;
+  /** Null only for `derivation: "user_answer"` -- see ApplyBotFillEntry. */
+  preferenceKey: ApplyBotPreferenceKey | null;
   value: ApplyBotFillValue;
   derivation: ApplyBotDerivation;
   polarity: ApplyBotPolarity;
@@ -302,17 +322,18 @@ export function buildFillPlan(input: FillPlanInput): ApplyBotFillPlan {
   const entries: ApplyBotPlanEntry[] = [];
   const questions: ApplyBotQuestion[] = [];
   const rejectedMappings: ApplyBotRejectedMapping[] = [...(validated?.rejected ?? [])];
+  const priorAnswers = priorAnswersByLabel(input);
 
   // THE WALK IS OVER THE CONTROLS THE FORM RENDERED (design §4.2). There
   // is no second loop over the preference model anywhere in this file.
   for (const control of input.inventory.controls) {
     const claim = structural.get(control.controlId) ?? null;
     const mapping = semantic?.get(control.controlId) ?? null;
-    const outcome = decideControl(control, claim, mapping, semantic !== null, input);
+    const decided = decideControl(control, claim, mapping, semantic !== null, input);
 
     if (
-      outcome.kind === "unanswered" &&
-      isNeverAnswerReason(outcome.askReason) &&
+      decided.kind === "unanswered" &&
+      isNeverAnswerReason(decided.askReason) &&
       mapping !== null &&
       mapping.action === "fill"
     ) {
@@ -321,12 +342,320 @@ export function buildFillPlan(input: FillPlanInput): ApplyBotFillPlan {
       rejectedMappings.push({ controlId: control.controlId, reason: "forbidden_for_control" });
     }
 
+    // TICKET 551ddf0: THE ANSWER THE USER ALREADY TYPED, READ BACK.
+    //
+    // Last, and deliberately last. `decideControl` above has already run
+    // every never-answer rule, every agreement rule and the whole §4.1
+    // table; this only ever turns an `unanswered` into a `fill`, and only
+    // for a reason that is not a refusal. It cannot reach a control the
+    // rules filled (there is nothing to ask, so nothing was ever asked) and
+    // it cannot reach one they refused (see `consumePriorAnswer`).
+    const outcome = consumePriorAnswer(control, decided, priorAnswers);
+
     const entry = toEntry(control, outcome);
     entries.push(entry);
     if (entry.action === "ask") questions.push(entry.question);
   }
 
   return { entries, questions, rejectedMappings };
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 551ddf0: consuming an answer the user typed into a pause card.
+//
+// Nicole, 2026-12-30, on the loop this exists to close: "I like the way you
+// print out everything that went wrong, and then the user can update it,
+// and then when it gets resumed, it can just try again." Before this it
+// could not: `submission/index.ts`'s `findAnsweredResumeChoice` read back
+// the ONE question ApplyBot authors itself, and every employer-authored
+// field was saved, displayed, and ignored by the next plan. Measured on one
+// real posting on 2026-12-31: 19 question rows on one job, the same six
+// questions in three rounds, 13 of them answered, at ~$0.22 a press.
+// ---------------------------------------------------------------------------
+
+/**
+ * THE MATCHING RULE, AND WHAT HAPPENS WHEN A LABEL CHANGES -- the hard
+ * half of this ticket, so the argument is here rather than in a report.
+ *
+ * `findAnsweredResumeChoice` can match on a CONSTANT, because ApplyBot
+ * authored the question it is looking for. An employer-authored field has
+ * no such key: `applybot_job_questions` stores `question_text`,
+ * `control_kind`, `options`, `kind` and the answer, and no `control_id` --
+ * so **the question text is the only handle there is**, and it is a handle
+ * the employer may change between two reads of the same form.
+ *
+ * SO THE JOIN IS EXACT EQUALITY ON THE TRIMMED VISIBLE LABEL, and a label
+ * that changed does not match anything. The control then asks again, with
+ * its new wording, and the user answers the question they are actually
+ * being asked. That is the deliberate, asymmetric choice: **re-asking costs
+ * a click; mis-filling sends the wrong answer to a real employer and cannot
+ * be taken back.** No normalisation, no similarity, no prefix: "Why do you
+ * want to work here?" and "Why do you want to work at Wealthfront?" are
+ * different questions and a user who answered the first has not answered
+ * the second.
+ *
+ * AND A LABEL THAT IDENTIFIES TWO CONTROLS IS NOT A HANDLE EITHER. Nothing
+ * makes a visible label unique -- `controlId` is the inventory's unique
+ * key, labels are not, and a form with two "Please explain" boxes is
+ * ordinary. Two such controls both asked, the user answered both, and the
+ * two rows are then indistinguishable: "last answered wins" would put one
+ * answer into both boxes, which is the mis-fill above with extra steps. So
+ * a label the CURRENT inventory renders more than once is dropped from this
+ * map entirely and every control carrying it asks again. An empty label is
+ * dropped for the same reason -- it identifies nothing.
+ *
+ * LAST ANSWERED WINS, BY ORDINAL, which is `findAnsweredResumeChoice`'s own
+ * rule and for its own reason: a job can pause, be answered, run on and
+ * pause again, and `pauseApplyJobForQuestions` numbers each pause's
+ * questions after the previous pause's. The caller hands these over oldest
+ * first, so a later entry overwriting an earlier one IS that rule. It is
+ * also what makes the three-round shape on job `8abe9278` behave: rounds 2
+ * and 3 of the same six questions simply overwrite round 1, and a round
+ * that was asked but never answered is not in this map at all and shadows
+ * nothing.
+ */
+function priorAnswersByLabel(input: FillPlanInput): ReadonlyMap<string, unknown> {
+  const timesRendered = new Map<string, number>();
+  for (const control of input.inventory.controls) {
+    const label = control.visibleLabel.trim();
+    timesRendered.set(label, (timesRendered.get(label) ?? 0) + 1);
+  }
+  const byLabel = new Map<string, unknown>();
+  for (const prior of input.priorAnswers) {
+    const label = prior.questionText.trim();
+    if (label === "") continue;
+    if (timesRendered.get(label) !== 1) continue;
+    byLabel.set(label, prior.answer);
+  }
+  return byLabel;
+}
+
+/**
+ * The user's own answer, or the outcome the rules reached, unchanged.
+ *
+ * WHY THE REFUSALS ARE EXCLUDED, and it is the regression a broader fix
+ * would cause. Every reason in `NEVER_ANSWER_REASONS` is a REFUSAL -- a
+ * statement that this product will not answer this class of question on
+ * anyone's behalf, on every plan, however the user replies. An attestation
+ * is the clearest case: ticket 439cdbb renders it as a notice rather than
+ * an answer box precisely because the answer would never be read, and
+ * consuming one here would re-offer the user a box, accept their tick, and
+ * put ApplyBot's name on an accuracy attestation it is not allowed to
+ * make. A refused question is not an unanswered one, and only unanswered
+ * ones are consumable. (`439cdbb` owns how the refusals are PRESENTED;
+ * this ticket deliberately does not widen or narrow that set.)
+ *
+ * Everything else that asks is in scope, including `label_divergence`: the
+ * card shows the user the control's verbatim visible label, and a user who
+ * has read the question and answered it has adjudicated the divergence
+ * that the two readers could not. That is a deliberate inclusion, not an
+ * oversight -- the whole point of a pause is that the human is the better
+ * reader.
+ */
+function consumePriorAnswer(
+  control: InventoryControl,
+  outcome: Outcome,
+  priorAnswers: ReadonlyMap<string, unknown>,
+): Outcome {
+  if (outcome.kind !== "unanswered") return outcome;
+  if (isNeverAnswerReason(outcome.askReason)) return outcome;
+  const label = control.visibleLabel.trim();
+  if (!priorAnswers.has(label)) return outcome;
+  const value = answeredFillValue(control, priorAnswers.get(label));
+  if (value === null) return outcome;
+  return {
+    kind: "fill",
+    // Kept when the rules identified one, which they do for a question the
+    // preference model covers but had nothing stored for -- a salary ask,
+    // a years-of-experience box. Null is the ordinary case: an
+    // employer-authored field answers to no preference at all.
+    preferenceKey: outcome.preferenceKey,
+    value,
+    derivation: "user_answer",
+    // A FACT ABOUT THE LABEL, not about this operation, which is what
+    // `polarity` means everywhere else in this file: `negated` says the
+    // question is phrased in the negative, and `derivation` is what says
+    // whether anything was inverted. Nothing is inverted here -- a user's
+    // own word is taken literally, in every phrasing -- and
+    // `"user_answer"` is the record of that.
+    polarity: outcome.polarity ?? "direct",
+  };
+}
+
+/**
+ * The option a USER-CHOSEN answer names, matched BYTE-FOR-BYTE on
+ * `option.value`, or null when the control no longer offers it.
+ *
+ * NOT `exactOptionMatch`, which is "exact" only up to
+ * `normalizeForOptionMatch` (`toLowerCase()` plus dropping every
+ * non-alphanumeric character). That normalisation is right for its own
+ * callers -- `yearsOfExperienceFill` and `voluntaryDisclosureFill` compare
+ * a value from OUR preference model against an employer's spelling of the
+ * same idea, where "2+ years" and "2 years" must meet -- and it is wrong
+ * here, because two of a form's own options can collapse onto one key:
+ * `C`, `C++` and `C#` all normalise to `c`, and `Yes` and `Yes!` both to
+ * `yes`. Under normalisation the FIRST option that collapses equal wins,
+ * so a user who picked `C++` on the card gets `C` typed into a real
+ * employer's form under their own name, and no read-back can catch it
+ * because `C` is a genuine option the box accepts.
+ *
+ * Byte equality is lossless here and nowhere else in this file, because of
+ * exactly where this string came from: the needs-input card renders the
+ * question's stored option list and sends back `option.value` verbatim
+ * (`ApplyBotNeedsInputSection.tsx`'s `onChange(option.value)`, for both the
+ * radio and the checkbox branch), and those stored values are the control's
+ * own, copied unchanged by `questionDraftFor`. So an answer that came from
+ * the card either equals an offered value exactly or names an option the
+ * employer has since changed -- and the second is a re-ask, not a near miss
+ * to be recovered by loosening the comparison.
+ *
+ * LABELS ARE NOT MATCHED, for the same reason: the card never sends one, so
+ * a label match could only ever fire on an answer this product did not
+ * produce, and two options may legitimately share a label.
+ */
+function answeredOptionValueMatch(
+  control: InventoryControl,
+  answer: string,
+): InventoryOption | null {
+  if (answer === "") return null;
+  for (const option of control.options ?? []) {
+    if (option.value === answer) return option;
+  }
+  return null;
+}
+
+/**
+ * The user's stored answer as a value THIS control can carry, or null when
+ * it cannot carry it -- in which case the control asks again.
+ *
+ * RESOLVED AGAINST THE CONTROL AS IT IS NOW, never against the shape the
+ * question had when it was asked (which is why `PriorQuestionAnswer` does
+ * not carry it). The consequence is that a control whose SHAPE changed
+ * under a stable label re-asks for free: a text box that became a dropdown
+ * cannot carry free text as an option, a dropdown whose options the
+ * employer replaced no longer offers the one the user picked, and a yes/no
+ * that became a text box cannot carry "Yes" as a boolean. Each of those
+ * returns null here and asks.
+ *
+ * THE ANSWER IS NEVER NORMALISED INTO MEANING (design §4.3), and on the
+ * option path it is never normalised AT ALL -- see
+ * `answeredOptionValueMatch` below. The only vocabularies read are ones
+ * with exactly one author each: the form's own option values
+ * (byte-identical, because the card sent one back), and this product's own
+ * two yes/no words for a control the form gave no options for. There is no
+ * guessing at prose -- "yep" is not a yes, and asking again is the right
+ * answer to it.
+ */
+function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBotFillValue | null {
+  switch (control.kind) {
+    // NEVER, and each for its own reason. `file` is the resume path's
+    // alone -- `submission/index.ts`'s `chooseResume` is the only thing
+    // that may name a document, and a typed answer cannot name file bytes.
+    // `password` and `bot_check` are never-answer classes that
+    // `decideControl` has already refused above; listed here so that this
+    // function is safe to read on its own and a future caller cannot make
+    // it the only guard.
+    case "file":
+    case "password":
+    case "bot_check":
+      return null;
+    case "checkbox": {
+      const checked = booleanAnswer(answer);
+      return checked === null ? null : { kind: "boolean", checked };
+    }
+    case "radio_group":
+    case "select":
+    case "combobox": {
+      // The answer the card sent is one of the form's OWN option values
+      // (apps/web's QuestionField renders the stored option list), so this
+      // is an equality against what the control offers today -- the same
+      // staleness property `chooseResume` has: an option the employer
+      // removed is not an option, and the question is asked again.
+      if (typeof answer !== "string") return null;
+      const option = answeredOptionValueMatch(control, answer);
+      return option === null
+        ? null
+        : { kind: "option", option: option.value, optionLabel: option.label };
+    }
+    case "multi_select": {
+      if (!Array.isArray(answer) || answer.length === 0) return null;
+      const options: string[] = [];
+      const optionLabels: string[] = [];
+      for (const picked of answer) {
+        if (typeof picked !== "string") return null;
+        const option = answeredOptionValueMatch(control, picked);
+        // ALL OF THEM OR NONE. Dropping a selection the form no longer
+        // offers would submit a narrower answer than the user gave, under
+        // their name, with nothing telling them it happened.
+        if (option === null) return null;
+        if (options.includes(option.value)) return null;
+        options.push(option.value);
+        optionLabels.push(option.label);
+      }
+      return { kind: "options", options, optionLabels };
+    }
+    case "number": {
+      // The card renders a number control as a TEXT box (questionDraftFor
+      // maps the `number` shape to `controlKind: "text"`, because the pause
+      // UI has no numeric kind), so what comes back is a string.
+      if (typeof answer !== "string") return null;
+      const text = answer.trim();
+      // Strict, and no thousands separators: `Number("")` is 0 and
+      // `Number(" 12 ")` is 12, so a shape check has to come first. A
+      // figure this rejects is asked again rather than guessed at.
+      if (!/^-?\d+(\.\d+)?$/.test(text)) return null;
+      const parsed = Number(text);
+      if (!Number.isFinite(parsed)) return null;
+      // The CANONICAL form is what gets typed, not the user's spelling of
+      // it: `fill`'s read-back compares the box against `String(number)`,
+      // so "5.0" would be typed as "5" and then read back as a mismatch
+      // that fails a job over a formatting difference. Same number, one
+      // spelling.
+      return { kind: "number", number: parsed };
+    }
+    case "date": {
+      // An `input[type=date]` holds `YYYY-MM-DD` and silently blanks
+      // anything else, which `fill`'s read-back would then report as a
+      // mismatch and fail the job on. The card renders a native date
+      // input, so this is what it sends; anything else asks again.
+      if (typeof answer !== "string") return null;
+      const text = answer.trim();
+      return /^\d{4}-\d{2}-\d{2}$/.test(text) ? { kind: "text", text } : null;
+    }
+    default: {
+      // The free-text kinds: text, textarea, email, tel, url. Asserted
+      // rather than assumed, so a new `ControlKind` lands in this function
+      // as a refusal to fill rather than as free text typed into something
+      // nobody classified.
+      if (!isFreeTextControl(control)) return null;
+      if (typeof answer !== "string") return null;
+      // Trimmed, as `textFill` trims a stored string: whitespace is not an
+      // answer, and leading whitespace is not part of one.
+      const text = answer.trim();
+      return text === "" ? null : { kind: "text", text };
+    }
+  }
+}
+
+/**
+ * This product's own two yes/no words, matched EXACTLY.
+ *
+ * A bare checkbox has no options for the card to render, so the card
+ * renders two buttons of our own and sends back one of these two strings
+ * (apps/web's QuestionField). Matching them exactly, against shared
+ * constants the buttons themselves use, is what keeps the producer and the
+ * reader one fact rather than two literals -- and anything else is not a
+ * boolean answer to a yes/no box, so the box asks again.
+ *
+ * NOT `classifyYesNoOption`, deliberately: that reads what an EMPLOYER's
+ * option means and is tolerant on purpose ("y", "true", "1"). There is
+ * exactly one author of the string arriving here and no reason to be
+ * tolerant about it.
+ */
+function booleanAnswer(answer: unknown): boolean | null {
+  if (answer === APPLYBOT_BOOLEAN_ANSWER_YES) return true;
+  if (answer === APPLYBOT_BOOLEAN_ANSWER_NO) return false;
+  return null;
 }
 
 /** The never-answer list's own reasons, as opposed to "we had no answer". */

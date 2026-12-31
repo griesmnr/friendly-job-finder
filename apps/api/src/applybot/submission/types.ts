@@ -10,7 +10,7 @@ import type {
 import type { AtsAdapter, AtsVendor } from "../ats/types.js";
 import type { ControlHandle } from "../fields/inventory.js";
 import type { FieldMapper } from "../fields/mapper.js";
-import type { FieldInventory, PostedSalaryRange } from "../fields/types.js";
+import type { FieldInventory, PostedSalaryRange, PriorQuestionAnswer } from "../fields/types.js";
 import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
 
 /**
@@ -224,6 +224,27 @@ export interface ResumeFileContext {
   applicationId: string;
 }
 
+/**
+ * Whose answers, and on which job (ticket 551ddf0).
+ *
+ * BOTH, AND NEITHER IS OPTIONAL. `applybot_job_questions` is queried by
+ * `job_id` AND `user_id` together -- that is `listApplyJobQuestions`'s own
+ * discipline and `applybot-choose-resume.test.ts` pins both halves of it
+ * ("does not read another job's answer", "does not read the answer as
+ * another USER"). The application is deliberately NOT here: an answer the
+ * user typed about this employer's form belongs to the attempt that asked
+ * it, not to the application, and widening the scope is how one posting's
+ * answer would reach another's.
+ *
+ * A strict subset of `ClaimedApplyJob`, like `ResumeChoiceContext`: nothing
+ * about reading an answer back depends on the lease, the attempt or the URL.
+ */
+export interface PriorAnswerContext {
+  /** The applybot_jobs row whose question rows are read. */
+  id: string;
+  userId: string;
+}
+
 /** The resume's bytes, loaded in `fill` and never earlier. */
 export interface ResumeFile {
   fileName: string;
@@ -274,6 +295,26 @@ export interface SubmissionDependencies {
    * production call site (./fill.ts's `attachResume`) passes.
    */
   loadResumeFile(job: ResumeFileContext, resumeId: string): Promise<ResumeFile | null>;
+  /**
+   * THE ANSWERS THE USER TYPED INTO THIS JOB'S EARLIER PAUSE CARDS (ticket
+   * 551ddf0), oldest first.
+   *
+   * A SEPARATE DEPENDENCY FROM `loadAnswers`, AND THAT IS THE POINT.
+   * `loadAnswers` reads the user's SETTINGS -- preferences and voluntary
+   * disclosures, keyed by user, written once and reused by every
+   * application. These are keyed by JOB: what this person typed about this
+   * posting, for this employer's own wording of a question. Folding them
+   * into one call would make `StoredAnswers` mean two different scopes, and
+   * ticket `d27018f` is about to add a third thing (an answer the user
+   * chooses to SAVE for future applications) that belongs with the first
+   * and not with these. Keeping the per-job read on its own is what leaves
+   * that decision open.
+   *
+   * Takes the JOB for the same reason `chooseResume` does: the answer lives
+   * on `applybot_job_questions.job_id` and there is nothing else to find it
+   * by.
+   */
+  loadPriorAnswers(job: PriorAnswerContext): Promise<readonly PriorQuestionAnswer[]>;
   /**
    * The pay range stored for THIS posting (design §4.4), or null when none
    * was captured -- a tracker import and a hand-added application have no

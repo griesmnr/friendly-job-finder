@@ -197,6 +197,15 @@ export function createPlanStep(
     // decision stays entirely inside `chooseResume`/`resumeChoiceFor` --
     // this file deliberately knows no rule about it, only the call.
     const resumeChoice = await deps.chooseResume(job);
+    // TICKET 551ddf0: the answers the user already typed for THIS job, which
+    // `buildFillPlan` reads back so that a question already answered is
+    // filled rather than asked a second time. A separate dependency from
+    // `loadAnswers` above because the scope is different -- that one is the
+    // user's settings, this one is this posting's own conversation; see
+    // `loadPriorAnswers` in submission/types.ts. Like `chooseResume`, the
+    // RULE lives entirely in fields/plan.ts and this file knows only the
+    // call.
+    const priorAnswers = await deps.loadPriorAnswers(job);
     const fillPlan = buildFillPlan({
       inventory,
       preferences: answers.preferences,
@@ -206,6 +215,7 @@ export function createPlanStep(
       maxAnnualSalaryUsd: deps.maxAnnualSalaryUsd,
       structuralClaims,
       semantic,
+      priorAnswers,
     });
 
     const fillPermission = permissionFor(
