@@ -1602,12 +1602,18 @@ describe("ApplyBotNeedsInputSection", () => {
      * write lands on `q-stale` and the next lap starts).
      */
     it("a superseded tailored answer does not lap: the card offers the FRESH option and Save writes the row the server reads", async () => {
+      // The two tailored labels are deliberately distinguishable. Production
+      // renders both as 'Tailored for this job, from "X" (projected match N)'
+      // and a re-tailor really can move that N, so differing labels is a real
+      // shape -- and it is the only way to SEE which option list is on screen
+      // from the DOM: the radio inputs carry `name`/`checked` but no `value`
+      // attribute, so the option values are not readable off them.
       const staleOptions = [
-        { value: "tailored:t1", label: "Tailored for this job" },
+        { value: "tailored:t1", label: "Tailored for this job (projected match 61)" },
         { value: "resume-a", label: "Resume A" },
       ];
       const freshOptions = [
-        { value: "tailored:t2", label: "Tailored for this job" },
+        { value: "tailored:t2", label: "Tailored for this job (projected match 74)" },
         { value: "resume-a", label: "Resume A" },
       ];
       const stale = resumeChoiceQuestion({
@@ -1630,13 +1636,15 @@ describe("ApplyBotNeedsInputSection", () => {
       // The row on screen is the fresh one, and `tailored:t2` -- the only
       // tailored attempt that still exists -- is choosable.
       const choice = await screen.findByTestId("applybot-question-job-1-q-fresh-choice");
-      const values = Array.from(choice.querySelectorAll("input[type=radio]")).map(
-        (radio) => (radio as HTMLInputElement).value,
-      );
-      expect(values).toEqual(["tailored:t2", "resume-a"]);
+      expect(choice.querySelectorAll("input[type=radio]")).toHaveLength(2);
+      expect(choice).toHaveTextContent("projected match 74");
+      expect(choice).not.toHaveTextContent("projected match 61");
       expect(
         screen.queryByTestId("applybot-question-job-1-q-stale-choice"),
       ).not.toBeInTheDocument();
+      // The dead attempt is nowhere on the card -- under earliest-wins it is
+      // the ONLY tailored option on screen, which is the first half of the lap.
+      expect(screen.queryByText(/projected match 61/)).not.toBeInTheDocument();
 
       fireEvent.click(choice.querySelectorAll("input[type=radio]")[0]);
       fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
