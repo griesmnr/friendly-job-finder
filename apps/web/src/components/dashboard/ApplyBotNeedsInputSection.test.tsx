@@ -529,7 +529,7 @@ describe("ApplyBotNeedsInputSection", () => {
                 controlKind: "choice",
                 options: [],
                 structural: true,
-                        }),
+              }),
             ],
             plan: makePlan({
               plan: {

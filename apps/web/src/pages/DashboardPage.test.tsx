@@ -6824,7 +6824,7 @@ describe("DashboardPage", () => {
             controlKind: "text",
             options: null,
             structural: false,
-              answer: null,
+            answer: null,
             answeredAt: null,
           },
         ],
