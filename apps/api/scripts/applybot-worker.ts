@@ -79,7 +79,7 @@ async function main(): Promise<void> {
   // THERE WERE TWO GATES IN FRONT OF IT AND `fbf4c11` (2026-12-30) REMOVED
   // THE FIRST. What stood here said:
   //
-  //   - `AUTOMATE_ALLOWLIST` is empty and a test pins it empty, so every
+  //   - `AUTOMATE_ALLOWLIST` was empty and a test pinned it empty, so every
   //     destination resolves to `prepare_only` (src/applybot/ats/policy.ts)
   //     and `plan` returns `prepared-only` before `fill` is reached.
   //

@@ -5,7 +5,7 @@ import { greenhouseAdapter } from "../src/applybot/ats/adapters/greenhouse.js";
 import { leverAdapter } from "../src/applybot/ats/adapters/lever.js";
 import { resolveApplyForm } from "../src/applybot/ats/apply-form.js";
 import type { RawControlRecord } from "../src/applybot/ats/dom-probe.js";
-import { AUTOMATE_ALLOWLIST, destinationPolicy } from "../src/applybot/ats/policy.js";
+import { destinationPolicy } from "../src/applybot/ats/policy.js";
 import type { AtsAdapter } from "../src/applybot/ats/types.js";
 import {
   ATS_ADAPTERS,
@@ -278,34 +278,53 @@ describe("ApplyBot apply-form resolution", () => {
   });
 });
 
-describe("ApplyBot destination policy: the table, populated by Nicole's e8ee08b decision (design §7.3)", () => {
-  it("returns prepare_only for every vendor we have an adapter for", () => {
+// ==========================================================================
+// THE TABLE AFTER NICOLE'S REVERSAL (ticket `fbf4c11`, 2026-12-30).
+//
+// What this file asserted until 2026-12-30 was the OPPOSITE of everything
+// below: every vendor `prepare_only`, `AUTOMATE_ALLOWLIST` empty, and
+// "nothing reaches automate" pinned across a five-URL x four-vendor grid.
+// That was ticket 4d41276's output, and Nicole reversed the posture it
+// encoded -- "I know it's a little risky, but I still want them to apply
+// and fill stuff out for me ... if they've selected that I want it to
+// submit, I'm hoping that it could still submit." The risk is disclosed on
+// the preferences page now instead of being decided here.
+//
+// WHAT STAYS, and is pinned below exactly as hard as it was before: `never`
+// for USAJOBS (login wall, §6.4), for anything we cannot parse, and for
+// anything that is not an http(s) page. Those were never in question.
+// ==========================================================================
+
+describe("ApplyBot destination policy: the table after fbf4c11 reversed the prepare-only posture", () => {
+  it("returns automate for every vendor we have an adapter for", () => {
     for (const adapter of ATS_ADAPTERS) {
       const decision = destinationPolicy("https://example.test/jobs/1", adapter.vendor);
-      expect(decision.policy, String(adapter.vendor)).toBe("prepare_only");
+      expect(decision.policy, String(adapter.vendor)).toBe("automate");
     }
   });
 
-  // Acceptance criterion: pinned BY VALUE, by NAME, for each of the three
-  // vendors -- not inferred from "not automate", and not relying solely on
-  // ATS_ADAPTERS happening to list exactly these three. If a future change
-  // ever makes one of these `automate` or `never` without a deliberate
-  // edit to this file, this is the test that fails.
-  it("Greenhouse is prepare_only", () => {
+  // Pinned BY VALUE, by NAME, for each of the three vendors -- not inferred
+  // from "not prepare_only", and not relying solely on ATS_ADAPTERS
+  // happening to list exactly these three. If a future change ever makes
+  // one of these `prepare_only` or `never` without a deliberate edit to
+  // this file, this is the test that fails -- which is the direction that
+  // matters now, because re-adding a blanket `prepare_only` row would be
+  // overturning Nicole's decision rather than restoring a default.
+  it("Greenhouse is automate", () => {
     expect(
       destinationPolicy("https://job-boards.greenhouse.io/exampleco/jobs/1", "greenhouse").policy,
-    ).toBe("prepare_only");
+    ).toBe("automate");
   });
 
-  it("Lever is prepare_only", () => {
+  it("Lever is automate", () => {
     expect(destinationPolicy("https://jobs.lever.co/exampleco/abc", "lever").policy).toBe(
-      "prepare_only",
+      "automate",
     );
   });
 
-  it("Ashby is prepare_only", () => {
+  it("Ashby is automate", () => {
     expect(destinationPolicy("https://jobs.ashbyhq.com/exampleco/uuid", "ashby").policy).toBe(
-      "prepare_only",
+      "automate",
     );
   });
 
@@ -313,10 +332,15 @@ describe("ApplyBot destination policy: the table, populated by Nicole's e8ee08b 
     expect(destinationPolicy("https://www.usajobs.gov/job/1", null).policy).toBe("never");
   });
 
-  it("returns prepare_only, with its own reason, for a destination with no adapter", () => {
+  it("returns automate, with its OWN reason, for a destination with no adapter", () => {
     const decision = destinationPolicy("https://careers.exampleco.com/apply", null);
-    expect(decision.policy).toBe("prepare_only");
+    expect(decision.policy).toBe("automate");
     expect(decision.reason).toContain("does not recognise");
+    // The reason is a sentence the dashboard shows verbatim, so it has to
+    // say the consequence an unrecognised system actually has: the generic
+    // adapter's submit endpoint is `uncalibrated`, so §5.4's positive
+    // verdict is unreachable there and the job ends by ASKING.
+    expect(decision.reason).toContain("asks you");
   });
 
   it("USAJOBS is never, including on a subdomain", () => {
@@ -325,10 +349,10 @@ describe("ApplyBot destination policy: the table, populated by Nicole's e8ee08b 
   });
 
   it("a host that merely ENDS with the never-suffix's letters is not matched", () => {
-    expect(destinationPolicy("https://notusajobs.gov/job/1", null).policy).toBe("prepare_only");
+    expect(destinationPolicy("https://notusajobs.gov/job/1", null).policy).toBe("automate");
   });
 
-  it("a URL we cannot parse is never, not prepare_only", () => {
+  it("a URL we cannot parse is never, not automate", () => {
     expect(destinationPolicy("careers.exampleco.com/apply", null).policy).toBe("never");
   });
 
@@ -337,23 +361,57 @@ describe("ApplyBot destination policy: the table, populated by Nicole's e8ee08b 
     expect(destinationPolicy("file:///etc/passwd", null).policy).toBe("never");
   });
 
-  it("the automate allowlist is EMPTY -- that is e8ee08b's decision, not an unfinished seam -- and nothing reaches automate", () => {
-    // Design §7.3 applied to Nicole's e8ee08b decision: ApplyBot submits
-    // nothing to anyone, for any destination this app currently knows
-    // anything about, whatever a user's submission mode says. An empty
-    // AUTOMATE_ALLOWLIST is the correct, final output of that decision.
-    expect(AUTOMATE_ALLOWLIST).toHaveLength(0);
+  // ------------------------------------------------------------------
+  // THE REPLACEMENT FOR THE OLD "nothing reaches automate" GRID. Same
+  // shape, opposite assertion, plus the part of the old grid that was
+  // never in question.
+  // ------------------------------------------------------------------
+  it("every real destination reaches automate, and USAJOBS still reaches none of it", () => {
+    const automatable = [
+      "https://job-boards.greenhouse.io/exampleco/jobs/1",
+      "https://jobs.lever.co/exampleco/abc",
+      "https://jobs.ashbyhq.com/exampleco/uuid",
+      "https://careers.exampleco.com/apply",
+    ];
+    const vendors = [...ATS_ADAPTERS.map((adapter) => adapter.vendor), null];
+    for (const url of automatable) {
+      for (const vendor of vendors) {
+        expect(destinationPolicy(url, vendor).policy, `${url} / ${vendor}`).toBe("automate");
+      }
+    }
+    // The refusal is a property of the HOST, not of the vendor guess: a
+    // USAJOBS URL is `never` even if resolution claimed it was Greenhouse.
+    for (const vendor of vendors) {
+      expect(
+        destinationPolicy("https://www.usajobs.gov/job/1", vendor).policy,
+        String(vendor),
+      ).toBe("never");
+    }
+  });
+
+  it("NOTHING in the shipped table answers prepare_only any more", () => {
+    // The acceptance-criterion tripwire. `prepare_only` stays in the TYPE
+    // (rows written before 2026-12-30 carry it, and §6.3's record still
+    // names which `prepare_only` applied) -- but what prepares a job only
+    // is the user's own `prep_only` setting, never this table. If a future
+    // edit re-introduces a blanket row here, this fails rather than
+    // silently restoring the posture Nicole reversed.
     const urls = [
       "https://job-boards.greenhouse.io/exampleco/jobs/1",
       "https://jobs.lever.co/exampleco/abc",
       "https://jobs.ashbyhq.com/exampleco/uuid",
       "https://careers.exampleco.com/apply",
+      "https://notusajobs.gov/job/1",
       "https://www.usajobs.gov/job/1",
+      "about:blank",
+      "careers.exampleco.com/apply",
     ];
     const vendors = [...ATS_ADAPTERS.map((adapter) => adapter.vendor), null];
     for (const url of urls) {
       for (const vendor of vendors) {
-        expect(destinationPolicy(url, vendor).policy, `${url} / ${vendor}`).not.toBe("automate");
+        expect(destinationPolicy(url, vendor).policy, `${url} / ${vendor}`).not.toBe(
+          "prepare_only",
+        );
       }
     }
   });

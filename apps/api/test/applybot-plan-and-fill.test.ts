@@ -369,16 +369,17 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
  * than through `createPlanStep`.
  *
  * WHY NOT THROUGH `plan`: `plan` refuses to permit filling unless the
- * destination policy says `automate`, and `AUTOMATE_ALLOWLIST` is
- * deliberately EMPTY until child #9 (a test in
- * test/applybot-ats-resolution.test.ts pins it empty). So there is no
- * destination in this repo that `plan` will hand a prepared application
- * for, and there must not be -- design §7.3's product fact is that
- * "until e8ee08b is decided, ApplyBot never submits anything to anyone".
- * The permission decision is unit-tested on its own below
+ * destination policy says `automate` AND the user is present. This helper
+ * predates `fbf4c11` (2026-12-30), when the first of those was the hard
+ * one -- `AUTOMATE_ALLOWLIST` was empty and no destination in this repo
+ * would ever be handed a prepared application. That table is retired and
+ * the policy now permits; what `plan` would still decline on is
+ * `userPresence`, the constant `"absent"` in production (`ca53c77` owns
+ * it). The permission decision is unit-tested on its own below
  * (`permissionFor`), and the worker's structural gate is tested in
  * test/applybot-plan-worker.test.ts; this helper exists so that `fill`'s
- * own behaviour can be tested against a real page without loosening either.
+ * own behaviour can be tested against a real page without depending on
+ * either.
  */
 async function prepare(
   page: Page,
@@ -502,7 +503,13 @@ describe("prep_only's incapacity is structural (design §5.5)", () => {
 });
 
 describe("which prepare_only applied (design §6.3's record)", () => {
-  const automate = { policy: "automate", reason: "on the allowlist" };
+  // `prepareOnly` is no longer a value the SHIPPED table ever returns
+  // (`fbf4c11`, 2026-12-30), but `permissionFor` must still refuse on a
+  // non-`automate` policy: `never` reaches it from the shipped table, and
+  // `applybot_jobs.plan` rows written before that date carry
+  // `prepare_only`. So these stay, and they are now a pin on the DECISION
+  // FUNCTION rather than a restatement of the table.
+  const automate = { policy: "automate", reason: "nothing about this destination refuses" };
   const prepareOnly = { policy: "prepare_only", reason: "invisible bot check" };
 
   it("names the user's own setting first, even when the policy would also refuse", () => {

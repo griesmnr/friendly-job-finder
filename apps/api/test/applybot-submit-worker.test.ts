@@ -1,7 +1,7 @@
 import { type ApplyBotSubmitObservation, MAX_ANNUAL_SALARY_USD } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
-import { AUTOMATE_ALLOWLIST, destinationPolicy } from "../src/applybot/ats/policy.js";
+import { destinationPolicy } from "../src/applybot/ats/policy.js";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import type { AtsAdapter } from "../src/applybot/ats/types.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
@@ -52,12 +52,14 @@ import { truncateTestTables } from "./helpers/test-db-guard.js";
 //      `submit_attempted_at` set exactly once either way.
 //   3. Nothing in production can get there at all, today.
 //
-// THE POLICY OVERRIDE, AND WHY IT IS THE RIGHT INSTRUMENT. This ticket's
-// acceptance criterion says it in these words: "prove reachability with a
+// THE POLICY OVERRIDE, AND WHY IT IS STILL THE RIGHT INSTRUMENT. 98c9697's
+// acceptance criterion said it in these words: "prove reachability with a
 // test-only policy override rather than by changing the shipped table."
-// `AUTOMATE_ALLOWLIST` is still empty -- asserted below as well as in
-// test/applybot-ats-resolution.test.ts -- and the override is passed
-// through `createApplyBotSubmissionFor`, whose production call site
+// `fbf4c11` (2026-12-30) then changed the shipped table on purpose -- every
+// destination that is not `never` answers `automate` -- so the override no
+// longer loosens anything. It stays because it keeps these tests
+// independent of the table; it is passed through
+// `createApplyBotSubmissionFor`, whose production call site
 // (scripts/applybot-worker.ts) passes none.
 //
 // THE ADAPTER'S SUBMIT DECLARATION IS ALSO SUBSTITUTED, in ONE test, and
@@ -437,24 +439,39 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
 
 // ==========================================================================
 // What production can actually do today, asserted rather than asserted ABOUT.
+//
+// REWRITTEN 2026-12-30 (`fbf4c11`). What stood here was
+// `expect(AUTOMATE_ALLOWLIST).toEqual([])` under the heading "nothing in
+// production can submit anything today", with the comment "the emptiness of
+// this list is the only thing between ApplyBot and a real employer". That
+// list is gone: Nicole reversed the prepare-only posture and the shipped
+// table now answers `automate` for every destination that is not `never`.
+//
+// THE CLAIM IS STILL TRUE TODAY, FOR A DIFFERENT AND SINGLE REASON --
+// `deps.userPresence` is the constant `"absent"` -- and asserting it next
+// to the submit code still matters, so it is asserted below against the
+// REAL production dependencies rather than against a list.
 // ==========================================================================
 
 describe("nothing in production can submit anything today", () => {
-  it("has an EMPTY automate allowlist, so every destination is prepare_only", () => {
-    // Pinned here as well as in test/applybot-ats-resolution.test.ts,
-    // because THIS is the ticket that made `submit` exist: from here on,
-    // the emptiness of this list is the only thing between ApplyBot and a
-    // real employer, and a test next to the submit code should say so.
-    expect(AUTOMATE_ALLOWLIST).toEqual([]);
+  it("the shipped destination table permits every real destination -- it is no longer the gate", () => {
+    // The inverse of the assertion this test used to make, pinned here as
+    // well as in test/applybot-ats-resolution.test.ts because THIS is the
+    // file that sits next to the submit code: a reader asking "what stops
+    // this reaching an employer?" must not be told "the allowlist" any
+    // more, because it would send them to a file that no longer has one.
     for (const url of [
       "https://jobs.lever.co/acme/123/apply",
       "https://boards.greenhouse.io/acme/jobs/123",
       "https://jobs.ashbyhq.com/acme/123/application",
       "https://careers.example.com/apply",
     ]) {
-      expect(destinationPolicy(url, null).policy).not.toBe("automate");
+      expect(destinationPolicy(url, null).policy, url).toBe("automate");
     }
+    // And the one refusal that was never in question.
+    expect(destinationPolicy("https://www.usajobs.gov/job/1", null).policy).toBe("never");
   });
+
 
   it("feeds the plan step the shared salary cap, not a locally invented value", () => {
     // Ticket 5284798's review-fix pass. `fields/plan.ts`'s enforcement site
@@ -470,9 +487,14 @@ describe("nothing in production can submit anything today", () => {
   });
 
   it("ships `userPresence` as absent, so the fill phase never starts unattended", async () => {
-    // Nicole, 2026-12-29. The second, independent reason nothing types
-    // today -- and the one that survives the day a destination is
-    // allowlisted, which is the day it starts mattering.
+    // Nicole, 2026-12-29. Written as "the second, independent reason
+    // nothing types today -- and the one that survives the day a
+    // destination is allowlisted". THAT DAY WAS 2026-12-30 (`fbf4c11`):
+    // the destination table no longer withholds anything, so this is not
+    // the second reason any more, it is the ONLY one. If a future edit
+    // makes this `"present"` without `ca53c77`'s real presence signal
+    // behind it, this test is the whole of what stands between a
+    // `submit_on_behalf` job and a real employer's form.
     const production = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
     expect(
       await production.userPresence({
