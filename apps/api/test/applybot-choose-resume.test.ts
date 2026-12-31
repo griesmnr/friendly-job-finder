@@ -1103,7 +1103,7 @@ describe("551ddf0: loadPriorAnswers -- which of a job's answers the next plan ma
       role: "Engineer",
       jobUrl: "https://example.invalid/posting",
     });
-    const enqueued = await enqueueApplyJob(user.id, application.id);
+    const enqueued = await enqueueApplyJob(user.id, application.id, "user");
     if (enqueued.kind !== "enqueued") throw new Error(`fixture: got ${enqueued.kind}`);
     const claimed = await claimNextApplyJob();
     if (claimed === null) throw new Error("fixture: claimNextApplyJob found nothing");
