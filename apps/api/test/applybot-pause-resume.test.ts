@@ -25,7 +25,14 @@ import {
 } from "../src/applybot/jobs.js";
 import type { ApplyJob, ApplyJobPhase, ClaimedApplyJob } from "../src/applybot/jobs.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createApplication, createUser } from "../src/db/queries.js";
+import {
+  addStatusEvent,
+  createApplication,
+  createUser,
+  getApplicationStatusHistory,
+  getCurrentApplicationStatus,
+  markApplicationNotInterested,
+} from "../src/db/queries.js";
 import { withoutApplybotJobChecks } from "./helpers/applybot-job-constraints.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
 
@@ -110,6 +117,26 @@ async function makeJob(): Promise<Fixture> {
     throw new Error(`expected enqueued, got ${outcome.kind}`);
   }
   return { userId: user.id, applicationId: app.id, jobId: outcome.job.id };
+}
+
+/**
+ * Same as makeJob, but with a real 'backlog' status_events row already in
+ * place -- the precondition every production creator of an application
+ * actually leaves (createApplicationFromSearch, the email importer, the
+ * tracker import script), unlike makeJob's bare createApplication call,
+ * which leaves no status history at all. Ticket 483bb56's pause/resume
+ * tests use this one so they exercise the documented case, not the
+ * "cannot happen in production" one -- see
+ * ApplicationWithCurrentStatus's doc comment in src/db/queries.ts.
+ */
+async function makeJobWithBacklogStatus(): Promise<Fixture> {
+  const fixture = await makeJob();
+  await addStatusEvent({
+    applicationId: fixture.applicationId,
+    status: "backlog",
+    source: "search",
+  });
+  return fixture;
 }
 
 async function requireJob(jobId: string): Promise<ApplyJob> {
@@ -1262,5 +1289,162 @@ describe("the recovery sweep and submit_attempted_at", () => {
     const given = await requireJob(jobId);
     expect(given.status).toBe("failed");
     expect(given.submitAttemptedAt).toBeNull();
+  });
+});
+
+// --------------------------------------------------------------------------
+// THE APPLICATION'S OWN STATUS COLUMN (ticket 483bb56). Before this ticket a
+// pause left status_events untouched -- the dashboard's status column said
+// nothing about the thing actually blocking the user. See
+// writeApplyBotStatusEvent's and APPLYBOT_PAUSE_ELIGIBLE_STATUS's doc
+// comments in src/applybot/jobs.ts for the guard and the resume-restore
+// argument; this file pins the behaviour those comments argue for.
+// --------------------------------------------------------------------------
+describe("a pause moves the application to needs_action, and a resume moves it back", () => {
+  it("pauses from 'backlog' to 'needs_action', writing exactly one history entry", async () => {
+    const { jobId, applicationId } = await makeJobWithBacklogStatus();
+    const before = await getApplicationStatusHistory(applicationId);
+    expect(before.map((event) => event.status)).toEqual(["backlog"]);
+
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(jobId);
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action"]);
+    const written = after[after.length - 1];
+    expect(written.source).toBe("applybot");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+  });
+
+  it("pauses from a status-less application (no history at all) to 'needs_action'", async () => {
+    // makeJob, not makeJobWithBacklogStatus: the "cannot happen in
+    // production" case (ApplicationWithCurrentStatus's own doc comment in
+    // src/db/queries.ts), which the pause guard treats the same as
+    // 'backlog' -- "below the funnel" -- rather than refusing to act.
+    const { jobId, applicationId } = await makeJob();
+    expect(await getApplicationStatusHistory(applicationId)).toEqual([]);
+
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["needs_action"]);
+    expect(after[0].source).toBe("applybot");
+  });
+
+  it("resume restores 'backlog', writing exactly one more history entry", async () => {
+    const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+
+    expect((await resumeApplyJob(userId, jobId)).kind).toBe("resumed");
+
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action", "backlog"]);
+    const restored = after[after.length - 1];
+    expect(restored.source).toBe("applybot");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("backlog");
+  });
+
+  it("a second pause on the same application (a different job, after an abandon) does not duplicate the needs_action entry", async () => {
+    const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+
+    // Abandon the paused job (does not touch the application's status --
+    // see abandonApplyJob's own doc comment) and enqueue a fresh one for
+    // the SAME application. Nothing here calls resumeApplyJob, so the
+    // application never leaves 'needs_action' between the two pauses.
+    expect((await abandonApplyJob(userId, jobId)).kind).toBe("abandoned");
+    const second = await enqueueApplyJob(userId, applicationId);
+    if (second.kind !== "enqueued") {
+      throw new Error(`expected a second job to enqueue, got ${second.kind}`);
+    }
+    const reclaimed = await claimOne();
+    expect(reclaimed.id).toBe(second.job.id);
+    expect(
+      await pauseApplyJobForQuestions(reclaimed.id, reclaimed.leaseId, "Still needs an answer", [
+        {
+          questionText: "What is your notice period?",
+          controlKind: "text",
+          kind: "field",
+        },
+      ]),
+    ).toBe("paused");
+
+    // Still exactly one needs_action row: backlog, then one needs_action --
+    // not two.
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action"]);
+  });
+
+  it("does not overwrite a user-set 'not_interested' status", async () => {
+    const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
+    const dismissed = await markApplicationNotInterested(userId, applicationId);
+    expect(dismissed.ok).toBe(true);
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("not_interested");
+
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(jobId);
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+
+    // Unchanged: still exactly the two events from before the pause, and
+    // the application is still 'not_interested', not 'needs_action'.
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["backlog", "not_interested"]);
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("not_interested");
+  });
+
+  it.each(["rejected", "offer"] as const)(
+    "does not overwrite a '%s' status",
+    async (terminalStatus) => {
+      const { jobId, applicationId } = await makeJobWithBacklogStatus();
+      await addStatusEvent({ applicationId, status: terminalStatus, source: "email" });
+      expect(await getCurrentApplicationStatus(applicationId)).toBe(terminalStatus);
+
+      const claimed = await claimOne();
+      expect(claimed.id).toBe(jobId);
+      expect(
+        await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+      ).toBe("paused");
+
+      const after = await getApplicationStatusHistory(applicationId);
+      expect(after.map((event) => event.status)).toEqual(["backlog", terminalStatus]);
+      expect(await getCurrentApplicationStatus(applicationId)).toBe(terminalStatus);
+    },
+  );
+
+  it("resume does not regress a status that moved on while the job was paused", async () => {
+    const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
+    const claimed = await claimOne();
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+
+    // While the job sits paused, an email import (say) advances the
+    // application past 'needs_action' on its own.
+    await addStatusEvent({ applicationId, status: "applied", source: "email" });
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("applied");
+
+    expect((await resumeApplyJob(userId, jobId)).kind).toBe("resumed");
+
+    // Resume must not drag it back to 'backlog'.
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("applied");
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action", "applied"]);
   });
 });
