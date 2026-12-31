@@ -6255,20 +6255,117 @@ describe("DashboardPage", () => {
       expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
     });
 
-    it("says the queue is empty in words, once loaded, when there is nothing queued or running", async () => {
+    it("hides the whole panel -- container, border and text -- once loaded, when nothing is queued or running and nothing is waiting (ticket 774e67a)", async () => {
+      // Ticket 774e67a superseded the old "ApplyBot queue is empty." text:
+      // Nicole asked for the whole red panel to disappear rather than say
+      // so, for anyone not using ApplyBot. Asserted by absence, not by
+      // empty text.
       mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 0, runningCount: 0 }]);
 
       render(<DashboardPage />);
 
       await waitFor(() => {
-        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-        "ApplyBot queue is empty.",
-      );
-      // "empty" must not read as "busy": the row's button stays on the
-      // idle label.
+      await act(async () => {});
+
+      expect(screen.queryByTestId("applybot-queue")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
+      // Hidden must not read as "busy" either: the row's button stays on
+      // the idle label.
       expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(/^Apply with ApplyBot$/);
+    });
+
+    /*
+      Ticket 774e67a acceptance criteria: "each of the three counts
+      non-zero on its own -> the panel renders with today's text. Three
+      separate tests -- a gate written against the wrong count passes two
+      of them." These three isolate RUNNING, QUEUED and WAITING ON YOU in
+      turn, each with the other two held at zero, so a hide condition that
+      checks the wrong count (or only two of the three) fails exactly one
+      of them rather than surviving all three.
+    */
+    it("RUNNING alone is non-zero: the panel renders with today's text (ticket 774e67a acceptance)", async () => {
+      mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 0, runningCount: 1 }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 1 running, 0 queued, 0 waiting on you.",
+        );
+      });
+      expect(screen.getByTestId("applybot-queue")).toBeInTheDocument();
+    });
+
+    it("QUEUED alone is non-zero: the panel renders with today's text (ticket 774e67a acceptance)", async () => {
+      mockFetchWithQueue(oneApplicationBody, [{ queuedCount: 1, runningCount: 0 }]);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+        );
+      });
+      expect(screen.getByTestId("applybot-queue")).toBeInTheDocument();
+    });
+
+    it("WAITING ON YOU alone is non-zero: the panel renders with today's text, not hidden despite an empty queue (ticket 774e67a acceptance)", async () => {
+      // queuedCount/runningCount both zero -- only a paused job (reported
+      // through GET /applybot/jobs/needs-input, per b3235ef/78a59aa) makes
+      // the total non-zero here. This is the exact case the ticket calls
+      // out by name: hiding on `running + queued === 0` alone would hide
+      // the panel while a job is waiting on her input.
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(
+            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+          );
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          return Promise.resolve(
+            jsonResponse({
+              jobs: [
+                {
+                  jobId: "job-774e67a",
+                  applicationId: "1",
+                  summary: "ApplyBot needs one answer before it can fill this application in.",
+                  pausedAt: "2026-12-31T00:00:00.000Z",
+                  questions: [
+                    {
+                      id: "q-1",
+                      ordinal: 1,
+                      questionText: "How many years of Kubernetes experience do you have?",
+                      controlKind: "text",
+                      options: null,
+                      structural: false,
+                      answer: null,
+                      answeredAt: null,
+                    },
+                  ],
+                  plan: null,
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(oneApplicationBody));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<DashboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 0 queued, 1 waiting on you.",
+        );
+      });
+      expect(screen.getByTestId("applybot-queue")).toBeInTheDocument();
     });
 
     it("shows queued and running counts, and flips EVERY row's button to the busy label -- the global half of the asymmetry", async () => {
@@ -6403,10 +6500,10 @@ describe("DashboardPage", () => {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
         });
+        // Ticket 774e67a: a drain to zero now hides the panel entirely
+        // rather than switching its text to "ApplyBot queue is empty."
         await waitFor(() => {
-          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot queue is empty.",
-          );
+          expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
         });
         expect(queueCalls()).toBe(2);
 
@@ -6417,6 +6514,68 @@ describe("DashboardPage", () => {
           await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 3);
         });
         expect(queueCalls()).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    /*
+      Ticket 774e67a: "per ad215d8, a failed read leaves the poll dead
+      holding stale counts -- decide whether a failed read hides or
+      holds, and say why." `refreshApplyBotQueue`'s own `!result.ok`
+      branch (DashboardPage.tsx, above the render block this ticket
+      touches) already answers this, unchanged by this ticket: on a
+      failure it returns without calling `setApplyBotQueue`, so whatever
+      was last known -- including a real, non-zero reading -- stays on
+      screen. HOLD, not hide: a transient 500 is not evidence the queue
+      actually drained, and hiding on it would make a hiccup look
+      indistinguishable from the bot genuinely finishing. This test pins
+      that the queue display on DashboardPage inherits that behaviour,
+      not just the api-layer function (api.test.ts already covers the
+      `ok: false` shapes on their own).
+    */
+    it("a failed poll HOLDS the last known non-zero counts rather than hiding the panel (ad215d8, ticket 774e67a)", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let call = 0;
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/application-preferences")) {
+            return Promise.resolve(jsonResponse({ configured: true }));
+          }
+          if (url.includes("/applybot/jobs/queue")) {
+            call += 1;
+            // First read: one job queued, so the poll schedules a second
+            // tick. Second read: a server error.
+            if (call === 1) {
+              return Promise.resolve(
+                jsonResponse({ queuedCount: 1, runningCount: 0, applicationIds: [] }),
+              );
+            }
+            return Promise.resolve(jsonResponse({ error: "boom" }, 500));
+          }
+          return Promise.resolve(jsonResponse(oneApplicationBody));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+          );
+        });
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+        });
+
+        // The failed read must not blank the panel, hide it, or switch it
+        // to "empty" -- it holds the last real counts.
+        expect(screen.getByTestId("applybot-queue")).toBeInTheDocument();
+        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+          "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+        );
       } finally {
         vi.useRealTimers();
       }
@@ -6585,10 +6744,12 @@ describe("DashboardPage", () => {
         expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
       // The queue read resolves asynchronously and feeds the same button;
-      // wait for it so no assertion below races a pending first read.
-      await waitFor(() => {
-        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
-      });
+      // flush it so no assertion below races a pending first read. This
+      // describe's `mockFetchForRows` always answers the queue 0/0 with
+      // nothing paused (ticket 774e67a note above this describe), so the
+      // queue panel itself never renders here -- there is no testid left
+      // to wait on for that settle, only the flush.
+      await act(async () => {});
       return screen.getByTestId("apply-for-me-button");
     }
 
@@ -6684,9 +6845,12 @@ describe("DashboardPage", () => {
         rowWithJob({ status: "queued", pastSubmitBoundary: false }),
       ]);
       render(<DashboardPage />);
+      // Ticket 774e67a: this describe's queue is always 0/0 with nothing
+      // paused, so the panel is hidden -- wait on the row, then flush.
       await waitFor(() => {
-        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
+      await act(async () => {});
 
       const button = screen.getByTestId("apply-for-me-button");
       fireEvent.click(button);
@@ -7432,10 +7596,14 @@ describe("DashboardPage", () => {
 
           render(<DashboardPage />);
 
+          // Ticket 774e67a: queued/running/waiting are all zero here, so
+          // the panel itself is hidden -- wait on the row instead of the
+          // (absent) queue status line to know the page has settled.
           await waitFor(() => {
-            expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+            expect(screen.getByTestId("application-row")).toBeInTheDocument();
           });
           await act(async () => {});
+          expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
 
           expect(listCalls()).toBe(1);
           expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
@@ -7539,12 +7707,13 @@ describe("DashboardPage", () => {
 
         render(<DashboardPage />);
 
+        // Ticket 774e67a: an empty queue with nothing waiting hides the
+        // panel entirely, so wait on the row to know the page has settled.
         await waitFor(() => {
-          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot queue is empty.",
-          );
+          expect(screen.getByTestId("application-row")).toBeInTheDocument();
         });
         await act(async () => {});
+        expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
 
         expect(listCalls()).toBe(1);
         expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
@@ -7766,11 +7935,11 @@ describe("DashboardPage", () => {
         await act(async () => {
           releaseQueue?.();
         });
-        await waitFor(() => {
-          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-            "ApplyBot queue is empty.",
-          );
-        });
+        // Ticket 774e67a: queued/running/waiting are all zero, so the
+        // panel is hidden rather than reading "ApplyBot queue is empty." --
+        // the `act` above already flushed the resolved read and its state
+        // update, which is all this test needs before advancing timers.
+        expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
         await act(async () => {
           await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 6);
         });
@@ -7990,29 +8159,41 @@ describe("DashboardPage", () => {
       expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(/^Apply with ApplyBot$/);
     });
 
-    it("still says a genuinely empty queue is empty, in words, rather than disappearing", async () => {
+    it("a genuinely empty queue (nothing running, queued or waiting) now disappears entirely -- ticket 774e67a supersedes 633c31a's 'say so in words' for this panel", async () => {
+      // 633c31a's "distinguish nothing-ran from nothing-happened" is why
+      // the panel used to stay up and say "ApplyBot queue is empty." even
+      // with nothing in the queue. Nicole, 2026-12-31, asked for exactly
+      // that to go: "hide the whole red panel and the text ... unnecessary
+      // clutter ... especially if people aren't using ApplyBot." So this
+      // test now pins the opposite of what it used to: absence, not text.
       mockFetchWithPausedJobs([{ queuedCount: 0, runningCount: 0 }], [{ jobs: [] }]);
 
       render(<DashboardPage />);
 
       await waitFor(() => {
-        expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-          "ApplyBot queue is empty.",
-        );
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
       });
-      // 633c31a's "distinguish nothing-ran from nothing-happened": the
-      // panel is STILL THERE with nothing in the queue. A queue that only
-      // existed while it was busy would be a notification wearing a
-      // queue's clothes, and it is also how she lost it in the first
-      // place.
-      expect(screen.getByTestId("applybot-queue")).toBeInTheDocument();
+      await act(async () => {});
+
+      expect(screen.queryByTestId("applybot-queue")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
       expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
     });
 
     it("renders nothing at all until the paused count is known too -- no flash of a false 'empty'", async () => {
-      // The queue answers immediately; the paused list never resolves.
-      // Showing "ApplyBot queue is empty." in that window would flash the
-      // exact sentence this ticket exists to delete, on every load.
+      // The queue answers immediately with something NON-ZERO (queued: 1);
+      // the paused list never resolves. If the `applyBotPausedCount !==
+      // null` half of the guard were ever dropped, the sum below would
+      // compute with `applyBotPausedCount` coerced to 0 (or, in a looser
+      // refactor, simply omitted) and the panel would render "0 running, 1
+      // queued, null waiting on you." while the paused read is still in
+      // flight -- a wrong, premature reading, not the old (now-deleted)
+      // "ApplyBot queue is empty." sentence this test used to guard
+      // against. A ZERO queue fixture here cannot tell the two halves of
+      // the guard apart: `applyBotQueue !== null` alone already hides the
+      // panel when every count is zero (ticket 774e67a's own gate), so
+      // dropping the paused half on top of that reddens nothing. Only a
+      // non-zero queue isolates it (opus review fix, ticket 774e67a).
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/application-preferences")) {
@@ -8020,7 +8201,7 @@ describe("DashboardPage", () => {
         }
         if (url.includes("/applybot/jobs/queue")) {
           return Promise.resolve(
-            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+            jsonResponse({ queuedCount: 1, runningCount: 0, applicationIds: [] }),
           );
         }
         if (url.includes("/applybot/jobs/needs-input")) {
@@ -8102,9 +8283,19 @@ describe("DashboardPage", () => {
       await waitFor(() => {
         expect(screen.queryByTestId("applybot-paused-job-job-1")).not.toBeInTheDocument();
       });
-      expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
-        "ApplyBot queue is empty.",
-      );
+      // Ticket 774e67a: once the count the resume just zeroed out locally
+      // settles, the whole panel disappears rather than switching to
+      // "ApplyBot queue is empty." -- same local-state following, new
+      // outcome. Read immediately after the waitFor above resolves, same
+      // timing discipline as before this ticket: `handleApplyBotPausedCount
+      // Change`'s decrease branch (DashboardPage.tsx) restarts the queue
+      // poll on exactly this transition, and this mock's queue/needs-input
+      // arrays are both single-entry (sticking forever), so letting a
+      // SECOND `waitFor` elapse here gives that restarted poll's response
+      // time to land and re-report the same stale "still paused" reading --
+      // a race in this test's mock, not a reflection of the real server.
+      expect(screen.queryByTestId("applybot-queue-status")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-queue")).not.toBeInTheDocument();
     });
   });
 
