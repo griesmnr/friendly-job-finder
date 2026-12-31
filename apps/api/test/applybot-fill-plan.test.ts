@@ -3292,6 +3292,118 @@ describe("551ddf0: an answer is resolved against the control AS IT IS NOW", () =
     expect(entry(plan, "sel").action).toBe("ask");
   });
 
+  it("a CHOICE answer picks the option the user picked, not one that NORMALISES to it", () => {
+    // The defect this pins: `exactOptionMatch` is exact only up to
+    // `normalizeForOptionMatch` (lowercase, then drop every non-alphanumeric
+    // character), which collapses `C`, `C++` and `C#` onto the single key
+    // `c`. Through that matcher the FIRST collapsing option wins, so an
+    // answer of `C++` filled `C` -- a real option the box accepts, so no
+    // read-back could catch it, typed into an employer's form under the
+    // user's own name. Value-for-value equality is lossless here because the
+    // card sends `option.value` back verbatim.
+    const control = ctrl({
+      controlId: "lang",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      // The valueless-form shape: value === label, as a plain `<option>C++`
+      // yields. Ordered so the collapsing matcher's first-wins would answer
+      // `C` to every one of the three.
+      options: [
+        { value: "C", label: "C" },
+        { value: "C++", label: "C++" },
+        { value: "C#", label: "C#" },
+      ],
+    });
+    for (const picked of ["C", "C++", "C#"]) {
+      const filled = onlyFill(
+        planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, picked)] }),
+      );
+      expect(filled.value, picked).toEqual({
+        kind: "option",
+        option: picked,
+        optionLabel: picked,
+      });
+      expect(filled.derivation, picked).toBe("user_answer");
+    }
+    // Same collapse in the other direction: punctuation alone separating two
+    // of the form's own options.
+    const emphatic = ctrl({
+      controlId: "sure",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "Yes", label: "Yes" },
+        { value: "Yes!", label: "Yes!" },
+      ],
+    });
+    expect(
+      onlyFill(planFor([emphatic], { priorAnswers: [answered(INVENTED_QUESTION, "Yes!")] })).value,
+    ).toEqual({ kind: "option", option: "Yes!", optionLabel: "Yes!" });
+    // And the staleness property survives the tightening: an answer that
+    // normalises onto an offered option but equals none of them is not a
+    // near miss to be recovered. It asks again.
+    const narrowed = ctrl({
+      controlId: "lang",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [{ value: "C", label: "C" }],
+    });
+    expect(
+      entry(planFor([narrowed], { priorAnswers: [answered(INVENTED_QUESTION, "C++")] }), "lang")
+        .action,
+    ).toBe("ask");
+  });
+
+  it("a MULTI-SELECT answer picks each option the user picked, not one that NORMALISES to it", () => {
+    const control = ctrl({
+      controlId: "langs",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "C", label: "C" },
+        { value: "C++", label: "C++" },
+        { value: "C#", label: "C#" },
+      ],
+    });
+    // Two members of ONE answer that collapse to the same normalised key.
+    // Under the collapsing matcher both resolved to `C`, which the duplicate
+    // guard then rejected -- so the user's valid answer became a re-ask, and
+    // picking `C++` alone became a silent mis-fill of `C`.
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, ["C++", "C#"])] }))
+        .value,
+    ).toEqual({
+      kind: "options",
+      options: ["C++", "C#"],
+      optionLabels: ["C++", "C#"],
+    });
+    expect(
+      onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, ["C#"])] })).value,
+    ).toEqual({ kind: "options", options: ["C#"], optionLabels: ["C#"] });
+    // Still all-or-none, and still exact: a pick that only normalises onto an
+    // offered option makes the whole answer unusable.
+    const narrowed = ctrl({
+      controlId: "langs",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "C", label: "C" },
+        { value: "C#", label: "C#" },
+      ],
+    });
+    expect(
+      entry(
+        planFor([narrowed], { priorAnswers: [answered(INVENTED_QUESTION, ["C#", "C++"])] }),
+        "langs",
+      ).action,
+    ).toBe("ask");
+  });
+
   it("a yes/no CHECKBOX takes this product's own two words, and nothing else", () => {
     const control = ctrl({
       controlId: "box",

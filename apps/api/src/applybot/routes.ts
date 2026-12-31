@@ -139,7 +139,9 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
  * `choice`-shaped control, this product's own yes/no words for a boolean
  * one. A stored answer `answeredFillValue` cannot place lands on `null`,
  * and `consumePriorAnswer` reads that as "leave it `unanswered`" rather
- * than filling anything, so the control just asks again. That is what
+ * than filling anything -- so a required control asks again, and an
+ * optional one is skipped as `unclaimed_optional`. Either way NOTHING is
+ * filled from an answer the control cannot carry, which is what
  * still makes the write path's looseness here safe to leave alone:
  * tightening this function would be duplicating a check the read path
  * already makes on every fill, not closing a gap that is open today. What

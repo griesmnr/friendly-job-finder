@@ -483,6 +483,48 @@ function consumePriorAnswer(
 }
 
 /**
+ * The option a USER-CHOSEN answer names, matched BYTE-FOR-BYTE on
+ * `option.value`, or null when the control no longer offers it.
+ *
+ * NOT `exactOptionMatch`, which is "exact" only up to
+ * `normalizeForOptionMatch` (`toLowerCase()` plus dropping every
+ * non-alphanumeric character). That normalisation is right for its own
+ * callers -- `yearsOfExperienceFill` and `voluntaryDisclosureFill` compare
+ * a value from OUR preference model against an employer's spelling of the
+ * same idea, where "2+ years" and "2 years" must meet -- and it is wrong
+ * here, because two of a form's own options can collapse onto one key:
+ * `C`, `C++` and `C#` all normalise to `c`, and `Yes` and `Yes!` both to
+ * `yes`. Under normalisation the FIRST option that collapses equal wins,
+ * so a user who picked `C++` on the card gets `C` typed into a real
+ * employer's form under their own name, and no read-back can catch it
+ * because `C` is a genuine option the box accepts.
+ *
+ * Byte equality is lossless here and nowhere else in this file, because of
+ * exactly where this string came from: the needs-input card renders the
+ * question's stored option list and sends back `option.value` verbatim
+ * (`ApplyBotNeedsInputSection.tsx`'s `onChange(option.value)`, for both the
+ * radio and the checkbox branch), and those stored values are the control's
+ * own, copied unchanged by `questionDraftFor`. So an answer that came from
+ * the card either equals an offered value exactly or names an option the
+ * employer has since changed -- and the second is a re-ask, not a near miss
+ * to be recovered by loosening the comparison.
+ *
+ * LABELS ARE NOT MATCHED, for the same reason: the card never sends one, so
+ * a label match could only ever fire on an answer this product did not
+ * produce, and two options may legitimately share a label.
+ */
+function answeredOptionValueMatch(
+  control: InventoryControl,
+  answer: string,
+): InventoryOption | null {
+  if (answer === "") return null;
+  for (const option of control.options ?? []) {
+    if (option.value === answer) return option;
+  }
+  return null;
+}
+
+/**
  * The user's stored answer as a value THIS control can carry, or null when
  * it cannot carry it -- in which case the control asks again.
  *
@@ -495,12 +537,14 @@ function consumePriorAnswer(
  * that became a text box cannot carry "Yes" as a boolean. Each of those
  * returns null here and asks.
  *
- * THE ANSWER IS NEVER NORMALISED INTO MEANING (design §4.3). The only
- * vocabularies read are ones with exactly one author each: the form's own
- * option values and labels (`exactOptionMatch`, the same matcher the
- * stored-preference path uses), and this product's own two yes/no words
- * for a control the form gave no options for. There is no guessing at
- * prose -- "yep" is not a yes, and asking again is the right answer to it.
+ * THE ANSWER IS NEVER NORMALISED INTO MEANING (design §4.3), and on the
+ * option path it is never normalised AT ALL -- see
+ * `answeredOptionValueMatch` below. The only vocabularies read are ones
+ * with exactly one author each: the form's own option values
+ * (byte-identical, because the card sent one back), and this product's own
+ * two yes/no words for a control the form gave no options for. There is no
+ * guessing at prose -- "yep" is not a yes, and asking again is the right
+ * answer to it.
  */
 function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBotFillValue | null {
   switch (control.kind) {
@@ -528,7 +572,7 @@ function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBot
       // staleness property `chooseResume` has: an option the employer
       // removed is not an option, and the question is asked again.
       if (typeof answer !== "string") return null;
-      const option = exactOptionMatch(control, answer);
+      const option = answeredOptionValueMatch(control, answer);
       return option === null
         ? null
         : { kind: "option", option: option.value, optionLabel: option.label };
@@ -539,7 +583,7 @@ function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBot
       const optionLabels: string[] = [];
       for (const picked of answer) {
         if (typeof picked !== "string") return null;
-        const option = exactOptionMatch(control, picked);
+        const option = answeredOptionValueMatch(control, picked);
         // ALL OF THEM OR NONE. Dropping a selection the form no longer
         // offers would submit a narrower answer than the user gave, under
         // their name, with nothing telling them it happened.
