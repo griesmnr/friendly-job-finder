@@ -1073,9 +1073,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // "Save for later" since ticket 17f7bf2 -- see the button's own
       // comment. What this line is really checking is that it is not stuck
       // on "Saving…" from a flag written after the removal.
-      expect(screen.getByTestId("applybot-save-answers-job-1")).toHaveTextContent(
-        "Save for later",
-      );
+      expect(screen.getByTestId("applybot-save-answers-job-1")).toHaveTextContent("Save for later");
     });
 
     it("reseeds a returning job's draft from the server instead of preserving the answer it left with", async () => {
