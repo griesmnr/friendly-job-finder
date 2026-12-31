@@ -2240,6 +2240,47 @@ describe("551ddf0: an employer's own question, answered once, is filled on the n
     await server?.close();
   });
 
+  it("WIRING: `plan` asks `deps.loadPriorAnswers` for THIS job and hands the result to the plan", async () => {
+    // The one link the two passes below cannot see, because both build their
+    // plan through `prepare` rather than through `createPlanStep`: that
+    // `submission/plan.ts` actually CALLS the dependency, with the job, and
+    // passes what it returns to `buildFillPlan`. A mutant that drops
+    // `priorAnswers` from that call site -- or passes `[]` -- re-asks every
+    // question forever and looks exactly like the defect this ticket fixes,
+    // so it needs its own pin.
+    await page.goto(`${server.origin}/employer-question`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const askedFor: string[] = [];
+    const job = fakeJob({ jobUrl: `${server.origin}/employer-question` });
+    const deps: SubmissionDependencies = {
+      ...testDeps({ recorded }),
+      async loadPriorAnswers(context) {
+        askedFor.push(context.id);
+        return [{ questionText: `${EMPLOYER_QUESTION_LABEL} *`, answer: INVENTED_ANSWER }];
+      },
+    };
+    const outcome = await createPlanStep({
+      deps,
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+      userPresence: "present",
+    })(page, job);
+
+    expect(outcome.kind).toBe("prepared-only");
+    // Asked once, for THIS job's id -- not the application's, and not the
+    // user's: the answer lives on `applybot_job_questions.job_id`.
+    expect(askedFor).toEqual([job.id]);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].plan.questions).toEqual([]);
+    expect(
+      recorded[0].plan.entries.find((entry) => entry.label === `${EMPLOYER_QUESTION_LABEL} *`),
+    ).toMatchObject({
+      action: "fill",
+      value: { kind: "text", text: INVENTED_ANSWER },
+      derivation: "user_answer",
+    });
+  });
+
   it("PASS ONE: it pauses on the question, and types NOTHING into the form", async () => {
     // The control for the pass below. Without it, "it did not ask" proves
     // nothing -- a control that never asked cannot stop asking.
