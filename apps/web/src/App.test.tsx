@@ -2,12 +2,12 @@ import { createEvent, fireEvent, render, screen, waitFor } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.tsx";
 
-// Ticket 028607b: forced per test; the real constant ships `false`
-// (lib/features.ts). Ticket 2dd48a2 removed the Gmail email-tools UI flag
-// this file used to mock alongside it (originally named for a scaffold,
-// ticket bc73c22, then renamed when the feature went real) -- the
-// email-tools section it gated is no longer behind a flag at all, so there
-// is nothing left for this mock to fix.
+// Ticket 028607b: forced per test; the real constant ships `true` as of
+// ticket e5e0f10 (lib/features.ts). Ticket 2dd48a2 removed the Gmail
+// email-tools UI flag this file used to mock alongside it (originally named
+// for a scaffold, ticket bc73c22, then renamed when the feature went real)
+// -- the email-tools section it gated is no longer behind a flag at all, so
+// there is nothing left for this mock to fix.
 const featureFlags = vi.hoisted(() => ({
   applybotUiEnabled: false,
 }));

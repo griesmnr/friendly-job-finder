@@ -35,12 +35,14 @@ import DashboardPage, {
   SEARCH_STATUS_POLL_DELAYS_MS,
 } from "./DashboardPage.tsx";
 
-// Ticket 028607b: ApplyBot's UI is hidden behind APPLYBOT_UI_ENABLED
-// (lib/features.ts), which ships `false`. Every pre-existing test in this
-// file exercises the ENABLED behaviour, so the flag is forced ON here by
-// default -- that is what keeps the hidden feature covered (and therefore
-// not silently rotting) until it is switched back on. The "ApplyBot hidden"
-// describe at the bottom flips it off.
+// Ticket 028607b: ApplyBot's UI is gated behind APPLYBOT_UI_ENABLED
+// (lib/features.ts), which shipped `false` from 2026-12-15 until ticket
+// e5e0f10 flipped it to `true` on 2026-12-31. Every pre-existing test in
+// this file exercises the ENABLED behaviour, so the flag is forced ON here
+// by default -- that is what kept the then-hidden feature covered (and
+// therefore not silently rotting) while it was off, and it still matches
+// what the real constant now ships. The "ApplyBot hidden" describe at the
+// bottom flips it off, to cover the constant's other value.
 //
 // Ticket 2dd48a2 removed the Gmail email-tools UI flag (originally named
 // for a scaffold, ticket bc73c22; renamed by ticket 0022243 when the
