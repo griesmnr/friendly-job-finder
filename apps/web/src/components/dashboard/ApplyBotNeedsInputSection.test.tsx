@@ -1384,9 +1384,14 @@ describe("ApplyBotNeedsInputSection", () => {
       fireEvent.click(radios[1]);
       expect((radios[1] as HTMLInputElement).checked).toBe(true);
 
-      const resume = screen.getByTestId("applybot-resume-job-1");
-      expect(resume).toBeDisabled();
-      fireEvent.click(resume);
+      // DELIBERATELY NO `toBeDisabled()` ASSERTION IN THIS TEST. Both
+      // claims started out here together, and the mutation run showed why
+      // that is not evidence: with the guard removed this test failed at
+      // the `toBeDisabled` line and never reached the click, so the call
+      // count -- the criterion the ticket actually names -- was never
+      // exercised against a mutant. Separated, each claim is killed on its
+      // own: the test below pins the affordance, this one pins the spend.
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
       // Nothing is in flight to wait for, so settle the microtask queue the
       // way a real failure would need to be observed before asserting.
       await act(async () => {});
@@ -1395,6 +1400,24 @@ describe("ApplyBotNeedsInputSection", () => {
       // The card is still here: a withheld Resume must not look like a
       // successful one.
       expect(screen.getByTestId("applybot-paused-job-job-1")).toBeInTheDocument();
+    });
+
+    /**
+     * The affordance half, separated from the call-count test above on
+     * purpose (see its comment): a user must not be invited to press a
+     * button that is inert.
+     */
+    it("disables the Resume button on a not-yet-actionable pause", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: { jobs: [makeJob({ questions: [resumeChoiceQuestion()] })] },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      expect(await screen.findByTestId("applybot-resume-job-1")).toBeDisabled();
+      // ...and the button that IS useful here is not disabled with it.
+      expect(screen.getByTestId("applybot-save-answers-job-1")).not.toBeDisabled();
     });
 
     /**
