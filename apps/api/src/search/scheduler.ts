@@ -1,6 +1,7 @@
 import type { DataSourceId } from "@friendly-job-finder/shared";
 import type { FastifyInstance } from "fastify";
 import { findSelectedResumeFilesForUser } from "../db/queries.js";
+import { MAX_SELECTED_RESUMES_FOR_SCORING } from "../resumes/config.js";
 import type { SearchRunTrigger } from "../db/types.js";
 import type { AnthropicMessagesClient } from "../integrations/anthropic/client.js";
 import {
@@ -65,6 +66,37 @@ export interface SearchScheduler {
   trigger(userId: string, triggeredBy?: SearchRunTrigger): boolean;
   /** Whether a search for this user is running in this process right now. */
   isRunning(userId: string): boolean;
+  /**
+   * SCORES ONE APPLICATION'S MISSING (application, checked resume) PAIRS
+   * AND RETURNS IMMEDIATELY -- ticket 8c8a3f8, called by PUT
+   * /applications/:id/job-description after a successful save.
+   *
+   * THE DEFECT IT EXISTS FOR. ./missingScores.ts's sweep had exactly one
+   * caller -- run() below, after a search run -- so saving a description
+   * made a row eligible for scoring and scheduled nothing. A user whose
+   * last search was a week ago waited for scores that no code path was
+   * ever going to start.
+   *
+   * VOID, NOT A PROMISE, AND NOT A BOOLEAN. Fire-and-forget for the same
+   * reasons sweep() below documents at length (read that comment, not this
+   * one, for why the promise must not be held): the 200 carrying the saved
+   * description must not wait on an Anthropic round trip, and nothing the
+   * caller could do with a result would be worth coupling the save's
+   * status code to scoring's. Unlike trigger() above it returns nothing
+   * even about whether it started, because -- again unlike POST
+   * /search/run -- the route has no 409 to answer: a save is always
+   * accepted, whatever scoring does or does not do behind it.
+   *
+   * NEVER THROWS AND NEVER REJECTS. There is deliberately no promise for a
+   * caller to catch, so every failure inside is logged and swallowed.
+   *
+   * SPENDS AT MOST ONE ANTHROPIC CALL PER CHECKED RESUME ON THIS ONE
+   * APPLICATION, and zero when scoring is not configured, when the user has
+   * no checked resumes, when the application has no posting snapshot, or
+   * when every pair already has a score row. It cannot reach the user's
+   * other applications at all -- see MissingScoreSweepScope.applicationId.
+   */
+  scoreApplicationOnSave(userId: string, applicationId: string): void;
 }
 
 export interface SearchSchedulerDeps {
@@ -522,6 +554,95 @@ export function createSearchScheduler(
   }
 
   /**
+   * Ticket 8c8a3f8's score-on-save path -- see SearchScheduler's own
+   * comment on this method for what it is and why it is void. This is the
+   * mechanics: what it reuses from the post-run sweep, and the three
+   * options of that sweep's that it had to resolve differently.
+   *
+   * REUSES sweepMissingScores RATHER THAN CALLING THE PER-PAIR SCORER
+   * DIRECTLY, because all four of that function's bounds are the bounds
+   * this path needs and every one of them is already wired into THIS
+   * closure: the process-wide concurrency limiter (`scoringLimiter`), the
+   * shared claim set (`scoringClaims`), the shutdown drain
+   * (`trackScoringCall`), and the `NOT EXISTS` that makes re-scoring an
+   * already-scored pair impossible. A direct per-pair call would have had
+   * to re-acquire all four, i.e. rebuild the sweep.
+   *
+   * THE THREE SWEEP OPTIONS, RESOLVED:
+   *
+   *  - `createdBefore`: DOES NOT APPLY, and is absent from this scope
+   *    rather than filled in with a clock value. Its job is to stop a
+   *    finishing run re-scoring what it just created; nothing is created
+   *    here. See MissingScoreSweepScope.applicationId for why supplying
+   *    one anyway would be a silent fail-closed hazard (API clock versus
+   *    database clock) rather than a harmless no-op.
+   *  - `cap`: MAX_SELECTED_RESUMES_FOR_SCORING, not MISSING_SCORE_SWEEP_CAP.
+   *    Sixty is sized for a run's worth of backlog; a save concerns one
+   *    application, whose maximum fan-out is the user's checked-resume
+   *    limit. This is belt to the query's braces -- scoped to one
+   *    application it already cannot return more rows than that, because
+   *    its CROSS JOIN subquery carries the same LIMIT -- and it is the
+   *    bound stated where a reader of this call site can see it.
+   *  - `sweepInFlight`: DELIBERATELY NOT CONSULTED. That Set makes a second
+   *    post-run sweep skip entirely rather than queue, on the argument that
+   *    "the sweep is driven by a query over current state, so the
+   *    in-flight one will already pick up anything the skipped one would
+   *    have". THAT ARGUMENT DOES NOT HOLD FOR A ROW THAT BECOMES ELIGIBLE
+   *    MID-SWEEP, and this is the single most dangerous thing in this
+   *    ticket. A sweep queries ONCE, at its start, and then awaits its
+   *    dispatched pairs; "current state" means current as of that one
+   *    query, not continuously. A description saved after that query has
+   *    run is invisible to the in-flight sweep forever. For the post-run
+   *    sweep the consequence is bounded -- the next run's sweep finds the
+   *    row -- but a save has no next run, which is this entire ticket. So
+   *    sharing that guard would have reproduced the defect inside its own
+   *    fix, in the one window hardest to notice. Concurrency is instead
+   *    excluded exactly, per pair, by `scoringClaims`: two saves in quick
+   *    succession, or a save racing a post-run sweep, means the second
+   *    arrival finds every pair claimed and spends nothing (counted as
+   *    `skippedClaimed`), and once a row exists the `NOT EXISTS` keeps it
+   *    out of the query altogether.
+   *
+   * NOT TRACKED BY THE SEARCH-RUN DRAIN. The scoring CALLS it dispatches
+   * are drained, through trackScoringCall like everything else; the query
+   * and resume fetch ahead of them are not, so a shutdown landing in that
+   * window abandons the attempt. Same accepted gap, and the same
+   * self-healing, as the post-run sweep's (see the onClose hook's step 2):
+   * an abandoned pair has no score row, so it is still missing and still
+   * eligible.
+   */
+  function scoreApplicationOnSave(userId: string, applicationId: string): void {
+    // The scorers are built HERE, per save, rather than borrowed from a
+    // run: there is no run to borrow from. One extra query for this user's
+    // checked resume bytes (findSelectedResumeFilesForUser), which is what
+    // buildScoringTargets costs and what a search run already pays once per
+    // run. It returns an empty list -- and so makes the sweep below a no-op
+    // that runs no query and spends nothing -- when scoring is not
+    // configured or the resume fetch fails, and it never throws.
+    void buildScoringTargets(app, userId, deps.anthropicClient, scoringLimiter)
+      .then((scoring) =>
+        sweepMissingScores(app, userId, {
+          scoring,
+          claims: scoringClaims,
+          applicationId,
+          cap: MAX_SELECTED_RESUMES_FOR_SCORING,
+          onScoringDispatched: trackScoringCall,
+        }),
+      )
+      // The belt to sweepMissingScores's own braces, exactly as in sweep()
+      // below: nothing holds this promise, so a rejection that escaped
+      // would be a process-level unhandled rejection rather than a caught
+      // error -- and it must never reach the save, which has already
+      // answered 200 by the time this runs.
+      .catch((err) => {
+        app.log.warn(
+          { userId, applicationId, ...describeError(err) },
+          "score-on-save failed unexpectedly",
+        );
+      });
+  }
+
+  /**
    * Runs one search to completion and logs the outcome. NEVER throws and
    * never rejects -- trigger() below is fire-and-forget, so nothing is
    * ever there to catch a rejection from this.
@@ -597,5 +718,6 @@ export function createSearchScheduler(
     isRunning(userId) {
       return inFlight.has(userId);
     },
+    scoreApplicationOnSave,
   };
 }
