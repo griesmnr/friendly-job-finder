@@ -82,9 +82,7 @@ describe("ApplyBotPresenceControl", () => {
     expect(screen.getByTestId("applybot-presence-button-job-b")).toHaveTextContent(
       "I'm here, go ahead",
     );
-    expect(
-      screen.queryByTestId("applybot-presence-acknowledgement-job-b"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("applybot-presence-acknowledgement-job-b")).not.toBeInTheDocument();
   });
 
   it("cannot be wired to anything real: the source has no network path, no api import, and no reference to userPresence/the allowlist/worker internals", () => {
