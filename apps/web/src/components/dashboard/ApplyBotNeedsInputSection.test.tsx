@@ -2427,6 +2427,90 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(mockResume).toHaveBeenCalledTimes(0);
     });
 
+    it("stays blocked on an attestation she has ALREADY answered", async () => {
+      // THE ONE THAT RE-OPENS THE LOOP IF IT IS WRONG. An attestation with
+      // an answer on it is still an attestation: `loadAnswers` reads
+      // preferences and voluntary disclosures only, so the stored answer is
+      // never consumed and the next plan reaches the identical refusal. A
+      // gate written as "outstanding AND attestation" would hand the whole
+      // $0.22-$0.24 loop back the moment she answered one -- which, before
+      // this ticket, the card invited her to do.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                attestationQuestion({ answer: "Yes", answeredAt: "2026-12-29T09:00:00.000Z" }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      expect(await screen.findByTestId("applybot-resume-job-1")).toBeDisabled();
+      expect(screen.getByTestId("applybot-resume-blocked-job-1")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(mockResume).toHaveBeenCalledTimes(0);
+      expect(mockAnswer).toHaveBeenCalledTimes(0);
+    });
+
+    it("does not promise a plan whose only entry is the attestation itself", async () => {
+      // `plan` is NON-NULL here and `PlanSummary` still renders nothing:
+      // its single entry is the `ask` for this very question, which
+      // `planRowsToShow` drops as "already shown as a question". A suffix
+      // conditional written as `job.plan !== null` points her above at an
+      // empty space.
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [attestationQuestion()],
+              plan: makePlan({
+                plan: {
+                  entries: [
+                    {
+                      action: "ask",
+                      controlId: "c-certify",
+                      preferenceKey: null,
+                      reason: "never_attestation",
+                      question: {
+                        controlId: "c-certify",
+                        text: ATTESTATION_LABEL,
+                        shape: "boolean",
+                        options: [],
+                        required: true,
+                        reason: "never_attestation",
+                        preferenceKey: null,
+                      },
+                      polarity: "direct",
+                      label: ATTESTATION_LABEL,
+                    },
+                  ],
+                  questions: [],
+                  rejectedMappings: [],
+                },
+              }),
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const reason = await screen.findByTestId("applybot-resume-blocked-job-1");
+      // The control for this test: there really is no plan list on screen.
+      expect(screen.queryByTestId("applybot-plan-entries-job-1")).not.toBeInTheDocument();
+      expect(reason).not.toHaveTextContent("listed above");
+    });
+
     it("leaves a job with no attestation exactly as it was -- Resume enabled, pressed, and it runs", async () => {
       // THE REGRESSION A NAIVE GATE CAUSES. Nothing about this job changed.
       mockList.mockResolvedValue({

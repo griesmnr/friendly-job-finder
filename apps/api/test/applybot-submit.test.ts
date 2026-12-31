@@ -1454,6 +1454,20 @@ describe("the rows that stop a submission before it starts (design §6.3, §6.7)
       if (filled.kind !== "pause") return;
       expect(filled.questions.some((q) => q.questionText.startsWith("I certify"))).toBe(true);
 
+      // TICKET 439cdbb, END TO END ON THE REAL FORM. The attestation
+      // reaches the pause as `kind: "attestation"`, not `"field"` -- which
+      // is what stops the dashboard rendering it as an answerable Yes/No
+      // with Resume as its primary action, and each press re-planning,
+      // re-refusing and spending another $0.22-$0.24.
+      const certify = filled.questions.find((q) => q.questionText.startsWith("I certify"));
+      expect(certify?.kind).toBe("attestation");
+
+      // ...and the one-line summary above the notice does not ask her for an
+      // answer it has just said there is nothing to give.
+      expect(filled.summary).toContain("yours to finish");
+      expect(filled.summary).not.toContain("answers before it can fill");
+      expect(filled.summary).not.toContain("needs one answer");
+
       // NOTHING WAS TYPED, which is the §5.1 step 6 ordering: "If the plan
       // contains any `ask`, pause and do not fill."
       const values = await page.evaluate(() =>

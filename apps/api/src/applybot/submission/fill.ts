@@ -8,7 +8,7 @@ import {
   resolveControl,
 } from "../fields/inventory.js";
 import type { InventoryControl } from "../fields/types.js";
-import type { ClaimedApplyJob } from "../jobs.js";
+import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
 import {
   challengePauseQuestion,
   midFillChallengePauseSummary,
@@ -91,10 +91,15 @@ export function createFillStep(
     // them into a pause, `prep_only` lists them, and the rendering belongs
     // to the worker rather than to the plan.
     if (prepared.plan.questions.length > 0) {
+      // Mapped ONCE and handed to both (ticket 439cdbb): the summary now
+      // depends on each draft's `kind`, not just on how many there are, so
+      // counting the plan's questions and mapping them separately would be
+      // two readings of one list that could disagree.
+      const questions = prepared.plan.questions.map(questionDraftFor);
       return {
         kind: "pause",
-        summary: pauseSummary(prepared.plan.questions.length),
-        questions: prepared.plan.questions.map(questionDraftFor),
+        summary: pauseSummary(questions),
+        questions,
       };
     }
 
@@ -196,10 +201,51 @@ export function createFillStep(
   };
 }
 
-function pauseSummary(count: number): string {
-  return count === 1
-    ? "ApplyBot needs one answer before it can fill this application in."
-    : `ApplyBot needs ${count} answers before it can fill this application in.`;
+/**
+ * The one-line status `applybot_jobs.error` carries for a pause -- the
+ * sentence the dashboard shows under the company and role, before anything
+ * is expanded (`ApplyBotNeedsInputSection.tsx`), and the only part of a
+ * pause a user scanning the list reads at all.
+ *
+ * EXPORTED FOR ITS TESTS, which is a seam worth paying for rather than a
+ * convenience: every branch below is a user-visible sentence, two of them
+ * pluralise, and the alternative is reaching them only through a browser
+ * fixture that happens to have the right mix of controls on it.
+ *
+ * TICKET 439cdbb -- IT USED TO COUNT ATTESTATIONS, and that made the card
+ * contradict itself on exactly the pause this ticket is about. An
+ * attestation-only pause read "ApplyBot needs one answer before it can fill
+ * this application in." directly above a notice saying there is nothing to
+ * answer here; a pause with two attestation boxes and one real question
+ * claimed "3 answers" when one was answerable. The count is now of the
+ * questions she can actually answer HERE, and when that count is not the
+ * whole story the sentence stops leading with it.
+ *
+ * WHY THE WORDING MATCHES THE NOTICE BENEATH IT. "doesn't tick" is the same
+ * verb and the same present tense as the attestation notice's "ApplyBot
+ * doesn't tick a box that certifies something on your behalf" -- the two
+ * have to read as one thought rather than two systems talking, and neither
+ * may promise what ApplyBot will ALWAYS do, since Nicole's attestation
+ * position is open. "a box it doesn't tick for you" is also deliberately
+ * not "a box only you can tick": the second claims she is the only one who
+ * ever could, which is hers to decide and not ours to assert.
+ */
+export function pauseSummary(questions: readonly ApplyJobQuestionDraft[]): string {
+  const attestations = questions.filter((question) => question.kind === "attestation").length;
+  const answerable = questions.length - attestations;
+
+  if (attestations === 0) {
+    return answerable === 1
+      ? "ApplyBot needs one answer before it can fill this application in."
+      : `ApplyBot needs ${answerable} answers before it can fill this application in.`;
+  }
+
+  const boxes = attestations === 1 ? "a box" : `${attestations} boxes`;
+  const stopped = `ApplyBot stopped on ${boxes} it doesn't tick for you, so this application is yours to finish.`;
+  if (answerable === 0) return stopped;
+  return answerable === 1
+    ? `${stopped} It couldn't answer one other question either.`
+    : `${stopped} It couldn't answer ${answerable} other questions either.`;
 }
 
 // --------------------------------------------------------------------------

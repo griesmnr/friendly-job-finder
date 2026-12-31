@@ -21,6 +21,7 @@ import {
   recordApplyJobError,
   resumeApplyJob,
 } from "../src/applybot/jobs.js";
+import { pauseSummary } from "../src/applybot/submission/fill.js";
 import { resumeChoiceFor } from "../src/applybot/submission/index.js";
 import { recordApplyJobPlan } from "../src/applybot/submission/store.js";
 import { questionDraftFor } from "../src/applybot/submission/types.js";
@@ -300,6 +301,84 @@ describe("isStructuralPauseQuestion -- telling a form's SHAPE apart from one of 
  * the route or the dashboard is the convention fa0a422 removed, rebuilt
  * one layer up.
  */
+/**
+ * TICKET 439cdbb (review fix) -- the sentence ABOVE the notice.
+ *
+ * `job.summary` is `applybot_jobs.error`, written by `fill`'s pause and
+ * rendered under the company and role before anything is expanded. It used
+ * to count the plan's questions, attestations included, so an
+ * attestation-only pause said "ApplyBot needs one answer before it can fill
+ * this application in." directly above a notice saying there is nothing to
+ * answer here -- the card contradicting itself on exactly the pause this
+ * ticket exists for, and the first thing a user would have read.
+ *
+ * Fixed at the SOURCE and tested here rather than in the dashboard: the
+ * same string reaches DashboardPage and the applications row surface, and
+ * a per-surface patch would leave each of them to contradict the card
+ * independently.
+ */
+describe("pauseSummary (submission/fill.ts) -- the line a scanning user reads", () => {
+  const field = (text: string): ApplyJobQuestionDraft => ({
+    questionText: text,
+    controlKind: "text",
+    kind: "field",
+  });
+  const attestation = (text: string): ApplyJobQuestionDraft => ({
+    questionText: text,
+    controlKind: "choice",
+    kind: "attestation",
+  });
+
+  it("is unchanged for a pause with no attestation at all -- one answer, and several", () => {
+    expect(pauseSummary([field("How did you hear about us?")])).toBe(
+      "ApplyBot needs one answer before it can fill this application in.",
+    );
+    expect(pauseSummary([field("a"), field("b"), field("c")])).toBe(
+      "ApplyBot needs 3 answers before it can fill this application in.",
+    );
+  });
+
+  it("does not ask for an answer when the only thing outstanding is an attestation", () => {
+    const summary = pauseSummary([attestation("I certify that this is accurate.")]);
+    expect(summary).toBe(
+      "ApplyBot stopped on a box it doesn't tick for you, so this application is yours to finish.",
+    );
+    // THE CONTRADICTION, pinned as an absence: the notice beneath this line
+    // says there is nothing to answer here.
+    expect(summary).not.toContain("needs one answer");
+    expect(summary).not.toContain("answers before it can fill");
+  });
+
+  it("pluralises the boxes rather than claiming one", () => {
+    expect(pauseSummary([attestation("I certify."), attestation("I agree to the terms.")])).toBe(
+      "ApplyBot stopped on 2 boxes it doesn't tick for you, so this application is yours to finish.",
+    );
+  });
+
+  it("counts only the answerable questions on a MIXED pause -- the likely real case", () => {
+    // Two attestation boxes alongside one ordinary field is the Greenhouse
+    // form docs/applybot-form-filling.md §7.4 cites. This used to read
+    // "ApplyBot needs 3 answers".
+    const summary = pauseSummary([
+      attestation("I certify."),
+      field("How many years of Postgres experience do you have?"),
+      attestation("I agree to the terms."),
+    ]);
+    expect(summary).toBe(
+      "ApplyBot stopped on 2 boxes it doesn't tick for you, so this application is yours to finish." +
+        " It couldn't answer one other question either.",
+    );
+    expect(summary).not.toContain("3 answers");
+  });
+
+  it("pluralises the other questions too", () => {
+    expect(pauseSummary([attestation("I certify."), field("a"), field("b")])).toBe(
+      "ApplyBot stopped on a box it doesn't tick for you, so this application is yours to finish." +
+        " It couldn't answer 2 other questions either.",
+    );
+  });
+});
+
 describe("isAttestationPauseQuestion -- a real control the product refuses on every plan", () => {
   it("is true for kind: 'attestation'", () => {
     expect(isAttestationPauseQuestion({ kind: "attestation" })).toBe(true);

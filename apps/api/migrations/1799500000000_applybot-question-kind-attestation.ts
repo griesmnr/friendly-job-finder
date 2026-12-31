@@ -48,10 +48,20 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * corrected here, deliberately: `question_text` is the only thing such a row
  * carries, re-matching it against `ATTESTATION_PHRASES` in SQL would be a
  * second reading of the rule this ticket exists to keep in one place, and
- * the next plan of that job writes the row again with the right kind. (As of
- * this migration the table has zero rows in every environment for the same
- * reason fa0a422 recorded: the flag ships `false` and only the pausing
- * worker's own tests produce a pause.)
+ * the next plan of that job writes the row again with the right kind.
+ *
+ * AND THE TABLE IS NOT EMPTY ANY MORE, which is worth stating because an
+ * earlier draft of this header said it was, inheriting fa0a422's "zero rows
+ * in every environment" without re-checking it. MEASURED against the dev
+ * database on 2026-12-30, the day this migration was written: 6 rows in
+ * `applybot_job_questions` across 4 jobs, 7 `applybot_jobs` rows of which 4
+ * are `needs_human`. Every one of the 6 is `kind = 'field'`, every one is
+ * `control_kind = 'choice'`, and 0 of them match a coarse
+ * attestation-looking pattern (certif/attest/acknowledg/i agree/privacy/
+ * terms/consent/"accurate and complete") on `question_text`. So there is no
+ * row this migration would have wanted to reclassify, and no backfill
+ * question arises -- but that is a measurement, not the inherited
+ * assumption it replaces.
  *
  * -----------------------------------------------------------------------
  * DOWN

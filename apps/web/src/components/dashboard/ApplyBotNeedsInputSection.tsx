@@ -886,10 +886,21 @@ export function ApplyBotNeedsInputSection({
            * attestations earlier futile resumes already appended, so it
            * cannot depend on which row collapsing happens to keep.
            *
-           * ANSWERED ROWS STILL COUNT. An attestation she answered before
-           * this ticket shipped is still an attestation, and resuming on it
-           * is still futile -- Nicole's own database has answered question
-           * rows in it.
+           * ANSWERED ROWS STILL COUNT, and the reason is the MECHANISM, not
+           * an observed population: an earlier draft of this comment claimed
+           * "Nicole's own database has answered question rows in it", which
+           * is false. MEASURED on 2026-12-30: 6 question rows across 4 jobs,
+           * and 0 of them answered (`answered_at IS NOT NULL` returns zero,
+           * and so does `answer IS NOT NULL`).
+           *
+           * What makes an answered attestation still count is that
+           * `loadAnswers` (api submission/index.ts) reads preferences and
+           * voluntary disclosures and NOTHING from
+           * `applybot_job_questions`, so a stored answer is never consumed
+           * and the next plan reaches the identical refusal. A gate written
+           * as "outstanding AND attestation" would therefore hand the whole
+           * loop back the moment she answered one -- which, before this
+           * ticket, the card invited her to do.
            */
           const blockedByAttestation = job.questions.some((question) => question.attestation);
           const planRowsShown =
