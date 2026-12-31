@@ -10,11 +10,7 @@ import type {
 import type { AtsAdapter, AtsVendor } from "../ats/types.js";
 import type { ControlHandle } from "../fields/inventory.js";
 import type { FieldMapper } from "../fields/mapper.js";
-import type {
-  FieldInventory,
-  PostedSalaryRange,
-  PriorQuestionAnswer,
-} from "../fields/types.js";
+import type { FieldInventory, PostedSalaryRange, PriorQuestionAnswer } from "../fields/types.js";
 import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
 
 /**

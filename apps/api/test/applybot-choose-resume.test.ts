@@ -7,9 +7,11 @@ import {
   enqueueApplyJob,
   listApplyJobQuestions,
   pauseApplyJobForQuestions,
+  resumeApplyJob,
 } from "../src/applybot/jobs.js";
 import {
   TAILORED_RESUME_OPTION_VALUE_PREFIX,
+  buildSubmissionDependencies,
   chooseResume,
   resumeChoiceFor,
 } from "../src/applybot/submission/index.js";
@@ -1018,5 +1020,224 @@ describe("resumeChoiceFor's answer resolution -- every branch, without a databas
     });
     expect(withOmitted).toEqual(withNull);
     expect(withOmitted.kind).toBe("ask");
+  });
+});
+
+// --------------------------------------------------------------------------
+// TICKET 551ddf0: `loadPriorAnswers` -- the IO half of the GENERAL answer
+// path, against the same real Postgres and next to `findAnsweredResumeChoice`,
+// which is the same query with the opposite filter.
+//
+// What it must get right is a filter and an ORDER, and nothing else: the
+// matching rule itself is pure and lives in fields/plan.ts, where
+// test/applybot-fill-plan.test.ts pins it without a database.
+//
+// PRIVACY: every question and answer below is invented. None is Nicole's.
+// --------------------------------------------------------------------------
+
+/** Production's own dependency object, so this reads the wiring and not a copy. */
+function priorAnswerLoader() {
+  return buildSubmissionDependencies({
+    fieldMapper: {
+      async map() {
+        throw new Error("the field mapper is not reachable from loadPriorAnswers");
+      },
+    },
+  }).loadPriorAnswers;
+}
+
+/**
+ * One more pause on a job that is already paused -- resume it, claim it, pause
+ * it again -- which is how a job accumulates rounds of the same questions.
+ * Job `8abe9278` had three of them.
+ */
+async function pauseAgain(
+  job: { id: string; userId: string },
+  questions: readonly {
+    text: string;
+    answer?: unknown;
+    kind?: "field" | "structural" | "attestation";
+  }[],
+): Promise<void> {
+  const resumed = await resumeApplyJob(job.userId, job.id);
+  if (resumed.kind !== "resumed") throw new Error(`fixture: resume returned ${resumed.kind}`);
+  const claimed = await claimNextApplyJob();
+  if (claimed === null || claimed.id !== job.id) throw new Error("fixture: re-claim failed");
+  const before = (await listApplyJobQuestions(job.userId, job.id)).length;
+  const paused = await pauseApplyJobForQuestions(
+    claimed.id,
+    claimed.leaseId,
+    "fixture pause",
+    questions.map((question) => ({
+      questionText: question.text,
+      controlKind: "text" as const,
+      kind: question.kind ?? ("field" as const),
+    })),
+  );
+  if (paused !== "paused") throw new Error(`fixture: pause returned ${paused}`);
+  const rows = await listApplyJobQuestions(job.userId, job.id);
+  const answers = rows
+    .slice(before)
+    .map((row, index) => ({ questionId: row.id, answer: questions[index].answer }))
+    .filter((pending) => pending.answer !== undefined);
+  if (answers.length > 0) {
+    const written = await answerApplyJobQuestions(job.userId, job.id, answers);
+    if (written !== answers.length) throw new Error(`fixture: wrote ${written} answers`);
+  }
+}
+
+describe("551ddf0: loadPriorAnswers -- which of a job's answers the next plan may read", () => {
+  async function jobWithQuestions(
+    email: string,
+    questions: readonly {
+      text: string;
+      answer?: unknown;
+      kind?: "field" | "structural" | "attestation";
+    }[],
+  ) {
+    const user = await createUser(email);
+    await linkedResume(user.id, "Invented Solo");
+    const application = await createApplication({
+      userId: user.id,
+      company: "Invented Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/posting",
+    });
+    const enqueued = await enqueueApplyJob(user.id, application.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`fixture: got ${enqueued.kind}`);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null) throw new Error("fixture: claimNextApplyJob found nothing");
+    const paused = await pauseApplyJobForQuestions(
+      claimed.id,
+      claimed.leaseId,
+      "fixture pause",
+      questions.map((question) => ({
+        questionText: question.text,
+        controlKind: "text" as const,
+        kind: question.kind ?? ("field" as const),
+      })),
+    );
+    if (paused !== "paused") throw new Error(`fixture: pause returned ${paused}`);
+    const rows = await listApplyJobQuestions(user.id, claimed.id);
+    const answers = rows
+      .map((row, index) => ({ questionId: row.id, answer: questions[index].answer }))
+      .filter((pending) => pending.answer !== undefined);
+    if (answers.length > 0) {
+      const written = await answerApplyJobQuestions(user.id, claimed.id, answers);
+      if (written !== answers.length) throw new Error(`fixture: wrote ${written} answers`);
+    }
+    return { id: claimed.id, userId: user.id, applicationId: application.id };
+  }
+
+  it("returns ANSWERED field questions only, and leaves the unanswered ones out", async () => {
+    const job = await jobWithQuestions("prior-answers-1@example.com", [
+      { text: "Invented question one", answer: "invented reply one" },
+      { text: "Invented question two" },
+    ]);
+    expect(await priorAnswerLoader()(job)).toEqual([
+      { questionText: "Invented question one", answer: "invented reply one" },
+    ]);
+  });
+
+  it("THE 8abe9278 SHAPE: three rounds of the same questions, oldest first", async () => {
+    // Her real job had 19 rows -- the same six questions in three rounds
+    // (ordinals 2-7, 8-13, 14-19), 13 of them answered. This is that shape in
+    // miniature: two questions, three rounds, the last round half-answered.
+    const job = await jobWithQuestions("prior-answers-2@example.com", [
+      { text: "Invented question one", answer: "round one, q1" },
+      { text: "Invented question two", answer: "round one, q2" },
+    ]);
+    await pauseAgain(job, [
+      { text: "Invented question one", answer: "round two, q1" },
+      { text: "Invented question two", answer: "round two, q2" },
+    ]);
+    await pauseAgain(job, [
+      { text: "Invented question one", answer: "round three, q1" },
+      // Round three's second question was asked and never answered -- which
+      // is the state her job was actually in when this was measured.
+      { text: "Invented question two" },
+    ]);
+
+    // SIX rows exist, FIVE are answered, and they arrive in ordinal order so
+    // that the planner's "last answered wins" picks round three for q1 and
+    // round TWO for q2 -- the user's most recent word on each, which is not
+    // the same round for both.
+    expect(await listApplyJobQuestions(job.userId, job.id)).toHaveLength(6);
+    expect(await priorAnswerLoader()(job)).toEqual([
+      { questionText: "Invented question one", answer: "round one, q1" },
+      { questionText: "Invented question two", answer: "round one, q2" },
+      { questionText: "Invented question one", answer: "round two, q1" },
+      { questionText: "Invented question two", answer: "round two, q2" },
+      { questionText: "Invented question one", answer: "round three, q1" },
+    ]);
+  });
+
+  it("leaves out an ATTESTATION row, answered or not -- it is a refusal, not a question", async () => {
+    const job = await jobWithQuestions("prior-answers-3@example.com", [
+      {
+        text: "I certify that the information provided is accurate",
+        kind: "attestation",
+        answer: "Yes",
+      },
+      { text: "Invented question one", answer: "invented reply one" },
+    ]);
+    expect(await priorAnswerLoader()(job)).toEqual([
+      { questionText: "Invented question one", answer: "invented reply one" },
+    ]);
+  });
+
+  it("leaves out a STRUCTURAL row -- there is no form control behind it to fill", async () => {
+    const job = await jobWithQuestions("prior-answers-4@example.com", [
+      { text: "ApplyBot could not find a submit button", kind: "structural", answer: "ok" },
+      { text: "Invented question one", answer: "invented reply one" },
+    ]);
+    expect(await priorAnswerLoader()(job)).toEqual([
+      { questionText: "Invented question one", answer: "invented reply one" },
+    ]);
+  });
+
+  it("leaves out the RESUME-CHOICE row, so the two readers of this table are disjoint", async () => {
+    const job = await jobWithQuestions("prior-answers-5@example.com", [
+      { text: RESUME_CHOICE_QUESTION_TEXT, answer: randomUUID() },
+      { text: "Invented question one", answer: "invented reply one" },
+    ]);
+    expect(await priorAnswerLoader()(job)).toEqual([
+      { questionText: "Invented question one", answer: "invented reply one" },
+    ]);
+  });
+
+  it("does not read another JOB's answers", async () => {
+    const job = await jobWithQuestions("prior-answers-6@example.com", [
+      { text: "Invented question one", answer: "invented reply one" },
+    ]);
+    expect(await priorAnswerLoader()({ id: randomUUID(), userId: job.userId })).toEqual([]);
+  });
+
+  it("does not read the answers as another USER (the query is scoped by both)", async () => {
+    const job = await jobWithQuestions("prior-answers-7@example.com", [
+      { text: "Invented question one", answer: "invented reply one" },
+    ]);
+    const other = await createUser("prior-answers-7-other@example.com");
+    expect(await priorAnswerLoader()({ id: job.id, userId: other.id })).toEqual([]);
+  });
+
+  it("stores the answer VERBATIM and hands it back unnormalised, whatever shape it is", async () => {
+    // Design §4.3: never normalised, never bucketed, never validated against a
+    // vocabulary this layer invents -- which is why the planner's own
+    // resolution has to defend against every one of these.
+    //
+    // `null` IS NOT IN THIS LIST, and that is a measured fact about the
+    // schema rather than an omission: `applybot_job_questions_answer_is_
+    // stamped` is `(answer IS NOT NULL) = (answered_at IS NOT NULL)`, so a
+    // null answer cannot be stamped as answered at all -- the write fails
+    // with that constraint's own name. The planner still defends against it
+    // (fields/plan.ts rejects every non-string for a text control), which is
+    // belt and braces rather than the only guard.
+    const shapes: unknown[] = ["", 7, true, ["m-a", "m-b"], { nested: "object" }];
+    const job = await jobWithQuestions(
+      "prior-answers-8@example.com",
+      shapes.map((answer, index) => ({ text: `Invented question ${index}`, answer })),
+    );
+    expect((await priorAnswerLoader()(job)).map((prior) => prior.answer)).toEqual(shapes);
   });
 });

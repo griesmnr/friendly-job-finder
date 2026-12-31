@@ -17,10 +17,7 @@ import { readFieldInventory } from "../src/applybot/fields/inventory.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
-import type {
-  PostedSalaryRange,
-  PriorQuestionAnswer,
-} from "../src/applybot/fields/types.js";
+import type { PostedSalaryRange, PriorQuestionAnswer } from "../src/applybot/fields/types.js";
 import { isBooleanControl, yesNoOptionFor } from "../src/applybot/fields/vocabulary.js";
 import { type ClaimedApplyJob, isStructuralPauseQuestion } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
@@ -206,6 +203,30 @@ const VALUELESS_CHECKBOX_GROUP_FORM = MULTI_CHOICE_FORM.replace(
   '<label><input type="checkbox" name="ai_boxes" required> Claude</label>\n    <label><input type="checkbox" name="ai_boxes" checked> Copilot</label>\n    <label><input type="checkbox" name="ai_boxes"> Cursor</label>',
 );
 
+/**
+ * TICKET 551ddf0: a form carrying ONE question no preference can answer, next
+ * to two that every preference covers.
+ *
+ * The label is invented and matches no vocabulary in this repo, so layer 3
+ * claims nothing and layer 4 (the agreeing mapper) has nothing to agree
+ * with: the control is required and unclaimed, which is design §6.1's one
+ * rule and the ordinary shape of every question Nicole was asked three times
+ * on her real posting. Deliberately NOT a never-answer class -- an
+ * attestation or an essay must keep refusing, which
+ * test/applybot-fill-plan.test.ts pins separately.
+ *
+ * NO FILE CONTROL: this block is about the typed answer, and a resume
+ * question would add a second reason to pause.
+ */
+const EMPLOYER_QUESTION_LABEL = "A question only this employer asks";
+const EMPLOYER_QUESTION_FORM = `<!doctype html><html lang="en">
+<head><meta charset="utf-8"><title>Employer question</title></head>
+<body><form id="application-form" method="POST" action="/apply">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="q1">${EMPLOYER_QUESTION_LABEL} *</label><input id="q1" name="q1" type="text" required></div>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
   "/valueless-checkbox-group": VALUELESS_CHECKBOX_GROUP_FORM,
@@ -215,6 +236,7 @@ const PAGES: Record<string, string> = {
   "/multi-page-with-submit": MULTI_PAGE_WITH_SUBMIT,
   "/continue-only": CONTINUE_ONLY_FORM,
   "/label-not-value": LABEL_NOT_VALUE_FORM,
+  "/employer-question": EMPLOYER_QUESTION_FORM,
 };
 
 function routeFor(method: string, pathname: string): FixtureRoute {
@@ -408,6 +430,8 @@ async function prepare(
     resumeFileName?: string;
     /** Added by 9e2933a: the voluntary-disclosure answers a plan is built from. */
     disclosures?: VoluntaryDisclosures;
+    /** Ticket 551ddf0: answers the user typed into an earlier pause on this job. */
+    priorAnswers?: readonly PriorQuestionAnswer[];
   } = {},
 ): Promise<PreparedApplication> {
   const context = await readAtsContext(page);
@@ -423,7 +447,7 @@ async function prepare(
     maxAnnualSalaryUsd: 10_000_000,
     structuralClaims: claims,
     semantic: await agreeingMapper().map({ inventory }),
-    priorAnswers: [],
+    priorAnswers: options.priorAnswers ?? [],
   });
   const submit = await locateSubmitControl(page, adapter);
   if (submit.kind !== "resolved") {
@@ -2172,4 +2196,123 @@ describe("ticket 9e2933a: fill stops on an unaddressable option, naming the real
     expect(result).not.toBeInstanceOf(ControlNotOperableError);
     expect(String((result as Error).message)).not.toMatch(/cannot be told apart/);
   }, 60_000);
+});
+
+// ==========================================================================
+// 6. TICKET 551ddf0: THE PAUSE/ANSWER/RESUME LOOP, END TO END, AGAINST A REAL
+//    PAGE -- for the EMPLOYER's own questions rather than the resume choice.
+//
+// Nicole, 2026-12-30, on the loop this closes: "I like the way you print out
+// everything that went wrong, and then the user can update it, and then when
+// it gets resumed, it can just try again." `988c9c9` made that true for the
+// one question ApplyBot authors itself. For everything else it was false:
+// `loadAnswers` read preferences and voluntary disclosures only, so an answer
+// typed into a card was saved, displayed, and ignored by the next plan.
+//
+// Measured on her live data, 2026-12-31: 19 question rows on one job -- the
+// same six questions in three rounds, 13 answered -- at ~$0.22 a press.
+//
+// WHY THIS IS THE WHOLE LOOP AND NOT HALF OF IT: pass one is a real `fill`
+// against a real Chromium page that PAUSES before typing anything, and pass
+// two is a real `fill` that types the user's own answer into the real DOM and
+// passes `fill`'s own read-back on it. The DATABASE half -- which of a job's
+// rows the planner may read -- is pinned in
+// test/applybot-choose-resume.test.ts against a real Postgres.
+//
+// PRIVACY: the question and the answer below are invented. Neither is hers.
+// ==========================================================================
+
+describe("551ddf0: an employer's own question, answered once, is filled on the next pass", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  const INVENTED_ANSWER = "an invented reply to an invented question";
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer(routeFor);
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  it("PASS ONE: it pauses on the question, and types NOTHING into the form", async () => {
+    // The control for the pass below. Without it, "it did not ask" proves
+    // nothing -- a control that never asked cannot stop asking.
+    await page.goto(`${server.origin}/employer-question`);
+    const prepared = await prepare(page);
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+
+    expect(outcome.kind).toBe("pause");
+    if (outcome.kind !== "pause") throw new Error("unreachable");
+    expect(outcome.questions.map((question) => question.questionText)).toEqual([
+      `${EMPLOYER_QUESTION_LABEL} *`,
+    ]);
+    expect(outcome.questions[0].kind).toBe("field");
+    expect(outcome.questions[0].controlKind).toBe("text");
+    // §6.8: the pause happens BEFORE anything is typed, so the answerable
+    // box and the one the preferences cover are both still empty.
+    expect(await page.locator("#q1").inputValue()).toBe("");
+    expect(await page.locator("#first_name").inputValue()).toBe("");
+  });
+
+  it("PASS TWO: the answer is typed into the real form, and the question is not asked again", async () => {
+    await page.goto(`${server.origin}/employer-question`);
+    const prepared = await prepare(page, {
+      // The question text as the ROW stored it -- which is the control's
+      // visible label verbatim, trailing asterisk and all, because
+      // `buildQuestion` writes `control.visibleLabel.trim()` and nothing
+      // tidies it on the way to the database.
+      priorAnswers: [{ questionText: `${EMPLOYER_QUESTION_LABEL} *`, answer: INVENTED_ANSWER }],
+    });
+
+    // The plan has nothing left to ask, and says where the value came from.
+    expect(prepared.plan.questions).toEqual([]);
+    const consumed = prepared.plan.entries.find((entry) => entry.controlId === "ctl-2");
+    expect(consumed).toMatchObject({
+      action: "fill",
+      label: `${EMPLOYER_QUESTION_LABEL} *`,
+      value: { kind: "text", text: INVENTED_ANSWER },
+      derivation: "user_answer",
+      preferenceKey: null,
+    });
+
+    // ON MAIN THIS NEVER ARRIVES: `fill` pauses while any question remains,
+    // so a question nothing could consume paused every pass, forever.
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+    expect(outcome).toEqual({ kind: "filled" });
+
+    // THE PIN: her answer is in the employer's own box, verbatim -- and it
+    // got there through `fill`'s read-back, which compares the box against
+    // the plan and throws on a mismatch.
+    expect(await page.locator("#q1").inputValue()).toBe(INVENTED_ANSWER);
+    // And the preference-derived box is untouched by any of this.
+    expect(await page.locator("#first_name").inputValue()).toBe(SENTINELS.firstName);
+  });
+
+  it("PASS TWO WITH A REWORDED LABEL: it asks again, and the old answer reaches no box", async () => {
+    // THE DESIGN QUESTION, against a real page. The question text is the only
+    // handle an employer-authored field has -- the stored row carries no
+    // control id -- and the employer may reword it between two reads. Filling
+    // a reworded question from an answer to the old one sends the wrong thing
+    // to a real employer and cannot be taken back; re-asking costs a click.
+    await page.goto(`${server.origin}/employer-question`);
+    const prepared = await prepare(page, {
+      priorAnswers: [
+        { questionText: "A different question only this employer asks *", answer: INVENTED_ANSWER },
+      ],
+    });
+
+    expect(prepared.plan.questions.map((question) => question.text)).toEqual([
+      `${EMPLOYER_QUESTION_LABEL} *`,
+    ]);
+    const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
+    expect(outcome.kind).toBe("pause");
+    // Nothing was typed anywhere: the pause comes before the writes.
+    expect(await page.locator("#q1").inputValue()).toBe("");
+  });
 });
