@@ -22,11 +22,16 @@
  * SUBDIRECTORY" known trap).
  *
  * This restores, with no other change from the flag being off:
- *   1. the "Apply with ApplyBot" button on each application card (and its
- *      "coming soon" line),
+ *   1. the "Apply with ApplyBot" button on each application card, which
+ *      posts to /applications/:id/applybot-jobs and shows "Added to
+ *      ApplyBot's queue." (or a specific pause/error message) as a toast,
  *   2. the "Want me to apply for you?" nudge on the dashboard,
  *   3. the "ApplyBot preferences" link in the dashboard header,
- *   4. the /application-preferences route.
+ *   4. the /application-preferences route,
+ *   5. the ApplyBot queue strip above the application list, showing counts
+ *      of running/queued/waiting-on-you jobs,
+ *   6. the "Needs your input" cards for jobs paused on a question only the
+ *      user can answer.
  *
  * Still a constant, not an env var, on purpose: nothing to configure, and a
  * future flip back to `false` (e.g. if a half-built surface becomes
