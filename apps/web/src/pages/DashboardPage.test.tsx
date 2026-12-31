@@ -7132,6 +7132,266 @@ describe("DashboardPage", () => {
         }
       });
 
+      /*
+        THE SIBLING HOLE, by the one path the queue poll cannot observe
+        (second review fix on this ticket).
+
+        A `needs_human` job is counted as NEITHER queued nor running, so it
+        never appears in `applicationIds` -- which means the departure hook
+        above has no membership to lose and literally cannot see that job
+        end. The resolutions live in "Needs your input" instead: "End this
+        application" (abandon) and "Resume". Before this branch the row was
+        enabled either way, so abandoning left it correctly pressable; with
+        the list made authoritative it stayed disabled, asserting a pause
+        that had ended.
+
+        THE QUEUE IS EMPTY AND UNCHANGING IN THESE TESTS, on purpose and not
+        as a simplification: `{queuedCount: 0, runningCount: 0,
+        applicationIds: []}` is what the queue genuinely reports while a job
+        is paused. It also means the queue poll does not even reschedule, so
+        the departure hook cannot fire and anything that happens here is the
+        paused-count hook or nothing. That isolation IS the hole.
+      */
+      describe("when a card is resolved from Needs your input", () => {
+        /** One paused job, as GET /applybot/jobs/needs-input returns it. */
+        const pausedJob = {
+          jobId: "job-1",
+          applicationId: "held-app",
+          summary: "ApplyBot needs one answer before it can fill this application in.",
+          pausedAt: "2026-12-30T12:00:00.000Z",
+          questions: [
+            {
+              id: "q-1",
+              ordinal: 1,
+              questionText: "How many years of Kubernetes experience do you have?",
+              controlKind: "text",
+              options: null,
+              structural: false,
+              answer: null,
+              answeredAt: null,
+            },
+          ],
+          plan: null,
+        };
+
+        /**
+         * `bodies` is consumed one per GET /applications?limit=1000 (last
+         * entry repeats), `needsInput` one per GET
+         * /applybot/jobs/needs-input. POST .../abandon answers 200 the way
+         * apps/api does.
+         */
+        function mockFetchForResolution(
+          bodies: readonly ListApplicationsResponse[],
+          needsInput: readonly { jobs: unknown[] }[],
+        ): { fetchMock: ReturnType<typeof vi.fn>; listCalls: () => number } {
+          let listRead = 0;
+          let needsInputRead = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/application-preferences")) {
+              return Promise.resolve(jsonResponse({ configured: true }));
+            }
+            if (url.includes("/applybot/jobs/queue")) {
+              // What the queue really says while a job is paused.
+              return Promise.resolve(
+                jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+              );
+            }
+            if (url.includes("/applybot/jobs/needs-input")) {
+              const next = needsInput[Math.min(needsInputRead, needsInput.length - 1)];
+              needsInputRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/abandon")) {
+              return Promise.resolve(jsonResponse({ status: "abandoned" }));
+            }
+            if (url === "/api/applications?limit=1000") {
+              const next = bodies[Math.min(listRead, bodies.length - 1)];
+              listRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            return Promise.resolve(jsonResponse({}, 404));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+          return {
+            fetchMock,
+            listCalls: () =>
+              fetchMock.mock.calls.filter(
+                (call) => String(call[0]) === "/api/applications?limit=1000",
+              ).length,
+          };
+        }
+
+        it("ENDING a paused application unsticks its row: the card goes, the list is refetched, the button comes back", async () => {
+          const { fetchMock, listCalls } = mockFetchForResolution(
+            [
+              bodyWith({ status: "needs_human", pastSubmitBoundary: false }),
+              // abandonApplyJob writes `cancelled`, which is outside the
+              // one-active-per-application index -- so apps/api answers
+              // null and the application is genuinely enqueueable again.
+              // Pinned there against the live index definition.
+              bodyWith(null),
+            ],
+            [{ jobs: [pausedJob] }, { jobs: [] }],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+          });
+          expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+          expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+            "ApplyBot needs your input",
+          );
+          expect(listCalls()).toBe(1);
+
+          // The controls live behind the card's own Review toggle.
+          fireEvent.click(screen.getByTestId("applybot-paused-job-toggle-job-1"));
+
+          // THE REAL CONTROL, asserted by its own label before it is
+          // clicked. The review that found this hole called it "I'm here,
+          // go ahead" in prose -- that is ApplyBotPresenceControl, an INERT
+          // prototype whose click could not resolve anything and would have
+          // proven nothing here. Abandon is "End this application".
+          const abandonButton = screen.getByTestId("applybot-abandon-job-1");
+          expect(abandonButton).toHaveTextContent("End this application");
+
+          await act(async () => {
+            fireEvent.click(abandonButton);
+          });
+
+          // It really went to the server, so the card's disappearance is a
+          // resolution and not a local UI trick.
+          expect(
+            fetchMock.mock.calls.filter((call) =>
+              String(call[0]).includes("/applybot/jobs/job-1/abandon"),
+            ),
+          ).toHaveLength(1);
+          await waitFor(() => {
+            expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+          });
+
+          // The count went 1 -> 0, so the list was re-read exactly once...
+          await waitFor(() => {
+            expect(listCalls()).toBe(2);
+          });
+          // ...and the row stopped claiming a pause that has ended.
+          await waitFor(() => {
+            expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+          });
+          expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+            /^Apply with ApplyBot$/,
+          );
+        });
+
+        it("THE FIRST REPORT is not a decrease: a load with nothing paused does not double-fetch the list", async () => {
+          // null -> 0 is the first report, not a resolution. Treating "no
+          // previous count" as a number to compare against (previous ?? N
+          // for any N > 0) would add a second full-list read to every page
+          // load where nothing is paused -- which is most of them.
+          const { listCalls } = mockFetchForResolution([bodyWith(null)], [{ jobs: [] }]);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+          });
+          await act(async () => {});
+
+          expect(listCalls()).toBe(1);
+          expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+        });
+
+        it("THE FIRST REPORT is not a decrease, with a card either: a load WITH a pause does not refetch", async () => {
+          // The same rule from the other side -- null -> 1. Both first-report
+          // shapes are pinned because a wrong baseline shows up as a refetch
+          // in one of them and not the other.
+          const { listCalls } = mockFetchForResolution(
+            [bodyWith({ status: "needs_human", pastSubmitBoundary: false })],
+            [{ jobs: [pausedJob] }],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+          });
+          await act(async () => {});
+
+          expect(listCalls()).toBe(1);
+          expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+        });
+
+        it("A NEW pause is a gain, not a resolution: the count going UP does not refetch", async () => {
+          // 0 -> 1. The row's list value already says `needs_human` from
+          // whatever read brought the pause to the page, so there is nothing
+          // to go and re-read; refetching on an increase would turn every
+          // new pause into an extra 1,000-row read.
+          //
+          // The needs-input re-read is driven by c348eaa's refresh token,
+          // which the queue poll bumps -- so this one needs a non-empty
+          // queue to tick at all, with `applicationIds` held EMPTY across
+          // both reads so the departure hook cannot be what fires.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            let needsInputRead = 0;
+            const needsInput = [{ jobs: [] as unknown[] }, { jobs: [pausedJob] }];
+            const queue = [
+              { queuedCount: 0, runningCount: 1, applicationIds: [] as string[] },
+              { queuedCount: 0, runningCount: 0, applicationIds: [] as string[] },
+            ];
+            let queueRead = 0;
+            const body = bodyWith({ status: "needs_human", pastSubmitBoundary: false });
+            const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/application-preferences")) {
+                return Promise.resolve(jsonResponse({ configured: true }));
+              }
+              if (url.includes("/applybot/jobs/queue")) {
+                const next = queue[Math.min(queueRead, queue.length - 1)];
+                queueRead += 1;
+                return Promise.resolve(jsonResponse(next));
+              }
+              if (url.includes("/applybot/jobs/needs-input")) {
+                const next = needsInput[Math.min(needsInputRead, needsInput.length - 1)];
+                needsInputRead += 1;
+                return Promise.resolve(jsonResponse(next));
+              }
+              if (url === "/api/applications?limit=1000") {
+                return Promise.resolve(jsonResponse(body));
+              }
+              return Promise.resolve(jsonResponse({}, 404));
+            });
+            vi.stubGlobal("fetch", fetchMock);
+            const listCalls = () =>
+              fetchMock.mock.calls.filter(
+                (call) => String(call[0]) === "/api/applications?limit=1000",
+              ).length;
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+            expect(listCalls()).toBe(1);
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+            });
+            // The gain really happened -- otherwise this asserts nothing.
+            await waitFor(() => {
+              expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+            });
+
+            expect(listCalls()).toBe(1);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+      });
+
       it("THE FIRST READ is never a departure: a fresh page load with an empty queue does not double-fetch the list", async () => {
         // There is no previous read to have lost anything from, and the list
         // was just fetched, so it cannot be stale. Treating "no previous
