@@ -1089,6 +1089,27 @@ Claude, as PM, makes the final merge decision and performs the merge. It merges 
    git worktree remove .worktrees/<id>
    git-bug bug status close <BUG_ID>
 
+**AFTER MERGING ANYTHING THAT CHANGES APPLYBOT PLANNING, FILLING OR
+SUBMISSION, RESTART THE WORKER -- it is the one process no watcher covers.**
+Added 2026-12-31, the same day it cost Nicole a dogfood session. The API runs
+under `tsx watch` and restarts itself on a source change; the ApplyBot worker
+is a plain `node --import tsx scripts/applybot-worker.ts` with **no watch mode
+at all**, so it keeps running whatever code it started with until someone kills
+it. Measured that day: the `551ddf0` loop fix merged at 14:28:13, the API
+restarted at 14:28:21 and `/health` reported the merge commit -- and the worker
+had been up since **12:34:55**, nearly two hours earlier. Nicole resumed her
+job, it ran, and the same questions came back, because the worker is what calls
+`planFor`; the API only serves the card.
+
+**The instrument was the error, not the reasoning.** `/health`'s `gitCommit`
+was checked, it reported the merge commit, and that was reported to her as
+"the fix is live in your app". **`/health` describes the API, and there is no
+equivalent for the worker**, so a verification that looks complete covers only
+the half that does not plan or fill. Until `182cf2d` gives the worker a version
+to report: restart it by explicit PID (never `pkill -f`), relaunch it with
+`setsid nohup` so it outlives the session, and check the status counts first --
+a worker killed mid-run leaves its row in `running`.
+
 **Added 2026-12-30: read the merge SHA from `git log` AFTER the merge, never
 from memory and never composed in the same command.** A WRONG SHA is the
 failure, not a missing one -- it reads as a perfectly plausible hex string and
