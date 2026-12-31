@@ -5183,3 +5183,73 @@ export async function findCurrentTailoredResumeFileForUser(
     role: row.role,
   };
 }
+
+/**
+ * ONE SPECIFIC tailored attempt's FILE, by its own `tailored_resumes.id`,
+ * for ApplyBot's attach path (ticket `a15cda7`).
+ *
+ * This is the function that made a tailored resume attachable at all. Until
+ * it existed, submission/index.ts's `loadResumeFile` could resolve only
+ * `resumes.id`, so a user who answered the resume question with the file
+ * tailored for the posting -- the option offered FIRST, and often the
+ * recommended one -- reached ./applybot/submission/fill.ts's attach step
+ * with an id that is not in that table, and the job failed pre-submit with
+ * her answers already typed into the employer's live form.
+ *
+ * BY ID, NOT BY `is_current`, and the distinction is the whole reason this
+ * is not `findCurrentTailoredResumeFileForUser` (above) with a different
+ * return shape:
+ *
+ *  - WHICH row to send is decided in submission/index.ts, by equality
+ *    against the stored answer, and that decision already requires the
+ *    current row (`answeredResumeChoice`). Re-deciding it here would put
+ *    the staleness rule in two places, and the second copy would be the one
+ *    with no test naming it.
+ *  - The id is what makes "the file she chose" checkable. The
+ *    application-scoped query answers "whatever is current NOW", which is a
+ *    different question and the wrong one once a plan has been recorded
+ *    naming an id.
+ *
+ * SCOPED TO THE APPLICATION AS WELL AS THE USER, with both in the SQL. The
+ * user clause is this section's security property (see its header: a
+ * `tailored_resumes` row belongs to a user only through
+ * `applications.user_id`). The APPLICATION clause is a second, narrower
+ * one that matters for a reason peculiar to this table: a tailored resume
+ * is written AGAINST one posting and its text names that employer, so
+ * attaching one of this user's own tailored files to a DIFFERENT
+ * employer's form would send a document mentioning the wrong company.
+ * Nothing can currently ask for that -- the answer is matched against this
+ * application's own current attempt -- so the clause is defence in depth
+ * rather than a fix; it costs one indexed comparison and removes a whole
+ * class of future caller error.
+ *
+ * Returns the content type from the SAME ROW as the bytes, which is why
+ * this needs one query where the base-resume path needs two: a tailored
+ * attempt is immutable once written (a retailoring is a new row that
+ * supersedes it), so there is no "replaced between plan and fill" case to
+ * re-read it for.
+ */
+export async function findTailoredResumeFileForUser(
+  userId: string,
+  applicationId: string,
+  tailoredResumeId: string,
+): Promise<{ fileName: string; contentType: string; fileBytes: Buffer } | null> {
+  const result = await getPool().query<{
+    file_name: string;
+    content_type: string;
+    file_bytes: Buffer;
+  }>(
+    `SELECT t.file_name, t.content_type, t.file_bytes
+       FROM tailored_resumes t
+       JOIN applications a ON a.id = t.application_id
+      WHERE t.id = $1 AND t.application_id = $2 AND a.user_id = $3`,
+    [tailoredResumeId, applicationId, userId],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  return {
+    fileName: row.file_name,
+    contentType: row.content_type,
+    fileBytes: row.file_bytes,
+  };
+}

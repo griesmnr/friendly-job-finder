@@ -23,7 +23,6 @@ import {
   ReadBackMismatchError,
   type SubmissionDependencies,
   type SubmissionPage,
-  TAILORED_RESUME_OPTION_VALUE_PREFIX,
   questionDraftFor,
 } from "./types.js";
 
@@ -504,56 +503,48 @@ async function attachResume(
       "the plan says to attach a resume and none was chosen",
     );
   }
-  // TICKET 988c9c9'S GUARD, AND IT IS A GUARD AND NOT AN IMPLEMENTATION.
+  // TICKET 988c9c9'S GUARD STOOD HERE AND IS GONE -- ticket `a15cda7`
+  // BUILT THE THING IT WAS GUARDING THE ABSENCE OF.
   //
-  // Since that ticket a user's answer to the resume question is consumed,
-  // and one of the options they can answer with is the file tailored for
-  // this posting (Nicole's own preference, `a98738f` option 4). ApplyBot
-  // CANNOT ATTACH THAT FILE YET: `loadResumeFile` reads the `resumes`
-  // table and a `tailored_resumes.id` is not in it. Building the
-  // attachment is deliberately out of 988c9c9's scope -- it is a
-  // disclosure question still open on `a98738f`.
+  // What it was: a `throw` on a `TAILORED_RESUME_OPTION_VALUE_PREFIX`-ed
+  // id, reading "ApplyBot cannot attach a resume tailored for this job yet,
+  // and that is the file you chose". It was honest about a real gap --
+  // `loadResumeFile` could resolve only `resumes.id`, and a
+  // `tailored_resumes.id` is not in that table -- and building the
+  // attachment was out of 988c9c9's scope.
   //
-  // What this does is make the gap say its own name. Without it the
-  // prefixed id reaches `findResumeFileForUser`, which would either fail to
-  // parse it as a uuid (a raw 22P02 out of Postgres) or, if the prefix were
-  // ever stripped, miss silently and report "the resume the plan chose is
-  // no longer there" -- a sentence about the wrong thing entirely. That is
-  // exactly the confusion TAILORED_RESUME_OPTION_VALUE_PREFIX exists to
-  // prevent, so this is the consumer it was written for.
+  // WHY ITS REMOVAL IS THE FIX AND NOT THE LOSS OF A SAFETY NET. The guard
+  // fired HERE, at the resume control, and `fill` applies entries in
+  // INVENTORY ORDER -- so by the time it fired the user's real name, email
+  // and every other resolved answer were already typed into the employer's
+  // live form, and the job then abandoned the page mid-way. Nothing was
+  // submitted (the boundary is `submit`'s, and it was never reached), but
+  // "the job fails" undersells it: a real employer received a half-filled
+  // application attempt carrying her personal data. A refusal that costs
+  // that much is worth removing by making the thing work, which is what
+  // `a15cda7` did.
   //
-  // NO LONGER UNREACHABLE BY POLICY -- updated 2026-12-30 by `fbf4c11`.
-  // The claim that used to stand here was "`AUTOMATE_ALLOWLIST = []`, so
-  // `fill` never runs against a real destination", and that list is gone:
-  // every destination that is not `never` now answers `automate`
-  // (../ats/policy.ts). `fill` runs for a `submit_on_behalf` user, with the
-  // user present, on any destination that is not refused.
+  // WHERE THE ID SPACES ARE TOLD APART NOW: ./index.ts's `loadResumeFile`,
+  // which routes on the prefix and asks `findTailoredResumeFileForUser`
+  // for the other table. The distinction the prefix exists for is intact --
+  // it is a ROUTE rather than a refusal, and a prefixed id still never
+  // reaches `findResumeFileForUser`. NOTHING ELSE IN THIS FILE KNOWS ABOUT
+  // EITHER ID SPACE, which is the property to preserve: `attachResume`
+  // takes an id from the plan and asks for its bytes, and the one place
+  // that knows which table an id lives in is the one place that reads
+  // tables.
   //
-  // **NO GATES REMAIN. THIS BRANCH IS LIVE AS OF 2026-12-31 (`ca53c77`).**
-  // What stood here said "one gate remains, and it is `userPresence` -- the
-  // constant `"absent"` in ./index.ts, which `ca53c77` dissolves", i.e. one
-  // ticket away. That ticket landed: production answers `"present"` because
-  // Nicole decided presence is the user's own queue or Resume press. So the
-  // error below is one a real user can see TODAY, and the shape of it is
-  // worth naming because it is reachable by an ordinary choice rather than
-  // by a bug: a user whose application has a current tailored resume is
-  // ALWAYS asked which file to send (`chooseResume`, ticket 0c08b43), the
-  // tailored one is offered FIRST and may be marked the recommendation --
-  // and choosing it lands exactly here, failing the job pre-submit with
-  // "ApplyBot cannot attach a resume tailored for this job yet". Nothing
-  // about that is new; what is new is that it is no longer unreachable, so
-  // treat it as the live gap it is rather than a guard. Do NOT rest an
-  // unreachability claim on "prepare_only is the only live mode" either:
-  // that premise was retired on 2026-12-27 when Nicole reversed the
-  // prepare-only posture (`a98738f` comment #2, `fbf4c11`).
-  if (chosen.resumeId.startsWith(TAILORED_RESUME_OPTION_VALUE_PREFIX)) {
-    throw new ControlNotOperableError(
-      control.controlId,
-      control.visibleLabel,
-      "ApplyBot cannot attach a resume tailored for this job yet, and that is the file you chose",
-    );
-  }
-  const file = await deps.loadResumeFile(job.userId, chosen.resumeId);
+  // AND THERE IS NO PLAN-TIME REFUSAL EITHER, deliberately. The question
+  // `a15cda7` asked was whether the check belongs in `chooseResume` or
+  // `buildFillPlan` instead of here -- cheaper, and before the first
+  // keystroke. The answer is that there is no check: with the attachment
+  // built, a tailored choice is attachable, so a guard anywhere would be
+  // dead code asserting a gap that no longer exists. The one refusal still
+  // reachable below -- "no longer there" -- is the resume row having
+  // vanished between `plan` and `fill`, which is a genuine race, is
+  // identical for both id spaces, cannot be known earlier, and predates
+  // this ticket.
+  const file = await deps.loadResumeFile(job, chosen.resumeId);
   if (file === null) {
     throw new ControlNotOperableError(
       control.controlId,

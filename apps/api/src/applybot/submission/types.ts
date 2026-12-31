@@ -160,11 +160,17 @@ export interface StoredAnswers {
  * "wrong table". Prefixed, a consumer that has not been taught about
  * tailored resumes fails visibly instead.
  *
- * LIVES HERE SINCE TICKET 988c9c9 (it was in ./index.ts) for one reason:
- * ./fill.ts is now a consumer of it -- it refuses a tailored choice by name
- * -- and ./index.ts imports ./fill.ts, so a constant in ./index.ts would
- * have made that a cycle. Still re-exported from ./index.ts by its
- * `export * from "./types.js"`, so every existing importer is unaffected.
+ * LIVES HERE SINCE TICKET 988c9c9 (it was in ./index.ts). The reason given
+ * then was that ./fill.ts had become a consumer -- it refused a tailored
+ * choice by name -- and ./index.ts imports ./fill.ts, so the constant could
+ * not live in ./index.ts without a cycle. **`a15cda7` deleted that refusal,
+ * so that particular cycle is gone**, and this constant stays here anyway:
+ * ./index.ts is the consumer now (its `loadResumeFile` routes on the
+ * prefix), ./types.ts is where the submission module's shared vocabulary
+ * belongs, and moving it back would make an id-space marker live in the same
+ * file as one of the two things it keeps apart. Still re-exported from
+ * ./index.ts by its `export * from "./types.js"`, so every importer is
+ * unaffected either way.
  */
 export const TAILORED_RESUME_OPTION_VALUE_PREFIX = "tailored:";
 
@@ -198,6 +204,26 @@ export type ResumeChoice =
   /** More than one, so ApplyBot does not pick (design §8, candidate 5). */
   | { kind: "ask"; question: ApplyJobQuestionDraft };
 
+/**
+ * Who, and for which application, a resume file is being loaded FOR
+ * (ticket `a15cda7`).
+ *
+ * The user alone was enough while only `resumes.id` could be resolved --
+ * that table has a `user_id` column of its own. A `tailored_resumes` row
+ * does not: it belongs to a user only through `applications.user_id`, and
+ * it was written against ONE posting whose employer its text names. So the
+ * application is both how ownership is established and the scope that stops
+ * a file tailored for one employer being sent to another.
+ *
+ * A strict subset of `ClaimedApplyJob` on purpose, the same way
+ * `ResumeChoiceContext` is: nothing about loading a file depends on the
+ * lease, the attempt or the URL.
+ */
+export interface ResumeFileContext {
+  userId: string;
+  applicationId: string;
+}
+
 /** The resume's bytes, loaded in `fill` and never earlier. */
 export interface ResumeFile {
   fileName: string;
@@ -229,7 +255,25 @@ export interface SubmissionDependencies {
    * lives on the job -- see `ResumeChoiceContext`.
    */
   chooseResume(job: ResumeChoiceContext): Promise<ResumeChoice>;
-  loadResumeFile(userId: string, resumeId: string): Promise<ResumeFile | null>;
+  /**
+   * The bytes of the file `chooseResume` settled on, by the id it settled
+   * on -- WHICHEVER OF THE TWO ID SPACES THAT ID IS IN (ticket `a15cda7`).
+   *
+   * TAKES A CONTEXT OBJECT, NOT `(userId, resumeId)`, AND THAT IS THIS
+   * TICKET'S CHANGE TO THIS LINE. A `tailored:`-prefixed id names a row in
+   * `tailored_resumes`, which belongs to an APPLICATION -- so resolving one
+   * needs the application, and the base path needs it for nothing. Three
+   * positional strings would have been the cheaper edit and the wrong one:
+   * every pre-existing fake of this dependency was written
+   * `(userId, resumeId)`, so inserting a third string in the middle would
+   * have left each of them reading an applicationId as a resumeId, type-
+   * checking cleanly and silently asking the wrong question. An object
+   * makes each of those a compile error instead.
+   *
+   * `ClaimedApplyJob` satisfies it structurally, which is what the one
+   * production call site (./fill.ts's `attachResume`) passes.
+   */
+  loadResumeFile(job: ResumeFileContext, resumeId: string): Promise<ResumeFile | null>;
   /**
    * The pay range stored for THIS posting (design §4.4), or null when none
    * was captured -- a tracker import and a hand-added application have no
