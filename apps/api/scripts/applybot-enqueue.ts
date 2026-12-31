@@ -4,15 +4,20 @@
 //   pnpm --filter @friendly-job-finder/api applybot:enqueue <userId> <applicationId>
 //
 // IT IS NO LONGER A STOPGAP, AND SAYING SO WAS THE PROBLEM (ticket
-// `a492791`). This header read: "The real entry point will be the 'Apply
-// with ApplyBot' button; until then this is the way to put a job on the
-// queue for the worker to pick up." That button has existed for a long time,
-// so the sentence described a build state that had already ended -- the
-// exact class of claim `fbf4c11` took the word "yet" out of a user-facing
-// refusal for. What this script is NOW is an operator debugging affordance,
-// permanently: it reproduces plan behaviour against a real posting without
-// starting a browser session, which is genuinely useful and is not what the
-// button is for.
+// `a492791`). This header used to name the "Apply with ApplyBot" button as
+// the entry point that WOULD one day exist, and this script as the way in
+// meanwhile. That button has existed for a long time, so the sentence
+// described a build state that had already ended -- the exact class of claim
+// `fbf4c11` took the word "yet" out of a user-facing refusal for. The
+// retired sentence is quoted in full in `a492791`'s record and deliberately
+// NOT reproduced here: test/applybot-enqueue-script.test.ts bans both of its
+// halves outright and cannot tell a quotation from a claim, which is the
+// right trade for a file whose self-description is the thing being pinned.
+//
+// What this script IS, permanently, is an operator debugging affordance: it
+// reproduces plan behaviour against a real posting without starting a
+// browser session, which is genuinely useful and is not what the button is
+// for.
 //
 // WHAT IT CANNOT DO, AND WHY THAT IS NOT A LIMITATION TO ROUTE AROUND.
 // The row this inserts is marked `origin = 'operator'`

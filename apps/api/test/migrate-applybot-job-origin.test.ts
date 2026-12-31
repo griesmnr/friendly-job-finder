@@ -163,7 +163,10 @@ describe("applybot_jobs.origin (ticket a492791)", () => {
       // rollback through, even though the row and its 'operator' value are
       // both still in the table.
       await pool.query(
-        `UPDATE ${s}.applybot_jobs SET status = 'succeeded', phase = 'navigating', finished_at = now() WHERE origin = 'operator'`,
+        `UPDATE ${s}.applybot_jobs
+            SET status = 'succeeded', phase = 'navigating',
+                started_at = now(), finished_at = now()
+          WHERE origin = 'operator'`,
       );
       await migrate("down", { count: 1 });
       await expect(
