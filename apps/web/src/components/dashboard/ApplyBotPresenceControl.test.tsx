@@ -127,6 +127,20 @@ describe("ApplyBotPresenceControl", () => {
       "import(",
       "action=",
       "navigator",
+      // Added by the opus RE-review of ab799e1, each measured to kill a
+      // realistic mutant this list previously let through. These are
+      // STORAGE and NAVIGATION rather than network, which is the category
+      // the first list missed entirely: localStorage persisting the press
+      // (which ticket 6dbe783 edits this component next and might plausibly
+      // reach for -- and which this ticket's scope forbids outright),
+      // `document.location.href =` as the assignment form that `window.open`
+      // does not cover, and a cookie, which travels to the server on any
+      // same-origin request.
+      "localStorage",
+      "sessionStorage",
+      "indexedDB",
+      "document.cookie",
+      "location",
     ]) {
       expect(source, `ApplyBotPresenceControl.tsx references ${forbidden}`).not.toContain(
         forbidden,
