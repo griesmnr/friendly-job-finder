@@ -438,12 +438,20 @@ describe("ApplicationPreferencesPage", () => {
     // form of the exact same sentence (`won't submit`) is correctly killed.
     // Likewise a needle with a doubled space against single-spaced copy.
     // THE CONSTRAINT: every entry here must already be ASCII-apostrophe,
-    // single-spaced, straight-quoted -- i.e. already equal to its own fold
-    // under `pasteFold` below. `pasteFold` is the common subset of both
-    // readers' normalisation (curly-quote folding + whitespace collapse);
-    // it is NOT a third reader and must not be used to mutate an entry at
-    // scan time -- it exists only so this file can assert the constraint
-    // against itself, in the self-check test immediately below this array.
+    // single-spaced, straight-quoted, and free of invisible Unicode "Cf"
+    // characters -- i.e. already equal to its own fold under `pasteFold`
+    // below. `pasteFold` is the UNION of every reader's normalisation, NOT
+    // their common subset: a needle has to survive EVERY reader's fold to
+    // stay matchable, so `pasteFold` must apply every step ANY reader
+    // applies, including a step only one reader happens to use (the
+    // rendered-text reader strips `\p{Cf}`; the source-text reader does
+    // not). Taking the subset instead of the union is exactly how a needle
+    // carrying a pasted invisible character used to pass this file's own
+    // self-check while being dead in both scanners -- see the self-check
+    // test immediately below this array, which now guards against that.
+    // `pasteFold` is NOT a third reader and must not be used to mutate an
+    // entry at scan time -- it exists only so this file can assert the
+    // constraint against itself.
     // ======================================================================
     const RETIRED_CLAIMS = [
       "never submits an application for you",
@@ -463,6 +471,12 @@ describe("ApplicationPreferencesPage", () => {
     /** The paste-safety fold: HAZARD B above, not a third reader. */
     const pasteFold = (s: string): string =>
       s
+        // First step, deliberately: strips exactly what the rendered-text
+        // reader's own `\p{Cf}` strip removes from the haystack, so a
+        // needle carrying a pasted invisible character (e.g. U+200B) does
+        // not read as "already paste-safe" while still being dead in both
+        // scanners.
+        .replace(/\p{Cf}/gu, "")
         .replace(/[\u2018\u2019]/g, "'")
         .replace(/[\u201c\u201d]/g, '"')
         .replace(/\s+/g, " ")
@@ -475,9 +489,28 @@ describe("ApplicationPreferencesPage", () => {
       // other.
       expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
 
+      // THE SELF-CHECK NEEDS ITS OWN GUARD, found by an `opus` re-review:
+      // `expect(retired).toBe(pasteFold(retired))`, below, compares a
+      // value to a function of ITSELF, so it holds for any identity-like
+      // fold -- including a neutered `pasteFold` that folds nothing at
+      // all. Measured: neutering `pasteFold` to `(s) => s` while adding a
+      // curly-apostrophe needle left this test, and the whole suite,
+      // green (57/57). So that loop is not itself evidence `pasteFold`
+      // folds anything; this fixed, independent assertion is what makes
+      // it evidence -- pinned to an input the loop above never controls,
+      // and exercising two fold steps at once (curly-apostrophe fold AND
+      // whitespace collapse). The apostrophe below is a real U+2019
+      // character typed into the source, not a `’` escape: an
+      // escape would only test JS string decoding, not the fold itself.
+      expect(pasteFold("a’b  c")).toBe("a'b c");
+
       // HAZARD B: every entry must already equal its own paste-safety fold
-      // -- a curly apostrophe or doubled space in the array itself would
-      // make that entry permanently unmatchable by either reader.
+      // -- a curly apostrophe, doubled space, or invisible Unicode "Cf"
+      // character in the array itself would make that entry permanently
+      // unmatchable by either reader. (`pasteFold` strips `\p{Cf}` as its
+      // first step for exactly this reason -- see `pasteFold`'s own
+      // comment, above, for the hole that left open before that step
+      // existed.)
       for (const retired of RETIRED_CLAIMS) {
         expect(retired, `needle not paste-safe: ${JSON.stringify(retired)}`).toBe(
           pasteFold(retired),
