@@ -661,6 +661,8 @@ function fakeJob(overrides: Partial<ClaimedApplyJob> = {}): ClaimedApplyJob {
     leaseId: "00000000-0000-4000-8000-000000000004",
     attempt: 1,
     jobUrl: null,
+    // `a492791`: see test/applybot-plan-and-fill.test.ts's `fakeJob`.
+    origin: "user",
     ...overrides,
   };
 }

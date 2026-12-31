@@ -159,6 +159,41 @@ export interface ApplyJobResult {
   httpStatus: number | null;
 }
 
+/**
+ * WHO PUT THIS ROW ON THE QUEUE (ticket `a492791`, column added by migration
+ * 1799700000000).
+ *
+ *   `'user'`     -- a signed-in user pressed "Apply with ApplyBot" on their
+ *                   own application. The authenticated route
+ *                   (src/applications/routes.ts) is the only thing in this
+ *                   codebase that passes it.
+ *   `'operator'` -- somebody typed a user's id at a command line
+ *                   (scripts/applybot-enqueue.ts). There is no press behind
+ *                   it, and "the user" and "whoever asked" are not the same
+ *                   person.
+ *
+ * THIS IS NOT A LABEL FOR REPORTING. It is read per job by
+ * `buildSubmissionDependencies`'s `userPresence`
+ * (../submission/index.ts), which answers `"absent"` for anything that is
+ * not `'user'` -- so an operator-originated job plans, records what it
+ * would answer, and stops, exactly as a `prep_only` job does. It never
+ * reaches `fill` and therefore never reaches `submit`.
+ *
+ * WHY A ROW COLUMN RATHER THAN A CHECK IN THE SCRIPT. A guard in
+ * `scripts/applybot-enqueue.ts` protects `scripts/applybot-enqueue.ts`. The
+ * failure this exists to stop is a SECOND script, written later, by someone
+ * reproducing a bug -- "enqueue a job to reproduce the issue" is an
+ * ordinary instruction, and this repository runs agents against it
+ * routinely. A row that cannot submit is still a row that cannot submit
+ * however it was created.
+ *
+ * `'user'` IS THE ONLY VALUE THAT CAN CAUSE A REAL SUBMISSION TO A REAL
+ * EMPLOYER. Passing it from anywhere other than an authenticated route
+ * means asserting that a specific human pressed a specific button, which
+ * nothing outside a request can honestly claim.
+ */
+export type ApplyJobOrigin = "user" | "operator";
+
 export interface ApplyJob {
   id: string;
   userId: string;
@@ -200,6 +235,18 @@ export interface ClaimedApplyJob {
   attempt: number;
   /** NULL when the application has no job_url; the worker fails the job. */
   jobUrl: string | null;
+  /**
+   * Who put this row on the queue (see `ApplyJobOrigin`). Read inside the
+   * same locked statement that claims the row, and carried here rather than
+   * re-queried, so `userPresence` is a pure function of the claimed row and
+   * cannot answer about a different row than the one being worked.
+   *
+   * REQUIRED, NOT OPTIONAL, AND THAT IS DELIBERATE. Every construction site
+   * -- production's claim and every fake in the suite -- has to say which
+   * kind of row it is pretending to be, so "a user pressed this" is never
+   * something a literal gets for free by omission.
+   */
+  origin: ApplyJobOrigin;
 }
 
 interface ApplyJobRow {
@@ -316,18 +363,43 @@ export type EnqueueOutcome =
  * does not exist. ON CONFLICT against the one-active-per-application
  * partial index makes a repeat click return the existing job instead of
  * queuing a second application.
+ *
+ * `origin` IS REQUIRED AND HAS NO DEFAULT HERE (ticket `a492791`). It is the
+ * only thing that decides whether the row this inserts can ever reach the
+ * fill phase, and therefore whether it can end with a real application sent
+ * to a real employer -- so no caller gets to arrive at that by not thinking
+ * about it. `'user'` is an assertion that a signed-in human pressed a
+ * button, which only an authenticated request can honestly make; everything
+ * else is `'operator'`. See `ApplyJobOrigin` above for the argument, and
+ * ../submission/index.ts's `userPresence` for where the value is read.
+ *
+ * THE DATABASE DEFAULT IS THE OTHER WAY ROUND, ON PURPOSE -- migration
+ * 1799700000000 leaves `origin` defaulting to `'operator'` -- so a row that
+ * reaches the table without coming through this function is the kind that
+ * cannot submit. The required parameter and that default are the same
+ * decision at two layers and neither is redundant: this one is a compile
+ * error, that one covers raw SQL.
+ *
+ * THE RE-READ BELOW DOES NOT FILTER ON `origin`, and that is not an
+ * oversight. A second press on an application that already has an active
+ * operator-originated job must report THAT job, not insert a parallel one --
+ * the one-active-per-application index would refuse the insert anyway, and
+ * returning `not-found` for a job that plainly exists would be a lie. What
+ * the row's origin controls is whether it can fill, which is decided when it
+ * is claimed, not here.
  */
 export async function enqueueApplyJob(
   userId: string,
   applicationId: string,
+  origin: ApplyJobOrigin,
 ): Promise<EnqueueOutcome> {
   const pool = getPool();
   const inserted = await pool.query<ApplyJobRow>(
-    `INSERT INTO applybot_jobs (user_id, application_id)
-     SELECT user_id, id FROM applications WHERE id = $2 AND user_id = $1
+    `INSERT INTO applybot_jobs (user_id, application_id, origin)
+     SELECT user_id, id, $3::text FROM applications WHERE id = $2 AND user_id = $1
      ON CONFLICT (application_id) WHERE status IN (${ACTIVE_STATUS_SQL}) DO NOTHING
      RETURNING ${JOB_COLUMNS}`,
-    [userId, applicationId],
+    [userId, applicationId, origin],
   );
   if (inserted.rows.length > 0) {
     return { kind: "enqueued", job: mapJobRow(inserted.rows[0]) };
@@ -384,6 +456,11 @@ export async function enqueueApplyJob(
  *
  * job_url is read in the same statement, joined on BOTH application id and
  * user id, so a job can only ever open its own user's application URL.
+ *
+ * `origin` is read here too (ticket `a492791`), for the same reason and in
+ * the same statement: it decides whether this claim may ever reach the fill
+ * phase, and a value fetched by a later query would be a value about
+ * whatever the row says then rather than about the row that was locked.
  */
 export async function claimNextApplyJob(): Promise<ClaimedApplyJob | null> {
   try {
@@ -393,6 +470,7 @@ export async function claimNextApplyJob(): Promise<ClaimedApplyJob | null> {
       application_id: string;
       lease_id: string;
       attempts: number;
+      origin: ApplyJobOrigin;
       job_url: string | null;
     }>(
       `WITH next AS (
@@ -418,9 +496,9 @@ export async function claimNextApplyJob(): Promise<ClaimedApplyJob | null> {
              error = NULL,
              result = NULL
          FROM next WHERE j.id = next.id
-         RETURNING j.id, j.user_id, j.application_id, j.lease_id, j.attempts
+         RETURNING j.id, j.user_id, j.application_id, j.lease_id, j.attempts, j.origin
        )
-       SELECT c.id, c.user_id, c.application_id, c.lease_id, c.attempts, a.job_url
+       SELECT c.id, c.user_id, c.application_id, c.lease_id, c.attempts, c.origin, a.job_url
        FROM claimed c
        JOIN applications a ON a.id = c.application_id AND a.user_id = c.user_id`,
       [[...PRE_SUBMIT_PHASES]],
@@ -436,6 +514,12 @@ export async function claimNextApplyJob(): Promise<ClaimedApplyJob | null> {
       leaseId: row.lease_id,
       attempt: row.attempts,
       jobUrl: row.job_url,
+      // READ IN THE SAME LOCKED STATEMENT as everything else about this
+      // claim (ticket `a492791`). Not re-queried afterwards: a second read
+      // would be a second row-at-a-time decision about the same job, and
+      // this value is what stands between an operator-typed row and a real
+      // employer.
+      origin: row.origin,
     };
   } catch (err) {
     if ((err as { code?: unknown }).code === "23505") {

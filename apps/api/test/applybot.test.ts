@@ -90,7 +90,7 @@ async function addApplication(userId: string, jobUrl: string | null): Promise<st
 }
 
 async function enqueued(userId: string, applicationId: string): Promise<ApplyJob> {
-  const outcome = await enqueueApplyJob(userId, applicationId);
+  const outcome = await enqueueApplyJob(userId, applicationId, "user");
   if (outcome.kind !== "enqueued") {
     throw new Error(`expected enqueued, got ${outcome.kind}`);
   }
@@ -212,17 +212,17 @@ describe("applybot job queue", () => {
     const a = await makeUserWithApplication("https://example.com/a");
     const b = await makeUserWithApplication("https://example.com/b");
 
-    const first = await enqueueApplyJob(a.userId, a.applicationId);
+    const first = await enqueueApplyJob(a.userId, a.applicationId, "user");
     expect(first.kind).toBe("enqueued");
 
-    const again = await enqueueApplyJob(a.userId, a.applicationId);
+    const again = await enqueueApplyJob(a.userId, a.applicationId, "user");
     expect(again.kind).toBe("already-active");
     if (first.kind === "enqueued" && again.kind === "already-active") {
       expect(again.job.id).toBe(first.job.id);
     }
 
     // B's application, A's user id: refused, nothing inserted.
-    expect((await enqueueApplyJob(a.userId, b.applicationId)).kind).toBe("not-found");
+    expect((await enqueueApplyJob(a.userId, b.applicationId, "user")).kind).toBe("not-found");
     const count = await pool.query("SELECT count(*)::int AS n FROM applybot_jobs");
     expect(count.rows[0].n).toBe(1);
   });
@@ -233,7 +233,7 @@ describe("applybot job queue", () => {
     const claimed = await claimOne();
     expect(claimed.id).toBe(job.id);
     expect(await succeed(claimed)).toBe(true);
-    expect((await enqueueApplyJob(a.userId, a.applicationId)).kind).toBe("enqueued");
+    expect((await enqueueApplyJob(a.userId, a.applicationId, "user")).kind).toBe("enqueued");
   });
 
   it("runs at most one job per user at a time; other users' jobs are claimed around a busy user", async () => {

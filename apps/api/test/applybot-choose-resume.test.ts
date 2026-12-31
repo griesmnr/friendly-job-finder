@@ -710,7 +710,7 @@ async function pausedJob(options: {
   applicationId: string;
   questions: readonly { text: string; answer?: unknown; options?: readonly string[] }[];
 }): Promise<{ id: string; userId: string; applicationId: string }> {
-  const enqueued = await enqueueApplyJob(options.userId, options.applicationId);
+  const enqueued = await enqueueApplyJob(options.userId, options.applicationId, "user");
   if (enqueued.kind !== "enqueued") throw new Error(`fixture: got ${enqueued.kind}`);
   const claimed = await claimNextApplyJob();
   if (claimed === null) throw new Error("fixture: claimNextApplyJob found nothing");

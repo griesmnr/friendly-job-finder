@@ -552,7 +552,7 @@ describe("applybot worker with the sandbox required but unavailable", () => {
       role: "Engineer",
       jobUrl: "https://example.com/job",
     });
-    const outcome = await enqueueApplyJob(user.id, app.id);
+    const outcome = await enqueueApplyJob(user.id, app.id, "user");
     expect(outcome.kind).toBe("enqueued");
     const jobId = outcome.kind === "enqueued" ? outcome.job.id : "";
     const worker = createApplyBotWorker({

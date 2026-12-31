@@ -267,11 +267,44 @@ export function buildSubmissionDependencies(options: {
      * resume is the presence signal, and we should have it queue and run
      * again when somebody hits resume."
      *
-     * SO IT IS `"present"`, AND NOT BECAUSE MEASURING WAS GIVEN UP ON.
-     * Nothing here observes a screen and nothing here claims to. What
-     * changed is WHAT PRESENCE MEANS, and Nicole is the one who changed it:
-     * presence is a GESTURE THE USER HAS ALREADY MADE, not a fact about a
-     * browser tab.
+     * SO IT IS `"present"` FOR A ROW A USER PRESSED FOR, AND NOT BECAUSE
+     * MEASURING WAS GIVEN UP ON. Nothing here observes a screen and nothing
+     * here claims to. What changed is WHAT PRESENCE MEANS, and Nicole is the
+     * one who changed it: presence is a GESTURE THE USER HAS ALREADY MADE,
+     * not a fact about a browser tab.
+     *
+     * **IT IS NO LONGER A CONSTANT (2026-12-31, ticket `a492791`), AND THE
+     * REASON IS THE ENUMERATION BELOW RATHER THAN A NEW PRINCIPLE.** What
+     * stood here was `return "present"` for every claimed job, justified by
+     * (1)-(3) -- every row exists because somebody asked for it. Caller (1b)
+     * in that list, the operator CLI, is the one where "the user" and
+     * "whoever asked" are different people, and `ca53c77` named it as such
+     * while making the constant true of the other callers. Once the fill
+     * gate opened, a row that CLI created became indistinguishable from one
+     * she pressed for: claimed, filled, and SUBMITTED to a real employer on
+     * her behalf with nobody having pressed anything. "Enqueue a job to
+     * reproduce the issue" is an ordinary thing to tell an agent, and this
+     * repository runs agents against it constantly.
+     *
+     * So the gesture is now READ OFF THE ROW rather than assumed of the
+     * queue: `applybot_jobs.origin` (migration 1799700000000) records which
+     * caller inserted it, `claimNextApplyJob` reads it inside the same
+     * locked statement, and this function answers `"absent"` for anything
+     * that is not `'user'`. ../jobs.ts's `ApplyJobOrigin` carries the
+     * argument for why the distinction is stored on the row instead of
+     * checked in the script.
+     *
+     * NOTHING IN `permissionFor` CHANGED, and that is the point of doing it
+     * here. The refusal an operator-originated job gets is the presence
+     * branch that was already there, with the reason sentence `ca53c77`
+     * already rewrote to be a claim about THIS RUN -- "ApplyBot could not
+     * confirm you asked for this particular run, so it read the form and
+     * wrote down what it would answer without typing anything into it."
+     * That sentence is not merely survivable for an operator row, it is
+     * exactly and literally true of one, and this is the first caller that
+     * ever makes it render. The comment one file over predicted this shape
+     * precisely -- "the branch a future presence rule switches back on by
+     * changing one dependency and no logic here".
      *
      * That is checkable rather than hopeful, and the check is worth stating
      * exactly, because the obvious version of it is wrong -- an earlier
@@ -285,7 +318,10 @@ export function buildSubmissionDependencies(options: {
      *      authenticated route behind the button (src/applications/
      *      routes.ts) -- and `scripts/applybot-enqueue.ts`, an OPERATOR CLI
      *      (`pnpm applybot:enqueue <userId> <applicationId>`) with no user
-     *      press behind it at all.
+     *      press behind it at all. **Those two callers now pass different
+     *      `origin` values** (`a492791`): the route `'user'`, the CLI
+     *      `'operator'`, and `enqueueApplyJob`'s third parameter is
+     *      required so a third caller has to choose.
      *   2. RESUME DOES NOT INSERT. `resumeApplyJob` (../jobs.ts) is an
      *      `UPDATE ... SET status='queued', phase='queued'` on the row that
      *      already exists, guarded on `submit_attempted_at IS NULL` and a
@@ -305,8 +341,15 @@ export function buildSubmissionDependencies(options: {
      * for a CLAIMED job, "the user asked for this run" is a property of how
      * the row came to exist rather than an inference about a human at a
      * screen -- with the operator CLI as the one caller where "the user"
-     * and "whoever pressed" can differ, which is a property of that script
-     * and not of this value.
+     * and "whoever pressed" can differ.
+     *
+     * **THAT LAST CLAUSE USED TO END "which is a property of that script
+     * and not of this value", AND `a492791` MADE IT A PROPERTY OF THIS
+     * VALUE.** It is retired rather than deleted because the sentence was
+     * the honest description of a one-day state and reads, now, as the
+     * ticket that followed it: if the difference between those two callers
+     * is real, then the thing that decides whether a form gets filled has
+     * to be able to see it. Stored on the row is where it can.
      *
      * WHAT THIS TURNS ON, SAID PLAINLY BECAUSE IT IS THE LARGEST STATE
      * CHANGE IN THIS PROJECT. This was the last of `permissionFor`'s four
@@ -351,12 +394,27 @@ export function buildSubmissionDependencies(options: {
      *
      * It stays a per-job async function rather than collapsing into a
      * literal, for the reason it always was one: the question `8452607`
-     * raised and this ticket deliberately does NOT answer -- presence at
+     * raised and `ca53c77` deliberately does NOT answer -- presence at
      * the moment ApplyBot SUBMITS, which may be minutes after the user
      * walked away -- is answered by replacing this body, and nothing else.
+     * `a492791` is the first ticket to take that up on it, and it needed
+     * the parameter and nothing more.
+     *
+     * STILL `async` THOUGH IT NOW AWAITS NOTHING. The value is already on
+     * the claimed row, read in the statement that locked it, so this needs
+     * no query of its own -- and a presence rule that does (an expiry on
+     * the press, a per-job clearance row) is the next thing to land in this
+     * body. The signature is the seam; narrowing it to a synchronous
+     * function would have to be widened back.
      */
-    async userPresence() {
-      return "present";
+    async userPresence(job) {
+      // THE ONLY VALUE THAT PERMITS A FILL. Written as "is it 'user'"
+      // rather than "is it not 'operator'" deliberately: a third origin
+      // added later -- an admin tool, an imported backlog, a scheduler --
+      // reads as absent until somebody decides otherwise, instead of
+      // inheriting permission to submit on a user's behalf by not being
+      // the one value that was spelled out.
+      return job.origin === "user" ? "present" : "absent";
     },
   };
 }

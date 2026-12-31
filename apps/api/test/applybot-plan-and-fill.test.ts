@@ -277,6 +277,10 @@ function fakeJob(overrides: Partial<ClaimedApplyJob> = {}): ClaimedApplyJob {
     leaseId: "00000000-0000-4000-8000-000000000004",
     attempt: 1,
     jobUrl: null,
+    // `a492791`: a fake job stands in for one a user pressed for, which is
+    // what every test in this file is about. An override can say
+    // `"operator"` to exercise the refusal instead.
+    origin: "user",
     ...overrides,
   };
 }

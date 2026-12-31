@@ -309,7 +309,7 @@ async function seedUser(email: string, applicationCount: number): Promise<string
     // path already exists, so there is no reason to bypass it.
     expect((await recordPostingClick(user.id, app.id, "dashboard_row")).ok).toBe(true);
     // One queued ApplyBot job per application (ticket fb67794).
-    expect((await enqueueApplyJob(user.id, app.id)).kind).toBe("enqueued");
+    expect((await enqueueApplyJob(user.id, app.id, "user")).kind).toBe("enqueued");
   }
   // One fill plan and one outstanding question per ApplyBot job (ticket
   // a7c7578), so every table in TABLES really has rows for a seeded user --
