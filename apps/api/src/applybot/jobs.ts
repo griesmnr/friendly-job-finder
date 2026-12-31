@@ -1111,10 +1111,23 @@ export async function listApplyJobsNeedingInputForUser(userId: string): Promise<
  * because `queuedCount`/`runningCount` are just numbers with no
  * application attached. Same `queued`/`running`-only scope as the counts
  * above, for the same reason: a `needs_human` application isn't "already
- * queued", it's stuck, and it keeps offering its OWN "Apply with
- * ApplyBot" button disabled-free so the user can see the 409 and go
- * resolve it in "Needs your input" -- this field must not disable that
- * row's button by mistake.
+ * queued", it's stuck.
+ *
+ * THAT SCOPE IS UNCHANGED, BUT ITS LAST CLAUSE IS RETIRED (ticket
+ * 3aa8f47). This comment used to go on: "and it keeps offering its OWN
+ * 'Apply with ApplyBot' button disabled-free so the user can see the 409
+ * and go resolve it in 'Needs your input' -- this field must not disable
+ * that row's button by mistake." Nicole's own dogfooding overruled that:
+ * "those should be disabled whenever any of them are involved in the apply
+ * bot." A button whose only outcome is a 409 is the clickable-but-does-
+ * nothing shape c5a5100 removed elsewhere, and "press it to find out" is
+ * not how the state should be discovered.
+ *
+ * What did NOT change is this function: disabling a `needs_human` row is
+ * NOT done by widening these counts -- that would report the bot as busy
+ * while it is doing nothing, which is the asymmetry b3235ef and 78a59aa
+ * both settled. It is done by findActiveApplyBotJobsForApplications below,
+ * scoped to ACTIVE_STATUSES, carried on each row of GET /applications.
  */
 export async function getApplyBotQueueStatusForUser(
   userId: string,
