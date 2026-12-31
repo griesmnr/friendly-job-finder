@@ -474,6 +474,17 @@ default.
   legal reasons."* So submit-on-behalf means *fill everything fillable, pause
   at the attestation, the user clears it, then submit*. Not unattended
   end-to-end submission, and on most real postings it never will be.
+  **Corrected 2026-12-30 (`3d38caf`, `opus` review): both halves of that
+  sentence were wrong, not only "then submit."** `fill` pauses on ANY
+  unanswered question before it writes anything, so on a posting with a
+  required attestation ApplyBot types and attaches *nothing* — the
+  employer's page sees exactly what `prep_only` would show it, though the
+  job itself ends `needs_human` with a card to clear, not `succeeded`. And
+  the pause does not end the job; it leaves the row resumable (§5.3), but
+  no browser session stays open for the user to step into — so they
+  finish that application themselves, in their own browser. Her
+  decision to let ApplyBot submit is unchanged — only the mechanics were
+  wrong. See `docs/applybot-form-filling.md` §7.4 for the code.
 - **The write-once `submit_attempted_at` trigger** (migration
   `1798700000000`, `ENABLE ALWAYS`) guarantees at most ONE submit attempt per
   application. **This decision makes that guarantee more important, not less.

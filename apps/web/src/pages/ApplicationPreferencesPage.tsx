@@ -547,8 +547,9 @@ export default function ApplicationPreferencesPage() {
                   What it will not do, whichever you pick.
                 </strong>{" "}
                 It will never tick "I have read and agree", or any other box where you confirm
-                something -- you haven't read it, so it stops and hands you that last click. There
-                is exactly one exception: a box that asks only whether you consent to a background
+                something -- you haven't read it, so it stops there, before typing or attaching
+                anything, and you finish that whole application yourself, in your own browser.
+                There is exactly one exception: a box that asks only whether you consent to a background
                 check, and only when you have already ticked "I consent to background checks"
                 further down this page. If that box bundles anything else into the same sentence --
                 a drug screen, a credit check, contacting your current employer or your references

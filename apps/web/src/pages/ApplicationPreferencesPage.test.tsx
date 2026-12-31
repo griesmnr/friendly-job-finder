@@ -349,6 +349,18 @@ describe("ApplicationPreferencesPage", () => {
         // 1798700000000).
         expect(text).toContain('It will never tick "I have read and agree"');
 
+        // 3a-pre. PINNED BY `3d38caf`'s `opus` review, after this page's own
+        // "hands you that last click" (paired with "types your answers into
+        // the real form, attaches your resume and presses Submit for you"
+        // two paragraphs up) read as "does everything else and hands it to
+        // you finished" -- which is false on a posting with a required
+        // attestation, because `fill.ts` step 6 pauses before anything is
+        // typed. The replacement says plainly that nothing gets typed or
+        // attached on such a posting, and that the user finishes the WHOLE
+        // thing themselves -- the same claim §7.4 makes about the code.
+        expect(text).toContain("before typing or attaching anything");
+        expect(text).toContain("you finish that whole application yourself, in your own browser");
+
         // 3a. THE ONE EXCEPTION, AND ITS THREE CONDITIONS -- pinned because
         // the sentence above over-claimed until the `fable` review of
         // `fbf4c11` caught it, and because a denylist cannot express "the
@@ -480,6 +492,12 @@ describe("ApplicationPreferencesPage", () => {
         "never types anything into a page",
         "ApplyBot never submits",
         "does not submit anything to anyone",
+        // Added by `3d38caf`'s `opus` review: paired with the fill-and-submit
+        // paragraph above it on this same page, "hands you that last click"
+        // reads as "did everything else, one click left" -- false on a
+        // posting with a required attestation, where nothing is typed or
+        // attached at all (see fill.ts step 6, and §7.4's correction).
+        "hands you that last click",
       ]) {
         const offenders = files.filter((file) => readable(file).includes(retired));
         expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
