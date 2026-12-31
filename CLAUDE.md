@@ -1150,6 +1150,33 @@ unverifiable -- it is the swap BEHAVIOUR that rests on the body-phase probe
 above, and the name attached to it checks out too, independently, in under
 a second.
 
+### A vitest path relative to the REPO ROOT exits 1 and looks exactly like a red
+
+Added 2026-12-31, found by the `24214d7` reviewer against its own mutation
+runs. `pnpm --filter @friendly-job-finder/web exec vitest run <path>` runs with
+**`apps/web` as its cwd**, so a path written from the repo root
+(`apps/web/src/components/.../X.test.tsx`) matches nothing. Vitest then prints
+
+    No test files found, exiting with code 1
+
+and **exits 1 with no failures** -- which, in a mutation loop that reads exit
+status, is indistinguishable from the mutant being killed. Four consecutive
+runs came back "exit 1, noise 0" and had measured nothing at all.
+
+It was caught only because that reviewer also captured the failing line number
+and assertion text, and **both came back empty** -- a real failure has them.
+
+**The cheap guard: print the collected-test count beside the exit code in every
+mutation run**, and treat a run whose count is 0 as an instrument failure
+rather than a result. A real kill looks like `1 failed | 72 skipped (73)`; an
+instrument failure looks like `(0)`.
+
+Same family as the `ps | grep` and `-a`-less-grep traps above: **a check that
+cannot distinguish "the thing happened" from "my instrument saw nothing."** The
+direction is the dangerous one here -- it reports success for a mutation
+battery that never ran, and "a test that cannot fail is not evidence" assumes
+the test ran at all.
+
 ### `git apply` from a SUBDIRECTORY says "Skipped patch" and exits 0
 
 Added 2026-12-30, after it silently dropped Nicole's working-tree edit **twice
