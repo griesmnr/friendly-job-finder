@@ -774,9 +774,7 @@ export function ApplyBotNeedsInputSection({
                     <PlanSummary
                       jobId={job.jobId}
                       entries={job.plan.plan.entries}
-                      questionTexts={
-                        new Set(questions.map((question) => question.questionText))
-                      }
+                      questionTexts={new Set(questions.map((question) => question.questionText))}
                     />
                   ) : null}
 

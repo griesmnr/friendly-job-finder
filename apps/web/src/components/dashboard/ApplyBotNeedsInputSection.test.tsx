@@ -1376,9 +1376,7 @@ describe("ApplyBotNeedsInputSection", () => {
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
       fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
-      const choice = await screen.findByTestId(
-        "applybot-question-job-1-q-resume-choice-choice",
-      );
+      const choice = await screen.findByTestId("applybot-question-job-1-q-resume-choice-choice");
       const radios = choice.querySelectorAll("input[type=radio]");
       expect(radios).toHaveLength(2);
       fireEvent.click(radios[1]);
@@ -1478,9 +1476,7 @@ describe("ApplyBotNeedsInputSection", () => {
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
       fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
-      const choice = await screen.findByTestId(
-        "applybot-question-job-1-q-resume-choice-choice",
-      );
+      const choice = await screen.findByTestId("applybot-question-job-1-q-resume-choice-choice");
       fireEvent.click(choice.querySelectorAll("input[type=radio]")[1]);
       fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
 
@@ -1512,9 +1508,7 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(screen.getByTestId("applybot-save-answers-job-1").className).not.toContain(
         "bg-primary",
       );
-      expect(
-        screen.queryByTestId("applybot-resume-unavailable-job-1"),
-      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-resume-unavailable-job-1")).not.toBeInTheDocument();
 
       fireEvent.click(resume);
 
@@ -1554,9 +1548,7 @@ describe("ApplyBotNeedsInputSection", () => {
 
       fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
       expect(await screen.findByTestId("applybot-resume-job-1")).not.toBeDisabled();
-      expect(
-        screen.queryByTestId("applybot-resume-unavailable-job-1"),
-      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-resume-unavailable-job-1")).not.toBeInTheDocument();
       // And the exit the structural pause does have is untouched.
       expect(screen.getByTestId("applybot-abandon-job-1")).toBeInTheDocument();
     });
@@ -1599,8 +1591,9 @@ describe("ApplyBotNeedsInputSection", () => {
 
       fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
 
-      expect(await screen.findByTestId("applybot-question-job-1-q-first-choice")).
-        toBeInTheDocument();
+      expect(
+        await screen.findByTestId("applybot-question-job-1-q-first-choice"),
+      ).toBeInTheDocument();
       expect(
         screen.queryByTestId("applybot-question-job-1-q-second-choice"),
       ).not.toBeInTheDocument();
