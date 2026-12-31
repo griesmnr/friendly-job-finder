@@ -1,5 +1,6 @@
 import {
   APPLICATION_STATUSES,
+  type ApplicationApplyBotJobResponse,
   type ApplicationResponse,
   type ApplicationStatus,
   type ApplicationStatusEventResponse,
@@ -511,6 +512,78 @@ const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES
  * APPLY_FOR_ME_STATUSES's own doc comment gives.
  */
 const APPLY_MANUALLY_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
+
+/**
+ * WHY THE "Apply with ApplyBot" BUTTON IS DISABLED ON THIS ROW, as the
+ * words the button itself shows -- or null when nothing about ApplyBot
+ * blocks it (ticket 3aa8f47).
+ *
+ * NICOLE'S OWN REPORT, with three of her top jobs queued: "the other 3 are
+ * still allowing me to apply with apply bot... those should be disabled
+ * whenever any of them are involved in the apply bot." Pressing one
+ * answered 409 and looked like nothing happening.
+ *
+ * DISABLED, NEVER HIDDEN, and the label carries the reason. Both halves are
+ * deliberate and both are hers: "disabled" is the word she used, and a
+ * button that VANISHES from a row she queued thirty seconds ago reads as
+ * the row losing a capability rather than as the state it is in. Ticket
+ * bfd1536 is the precedent (she chose a disabled button carrying its own
+ * done-ness over a separate pill); ticket c5a5100 is the other half -- a
+ * bare greyed control that does not say why is the thing that ticket
+ * removed elsewhere.
+ *
+ * `activeApplyBotJob` (from GET /applications) is the AUTHORITATIVE source:
+ * it is scoped to the exact predicate of the one-active-per-application
+ * index, so it covers every state an enqueue would be refused for,
+ * including the two different `needs_human` cases.
+ *
+ * `isApplyBotQueuedForThisApplication` (from GET /applybot/jobs/queue,
+ * ticket c7b29e1) is kept as a SECOND, FASTER source rather than replaced,
+ * and dropping it would be a real regression: a press refreshes the queue
+ * endpoint immediately (`onApplyBotEnqueued`) but does NOT refetch the
+ * applications list, so between the press and the next list poll the queue
+ * read is the only thing that knows this row was just queued. It can only
+ * ever report `queued`/`running`, so it contributes the generic
+ * already-queued sentence and the authoritative field wins whenever both
+ * have an opinion.
+ */
+function applyBotRowBlockedReason(
+  activeJob: ApplicationApplyBotJobResponse | null | undefined,
+  isQueuedPerQueueEndpoint: boolean,
+): string | null {
+  if (activeJob != null) {
+    switch (activeJob.status) {
+      case "queued":
+        return "Already queued";
+      case "running":
+        return "ApplyBot is working on this";
+      default:
+        // `needs_human`, which is TWO different real situations told apart
+        // by `pastSubmitBoundary` -- see that field's doc comment in
+        // packages/shared. Collapsing them into one sentence is the exact
+        // bug b3235ef's review caught one layer down, at the enqueue
+        // route's error codes: the pre-submit pause really is answerable in
+        // "Needs your input", and the post-boundary one provably never
+        // appears there, so copy naming that section would be a dead end
+        // dressed up as an instruction.
+        //
+        // The post-boundary wording here says only what is true from this
+        // row -- that ApplyBot stopped and cannot queue it again -- and
+        // deliberately claims nothing about whether the application was
+        // submitted or what the user may do next. That state's own copy and
+        // actions are ticket 8d6db9b's subject (Nicole has already written
+        // the sentence for it), and this ticket must not pre-empt them; all
+        // it owes 8d6db9b is that the row stop offering an action whose
+        // only outcome is a 409.
+        return activeJob.pastSubmitBoundary
+          ? "ApplyBot stopped on this one"
+          : "ApplyBot needs your input";
+    }
+  }
+  // Only reachable in the window described above: queued/running per the
+  // queue endpoint, with the list response not yet refetched.
+  return isQueuedPerQueueEndpoint ? "Already queued" : null;
+}
 
 /**
  * Statuses "Tailor resume" is HIDDEN for (ticket 0483591) -- the terminal
@@ -1531,6 +1604,62 @@ export default function DashboardPage() {
   const applyBotQueueFirstReadRef = useRef(true);
 
   /**
+   * The application ids the PREVIOUS queue read reported as queued/running,
+   * or null before the first read has landed -- ticket 3aa8f47's review fix.
+   *
+   * WHAT IT IS FOR: noticing that a job has LEFT the queue. The row's
+   * authoritative ApplyBot state now rides GET /applications
+   * (`activeApplyBotJob`), and nothing on this page refetched that list when
+   * a job finished, failed or paused -- `refetchApplications` is driven only
+   * by the search-status poll loop and the job-description dialog. So a row
+   * whose job failed stayed disabled, reading "already queued", until a
+   * reload. That is a REGRESSION this ticket introduced: before it, the
+   * button's only per-row source was the queue read itself, which drops the
+   * id within one poll interval, so the retry path (job fails -> button
+   * comes back -> press again) worked. Her own dev data says that path is
+   * the common one, not an edge case: failure at `navigating` is her normal
+   * outcome.
+   *
+   * WHY THE ROW CANNOT JUST TRUST THE QUEUE INSTEAD, which is the obvious
+   * one-line fix and is wrong. When the queue stops naming an application
+   * while the list still says `queued`, the job became one of two things --
+   * terminal (enable the button) or `needs_human` (it must STAY disabled,
+   * since an enqueue still 409s). The queue endpoint reports
+   * `queued`/`running` only and so cannot tell those apart; a row that
+   * treated "absent from the queue" as "free" would put the 409 button back
+   * on exactly the paused rows this ticket exists to disable.
+   *
+   * So the queue read does not ANSWER the question, it only notices the
+   * question needs asking again: on a departure it refetches the list, and
+   * the list's own answer (`null` -> enabled, `{needs_human, ...}` -> still
+   * disabled with the right words) is what the row renders. Same shape as
+   * `applyBotPausedRefreshToken` above (ticket c348eaa) -- a cheap read
+   * telling an authoritative one to look again.
+   *
+   * ONLY ON A LOSS, never on a gain and never on an unchanged set: a
+   * refetch on every tick would be a 1,000-row list re-fetched every 5
+   * seconds for as long as anything is queued. A GAIN needs no refetch
+   * either -- `isApplyBotQueuedForThisApplication` already disables a
+   * freshly-queued row from this same response, which is the whole reason
+   * that second source is still read.
+   */
+  const applyBotQueuedApplicationIdsRef = useRef<readonly string[] | null>(null);
+
+  /**
+   * The CURRENT `refetchApplications`, so the queue poll can call it
+   * without `refreshApplyBotQueue` taking a dependency on a function that
+   * is redeclared every render (which would re-create the callback, and so
+   * re-run the mount effect that owns the poll timer, on every render).
+   *
+   * Safe to call a captured copy: `refetchApplications` closes over nothing
+   * reactive -- only refs, `listApplications` and the state setters -- but
+   * this keeps that fact from being load-bearing. The initial value is a
+   * no-op, which can only ever be reached before the first commit, i.e.
+   * before any queue read has happened at all.
+   */
+  const refetchApplicationsRef = useRef<() => Promise<void>>(async () => {});
+
+  /**
    * How many of this user's ApplyBot jobs are waiting on THEM right now,
    * reported back by ApplyBotNeedsInputSection (ticket 78a59aa). `null`
    * until that section has resolved its own first fetch.
@@ -1555,6 +1684,95 @@ export default function DashboardPage() {
    * contradict each other.
    */
   const [applyBotPausedCount, setApplyBotPausedCount] = useState<number | null>(null);
+
+  /**
+   * The last NON-NULL paused count this page was told about, or null before
+   * the needs-input section has resolved its first fetch -- ticket 3aa8f47's
+   * second review fix, and the sibling of the queue-departure one above.
+   *
+   * THE HOLE IT CLOSES. A job that is `needs_human` is in NEITHER the queued
+   * nor the running count, so it never appears in
+   * `applicationIds` -- which means `applyBotQueuedApplicationIdsRef` has no
+   * membership to lose and literally cannot see that job end. "End this
+   * application" (abandonApplyJob, the real control at
+   * ApplyBotNeedsInputSection.tsx's `applybot-abandon-*`) therefore removed
+   * the card while the row went on reading "ApplyBot needs your input",
+   * disabled, asserting a pause that had ended and refusing the retry until
+   * a reload. Before this ticket that row was enabled in both states, so
+   * abandoning left it correctly pressable: same regression as the queue
+   * one, reached by the one path the queue cannot observe.
+   *
+   * Answering has the milder twin -- resume re-queues the job, so the row
+   * keeps saying "needs your input" while it is actually `queued`. Disabled
+   * either way, so there only the copy is wrong; this fixes both, since both
+   * resolve a card.
+   *
+   * A DECREASE IS THE SIGNAL. The count comes from the rendered card list
+   * (`state.jobs.length`), and the only things that shorten it are the
+   * resolutions -- abandon and resume both call `removeJob`. An increase is a
+   * NEW pause, which needs no refetch: the row's list value already says
+   * `needs_human` from whatever read brought the pause to the page, and the
+   * cards' own arrival is what c348eaa's refresh token already handles.
+   *
+   * LAST NON-NULL, not literally the previous value, and never from
+   * `applyBotPausedCount` state: a ref cannot be read stale inside a batch,
+   * and holding the last non-null value means a transient null (the section
+   * does not currently produce one after its first load -- a failed refetch
+   * keeps the cards rather than blanking them -- but nothing here should
+   * depend on that) cannot silently become a new baseline and swallow the
+   * next real decrease.
+   *
+   * A FAILED needs-input READ reports 0 rather than null, by that section's
+   * documented posture, so a hiccup on its first load costs exactly one
+   * extra list read. That is the cheap direction: the alternative is a row
+   * that keeps claiming a pause that is over.
+   */
+  const applyBotLastPausedCountRef = useRef<number | null>(null);
+
+  /**
+   * Applies a paused count from ApplyBotNeedsInputSection, and refetches the
+   * applications list when that count has GONE DOWN -- see
+   * applyBotLastPausedCountRef above for why a decrease is the signal and
+   * why this is the only hook that can see an abandon at all.
+   *
+   * Same three rules as the queue-departure hook: only on a loss, never on a
+   * gain, and never on the first report (there is no previous count to have
+   * lost anything from, and the list was just fetched).
+   */
+  function handleApplyBotPausedCountChange(pausedCount: number | null) {
+    const previous = applyBotLastPausedCountRef.current;
+    if (pausedCount !== null) {
+      applyBotLastPausedCountRef.current = pausedCount;
+    }
+    setApplyBotPausedCount(pausedCount);
+    if (previous !== null && pausedCount !== null && pausedCount < previous) {
+      void refetchApplicationsRef.current();
+      // AND RESTART THE QUEUE POLL (third review fix). A RESUME is the one
+      // resolution that puts the job back INTO the queue, and the poll is
+      // very likely dead at that moment: a `needs_human` job is counted as
+      // neither queued nor running, so the queue the page last read was
+      // empty, and `refreshApplyBotQueue` only reschedules itself while
+      // non-empty. Nothing else restarts it -- its other two callers are the
+      // mount effect and a press on the row's own button. So the resumed job
+      // would run, finish or fail, and NO queue read would ever observe that
+      // departure: the hook above goes blind and the row sits on "Already
+      // queued" until a reload. Her own data says that ending is the common
+      // one (3 of 7 jobs failed at `navigating`).
+      //
+      // THIS CANNOT LOOP, and the bound is tighter than "it terminates": a
+      // non-first queue read bumps `applyBotPausedRefreshToken`, the section
+      // refetches and reports a count again, and only a LOWER count re-enters
+      // this branch. Each pass therefore needs a strictly smaller count than
+      // the last, and the count is a non-negative card total -- so at most
+      // one pass per card, and in practice exactly one followed by an
+      // unchanged count that stops it.
+      //
+      // It also fixes a PRE-EXISTING defect for free: without a second read
+      // the queue line went on saying "ApplyBot queue is empty." after a
+      // resume had just put a job in it.
+      void refreshApplyBotQueue();
+    }
+  }
 
   /**
    * ApplyBot's own queue (ticket b3235ef, child #7): fetches
@@ -1601,6 +1819,27 @@ export default function DashboardPage() {
       applyBotQueueFirstReadRef.current = false;
     } else {
       setApplyBotPausedRefreshToken((token) => token + 1);
+    }
+    // Ticket 3aa8f47 review fix: did an application LEAVE the queue since
+    // the previous read? If so the list's `activeApplyBotJob` is now stale
+    // for that row (the job finished, failed, or paused) and only a refetch
+    // can say which -- see applyBotQueuedApplicationIdsRef's doc comment for
+    // why the row must not answer that from this response itself.
+    //
+    // Compared against the PREVIOUS read rather than against the rendered
+    // rows: a loss is a transition, and only a transition should cost a
+    // request. The ref is written on every read (including the first, which
+    // has no predecessor and so can never be a departure) so a page that
+    // sits idle with a stable queue never refetches at all.
+    const previousQueuedIds = applyBotQueuedApplicationIdsRef.current;
+    const stillQueuedIds = new Set(result.data.applicationIds);
+    // `=== true`: `undefined` here means "no previous read", which is not a
+    // departure -- the same "never mistake not-yet-known for an answer"
+    // posture the rest of this page takes with its tri-state values.
+    const anyDeparted = previousQueuedIds?.some((id) => !stillQueuedIds.has(id)) === true;
+    applyBotQueuedApplicationIdsRef.current = result.data.applicationIds;
+    if (anyDeparted) {
+      void refetchApplicationsRef.current();
     }
     if (result.data.queuedCount + result.data.runningCount > 0) {
       applyBotQueuePollTimerRef.current = setTimeout(() => {
@@ -2372,6 +2611,15 @@ export default function DashboardPage() {
       lastAppliedSequenceRef.current = mySequence;
     }
   }
+
+  // Ticket 3aa8f47 review fix: keep refetchApplicationsRef pointing at this
+  // render's `refetchApplications` so the ApplyBot queue poll can trigger a
+  // list refetch on a departure (see that ref's own doc comment). No
+  // dependency array on purpose -- this must track EVERY render, and there
+  // is nothing to be exhaustive about.
+  useEffect(() => {
+    refetchApplicationsRef.current = refetchApplications;
+  });
 
   // Which data sources (if any) failed during the last completed search
   // run -- `error !== null` on a SearchRunSourceResultResponse means that
@@ -3175,7 +3423,12 @@ export default function DashboardPage() {
             // upward from here because this section is the only thing that
             // fetches the paused list -- see `applyBotPausedCount`'s own
             // comment for why the queue endpoint was left alone.
-            onPausedCountChange={setApplyBotPausedCount}
+            // Ticket 3aa8f47 review fix: was `setApplyBotPausedCount`
+            // directly. It still sets exactly that, and additionally
+            // refetches the applications list when a card RESOLVES -- the
+            // one ApplyBot state change the queue poll is structurally
+            // unable to observe. See handleApplyBotPausedCountChange.
+            onPausedCountChange={handleApplyBotPausedCountChange}
           />
         )}
 
@@ -3629,17 +3882,20 @@ export function ApplicationRow({
   /**
    * Ticket c7b29e1: the PER-APPLICATION complement to `isApplyBotBusy`
    * above -- true exactly when THIS row's own application has a queued
-   * or running ApplyBot job right now. Drives the button's disabled
-   * state and its "Added to ApplyBot queue." label, which take priority
-   * over `isApplyBotBusy`'s "Add to ApplyBot queue" (that label still
-   * applies to every OTHER row while the bot is busy; this one applies
-   * to the specific row that caused it, or that was already queued
-   * before this page loaded). DashboardPage computes this from the same
-   * GET /applybot/jobs/queue response as `isApplyBotBusy`, which as of
-   * this ticket also carries `applicationIds` for exactly this purpose
-   * -- see that response type's own doc comment in packages/shared.
-   * Defaults to false for the many existing tests that mount this row
-   * directly.
+   * or running ApplyBot job right now. DashboardPage computes this from
+   * the same GET /applybot/jobs/queue response as `isApplyBotBusy`, which
+   * as of that ticket also carries `applicationIds` for exactly this
+   * purpose -- see that response type's own doc comment in
+   * packages/shared. Defaults to false for the many existing tests that
+   * mount this row directly.
+   *
+   * TICKET 3aa8f47 DEMOTED THIS from "the" per-application source to the
+   * FASTER of two. `application.activeApplyBotJob` on the list response is
+   * now authoritative (it covers `needs_human` as well, which this can
+   * never report), and this remains only because a press refreshes the
+   * queue endpoint without refetching the list -- so for the seconds
+   * between a press and the next list poll, this is the only thing that
+   * knows. Both feed applyBotRowBlockedReason; see its doc comment.
    */
   isApplyBotQueuedForThisApplication?: boolean;
   /**
@@ -3776,6 +4032,18 @@ export function ApplicationRow({
   // "Apply for me" only makes sense on a row nothing has been sent for
   // yet.
   const showApplyForMe = status !== null && APPLY_FOR_ME_STATUSES.includes(status);
+  // Ticket 3aa8f47: WHY that button is disabled, when it is -- null when
+  // ApplyBot is not holding this application. See
+  // applyBotRowBlockedReason's doc comment for the two sources and why both
+  // are read. `application.activeApplyBotJob` is read defensively (`??
+  // null`): a deployed web bundle can be newer than the JSON a cached or
+  // older apps/api returned, and an absent field must mean "nothing known
+  // to be blocking", exactly like `null` -- never `undefined` leaking into
+  // a truthiness test.
+  const applyBotBlockedReason = applyBotRowBlockedReason(
+    application.activeApplyBotJob ?? null,
+    isApplyBotQueuedForThisApplication,
+  );
   // Ticket f33049c: only on an eligible (not-yet-applied) row, AND only when
   // this application actually has a posting URL to open -- some
   // applications (e.g. manually entered without a URL, or rows from before
@@ -4381,7 +4649,8 @@ export function ApplicationRow({
               className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
               onClick={handleApplyWithApplyBot}
-              // Ticket c7b29e1: once THIS application is queued/running,
+              // Ticket c7b29e1, widened by 3aa8f47: once ApplyBot has
+              // THIS application in any state that refuses a second job,
               // disabled -- the courtesy on top of the real guarantee,
               // which stays the database's ON CONFLICT (enqueueApplyJob),
               // not this. A double press is refused there, unchanged;
@@ -4390,14 +4659,20 @@ export function ApplicationRow({
               disabled={
                 !applicationPreferencesConfigured ||
                 isApplyBotSubmitting ||
-                isApplyBotQueuedForThisApplication
+                applyBotBlockedReason !== null
               }
             >
-              {isApplyBotQueuedForThisApplication
-                ? "Added to ApplyBot queue."
-                : isApplyBotBusy
-                  ? "Add to ApplyBot queue"
-                  : "Apply with ApplyBot"}
+              {/*
+                Ticket 3aa8f47: the reason REPLACES the label rather than
+                sitting beside it, so the disabled control says why it is
+                disabled -- see applyBotRowBlockedReason's doc comment. It
+                wins over `isApplyBotBusy`'s global "Add to ApplyBot queue"
+                for the same reason c7b29e1's label did: that one describes
+                every OTHER row while the bot is busy, and this one
+                describes the specific row the bot already has.
+              */}
+              {applyBotBlockedReason ??
+                (isApplyBotBusy ? "Add to ApplyBot queue" : "Apply with ApplyBot")}
             </Button>
           ) : null}
           {isDismissible ? (

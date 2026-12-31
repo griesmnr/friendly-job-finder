@@ -249,8 +249,18 @@ function mapJobRow(row: ApplyJobRow): ApplyJob {
  * is unknown must stop the user from queuing that application again, which
  * is the same double-application this ticket exists to prevent -- just with
  * the user, rather than a retry, pressing the button.
+ *
+ * EXPORTED as of ticket 3aa8f47, for two readers: this module's own
+ * findActiveApplyBotJobsForApplications (which reports to the dashboard
+ * exactly what would be refused here, so the two must be scoped by one
+ * constant and not two), and the drift guard in test/applications.test.ts
+ * that compares this list against the live index definition read out of
+ * pg_indexes. The guard reads the type from this array rather than
+ * restating the three values, so a status added here with the migration
+ * left alone fails too -- the same posture as APPLY_JOB_STATUSES above and
+ * its CHECK-constraint guard.
  */
-const ACTIVE_STATUSES = ["queued", "running", "needs_human"] as const;
+export const ACTIVE_STATUSES = ["queued", "running", "needs_human"] as const;
 const ACTIVE_STATUS_SQL = ACTIVE_STATUSES.map((status) => `'${status}'`).join(", ");
 
 export type EnqueueOutcome =
@@ -1101,10 +1111,23 @@ export async function listApplyJobsNeedingInputForUser(userId: string): Promise<
  * because `queuedCount`/`runningCount` are just numbers with no
  * application attached. Same `queued`/`running`-only scope as the counts
  * above, for the same reason: a `needs_human` application isn't "already
- * queued", it's stuck, and it keeps offering its OWN "Apply with
- * ApplyBot" button disabled-free so the user can see the 409 and go
- * resolve it in "Needs your input" -- this field must not disable that
- * row's button by mistake.
+ * queued", it's stuck.
+ *
+ * THAT SCOPE IS UNCHANGED, BUT ITS LAST CLAUSE IS RETIRED (ticket
+ * 3aa8f47). This comment used to go on: "and it keeps offering its OWN
+ * 'Apply with ApplyBot' button disabled-free so the user can see the 409
+ * and go resolve it in 'Needs your input' -- this field must not disable
+ * that row's button by mistake." Nicole's own dogfooding overruled that:
+ * "those should be disabled whenever any of them are involved in the apply
+ * bot." A button whose only outcome is a 409 is the clickable-but-does-
+ * nothing shape c5a5100 removed elsewhere, and "press it to find out" is
+ * not how the state should be discovered.
+ *
+ * What did NOT change is this function: disabling a `needs_human` row is
+ * NOT done by widening these counts -- that would report the bot as busy
+ * while it is doing nothing, which is the asymmetry b3235ef and 78a59aa
+ * both settled. It is done by findActiveApplyBotJobsForApplications below,
+ * scoped to ACTIVE_STATUSES, carried on each row of GET /applications.
  */
 export async function getApplyBotQueueStatusForUser(
   userId: string,
@@ -1133,6 +1156,83 @@ export async function getApplyBotQueueStatusForUser(
     applicationIds.push(row.applicationId);
   }
   return { queuedCount, runningCount, applicationIds };
+}
+
+/**
+ * THE PER-APPLICATION ANSWER TO "can this be enqueued at all", for a whole
+ * page of applications in ONE query -- ticket 3aa8f47.
+ *
+ * GET /applications carries the result of this on every row
+ * (`activeApplyBotJob`), which is what lets the dashboard disable "Apply
+ * with ApplyBot" on a row ApplyBot already has instead of offering a button
+ * whose only possible outcome is a 409.
+ *
+ * WHY NOT getApplyBotQueueStatusForUser's `applicationIds` (ticket
+ * c7b29e1), which already answers something that sounds like this. That
+ * field is `queued`/`running` ONLY, deliberately and permanently: "busy"
+ * there answers "is the bot moving right now", and 78a59aa re-affirmed that
+ * a `needs_human` job must not make it true. So it covers two of the three
+ * statuses that actually BLOCK an enqueue and will never cover the third.
+ * This function is scoped to ACTIVE_STATUSES -- the index predicate itself
+ * -- and so cannot disagree with what enqueueApplyJob will do.
+ *
+ * ONE QUERY FOR THE PAGE, not one per row, same posture (and for the same
+ * `?limit=1000` reason) as findApplicationIdsWithPostings in
+ * src/db/queries.ts. At most one row can come back per application: that is
+ * the applybot_jobs_one_active_per_application unique index, which is also
+ * why this returns a Map of one summary rather than a list per application.
+ * `MAX(...)` is NOT used to enforce that -- nothing here needs to, and
+ * quietly collapsing two rows would hide a broken index instead of letting
+ * it surface.
+ *
+ * Scoped to `user_id` as well as the ids: the caller has already proven the
+ * applications are this user's, so this is defence in depth, and it is also
+ * what makes the index on (user_id, ...) -- rather than a full scan --
+ * available to the planner.
+ */
+export interface ActiveApplyBotJobSummary {
+  applicationId: string;
+  /** Always one of ACTIVE_STATUSES -- the query filters to exactly those. */
+  status: (typeof ACTIVE_STATUSES)[number];
+  /**
+   * See isPastSubmitBoundary. MEANINGFUL ONLY WITH `status` -- always false
+   * for 'queued' (the applybot_jobs_queued_is_pre_submit CHECK constrains
+   * exactly that status), but TRUE for a 'running' job past
+   * beginApplyJobSubmit, whose phase is 'submitting'. Corrected after this
+   * ticket's third review measured it; the full reasoning, and what it means
+   * for a reader, is on ApplicationApplyBotJobResponse in packages/shared.
+   */
+  pastSubmitBoundary: boolean;
+}
+
+export async function findActiveApplyBotJobsForApplications(
+  userId: string,
+  applicationIds: readonly string[],
+): Promise<Map<string, ActiveApplyBotJobSummary>> {
+  if (applicationIds.length === 0) return new Map();
+
+  const result = await getPool().query<{
+    applicationId: string;
+    status: (typeof ACTIVE_STATUSES)[number];
+    phase: string;
+  }>(
+    `SELECT application_id AS "applicationId", status, phase
+     FROM applybot_jobs
+     WHERE user_id = $1
+       AND application_id = ANY($2::uuid[])
+       AND status IN (${ACTIVE_STATUS_SQL})`,
+    [userId, [...applicationIds]],
+  );
+
+  const byApplication = new Map<string, ActiveApplyBotJobSummary>();
+  for (const row of result.rows) {
+    byApplication.set(row.applicationId, {
+      applicationId: row.applicationId,
+      status: row.status,
+      pastSubmitBoundary: isPastSubmitBoundary(row.phase),
+    });
+  }
+  return byApplication;
 }
 
 /**

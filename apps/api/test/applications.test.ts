@@ -1,9 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import {
+  ACTIVE_STATUSES,
+  abandonApplyJob,
   beginApplyJobSubmit,
   claimNextApplyJob,
   enqueueApplyJob,
+  findActiveApplyBotJobsForApplications,
   findApplyJob,
   listApplyJobsNeedingInputForUser,
   markApplyJobFilling,
@@ -2114,6 +2117,438 @@ describe("GET /applybot/jobs/queue applicationIds (ticket c7b29e1)", () => {
     expect(body.queuedCount).toBe(3);
     expect(body.runningCount).toBe(0);
     expect(body.applicationIds.sort()).toEqual([first.id, second.id, third.id].sort());
+  });
+});
+
+/**
+ * GET /applications' `activeApplyBotJob` (ticket 3aa8f47).
+ *
+ * Nicole, dogfooding with three jobs queued: "the other 3 are still allowing
+ * me to apply with apply bot... those should be disabled whenever any of them
+ * are involved in the apply bot." The row could not know -- the list response
+ * carried nothing at all about ApplyBot -- so the button was enabled and the
+ * press could only answer 409.
+ *
+ * Every fixture here builds its job through the REAL state transitions
+ * (enqueue -> claim -> fill -> submit -> error), not by writing
+ * `applybot_jobs` rows by hand: a hand-written row can hold a combination
+ * the schema's CHECK constraints forbid, and then this file would be pinning
+ * a state production cannot reach.
+ *
+ * Company/role strings here are invented. Nicole's own rows carry real
+ * employers and are never touched by a test.
+ */
+describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
+  /** The one row this user has, straight off the wire. */
+  async function readOnlyApplication(
+    app: ReturnType<typeof buildApp>,
+    token: string,
+    applicationId: string,
+  ): Promise<{
+    id: string;
+    activeApplyBotJob: { status: string; pastSubmitBoundary: boolean } | null;
+  }> {
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{
+        id: string;
+        activeApplyBotJob: { status: string; pastSubmitBoundary: boolean } | null;
+      }>;
+    };
+    const found = body.applications.find((a) => a.id === applicationId);
+    if (found === undefined) throw new Error("expected the fixture's application in the response");
+    return found;
+  }
+
+  /** enqueue -> `queued`. */
+  async function queueFor(userId: string, applicationId: string): Promise<string> {
+    const enqueued = await enqueueApplyJob(userId, applicationId);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+    return enqueued.job.id;
+  }
+
+  /** enqueue -> claim -> `running`, returning the worker's lease. */
+  async function runFor(
+    userId: string,
+    applicationId: string,
+  ): Promise<{ id: string; leaseId: string }> {
+    const jobId = await queueFor(userId, applicationId);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== jobId) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    return { id: jobId, leaseId: claimed.leaseId };
+  }
+
+  it("is QUEUED for an application with a job waiting its turn -- Nicole's own case", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-queued@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Queued Fixture Co",
+      role: "Engineer",
+    });
+    await queueFor(user.id, application.id);
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toEqual({
+      status: "queued",
+      pastSubmitBoundary: false,
+    });
+  });
+
+  it("is RUNNING for an application a worker has claimed", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-running@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Running Fixture Co",
+      role: "Designer",
+    });
+    await runFor(user.id, application.id);
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toEqual({
+      status: "running",
+      pastSubmitBoundary: false,
+    });
+  });
+
+  it("is RUNNING with pastSubmitBoundary TRUE mid-submission -- the flag is about PHASE, and is only meaningful next to the status", async () => {
+    // Added by this ticket's third review, which measured a documented
+    // invariant and found it false. Both this field's doc comments used to
+    // say "always false for `queued` and `running`", citing
+    // applybot_jobs_queued_is_pre_submit -- but that CHECK is
+    // `status <> 'queued' OR phase = 'queued'`, so it constrains `queued`
+    // and NOTHING else. A worker that has crossed beginApplyJobSubmit is
+    // still `running`, with phase 'submitting', and isPastSubmitBoundary
+    // says true of that phase.
+    //
+    // The RUNNING fixture above cannot catch this: claimNextApplyJob leaves
+    // the job at 'navigating', so it only ever exercises the false case.
+    // This one advances through the real transitions to the boundary and
+    // stops there, without recording an error -- which is exactly the state
+    // a worker occupies while the submit click is in flight.
+    //
+    // No copy depends on this today (DashboardPage's switch answers on
+    // `running` before it reads the flag, pinned in DashboardPage.test.tsx),
+    // and the flag is deliberately NOT zeroed for non-needs_human statuses:
+    // it is true information about a real state. This test exists so the
+    // comment cannot quietly go back to claiming otherwise.
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-mid-submit@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Mid Submit Fixture Co",
+      role: "Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    const filling = await markApplyJobFilling(job.id, job.leaseId);
+    if (!filling) throw new Error("expected to advance to filling");
+    const submitting = await beginApplyJobSubmit(job.id, job.leaseId);
+    if (!submitting) throw new Error("expected to cross the submit boundary");
+
+    // The premise, read off the row rather than assumed: still running, and
+    // past the boundary by phase.
+    const row = await findApplyJob(job.id);
+    expect(row?.status).toBe("running");
+    expect(row?.phase).toBe("submitting");
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toEqual({
+      status: "running",
+      pastSubmitBoundary: true,
+    });
+  });
+
+  it("is NEEDS_HUMAN with pastSubmitBoundary FALSE for a pre-submit pause -- the answerable kind", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-paused@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Paused Fixture Co",
+      role: "Analyst",
+    });
+    const job = await runFor(user.id, application.id);
+    const paused = await pauseApplyJobForQuestions(job.id, job.leaseId, "stuck", [
+      { questionText: "Why do you want this role?", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+
+    // The premise, asserted rather than assumed: this one IS answerable in
+    // "Needs your input", which is what makes it the pre-submit kind.
+    expect((await listApplyJobsNeedingInputForUser(user.id)).map((j) => j.id)).toContain(job.id);
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toEqual({
+      status: "needs_human",
+      pastSubmitBoundary: false,
+    });
+  });
+
+  it("is NEEDS_HUMAN with pastSubmitBoundary TRUE for a job stopped at the submit boundary -- told apart from the pause above, not collapsed into it", async () => {
+    // The distinction this field exists to preserve. These two states are
+    // the SAME `status` and differ only in `phase`; b3235ef's review caught
+    // the enqueue route collapsing them into one error code, after which
+    // apps/web showed a "see Needs your input" sentence for a job that
+    // provably never appears there. A single boolean on the row is what
+    // stops the dashboard repeating that -- and ticket 8d6db9b, which owns
+    // what this state should SAY and offer, needs it too.
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-past-boundary@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Boundary Fixture Co",
+      role: "Recruiter",
+    });
+    const job = await runFor(user.id, application.id);
+    const filling = await markApplyJobFilling(job.id, job.leaseId);
+    if (!filling) throw new Error("expected to advance to filling");
+    const submitting = await beginApplyJobSubmit(job.id, job.leaseId);
+    if (!submitting) throw new Error("expected to cross the submit boundary");
+    const outcome = await recordApplyJobError(job.id, job.leaseId, "the click timed out");
+    if (outcome !== "needs_human") throw new Error(`expected needs_human, got ${outcome}`);
+
+    // The other half of the same premise: this one is in no list anywhere.
+    expect((await listApplyJobsNeedingInputForUser(user.id)).map((j) => j.id)).not.toContain(
+      job.id,
+    );
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toEqual({
+      status: "needs_human",
+      pastSubmitBoundary: true,
+    });
+  });
+
+  it("is NULL for an application ApplyBot has never touched -- the regression a naive gate would cause", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-none@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Untouched Fixture Co",
+      role: "Engineer",
+    });
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toBeNull();
+    const rows = await pool.query("SELECT id FROM applybot_jobs WHERE application_id = $1", [
+      application.id,
+    ]);
+    expect(rows.rows).toHaveLength(0);
+  });
+
+  it("is NULL for an application whose only job FAILED -- it is outside the index and genuinely re-enqueueable", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-failed@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Failed Fixture Co",
+      role: "PM",
+    });
+    const job = await runFor(user.id, application.id);
+    // Pre-submit, so recordApplyJobError's own CASE writes 'failed'.
+    const outcome = await recordApplyJobError(job.id, job.leaseId, "the posting 404ed");
+    if (outcome !== "failed") throw new Error(`expected failed, got ${outcome}`);
+    expect((await findApplyJob(job.id))?.status).toBe("failed");
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toBeNull();
+
+    // Not merely "reported as free": actually free. A second job really can
+    // be created, which is what makes the enabled button honest.
+    const again = await enqueueApplyJob(user.id, application.id);
+    expect(again.kind).toBe("enqueued");
+  });
+
+  it("is NULL for an application whose only job was CANCELLED by the user", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-cancelled@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Cancelled Fixture Co",
+      role: "Writer",
+    });
+    const job = await runFor(user.id, application.id);
+    const paused = await pauseApplyJobForQuestions(job.id, job.leaseId, "stuck", [
+      { questionText: "Upload a portfolio", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+    const abandoned = await abandonApplyJob(user.id, job.id);
+    if (abandoned.kind !== "abandoned") {
+      throw new Error(`expected abandoned, got ${abandoned.kind}`);
+    }
+    expect((await findApplyJob(job.id))?.status).toBe("cancelled");
+
+    expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toBeNull();
+    const again = await enqueueApplyJob(user.id, application.id);
+    expect(again.kind).toBe("enqueued");
+  });
+
+  it("reports ONLY the caller's own jobs: another user's active job on their own application never appears here", async () => {
+    const app = buildApp({ logger: false });
+    const mine = await createUser("active-job-mine@example.com");
+    const theirs = await createUser("active-job-theirs@example.com");
+    const myToken = await signInAs(mine.id);
+    await signInAs(theirs.id);
+    const myApplication = await createApplication({
+      userId: mine.id,
+      company: "My Fixture Co",
+      role: "Engineer",
+    });
+    const theirApplication = await createApplication({
+      userId: theirs.id,
+      company: "Their Fixture Co",
+      role: "Engineer",
+    });
+    await queueFor(theirs.id, theirApplication.id);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: myToken },
+    });
+    const body = response.json() as {
+      applications: Array<{ id: string; activeApplyBotJob: unknown }>;
+    };
+    expect(body.applications.map((a) => a.id)).toEqual([myApplication.id]);
+    expect(body.applications[0].activeApplyBotJob).toBeNull();
+  });
+
+  it("NO N+1: the applybot_jobs read is ONE query whether the page has one row or many", async () => {
+    // The hard constraint on this ticket. The dashboard fetches this list
+    // with ?limit=1000 (apps/web's listApplications), so a per-row read
+    // would be up to a thousand round trips -- which is exactly the defect
+    // ticket de88709 exists to undo for the tailored-resume pill, and the
+    // reason this field rides the list response instead of a new endpoint.
+    //
+    // Counted by SQL text rather than by timing: the assertion is that the
+    // count does not SCALE with rows, so it is measured at two different
+    // row counts and compared, not just checked against 1 once.
+    const app = buildApp({ logger: false });
+    const user = await createUser("active-job-no-n-plus-one@example.com");
+    const token = await signInAs(user.id);
+
+    const one = await createApplication({ userId: user.id, company: "N1 Co", role: "1" });
+    await queueFor(user.id, one.id);
+
+    /**
+     * Counts pool.query calls whose SQL mentions `applybot_jobs` while the
+     * returned handle is open, passing every call straight through to the
+     * real pool (the spy wraps, it does not replace -- a stubbed query
+     * would make this test pass without the route ever reading anything).
+     */
+    function countApplybotQueries(): { stop: () => number } {
+      const passThrough = pool.query.bind(pool) as (...args: unknown[]) => unknown;
+      let count = 0;
+      const spy = vi.spyOn(pool, "query").mockImplementation(((...args: unknown[]) => {
+        const sql = typeof args[0] === "string" ? args[0] : "";
+        if (sql.includes("applybot_jobs")) count += 1;
+        return passThrough(...args);
+      }) as never);
+      return {
+        stop: () => {
+          spy.mockRestore();
+          return count;
+        },
+      };
+    }
+
+    const single = countApplybotQueries();
+    const firstResponse = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    const queriesForOneRow = single.stop();
+    expect(firstResponse.statusCode).toBe(200);
+    expect(queriesForOneRow).toBe(1);
+
+    // Four more applications, three of them with their own active job.
+    const extras = [];
+    for (const label of ["2", "3", "4", "5"]) {
+      extras.push(
+        await createApplication({ userId: user.id, company: `N${label} Co`, role: label }),
+      );
+    }
+    await queueFor(user.id, extras[0].id);
+    await queueFor(user.id, extras[1].id);
+    await queueFor(user.id, extras[2].id);
+
+    const many = countApplybotQueries();
+    const secondResponse = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    const queriesForFiveRows = many.stop();
+    expect(secondResponse.statusCode).toBe(200);
+    expect((secondResponse.json() as { applications: unknown[] }).applications).toHaveLength(5);
+    expect(queriesForFiveRows).toBe(queriesForOneRow);
+    expect(queriesForFiveRows).toBe(1);
+  });
+
+  it("the ownership clause is load-bearing, not decoration: a foreign application id passed straight to the query comes back empty", async () => {
+    // Raised by this ticket's adversarial review, which mutated `user_id =
+    // $1` out of the batched read and watched every test still pass. The
+    // route-level test above cannot catch that: it only ever passes the
+    // CALLER'S OWN ids, so `application_id = ANY(...)` already excludes the
+    // other user's row and the ownership clause never gets a chance to
+    // matter. The claim in findActiveApplyBotJobsForApplications' own
+    // comment -- that the clause is defence in depth -- is only worth
+    // making if something can tell when it is gone, so this calls the query
+    // DIRECTLY with an id the function must refuse: a real, really-active
+    // job, on a real application, belonging to someone else.
+    const mine = await createUser("active-job-ownership-mine@example.com");
+    const theirs = await createUser("active-job-ownership-theirs@example.com");
+    const theirApplication = await createApplication({
+      userId: theirs.id,
+      company: "Ownership Fixture Co",
+      role: "Engineer",
+    });
+    const enqueued = await enqueueApplyJob(theirs.id, theirApplication.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+
+    // The control: for its real owner the SAME id and the SAME row do come
+    // back, so an empty result below is the ownership clause and not a
+    // query that cannot find anything at all.
+    const asOwner = await findActiveApplyBotJobsForApplications(theirs.id, [theirApplication.id]);
+    expect(asOwner.get(theirApplication.id)?.status).toBe("queued");
+
+    const asStranger = await findActiveApplyBotJobsForApplications(mine.id, [theirApplication.id]);
+    expect(asStranger.size).toBe(0);
+  });
+
+  it("THE INDEX SAYS SO, not this file: the live one_active_per_application predicate is exactly ACTIVE_STATUSES, and excludes every terminal status", async () => {
+    // The acceptance criterion said to verify the terminal-status cases
+    // against the index definition rather than assume them. This reads the
+    // predicate out of the live catalog -- whatever the migrations actually
+    // produced, including a wrong version -- and compares it against the one
+    // constant the server scopes both the enqueue and the dashboard read to.
+    const definition = await pool.query<{ indexdef: string }>(
+      "SELECT indexdef FROM pg_indexes WHERE indexname = 'applybot_jobs_one_active_per_application'",
+    );
+    expect(definition.rows).toHaveLength(1);
+    const indexdef = definition.rows[0].indexdef;
+
+    // Unique: a second ACTIVE job for one application is what it refuses.
+    expect(indexdef).toMatch(/CREATE UNIQUE INDEX/);
+
+    const quoted = (status: string) => new RegExp(`'${status}'::text`);
+    for (const status of ACTIVE_STATUSES) {
+      expect(indexdef).toMatch(quoted(status));
+    }
+    // And the terminal ones are NOT in it -- which is the whole reason a
+    // failed or cancelled job leaves the button enabled.
+    for (const status of ["succeeded", "failed", "cancelled"]) {
+      expect(indexdef).not.toMatch(quoted(status));
+    }
   });
 });
 

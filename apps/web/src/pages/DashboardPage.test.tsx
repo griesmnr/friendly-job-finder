@@ -136,6 +136,12 @@ function makeApplication(
     // explicitly -- that is the ONLY place in this file that should.
     hasPosting: true,
     origin: "app",
+    // Ticket 3aa8f47: the default is "ApplyBot is not holding this
+    // application", which is what every fixture in this file implicitly
+    // assumed before the field existed -- the row's apply button stays
+    // enabled. The "ApplyBot already has this row" describe block below
+    // overrides it explicitly, and is the only place that should.
+    activeApplyBotJob: null,
     ...rest,
   };
 }
@@ -6323,12 +6329,20 @@ describe("DashboardPage", () => {
       if (!queuedRow || !otherRow) throw new Error("expected both rows to render");
 
       const queuedButton = within(queuedRow as HTMLElement).getByTestId("apply-for-me-button");
-      expect(queuedButton).toHaveTextContent("Added to ApplyBot queue.");
+      // Ticket 3aa8f47 replaced this label's wording ("Added to ApplyBot
+      // queue.") with the reason the button is disabled. The queue
+      // endpoint is now the FASTER of two sources rather than the only one
+      // -- it still cannot say more than "queued or running" -- and
+      // "Already queued" is true for a row queued an hour ago as well as
+      // one queued a second ago, which the old past-tense sentence was
+      // not: Nicole's report was about rows queued long before the page
+      // loaded. See applyBotRowBlockedReason on DashboardPage.
+      expect(queuedButton).toHaveTextContent("Already queued");
       expect(queuedButton).toBeDisabled();
 
       // The courtesy label is per-application; the OTHER row still reads
       // the global busy label (b3235ef's own rule), not disabled, and NOT
-      // the "Added to ApplyBot queue." sentence -- it was never queued.
+      // the already-queued sentence -- it was never queued.
       const otherButton = within(otherRow as HTMLElement).getByTestId("apply-for-me-button");
       expect(otherButton).toHaveTextContent(/^Add to ApplyBot queue$/);
       expect(otherButton).not.toBeDisabled();
@@ -6493,6 +6507,1041 @@ describe("DashboardPage", () => {
       // together. (Nothing is paused in this test, so only the ordering
       // against the list is checked here; the paired case is pinned in
       // the paused-job describe below.)
+    });
+  });
+
+  /**
+   * TICKET 3aa8f47: a row ApplyBot already has does not offer to apply.
+   *
+   * Nicole, dogfooding with three jobs queued: "the other 3 are still
+   * allowing me to apply with apply bot... those should be disabled
+   * whenever any of them are involved in the apply bot." The press answered
+   * 409 and looked like nothing happening.
+   *
+   * These read the state off `application.activeApplyBotJob` -- the field
+   * GET /applications now carries -- with the QUEUE endpoint reporting an
+   * empty queue throughout, deliberately: the queue endpoint can only ever
+   * report `queued`/`running`, so leaving it empty here is what proves the
+   * row's own field is doing the work rather than c7b29e1's older,
+   * narrower source.
+   *
+   * GET /applybot/jobs/needs-input is scripted to an empty list in every
+   * case, including the paused ones. The cards that section renders are
+   * explicitly out of this ticket's scope; what is being pinned is the ROW.
+   */
+  describe("the row stops offering ApplyBot once ApplyBot has it (ticket 3aa8f47)", () => {
+    type ActiveJob = NonNullable<ApplicationResponse["activeApplyBotJob"]>;
+
+    function mockFetchForRows(
+      applications: readonly ApplicationResponse[],
+    ): ReturnType<typeof vi.fn> {
+      const body: ListApplicationsResponse = {
+        applications: [...applications],
+        pagination: { limit: 20, offset: 0, total: applications.length },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(
+            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+          );
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          return Promise.resolve(jsonResponse({ jobs: [] }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function rowWithJob(activeApplyBotJob: ActiveJob | null): ApplicationResponse {
+      return makeApplication({
+        id: "held-app",
+        company: "Held Co",
+        role: "Engineer",
+        // backlog, so the button is RENDERED at all -- `showApplyForMe` is
+        // still gated on the application's status, which this ticket does
+        // not change.
+        currentStatus: "backlog",
+        activeApplyBotJob,
+      });
+    }
+
+    async function renderAndReadButton(activeApplyBotJob: ActiveJob | null): Promise<HTMLElement> {
+      mockFetchForRows([rowWithJob(activeApplyBotJob)]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      // The queue read resolves asynchronously and feeds the same button;
+      // wait for it so no assertion below races a pending first read.
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+      });
+      return screen.getByTestId("apply-for-me-button");
+    }
+
+    it("QUEUED: disabled, and says it is already queued", async () => {
+      const button = await renderAndReadButton({ status: "queued", pastSubmitBoundary: false });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("Already queued");
+      // Not the idle offer, which is the thing Nicole was being shown.
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("RUNNING: disabled, and says ApplyBot is working on it", async () => {
+      const button = await renderAndReadButton({ status: "running", pastSubmitBoundary: false });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot is working on this");
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("RUNNING mid-submission still reads as working on it: the boundary flag is not consulted for a running job", async () => {
+      // `pastSubmitBoundary` is about PHASE, and a `running` job past
+      // beginApplyJobSubmit really does carry `true` -- measured on the wire
+      // and pinned in apps/api/test/applications.test.ts, after this
+      // ticket's third review found both of the field's doc comments
+      // claiming it could not happen. The copy is unaffected because the
+      // switch answers on `running` before it ever reads the flag, and this
+      // is what keeps that true: a reader that branched on the flag first
+      // would say "stopped on this one" about a job that is mid-submit and
+      // going fine.
+      const button = await renderAndReadButton({ status: "running", pastSubmitBoundary: true });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot is working on this");
+      expect(button).not.toHaveTextContent("stopped");
+    });
+
+    it("NEEDS_HUMAN pre-submit: disabled, and points at the input it is waiting for", async () => {
+      const button = await renderAndReadButton({
+        status: "needs_human",
+        pastSubmitBoundary: false,
+      });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot needs your input");
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("NEEDS_HUMAN past the submit boundary: disabled, and does NOT claim it is waiting on an answer", async () => {
+      // The two needs_human cases are the same `status` and differ only in
+      // `pastSubmitBoundary`. This one appears in no list anywhere -- there
+      // is nothing to answer -- so copy that sent the user to "Needs your
+      // input" would be a dead end, which is exactly the bug b3235ef's
+      // review caught at the enqueue route's error codes. What this state
+      // should SAY and OFFER is ticket 8d6db9b's subject (Nicole has
+      // written that copy); all this ticket owes it is that the row stop
+      // offering an action whose only outcome is a 409.
+      const button = await renderAndReadButton({
+        status: "needs_human",
+        pastSubmitBoundary: true,
+      });
+
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("ApplyBot stopped on this one");
+      expect(button).not.toHaveTextContent("needs your input");
+      expect(button).not.toHaveTextContent("Apply with ApplyBot");
+    });
+
+    it("NO active job: enabled, and reads exactly as it did before this ticket -- the regression a naive gate causes", async () => {
+      // A terminal job (failed/cancelled/succeeded) arrives here as `null`
+      // for the same reason: it is outside the one-active-per-application
+      // index, so the application is genuinely re-enqueueable. That the
+      // server really does send null for those is pinned in apps/api's
+      // test/applications.test.ts against the live index definition.
+      const button = await renderAndReadButton(null);
+
+      expect(button).not.toBeDisabled();
+      expect(button).toHaveTextContent(/^Apply with ApplyBot$/);
+    });
+
+    it("disables, never HIDES -- the button is still on the row", async () => {
+      // Nicole said "disabled", and bfd1536 is the precedent: a button that
+      // VANISHES from a row she queued thirty seconds ago reads as the row
+      // losing a capability rather than as the state it is in.
+      const button = await renderAndReadButton({ status: "queued", pastSubmitBoundary: false });
+
+      expect(button).toBeInTheDocument();
+      expect(screen.getAllByTestId("apply-for-me-button")).toHaveLength(1);
+    });
+
+    it("pressing it is not merely discouraged but impossible: no enqueue request is sent", async () => {
+      const fetchMock = mockFetchForRows([
+        rowWithJob({ status: "queued", pastSubmitBoundary: false }),
+      ]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+      });
+
+      const button = screen.getByTestId("apply-for-me-button");
+      fireEvent.click(button);
+      await act(async () => {});
+
+      expect(
+        fetchMock.mock.calls.filter((call) => String(call[0]).includes("/applybot-jobs")),
+      ).toHaveLength(0);
+    });
+
+    it("ONLY the row ApplyBot has: a sibling row with no job keeps its enabled button", async () => {
+      // The regression a page-wide gate would cause. Nicole was adding a
+      // FOURTH application to the queue when she noticed this -- the row
+      // she wanted must stay pressable.
+      mockFetchForRows([
+        makeApplication({
+          id: "held-app",
+          company: "Held Co",
+          role: "Engineer",
+          currentStatus: "backlog",
+          activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+        }),
+        makeApplication({
+          id: "free-app",
+          company: "Free Co",
+          role: "Designer",
+          currentStatus: "backlog",
+          activeApplyBotJob: null,
+        }),
+      ]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+
+      const heldRow = screen.getByText("Held Co").closest('[data-testid="application-row"]');
+      const freeRow = screen.getByText("Free Co").closest('[data-testid="application-row"]');
+      if (!heldRow || !freeRow) throw new Error("expected both rows to render");
+
+      expect(within(heldRow as HTMLElement).getByTestId("apply-for-me-button")).toBeDisabled();
+      const freeButton = within(freeRow as HTMLElement).getByTestId("apply-for-me-button");
+      expect(freeButton).not.toBeDisabled();
+      expect(freeButton).toHaveTextContent(/^Apply with ApplyBot$/);
+    });
+
+    it("NO N+1: the ApplyBot request count is the same for five held rows as for one", async () => {
+      // The client half of this ticket's hard constraint. The state rides
+      // the list response every row already came from, so a page of held
+      // rows costs the same number of requests as a page with one -- which
+      // is the defect ticket de88709 exists to undo for the tailored-resume
+      // pill, not to repeat here.
+      const oneHeldRow = mockFetchForRows([
+        rowWithJob({ status: "queued", pastSubmitBoundary: false }),
+      ]);
+      const { unmount } = render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+      });
+      const requestsForOneRow = oneHeldRow.mock.calls.filter((call) =>
+        String(call[0]).includes("applybot"),
+      ).length;
+      unmount();
+
+      const fiveHeldRows = mockFetchForRows(
+        ["a", "b", "c", "d", "e"].map((id) =>
+          makeApplication({
+            id: `held-${id}`,
+            company: `Held ${id.toUpperCase()} Co`,
+            role: "Engineer",
+            currentStatus: "backlog",
+            activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+          }),
+        ),
+      );
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getAllByTestId("apply-for-me-button")).toHaveLength(5);
+      });
+      await waitFor(() => {
+        for (const button of screen.getAllByTestId("apply-for-me-button")) {
+          expect(button).toBeDisabled();
+        }
+      });
+      const requestsForFiveRows = fiveHeldRows.mock.calls.filter((call) =>
+        String(call[0]).includes("applybot"),
+      ).length;
+
+      expect(requestsForFiveRows).toBe(requestsForOneRow);
+      // And no request names an individual application: that is the shape a
+      // per-row read would have.
+      for (const call of fiveHeldRows.mock.calls) {
+        expect(String(call[0])).not.toMatch(/\/applications\/[^/]+\/applybot/);
+      }
+    });
+
+    /*
+      THE JOB LEAVING THE QUEUE (review fix on this ticket).
+
+      Making the list response authoritative introduced a regression: nothing
+      on this page refetches `/applications` when an ApplyBot job FINISHES.
+      `refetchApplications` is driven only by the search-status poll loop and
+      the job-description dialog, so a row whose job failed sat disabled
+      reading "already queued" until a manual reload -- where before this
+      ticket the queue read alone drove the button and the retry path (job
+      fails, button comes back, press again) worked within one poll interval.
+      On her own dev data that is the COMMON path: failure at `navigating` is
+      the normal outcome, not an edge case.
+
+      AND THE COPY MAKES IT WORSE, not just the disabled state. Nicole
+      confirmed "Already queued" as this label (2026-12-30: "That's a nice
+      improvement, actually"), which is a claim about the PRESENT -- so a row
+      whose job has already failed does not merely sit inert, it asserts
+      something false about where that application is. A stale disabled
+      button is a lost capability; a stale sentence is a wrong answer.
+
+      The fix is page-level on purpose. "Let the row trust the queue" is the
+      one-line version and it is wrong: the queue reports queued/running only,
+      so an id disappearing from it means EITHER terminal (enable) OR
+      `needs_human` (must stay disabled), and the row cannot tell which. The
+      queue read therefore triggers a REFETCH of the authoritative list and
+      the list answers. These four tests pin both directions of that, plus
+      the two ways the refetch must NOT fire.
+    */
+    describe("when a job leaves the queue while the page is open", () => {
+      /**
+       * Scripts BOTH reads: `bodies` is consumed one per GET
+       * /applications?limit=1000 (the last entry repeats), `queue` one per
+       * GET /applybot/jobs/queue. Scripting the list is the whole point --
+       * a refetch has to be able to come back with something different from
+       * what the page loaded with.
+       */
+      function mockFetchScripted(
+        bodies: readonly ListApplicationsResponse[],
+        queue: readonly { queuedCount: number; runningCount: number; applicationIds: string[] }[],
+      ): { fetchMock: ReturnType<typeof vi.fn>; listCalls: () => number } {
+        let listRead = 0;
+        let queueRead = 0;
+        const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/application-preferences")) {
+            return Promise.resolve(jsonResponse({ configured: true }));
+          }
+          if (url.includes("/applybot/jobs/queue")) {
+            const next = queue[Math.min(queueRead, queue.length - 1)];
+            queueRead += 1;
+            return Promise.resolve(jsonResponse(next));
+          }
+          if (url.includes("/applybot/jobs/needs-input")) {
+            return Promise.resolve(jsonResponse({ jobs: [] }));
+          }
+          if (url === "/api/applications?limit=1000") {
+            const next = bodies[Math.min(listRead, bodies.length - 1)];
+            listRead += 1;
+            return Promise.resolve(jsonResponse(next));
+          }
+          // Per-row reads this ticket does not exercise (the tailored-resume
+          // GET). Matched AFTER the list URL above so it can never be
+          // mistaken for one -- both contain "/applications".
+          return Promise.resolve(jsonResponse({}, 404));
+        });
+        vi.stubGlobal("fetch", fetchMock);
+        return {
+          fetchMock,
+          listCalls: () =>
+            fetchMock.mock.calls.filter(
+              (call) => String(call[0]) === "/api/applications?limit=1000",
+            ).length,
+        };
+      }
+
+      function bodyWith(activeApplyBotJob: ActiveJob | null): ListApplicationsResponse {
+        return {
+          applications: [
+            makeApplication({
+              id: "held-app",
+              company: "Held Co",
+              role: "Engineer",
+              currentStatus: "backlog",
+              activeApplyBotJob,
+            }),
+          ],
+          pagination: { limit: 20, offset: 0, total: 1 },
+        };
+      }
+
+      const STILL_QUEUED = { queuedCount: 1, runningCount: 0, applicationIds: ["held-app"] };
+      const QUEUE_EMPTY = { queuedCount: 0, runningCount: 0, applicationIds: [] as string[] };
+
+      it("THE REGRESSION: the job fails, the queue drops it, and the button comes back enabled without a reload", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const { listCalls } = mockFetchScripted(
+            // The refetch is what sees the job is gone. A failed job is
+            // outside the one-active-per-application index, so apps/api
+            // answers `null` for it -- pinned there against the live index.
+            [bodyWith({ status: "queued", pastSubmitBoundary: false }), bodyWith(null)],
+            [STILL_QUEUED, QUEUE_EMPTY],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+          expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+          expect(listCalls()).toBe(1);
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+
+          await waitFor(() => {
+            expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+          });
+          expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+            /^Apply with ApplyBot$/,
+          );
+          // Exactly one extra list read -- the departure's own refetch.
+          expect(listCalls()).toBe(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("THE TRAP: the job PAUSED rather than finished, so the button stays disabled -- and says the right thing", async () => {
+        // This is why the row must not read the queue directly. The id
+        // leaves the queue identically in both cases; only the refetched
+        // list distinguishes "terminal, go ahead" from "paused, an enqueue
+        // still 409s". A row that treated "absent from the queue" as "free"
+        // would put the 409 button back on exactly the rows this ticket
+        // exists to disable.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const { listCalls } = mockFetchScripted(
+            [
+              bodyWith({ status: "queued", pastSubmitBoundary: false }),
+              bodyWith({ status: "needs_human", pastSubmitBoundary: false }),
+            ],
+            [STILL_QUEUED, QUEUE_EMPTY],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+          await waitFor(() => {
+            expect(listCalls()).toBe(2);
+          });
+
+          const button = screen.getByTestId("apply-for-me-button");
+          expect(button).toBeDisabled();
+          expect(button).toHaveTextContent("ApplyBot needs your input");
+          expect(button).not.toHaveTextContent("Apply with ApplyBot");
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ONLY ON A DEPARTURE: a queue that keeps reporting the same application never refetches the list", async () => {
+        // The cost control. This list is fetched with ?limit=1000, and the
+        // queue polls every 5s for as long as anything is queued -- a
+        // refetch per tick would be twelve full-list reads a minute for the
+        // whole time ApplyBot is working.
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const { fetchMock, listCalls } = mockFetchScripted(
+            [bodyWith({ status: "queued", pastSubmitBoundary: false })],
+            [STILL_QUEUED],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+          expect(listCalls()).toBe(1);
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS * 4);
+          });
+
+          // The poll really did run -- otherwise this asserts nothing.
+          const queueCalls = fetchMock.mock.calls.filter((call) =>
+            String(call[0]).includes("/applybot/jobs/queue"),
+          ).length;
+          expect(queueCalls).toBeGreaterThanOrEqual(4);
+          expect(listCalls()).toBe(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ONLY ON A DEPARTURE: a queue that GAINS an application does not refetch either -- the queue read already disables that row", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const { listCalls } = mockFetchScripted(
+            [
+              {
+                applications: [
+                  makeApplication({
+                    id: "held-app",
+                    company: "Held Co",
+                    role: "Engineer",
+                    currentStatus: "backlog",
+                    activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+                  }),
+                  makeApplication({
+                    id: "second-app",
+                    company: "Second Co",
+                    role: "Designer",
+                    currentStatus: "backlog",
+                    activeApplyBotJob: null,
+                  }),
+                ],
+                pagination: { limit: 20, offset: 0, total: 2 },
+              },
+            ],
+            [
+              STILL_QUEUED,
+              { queuedCount: 2, runningCount: 0, applicationIds: ["held-app", "second-app"] },
+            ],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 2 queued, 0 waiting on you.",
+            );
+          });
+
+          expect(listCalls()).toBe(1);
+          // The newly-queued row is disabled anyway, from the queue read
+          // itself (ticket c7b29e1) -- which is why a gain needs no refetch.
+          const secondRow = screen
+            .getByText("Second Co")
+            .closest('[data-testid="application-row"]');
+          if (!secondRow) throw new Error("expected the second row to render");
+          expect(
+            within(secondRow as HTMLElement).getByTestId("apply-for-me-button"),
+          ).toBeDisabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("THE BASELINE ADVANCES: a job queued while the page is open, then finished, unsticks its own row too", async () => {
+        // Found by mutation, not by reading: freezing the previous-read
+        // snapshot at the FIRST read survives every other test here, because
+        // in all of them the departure happens on read 2 and so the baseline
+        // never needed to move. It fails only on a three-read sequence --
+        // and that sequence is the ordinary one for her, since she queues
+        // jobs one after another while the dashboard stays open.
+        //
+        // read 1: just "held-app" queued.
+        // read 2: "second-app" joins it (a gain -- no refetch).
+        // read 3: "second-app" is gone (a loss MEASURED AGAINST READ 2, which
+        //         a baseline stuck at read 1 cannot see at all).
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const held = makeApplication({
+            id: "held-app",
+            company: "Held Co",
+            role: "Engineer",
+            currentStatus: "backlog",
+            activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+          });
+          const secondQueued = makeApplication({
+            id: "second-app",
+            company: "Second Co",
+            role: "Designer",
+            currentStatus: "backlog",
+            activeApplyBotJob: { status: "queued", pastSubmitBoundary: false },
+          });
+          const secondFinished = makeApplication({
+            id: "second-app",
+            company: "Second Co",
+            role: "Designer",
+            currentStatus: "backlog",
+            activeApplyBotJob: null,
+          });
+          const { listCalls } = mockFetchScripted(
+            [
+              {
+                applications: [held, secondQueued],
+                pagination: { limit: 20, offset: 0, total: 2 },
+              },
+              {
+                applications: [held, secondFinished],
+                pagination: { limit: 20, offset: 0, total: 2 },
+              },
+            ],
+            [
+              STILL_QUEUED,
+              { queuedCount: 2, runningCount: 0, applicationIds: ["held-app", "second-app"] },
+              STILL_QUEUED,
+            ],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+          // Read 2: the gain. Still exactly one list read.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 2 queued, 0 waiting on you.",
+            );
+          });
+          expect(listCalls()).toBe(1);
+
+          // Read 3: the loss, relative to read 2.
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+          });
+          await waitFor(() => {
+            expect(listCalls()).toBe(2);
+          });
+
+          const secondRow = screen
+            .getByText("Second Co")
+            .closest('[data-testid="application-row"]');
+          if (!secondRow) throw new Error("expected the second row to render");
+          const secondButton = within(secondRow as HTMLElement).getByTestId("apply-for-me-button");
+          await waitFor(() => {
+            expect(secondButton).not.toBeDisabled();
+          });
+          // "Add to ApplyBot queue", not "Apply with ApplyBot": the OTHER
+          // row's job is still queued, so the bot is still busy and
+          // b3235ef's GLOBAL label applies to this freed row -- which is
+          // the whole asymmetry that ticket settled. What matters here is
+          // that it is enabled and no longer claims to be queued itself.
+          expect(secondButton).toHaveTextContent(/^Add to ApplyBot queue$/);
+          expect(secondButton).not.toHaveTextContent("Already queued");
+          // The row that never left the queue is untouched by any of this.
+          const heldRow = screen.getByText("Held Co").closest('[data-testid="application-row"]');
+          if (!heldRow) throw new Error("expected the held row to render");
+          expect(within(heldRow as HTMLElement).getByTestId("apply-for-me-button")).toBeDisabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      /*
+        THE SIBLING HOLE, by the one path the queue poll cannot observe
+        (second review fix on this ticket).
+
+        A `needs_human` job is counted as NEITHER queued nor running, so it
+        never appears in `applicationIds` -- which means the departure hook
+        above has no membership to lose and literally cannot see that job
+        end. The resolutions live in "Needs your input" instead: "End this
+        application" (abandon) and "Resume". Before this branch the row was
+        enabled either way, so abandoning left it correctly pressable; with
+        the list made authoritative it stayed disabled, asserting a pause
+        that had ended.
+
+        THE QUEUE IS EMPTY AND UNCHANGING IN THESE TESTS, on purpose and not
+        as a simplification: `{queuedCount: 0, runningCount: 0,
+        applicationIds: []}` is what the queue genuinely reports while a job
+        is paused. It also means the queue poll does not even reschedule, so
+        the departure hook cannot fire and anything that happens here is the
+        paused-count hook or nothing. That isolation IS the hole.
+      */
+      describe("when a card is resolved from Needs your input", () => {
+        /** One paused job, as GET /applybot/jobs/needs-input returns it. */
+        const pausedJob = {
+          jobId: "job-1",
+          applicationId: "held-app",
+          summary: "ApplyBot needs one answer before it can fill this application in.",
+          pausedAt: "2026-12-30T12:00:00.000Z",
+          questions: [
+            {
+              id: "q-1",
+              ordinal: 1,
+              questionText: "How many years of Kubernetes experience do you have?",
+              controlKind: "text",
+              options: null,
+              structural: false,
+              answer: null,
+              answeredAt: null,
+            },
+          ],
+          plan: null,
+        };
+
+        /**
+         * `bodies` is consumed one per GET /applications?limit=1000 (last
+         * entry repeats), `needsInput` one per GET
+         * /applybot/jobs/needs-input. POST .../abandon answers 200 the way
+         * apps/api does.
+         */
+        function mockFetchForResolution(
+          bodies: readonly ListApplicationsResponse[],
+          needsInput: readonly { jobs: unknown[] }[],
+        ): { fetchMock: ReturnType<typeof vi.fn>; listCalls: () => number } {
+          let listRead = 0;
+          let needsInputRead = 0;
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/application-preferences")) {
+              return Promise.resolve(jsonResponse({ configured: true }));
+            }
+            if (url.includes("/applybot/jobs/queue")) {
+              // What the queue really says while a job is paused.
+              return Promise.resolve(
+                jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+              );
+            }
+            if (url.includes("/applybot/jobs/needs-input")) {
+              const next = needsInput[Math.min(needsInputRead, needsInput.length - 1)];
+              needsInputRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/abandon")) {
+              return Promise.resolve(jsonResponse({ status: "abandoned" }));
+            }
+            if (url === "/api/applications?limit=1000") {
+              const next = bodies[Math.min(listRead, bodies.length - 1)];
+              listRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            return Promise.resolve(jsonResponse({}, 404));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+          return {
+            fetchMock,
+            listCalls: () =>
+              fetchMock.mock.calls.filter(
+                (call) => String(call[0]) === "/api/applications?limit=1000",
+              ).length,
+          };
+        }
+
+        it("ENDING a paused application unsticks its row: the card goes, the list is refetched, the button comes back", async () => {
+          const { fetchMock, listCalls } = mockFetchForResolution(
+            [
+              bodyWith({ status: "needs_human", pastSubmitBoundary: false }),
+              // abandonApplyJob writes `cancelled`, which is outside the
+              // one-active-per-application index -- so apps/api answers
+              // null and the application is genuinely enqueueable again.
+              // Pinned there against the live index definition.
+              bodyWith(null),
+            ],
+            [{ jobs: [pausedJob] }, { jobs: [] }],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+          });
+          expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+          expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+            "ApplyBot needs your input",
+          );
+          expect(listCalls()).toBe(1);
+
+          // The controls live behind the card's own Review toggle.
+          fireEvent.click(screen.getByTestId("applybot-paused-job-toggle-job-1"));
+
+          // THE REAL CONTROL, asserted by its own label before it is
+          // clicked. The review that found this hole called it "I'm here,
+          // go ahead" in prose -- that is ApplyBotPresenceControl, an INERT
+          // prototype whose click could not resolve anything and would have
+          // proven nothing here. Abandon is "End this application".
+          const abandonButton = screen.getByTestId("applybot-abandon-job-1");
+          expect(abandonButton).toHaveTextContent("End this application");
+
+          await act(async () => {
+            fireEvent.click(abandonButton);
+          });
+
+          // It really went to the server, so the card's disappearance is a
+          // resolution and not a local UI trick.
+          expect(
+            fetchMock.mock.calls.filter((call) =>
+              String(call[0]).includes("/applybot/jobs/job-1/abandon"),
+            ),
+          ).toHaveLength(1);
+          await waitFor(() => {
+            expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+          });
+
+          // The count went 1 -> 0, so the list was re-read exactly once...
+          await waitFor(() => {
+            expect(listCalls()).toBe(2);
+          });
+          // ...and the row stopped claiming a pause that has ended.
+          await waitFor(() => {
+            expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+          });
+          expect(screen.getByTestId("apply-for-me-button")).toHaveTextContent(
+            /^Apply with ApplyBot$/,
+          );
+        });
+
+        it("RESUMING restarts the dead queue poll, so the job's later ending is still seen -- and the queue line stops saying 'empty'", async () => {
+          /*
+            THE FOURTH EXIT, and it is a hook-DEATH rather than a new exit.
+            Resume is the one resolution that puts the job back INTO the
+            queue, and at that moment the poll is almost certainly dead: a
+            `needs_human` job is in neither count, so the queue the page last
+            read was empty, and `refreshApplyBotQueue` reschedules itself
+            only while non-empty. Its only other callers are the mount effect
+            and a press on the row's own button -- neither of which happens
+            here. So without this fix the resumed job runs, fails (her common
+            ending: 3 of 7 jobs failed at `navigating`), and NO queue read
+            ever observes the departure: the hook two describes up goes
+            blind and the row sits on "Already queued" until a reload.
+
+            Pinned here as the thing that makes that impossible -- a SECOND
+            queue read -- rather than by simulating the whole later failure,
+            because the departure half is already pinned on its own. The
+            second read is also what fixes a pre-existing defect for free:
+            the queue line went on reporting the PAUSED reading after a
+            resume had just put a job into the queue. Measured here rather
+            than taken from the brief, which called that reading "ApplyBot
+            queue is empty.": with a card on screen the line actually says
+            "0 running, 0 queued, 1 waiting on you" (ticket 78a59aa's third
+            element), and it is THAT which went stale -- still claiming
+            nothing queued and one waiting, when the truth had become one
+            queued and none waiting. The defect is the same; the sentence it
+            wears is not.
+          */
+          let queueRead = 0;
+          let listRead = 0;
+          let needsInputRead = 0;
+          const bodies = [
+            bodyWith({ status: "needs_human", pastSubmitBoundary: false }),
+            bodyWith({ status: "queued", pastSubmitBoundary: false }),
+          ];
+          const queue = [
+            // Empty while the job is paused -- which is why the poll is dead.
+            { queuedCount: 0, runningCount: 0, applicationIds: [] as string[] },
+            // The resumed job, back in the queue.
+            { queuedCount: 1, runningCount: 0, applicationIds: ["held-app"] },
+          ];
+          const needsInput = [{ jobs: [pausedJob] }, { jobs: [] as unknown[] }];
+          const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.includes("/application-preferences")) {
+              return Promise.resolve(jsonResponse({ configured: true }));
+            }
+            if (url.includes("/applybot/jobs/queue")) {
+              const next = queue[Math.min(queueRead, queue.length - 1)];
+              queueRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/applybot/jobs/needs-input")) {
+              const next = needsInput[Math.min(needsInputRead, needsInput.length - 1)];
+              needsInputRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            if (url.includes("/resume")) {
+              return Promise.resolve(jsonResponse({ status: "resumed" }));
+            }
+            if (url === "/api/applications?limit=1000") {
+              const next = bodies[Math.min(listRead, bodies.length - 1)];
+              listRead += 1;
+              return Promise.resolve(jsonResponse(next));
+            }
+            return Promise.resolve(jsonResponse({}, 404));
+          });
+          vi.stubGlobal("fetch", fetchMock);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+          });
+          // The premise: ONE queue read so far, and it found nothing -- so
+          // no further poll is scheduled and nothing but this fix can cause
+          // another read.
+          expect(queueRead).toBe(1);
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot: 0 running, 0 queued, 1 waiting on you.",
+          );
+
+          fireEvent.click(screen.getByTestId("applybot-paused-job-toggle-job-1"));
+          const resumeButton = screen.getByTestId("applybot-resume-job-1");
+          expect(resumeButton).toHaveTextContent("Resume");
+
+          await act(async () => {
+            fireEvent.click(resumeButton);
+          });
+
+          expect(
+            fetchMock.mock.calls.filter((call) =>
+              String(call[0]).includes("/applybot/jobs/job-1/resume"),
+            ),
+          ).toHaveLength(1);
+
+          // THE FIX: a second queue read, which is what keeps the departure
+          // hook alive for this job's real ending.
+          await waitFor(() => {
+            expect(queueRead).toBeGreaterThanOrEqual(2);
+          });
+          // And the line tells the truth again.
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+              "ApplyBot: 0 running, 1 queued, 0 waiting on you.",
+            );
+          });
+          // The row went from the pause's words to the queue's, never to
+          // "enabled" -- a resumed job is still ApplyBot's.
+          const button = screen.getByTestId("apply-for-me-button");
+          expect(button).toBeDisabled();
+          expect(button).toHaveTextContent("Already queued");
+        });
+
+        it("THE FIRST REPORT is not a decrease: a load with nothing paused does not double-fetch the list", async () => {
+          // null -> 0 is the first report, not a resolution. Treating "no
+          // previous count" as a number to compare against (previous ?? N
+          // for any N > 0) would add a second full-list read to every page
+          // load where nothing is paused -- which is most of them.
+          const { listCalls } = mockFetchForResolution([bodyWith(null)], [{ jobs: [] }]);
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+          });
+          await act(async () => {});
+
+          expect(listCalls()).toBe(1);
+          expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+        });
+
+        it("THE FIRST REPORT is not a decrease, with a card either: a load WITH a pause does not refetch", async () => {
+          // The same rule from the other side -- null -> 1. Both first-report
+          // shapes are pinned because a wrong baseline shows up as a refetch
+          // in one of them and not the other.
+          const { listCalls } = mockFetchForResolution(
+            [bodyWith({ status: "needs_human", pastSubmitBoundary: false })],
+            [{ jobs: [pausedJob] }],
+          );
+
+          render(<DashboardPage />);
+
+          await waitFor(() => {
+            expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+          });
+          await act(async () => {});
+
+          expect(listCalls()).toBe(1);
+          expect(screen.getByTestId("apply-for-me-button")).toBeDisabled();
+        });
+
+        it("A NEW pause is a gain, not a resolution: the count going UP does not refetch", async () => {
+          // 0 -> 1. The row's list value already says `needs_human` from
+          // whatever read brought the pause to the page, so there is nothing
+          // to go and re-read; refetching on an increase would turn every
+          // new pause into an extra 1,000-row read.
+          //
+          // The needs-input re-read is driven by c348eaa's refresh token,
+          // which the queue poll bumps -- so this one needs a non-empty
+          // queue to tick at all, with `applicationIds` held EMPTY across
+          // both reads so the departure hook cannot be what fires.
+          vi.useFakeTimers({ shouldAdvanceTime: true });
+          try {
+            let needsInputRead = 0;
+            const needsInput = [{ jobs: [] as unknown[] }, { jobs: [pausedJob] }];
+            const queue = [
+              { queuedCount: 0, runningCount: 1, applicationIds: [] as string[] },
+              { queuedCount: 0, runningCount: 0, applicationIds: [] as string[] },
+            ];
+            let queueRead = 0;
+            const body = bodyWith({ status: "needs_human", pastSubmitBoundary: false });
+            const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.includes("/application-preferences")) {
+                return Promise.resolve(jsonResponse({ configured: true }));
+              }
+              if (url.includes("/applybot/jobs/queue")) {
+                const next = queue[Math.min(queueRead, queue.length - 1)];
+                queueRead += 1;
+                return Promise.resolve(jsonResponse(next));
+              }
+              if (url.includes("/applybot/jobs/needs-input")) {
+                const next = needsInput[Math.min(needsInputRead, needsInput.length - 1)];
+                needsInputRead += 1;
+                return Promise.resolve(jsonResponse(next));
+              }
+              if (url === "/api/applications?limit=1000") {
+                return Promise.resolve(jsonResponse(body));
+              }
+              return Promise.resolve(jsonResponse({}, 404));
+            });
+            vi.stubGlobal("fetch", fetchMock);
+            const listCalls = () =>
+              fetchMock.mock.calls.filter(
+                (call) => String(call[0]) === "/api/applications?limit=1000",
+              ).length;
+
+            render(<DashboardPage />);
+
+            await waitFor(() => {
+              expect(screen.getByTestId("applybot-queue-status")).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument();
+            expect(listCalls()).toBe(1);
+
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(APPLYBOT_QUEUE_POLL_INTERVAL_MS);
+            });
+            // The gain really happened -- otherwise this asserts nothing.
+            await waitFor(() => {
+              expect(screen.getByTestId("applybot-needs-input")).toBeInTheDocument();
+            });
+
+            expect(listCalls()).toBe(1);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+      });
+
+      it("THE FIRST READ is never a departure: a fresh page load with an empty queue does not double-fetch the list", async () => {
+        // There is no previous read to have lost anything from, and the list
+        // was just fetched, so it cannot be stale. Treating "no previous
+        // read" as a departure would add a second full-list read to every
+        // single page load.
+        const { listCalls } = mockFetchScripted([bodyWith(null)], [QUEUE_EMPTY]);
+
+        render(<DashboardPage />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("applybot-queue-status")).toHaveTextContent(
+            "ApplyBot queue is empty.",
+          );
+        });
+        await act(async () => {});
+
+        expect(listCalls()).toBe(1);
+        expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
     });
   });
 
