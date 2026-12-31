@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type Anthropic from "@anthropic-ai/sdk";
+import fastifyCookie from "@fastify/cookie";
 import type { ApplicationJobDescriptionResponse } from "@friendly-job-finder/shared";
-import type { FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
-import { MAX_JOB_DESCRIPTION_LENGTH } from "../src/applications/routes.js";
+import {
+  MAX_JOB_DESCRIPTION_LENGTH,
+  registerApplicationRoutes,
+} from "../src/applications/routes.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
@@ -1665,6 +1669,40 @@ describe("PUT /applications/:id/job-description -- IT SCHEDULES THE SCORING (tic
       "the owner's score row",
     );
     expect(fake.callCount()).toBe(1);
+  });
+
+  it("a scheduler that throws SYNCHRONOUSLY still leaves the save at 200 -- the saved row must not be reported as a failure", async () => {
+    // Not a hypothetical about scoring: scoreApplicationOnSave is the LAST
+    // statement before the response, so anything it throws would be reported
+    // to the user as a failed save of a description that is, in fact, saved.
+    // Driven through a bare Fastify instance rather than buildApp, because
+    // this is the one property that needs a dependency buildApp will never
+    // hand over: one that is broken.
+    const instance = Fastify({ logger: false });
+    activeApps.push(instance);
+    await instance.register(fastifyCookie);
+    const thrown: Array<[string, string]> = [];
+    registerApplicationRoutes(instance, {
+      scoreApplicationOnSave: (userId, applicationId) => {
+        thrown.push([userId, applicationId]);
+        throw new Error("scheduler is wired wrong");
+      },
+    });
+
+    const user = await createUser("on-save-throwing-dep@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+
+    const response = await putDescription(instance, cookie, applicationId, FIXTURE_JD);
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as ApplicationJobDescriptionResponse).hasPosting).toBe(true);
+    // It really was called, with this user and this application -- so the
+    // 200 is the catch working, not the call being skipped.
+    expect(thrown).toEqual([[user.id, applicationId]]);
+    // And the description is stored, which is what the 200 claimed.
+    expect((await findTailoringJobDescriptionForUser(user.id, applicationId))?.jobDescription).toBe(
+      FIXTURE_JD,
+    );
   });
 
   /**
