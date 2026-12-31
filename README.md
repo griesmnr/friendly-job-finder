@@ -90,6 +90,17 @@ so orphaned child processes don't accumulate as zombies forever). Nothing
 inside the container starts automatically; the next section is run by
 hand, every time.
 
+**Is the database itself up to date?** Bringing Postgres up does not mean
+its schema is current -- a migration can merge on `main` without anyone
+running `migrate:up` against the one database Nicole actually uses (ticket
+9e93d4b). Once the API is running (next section), `GET /health`'s
+`migrationDrift` field answers this without anyone having to remember to
+ask: `[]` means current, a non-empty array names exactly which migration
+files in `apps/api/migrations/` have no applied row, and `null` means the
+check itself could not run (the database was unreachable) -- never read
+`null` as "current". It never applies anything on its own; if it names a
+migration, the fix is still the `migrate:up` step in the next section.
+
 ## Starting the two dev servers
 
 From inside the container (the shell from step 3 above):
