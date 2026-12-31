@@ -579,13 +579,25 @@ describe("the shipped table after fbf4c11, decided by `permissionFor` for each m
     // back on -- `8452607`'s open question is presence at the moment of
     // SUBMIT, minutes after the user walked away -- and if that rule ever
     // lands, this is the assertion that says what it does.
-    expect(
-      permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "absent" },
-        shipped,
-        true,
-      ),
-    ).toMatchObject({ permitted: false, source: "user_not_present" });
+    const permission = permissionFor(
+      { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "absent" },
+      shipped,
+      true,
+    );
+    expect(permission).toMatchObject({ permitted: false, source: "user_not_present" });
+
+    // AND THE SENTENCE IT CARRIES IS PINNED, because this one is shown to
+    // the user verbatim and said something `ca53c77` made false: "ApplyBot
+    // only types into an application while you're there to see it happen."
+    // It does type without anyone watching now, by Nicole's own decision,
+    // so a reason that claims otherwise is the copy defect `fbf4c11` exists
+    // to stop -- and a false sentence waiting inside an unreachable branch
+    // is harder to notice than one on screen. A permission reason may
+    // describe THIS RUN and must not describe the product.
+    const reason = permission.permitted === false ? permission.reason : "";
+    expect(reason).toMatch(/could not confirm you asked for this particular run/i);
+    expect(reason).not.toMatch(/only types/i);
+    expect(reason).not.toMatch(/while you'?re there/i);
   });
 
   it("the shipped Lever row, production's own presence value, and a resolved control: PERMITTED", async () => {
