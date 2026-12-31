@@ -1,4 +1,8 @@
-import { MAX_ANNUAL_SALARY_USD, type SubmissionMode } from "@friendly-job-finder/shared";
+import {
+  type ApplyBotPlannedResumeChoice,
+  MAX_ANNUAL_SALARY_USD,
+  type SubmissionMode,
+} from "@friendly-job-finder/shared";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../../application-preferences/routes.js";
 import {
   findApplicationPreferences,
@@ -10,20 +14,26 @@ import {
   listResumesForUser,
 } from "../../db/queries.js";
 import type { FieldMapper } from "../fields/mapper.js";
-import { type ClaimedApplyJob, RESUME_CHOICE_QUESTION_TEXT } from "../jobs.js";
+import {
+  type ClaimedApplyJob,
+  RESUME_CHOICE_QUESTION_TEXT,
+  listApplyJobQuestions,
+} from "../jobs.js";
 import { createFillStep } from "./fill.js";
 import { type PlanStepOptions, createPlanStep } from "./plan.js";
 import { recordApplyJobPlan, recordApplyJobSubmitObservation } from "./store.js";
 import { createSubmitStep } from "./submit.js";
-import type {
-  ApplyBotFillOutcome,
-  ApplyBotSubmission,
-  ApplyBotUserPresence,
-  PreparedApplication,
-  ResumeChoice,
-  StoredAnswers,
-  SubmissionDependencies,
-  SubmissionPage,
+import {
+  type ApplyBotFillOutcome,
+  type ApplyBotSubmission,
+  type ApplyBotUserPresence,
+  type PreparedApplication,
+  type ResumeChoice,
+  type ResumeChoiceContext,
+  type StoredAnswers,
+  type SubmissionDependencies,
+  type SubmissionPage,
+  TAILORED_RESUME_OPTION_VALUE_PREFIX,
 } from "./types.js";
 
 /**
@@ -265,8 +275,67 @@ export function buildSubmissionDependencies(options: {
  * fields/plan.ts owns that gate (§4.1's row); choosing which resume a plan
  * would send is a different question, and a user who later grants consent
  * should not find that the plan was built as though they had no resume.
+ *
+ * --------------------------------------------------------------------
+ * TICKET 988c9c9: AND NOW IT READS THE ANSWER BACK.
+ *
+ * Everything above describes how the question is ASKED. Until this ticket
+ * nothing anywhere read the reply: this function took `(userId,
+ * applicationId)` and was therefore a pure function of the resume rows, so
+ * a resumed job re-planned, reached the identical `ask`, and paused again
+ * -- forever, at ~$0.22 of layer-4 reading per press. Across the whole
+ * database there were 5 question rows on 4 jobs and ZERO answers consumed;
+ * the loop had never completed for anyone.
+ *
+ * The fix is the argument list. It takes the JOB now, which is the only
+ * thing that can find the answer (`applybot_job_questions.job_id`), and
+ * the three-line sketch of what it does with it is:
+ *
+ *   ask -> user answers -> resume -> re-plan -> the answer NAMES one of the
+ *   options this function would offer -> `chosen`, not `ask`.
+ *
+ * TWO DELIBERATE PROPERTIES OF THAT LAST CLAUSE:
+ *
+ * 1. THE ANSWER IS RESOLVED AGAINST THE OPTIONS AS THEY ARE NOW, not
+ *    against the options as they were when the question was written. That
+ *    is what makes staleness correct for free: a resume deleted since the
+ *    pause, or a tailored attempt superseded by a newer one, is not an
+ *    option any more, so the answer resolves to nothing and the choice
+ *    falls through to the rule below. A job whose answer still names a live
+ *    option is never asked twice.
+ *
+ *    CORRECTED BY THE `fable` REVIEW: "and the user is asked again" was
+ *    false for the deletion case, which is the case it named. Falling
+ *    through does not mean asking -- it means re-entering the rule from the
+ *    top, and if the deletion left ONE base resume and no tailored attempt
+ *    the single-resume early return in `chooseResume` above fires and
+ *    chooses the survivor without asking anything. That early return is a
+ *    pre-existing rule ("one file, nothing to ask about"), it is reached
+ *    BEFORE the answer is ever read, and this ticket deliberately does not
+ *    change it. Asking again is what happens when more than one option
+ *    still exists.
+ *
+ * 2. NO OPTION SILENTLY UPGRADES INTO ANOTHER (Nicole, 2026-12-29, on
+ *    `a98738f`): "If they want to use resume A and they've tailored it,
+ *    but they've told us that they don't care to use a tailored resume and
+ *    they don't care to be asked, we should send resume A as they've
+ *    asked." So the resolution is an EQUALITY against the stored value and
+ *    nothing else -- no scoring, no preference, no tier. The answer is
+ *    read literally.
+ *
+ * WHICH QUESTION IS THE RESUME QUESTION. A job can pause more than once
+ * and its questions accumulate, so the answer has to be found rather than
+ * assumed. Two independent conditions, both required: the row's
+ * `questionText` is `RESUME_CHOICE_QUESTION_TEXT` (the constant this module
+ * writes, so the row and the lookup cannot drift apart) AND its answer
+ * resolves to an option offered now. The first finds the row; the second,
+ * in `resumeChoiceFor`, decides whether it still means anything. Neither
+ * alone is enough: question text is a string a schema does not police, and
+ * a value that happens to match an option could in principle sit on some
+ * other question.
  */
-export async function chooseResume(userId: string, applicationId: string): Promise<ResumeChoice> {
+export async function chooseResume(job: ResumeChoiceContext): Promise<ResumeChoice> {
+  const { userId, applicationId } = job;
   const [resumes, tailored] = await Promise.all([
     listResumesForUser(userId),
     // The CURRENT attempt only (`is_current`), which is the same row the
@@ -291,30 +360,62 @@ export async function chooseResume(userId: string, applicationId: string): Promi
       resume: { resumeId: only.id, fileName: only.fileName, contentType: only.contentType },
     };
   }
-  const scores = (await listResumeScoresForApplications(userId, [applicationId])).get(
-    applicationId,
-  );
-  return resumeChoiceFor({ resumes, scores, tailored });
+  const [scoresByApplication, priorAnswer] = await Promise.all([
+    listResumeScoresForApplications(userId, [applicationId]),
+    // READ ONLY WHEN THERE IS SOMETHING TO ASK. The two early returns above
+    // never asked anything, so a job in either of those states has no
+    // resume answer to find and this query would always come back empty.
+    findAnsweredResumeChoice(job),
+  ]);
+  return resumeChoiceFor({
+    resumes,
+    scores: scoresByApplication.get(applicationId),
+    tailored,
+    priorAnswer,
+  });
 }
 
 /**
- * Marks a `tailored_resumes.id` apart from a `resumes.id` in an option's
- * `value`. The two are both uuids and cannot collide, which is exactly the
- * hazard: a reader of a stored answer has no way to tell which table to look
- * in, and `findResumeFileForUser` would answer "no such resume" rather than
- * "wrong table". Prefixed, a consumer that has not been taught about
- * tailored resumes fails visibly instead.
+ * The stored answer to THIS job's resume question, or null when it has none
+ * -- the IO half of the answer path, kept next to the queries it is.
+ *
+ * The LAST answered resume question wins, by ordinal. A job can pause,
+ * be answered, run on, and pause again, and `pauseApplyJobForQuestions`
+ * numbers each pause's questions after the previous pause's -- so if the
+ * same question has been asked and answered twice, the later answer is the
+ * user's more recent word on it. (`listApplyJobQuestions` returns rows
+ * ordered by ordinal, so this is the last match in that order.)
+ *
+ * NOTHING IS LOGGED HERE, and nothing may be: the value is the user's own
+ * choice of document and the question text is the employer's own form
+ * wording.
  */
-export const TAILORED_RESUME_OPTION_VALUE_PREFIX = "tailored:";
+async function findAnsweredResumeChoice(job: ResumeChoiceContext): Promise<unknown> {
+  const questions = await listApplyJobQuestions(job.userId, job.id);
+  let answer: unknown = null;
+  for (const question of questions) {
+    if (question.questionText !== RESUME_CHOICE_QUESTION_TEXT) continue;
+    if (question.answeredAt === null) continue;
+    answer = question.answer;
+  }
+  return answer;
+}
 
 /*
  * RESUME_CHOICE_QUESTION_TEXT -- verbatim as the user reads it
- * (ApplyJobQuestionDraft.questionText) -- moved to ../jobs.ts by ticket
- * 6dbe783 and imported above. It is still THIS file that writes it (see
- * `askWith` below); the constant moved because the dashboard now has to
- * recognise the row again on the way back out
- * (`isNotYetActionableQuestion`), and two string literals agreeing is not
- * the same thing as one constant.
+ * (ApplyJobQuestionDraft.questionText) -- lives in ../jobs.ts and is
+ * imported above. It is still THIS file that writes it (see `askWith`
+ * below), and since ticket 988c9c9 this file also READS IT BACK: it is the
+ * join key `findAnsweredResumeChoice` above uses to find which of a job's
+ * accumulated question rows held the resume answer. One constant is what
+ * makes the producer and the reader agree as a fact rather than as a
+ * coincidence between two string literals.
+ *
+ * It was moved to ../jobs.ts by ticket 6dbe783 for a reason this ticket has
+ * since removed (`isNotYetActionableQuestion`, deleted here -- the answer
+ * IS consumed now). It stays there anyway: `jobs.ts` owns the question row,
+ * and this file imports rather than re-exports so there is exactly one
+ * place to look.
  */
 
 /**
@@ -433,6 +534,62 @@ function recommendedOptionValue(rankingOrder: readonly RankableOption[]): string
 }
 
 /**
+ * TICKET 988c9c9'S RULE, AND THE WHOLE OF IT: does the stored answer name a
+ * document ApplyBot can still send? Pure, so every case below is testable
+ * without a database.
+ *
+ * It is an EQUALITY against the option values this module writes, and
+ * deliberately nothing cleverer:
+ *
+ *   - A NON-STRING IS NOT AN ANSWER TO THIS QUESTION. `answer` is jsonb and
+ *     design §4.3 stores whatever the user gave, so a number, an object, a
+ *     bare `null` or an array can all physically land in the column. None of
+ *     them identifies a resume, and none is coerced into one -- `String(x)`
+ *     here would turn `["a","b"]` into `"a,b"` and a tailored id typed into
+ *     a text box into a silent match. Not a string, no choice.
+ *
+ *   - THE `tailored:` PREFIX IS KEPT, NOT STRIPPED. The two id spaces are
+ *     both uuids and cannot be told apart once the prefix is gone (see
+ *     TAILORED_RESUME_OPTION_VALUE_PREFIX's own comment), and the whole
+ *     point of the marker is that a consumer which confuses them fails
+ *     visibly. So a tailored answer's `resumeId` carries the prefix all the
+ *     way into the recorded plan, where `fill` recognises it and refuses by
+ *     name (./fill.ts) instead of asking `findResumeFileForUser` for a row
+ *     that cannot be in that table. **ApplyBot still cannot ATTACH a
+ *     tailored file -- that is `a98738f`'s open disclosure question and
+ *     explicitly not this ticket's work.** What this ticket does is stop
+ *     pretending the answer was never given: the choice is consumed,
+ *     recorded, and named.
+ *
+ *   - AN ANSWER THAT NAMES NOTHING CURRENT IS NOT AN ANSWER. The user's
+ *     resume may have been deleted and the tailored attempt superseded
+ *     between the pause and the resume. Returning null then sends the
+ *     question back to the user, which is right: there is no file at that
+ *     id to send, and quietly substituting the nearest one is precisely the
+ *     silent upgrade Nicole ruled out.
+ */
+function answeredResumeChoice(inputs: {
+  resumes: readonly { id: string; fileName: string; contentType: string }[];
+  tailored: { id: string; fileName: string; contentType: string } | null;
+  priorAnswer: unknown;
+}): ApplyBotPlannedResumeChoice | null {
+  const { resumes, tailored, priorAnswer } = inputs;
+  if (typeof priorAnswer !== "string" || priorAnswer === "") return null;
+  if (priorAnswer.startsWith(TAILORED_RESUME_OPTION_VALUE_PREFIX)) {
+    if (tailored === null) return null;
+    if (priorAnswer !== `${TAILORED_RESUME_OPTION_VALUE_PREFIX}${tailored.id}`) return null;
+    return {
+      resumeId: priorAnswer,
+      fileName: tailored.fileName,
+      contentType: tailored.contentType,
+    };
+  }
+  const base = resumes.find((resume) => resume.id === priorAnswer);
+  if (base === undefined) return null;
+  return { resumeId: base.id, fileName: base.fileName, contentType: base.contentType };
+}
+
+/**
  * The pure half of `chooseResume`: given the rows, decide. Separated so the
  * rule above can be exercised at every combination without a database, and
  * so the IO above reads as the queries it is.
@@ -447,10 +604,30 @@ export function resumeChoiceFor(inputs: {
    * (`listResumeScoresForApplications`).
    */
   scores: readonly { resumeId: string; matchScore: number | null }[] | undefined;
-  /** The application's CURRENT tailored attempt, or null when it has none. */
-  tailored: { id: string; resumeId: string; offeredEditsCeilingScore: number | null } | null;
+  /**
+   * The application's CURRENT tailored attempt, or null when it has none.
+   *
+   * `fileName`/`contentType` are needed since ticket 988c9c9: when the
+   * stored answer names this option the choice has to describe the file,
+   * not just identify the row.
+   */
+  tailored: {
+    id: string;
+    resumeId: string;
+    fileName: string;
+    contentType: string;
+    offeredEditsCeilingScore: number | null;
+  } | null;
+  /**
+   * TICKET 988c9c9: the user's stored answer to this job's resume question,
+   * exactly as it came out of `applybot_job_questions.answer` -- `unknown`
+   * because the column is jsonb and design §4.3 stores whatever the user
+   * gave, unnormalised. Absent/null means "never answered", which is the
+   * behaviour every caller had before this ticket.
+   */
+  priorAnswer?: unknown;
 }): ResumeChoice {
-  const { resumes, scores, tailored } = inputs;
+  const { resumes, scores, tailored, priorAnswer = null } = inputs;
   const measuredScore = (resumeId: string): number | null =>
     scores?.find((entry) => entry.resumeId === resumeId)?.matchScore ?? null;
 
@@ -459,6 +636,14 @@ export function resumeChoiceFor(inputs: {
     label: baseResumeLabel(resume.name, measuredScore(resume.id)),
     score: measuredScore(resume.id),
   }));
+
+  // TICKET 988c9c9, AND IT IS THE FIRST THING THIS FUNCTION NOW DOES: if
+  // the user has already answered, that answer is the choice. Before every
+  // label, every score and every tie rule below -- all of which exist to
+  // decide what to ASK, and none of which gets a say once the person whose
+  // documents these are has said which one to send.
+  const answered = answeredResumeChoice({ resumes, tailored, priorAnswer });
+  if (answered !== null) return { kind: "chosen", resume: answered };
 
   if (tailored === null) {
     // SUPERSEDED BY TICKET f895ad5, on Nicole's instruction: every resume

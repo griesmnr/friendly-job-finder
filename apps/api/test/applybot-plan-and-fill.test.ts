@@ -1252,6 +1252,47 @@ describe("fill, against a real page", () => {
     expect((error as Error).message).toMatch(/no longer there/);
   });
 
+  it("TICKET 988c9c9: refuses a TAILORED resume by name, before asking the resumes table for a row that cannot be in it", async () => {
+    // Since 988c9c9 a user's answer to the resume question is consumed, and
+    // one option they can answer with is the file tailored for this posting
+    // (Nicole's own preference, `a98738f` option 4). ApplyBot CANNOT ATTACH
+    // THAT FILE YET -- `loadResumeFile` reads the `resumes` table and a
+    // `tailored_resumes.id` is not in it -- and building the attachment is
+    // out of that ticket's scope.
+    //
+    // What IS in scope is that the gap says its own name. Without the guard
+    // the prefixed id reaches `findResumeFileForUser`, which either fails to
+    // parse it as a uuid or misses and reports "no longer there" -- a
+    // sentence about the wrong thing. Asserting that `loadResumeFile` was
+    // never reached is what distinguishes the guard from that miss.
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page);
+    const asked: string[] = [];
+    const deps: SubmissionDependencies = {
+      ...testDeps(),
+      async loadResumeFile(_userId: string, resumeId: string) {
+        asked.push(resumeId);
+        return { fileName: SENTINEL_RESUME_NAME, contentType: DOCX, bytes: SENTINEL_RESUME_BYTES };
+      },
+    };
+    const error = await createFillStep({ deps })(page, prepared.job, {
+      ...prepared,
+      resume: {
+        resumeId: "tailored:00000000-0000-4000-8000-00000000000b",
+        fileName: "invented-tailored.docx",
+        contentType: DOCX,
+      },
+    }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toMatch(/tailored for this job yet/);
+    // The guard fired BEFORE the lookup, so the wrong table was never asked.
+    expect(asked).toEqual([]);
+    // And nothing was attached.
+    const attachedCount = await page.evaluate("document.getElementById('resume').files.length");
+    expect(attachedCount).toBe(0);
+  });
+
   it("refuses to click a submit button that moved while the form was being filled", async () => {
     await page.goto(`${server.origin}/fillable`);
     const prepared = await prepare(page);

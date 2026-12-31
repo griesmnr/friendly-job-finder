@@ -23,6 +23,7 @@ import {
   ReadBackMismatchError,
   type SubmissionDependencies,
   type SubmissionPage,
+  TAILORED_RESUME_OPTION_VALUE_PREFIX,
   questionDraftFor,
 } from "./types.js";
 
@@ -455,6 +456,45 @@ async function attachResume(
       control.controlId,
       control.visibleLabel,
       "the plan says to attach a resume and none was chosen",
+    );
+  }
+  // TICKET 988c9c9'S GUARD, AND IT IS A GUARD AND NOT AN IMPLEMENTATION.
+  //
+  // Since that ticket a user's answer to the resume question is consumed,
+  // and one of the options they can answer with is the file tailored for
+  // this posting (Nicole's own preference, `a98738f` option 4). ApplyBot
+  // CANNOT ATTACH THAT FILE YET: `loadResumeFile` reads the `resumes`
+  // table and a `tailored_resumes.id` is not in it. Building the
+  // attachment is deliberately out of 988c9c9's scope -- it is a
+  // disclosure question still open on `a98738f`.
+  //
+  // What this does is make the gap say its own name. Without it the
+  // prefixed id reaches `findResumeFileForUser`, which would either fail to
+  // parse it as a uuid (a raw 22P02 out of Postgres) or, if the prefix were
+  // ever stripped, miss silently and report "the resume the plan chose is
+  // no longer there" -- a sentence about the wrong thing entirely. That is
+  // exactly the confusion TAILORED_RESUME_OPTION_VALUE_PREFIX exists to
+  // prevent, so this is the consumer it was written for.
+  //
+  // UNREACHABLE TODAY and written anyway: `fill` only runs for a
+  // `submit_on_behalf` user on an allowlisted destination with the user
+  // present, and AUTOMATE_ALLOWLIST is empty. It is here so that whichever
+  // of those gates opens first does not open onto a misleading error.
+  //
+  // THE EMPTY ALLOWLIST IS THE WHOLE OF THAT ARGUMENT -- NOT "prepare_only
+  // is the only live mode", which is a premise this project RETIRED on
+  // 2026-12-27 (`a98738f` comment #2: Nicole reversed the prepare-only
+  // posture in `fbf4c11`; ApplyBot is to fill, and to submit under
+  // submit-on-behalf). Resting an unreachability claim on the mode would be
+  // resting it on something already false. `AUTOMATE_ALLOWLIST = []` is
+  // what actually holds, it is pinned by ../ats/policy.ts's own test, and
+  // allowlisting one destination is the single edit that makes this guard
+  // live.
+  if (chosen.resumeId.startsWith(TAILORED_RESUME_OPTION_VALUE_PREFIX)) {
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      "ApplyBot cannot attach a resume tailored for this job yet, and that is the file you chose",
     );
   }
   const file = await deps.loadResumeFile(job.userId, chosen.resumeId);

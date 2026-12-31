@@ -11,7 +11,6 @@ import {
   claimNextApplyJob,
   enqueueApplyJob,
   findApplyJob,
-  isNotYetActionableQuestion,
   isStructuralPauseQuestion,
   listApplyJobQuestions,
   listApplyJobsNeedingInputForUser,
@@ -286,23 +285,34 @@ describe("isStructuralPauseQuestion -- telling a form's SHAPE apart from one of 
 });
 
 /**
- * TICKET 6dbe783 -- `isNotYetActionableQuestion`, the THIRD pause
- * category: *answerable, but not yet actionable*.
+ * SUPERSEDED BY TICKET 988c9c9, not deleted silently.
  *
- * WHY IT IS NOT A THIRD VALUE OF `kind`, in one line each (jobs.ts's own
- * comment carries the argument): the resume-choice row is honestly
- * `field` -- the user really does pick a resume -- and "nothing consumes
- * the answer yet" is a fact about OUR code at this moment, which a
- * CHECK-constrained column would outlive.
+ * This block used to pin `isNotYetActionableQuestion` -- 6dbe783's THIRD
+ * pause category, *answerable but not yet actionable* -- true on the
+ * resume-choice question and false on everything else. Five tests asserted
+ * it: true for the real producer's question, false for an employer's field
+ * question, false for a structural notice, false for a structural row
+ * carrying the same sentence, false for a near-miss sentence.
  *
- * THE PRODUCER IS RUN, NOT RE-TYPED. The predicate recognises a sentence
- * ApplyBot writes, so the one thing that could rot silently is the two
- * sides drifting apart. These tests take the question from the REAL
- * producer (`resumeChoiceFor`, submission/index.ts) and put it through
- * the REAL predicate, so re-wording the question without re-wording the
- * constant cannot pass.
+ * The predicate is GONE, and so is the `notYetActionable` wire field it fed.
+ * Its own type comment said it would be ("EXPECTED TO BECOME ALWAYS-FALSE AND
+ * THEN TO BE DELETED ... when `988c9c9` lands an answer consumer"), and the
+ * alternative -- a predicate named `isNotYetActionableQuestion` that returns
+ * `false` for everything -- is exactly the label-vs-behaviour trap this
+ * project's rule 1 names. The answer IS consumed now (`chooseResume` reads
+ * it; test/applybot-answered-resume.test.ts proves it end to end), so Resume
+ * resolves this pause and there is nothing left for the category to be true
+ * of.
+ *
+ * WHAT SURVIVES IS THE PIN WORTH KEEPING. 6dbe783 moved
+ * RESUME_CHOICE_QUESTION_TEXT into jobs.ts so two layers could agree on one
+ * constant, and that is MORE load-bearing now, not less: it is the join key
+ * `findAnsweredResumeChoice` matches a stored answer's row on. A re-wording
+ * that drifted the producer from the constant would silently stop a resumed
+ * job from finding its own answer -- so the producer is still run, not
+ * re-typed.
  */
-describe("isNotYetActionableQuestion -- answerable, but with nothing yet reading the answer (ticket 6dbe783)", () => {
+describe("the resume-choice question's text IS the exported join key (6dbe783's constant, 988c9c9's reader)", () => {
   const base = (id: string, name: string) => ({
     id,
     name,
@@ -310,7 +320,7 @@ describe("isNotYetActionableQuestion -- answerable, but with nothing yet reading
     contentType: "application/pdf",
   });
 
-  it("is TRUE for the question the real producer builds -- not for a re-typed copy of it", () => {
+  it("the real producer writes RESUME_CHOICE_QUESTION_TEXT verbatim, as a field question with its options intact", () => {
     const choice = resumeChoiceFor({
       resumes: [base("r1", "First"), base("r2", "Second")],
       scores: undefined,
@@ -318,61 +328,13 @@ describe("isNotYetActionableQuestion -- answerable, but with nothing yet reading
     });
     expect(choice.kind).toBe("ask");
     if (choice.kind !== "ask") throw new Error("unreachable");
-    // The producer's own question, straight into the predicate.
-    expect(isNotYetActionableQuestion(choice.question)).toBe(true);
-    // ...and it is a FIELD question at the same time. Both facts at once
-    // is the whole reason this is a separate category: a structural
-    // rendering would delete the option list, which is the one thing the
-    // user can actually act on here.
+    // The constant, not a copy of the sentence: this is what
+    // submission/index.ts's `findAnsweredResumeChoice` compares against when
+    // a resumed job looks for which row held the answer.
+    expect(choice.question.questionText).toBe(RESUME_CHOICE_QUESTION_TEXT);
+    expect(choice.question.kind).toBe("field");
     expect(isStructuralPauseQuestion(choice.question)).toBe(false);
     expect(choice.question.options?.length).toBe(2);
-    expect(choice.question.questionText).toBe(RESUME_CHOICE_QUESTION_TEXT);
-  });
-
-  it("is FALSE for an employer's own field question -- the pauses a user CAN resolve stay resolvable", () => {
-    expect(
-      isNotYetActionableQuestion({ kind: "field", questionText: EMPLOYER_QUESTION_TEXT }),
-    ).toBe(false);
-  });
-
-  it("is FALSE for a structural notice -- the two categories are independent, not ranked", () => {
-    expect(
-      isNotYetActionableQuestion({
-        kind: "structural",
-        questionText: "This application has more than one page.",
-      }),
-    ).toBe(false);
-  });
-
-  /**
-   * The narrowness, asserted from the other side: `kind` is checked too,
-   * so a hypothetical structural row carrying the same sentence does not
-   * read as not-yet-actionable. Dropping the `kind === "field"` clause
-   * from the predicate passes every test above and fails this one.
-   */
-  it("is FALSE for a STRUCTURAL row that happens to carry the resume-choice sentence", () => {
-    expect(
-      isNotYetActionableQuestion({
-        kind: "structural",
-        questionText: RESUME_CHOICE_QUESTION_TEXT,
-      }),
-    ).toBe(false);
-  });
-
-  /**
-   * And a near miss: one character off is a different question. This is
-   * the cost of a text match, stated rather than hidden -- it is
-   * acceptable only because both sides read the same exported constant
-   * and the first test in this block runs the producer through the
-   * predicate.
-   */
-  it("is FALSE for a sentence that merely resembles it", () => {
-    expect(
-      isNotYetActionableQuestion({
-        kind: "field",
-        questionText: "Which resume should ApplyBot send with this application",
-      }),
-    ).toBe(false);
   });
 });
 
@@ -670,14 +632,17 @@ describe("GET /applybot/jobs/needs-input", () => {
   });
 
   /**
-   * TICKET 6dbe783, end to end: the dashboard learns the third category
-   * the same way it learns `structural` -- from the wire, computed by the
-   * server, never re-derived in apps/web. Both questions are written by
-   * the real producer's own text through the real pause path and read
-   * back over HTTP, so a row that exists in the database is classified by
-   * exactly the code the live dashboard reads.
+   * SUPERSEDED BY TICKET 988c9c9. This used to assert `notYetActionable:
+   * true` on the resume-choice row over HTTP -- 6dbe783's third pause
+   * category, read off the wire by the dashboard. The category is deleted
+   * (the answer is consumed now), so the INVERSE is what has to be pinned:
+   * the field is not on the wire at all, and the resume-choice row is an
+   * ordinary answerable `field` question with its options intact. A reader
+   * that still expected `notYetActionable` would get `undefined`, which is
+   * falsy and would quietly re-enable Resume by accident; asserting its
+   * absence explicitly is what makes the removal deliberate.
    */
-  it("reports notYetActionable on a resume-choice row and not on an employer's field question", async () => {
+  it("no longer reports notYetActionable on a resume-choice row -- the field is off the wire entirely", async () => {
     const app = buildApp({ logger: false });
     const fixture = await makeJob();
     const { leaseId } = await claimFixture(fixture);
@@ -700,14 +665,15 @@ describe("GET /applybot/jobs/needs-input", () => {
     expect(questions).toHaveLength(2);
     const resumeQ = questions.find((q) => q.questionText === RESUME_CHOICE_QUESTION_TEXT);
     const employerQ = questions.find((q) => q.questionText === EMPLOYER_QUESTION_TEXT);
-    expect(resumeQ?.notYetActionable).toBe(true);
-    // Answerable AND not actionable at the same time -- the options are
-    // still on the wire, because picking one is the only thing the user
-    // can do here and the dashboard still has to render it.
+    // The key is ABSENT, not false -- `in` rather than a value comparison,
+    // since `undefined` and `false` are indistinguishable to `toBe(false)`.
+    expect(resumeQ).toBeDefined();
+    expect("notYetActionable" in (resumeQ as Record<string, unknown>)).toBe(false);
+    expect("notYetActionable" in (employerQ as Record<string, unknown>)).toBe(false);
+    // An ordinary answerable field question, options intact: picking one is
+    // what the user does here, and now it is also what the next run reads.
     expect(resumeQ?.structural).toBe(false);
     expect(resumeQ?.options).toHaveLength(2);
-    // The pauses a user CAN resolve are untouched by the new field.
-    expect(employerQ?.notYetActionable).toBe(false);
     expect(employerQ?.structural).toBe(false);
   });
 
