@@ -352,20 +352,42 @@ export function permissionFor(
     // ./types.ts for the full decision and for why an absent user means
     // "do not start the fill phase" rather than "pause and wait".
     //
-    // ORDERED AFTER THE DESTINATION POLICY -- and as of 2026-12-30 THIS IS
-    // THE OPERATIVE BRANCH for a `submit_on_behalf` job. When this was
-    // written every destination was `prepare_only`, so the policy declined
-    // first and this branch was unreachable; ticket `fbf4c11` retired that
-    // table (../ats/policy.ts) on Nicole's reversal, so the policy now
-    // permits and the recorded reason a user sees flipped from
-    // `destination_policy` to `user_not_present` on that commit. This is
-    // the day it matters and the day it would otherwise have been
-    // forgotten. `ca53c77` replaces the `"absent"` constant behind it.
+    // PRODUCTION NO LONGER REACHES THIS BRANCH (2026-12-31, `ca53c77`):
+    // `buildSubmissionDependencies` answers `"present"` for every claimed
+    // job, because Nicole decided presence is the user's own gesture --
+    // every row on this queue was put there by a press of "Apply with
+    // ApplyBot" or of Resume -- rather than something to observe. For one
+    // day between `fbf4c11` and that ticket this WAS the operative branch
+    // and the reason a user saw flipped from `destination_policy` to
+    // `user_not_present`; before `fbf4c11` the policy declined first and
+    // this was unreachable.
+    //
+    // IT STAYS, AND IT IS NOT DEAD CODE. It is one of the four refusals
+    // `permissionFor` is: a capability constructed with `"absent"` must
+    // still fill nothing, which is what makes "the user's own gesture is
+    // the only thing that starts a fill" checkable rather than asserted,
+    // and it is the branch a future presence rule (presence at the moment
+    // of SUBMIT -- `8452607`'s open question) switches back on by changing
+    // one dependency and no logic here.
+    //
+    // THE SENTENCE BELOW WAS REWRITTEN WITH THE GATE, and it had to be.
+    // It read: "ApplyBot only types into an application while you're there
+    // to see it happen, so this first pass read the form and wrote down
+    // what it would answer without touching it." That is a claim about the
+    // PRODUCT, and `ca53c77` made it false -- ApplyBot now types for a
+    // `submit_on_behalf` user without anyone watching, by her own decision.
+    // Unreachable in production is not a reason to leave it: it renders the
+    // day any dependency answers `"absent"`, it is the exact class of copy
+    // `fbf4c11` exists to stop shipping, and a false sentence waiting in a
+    // branch is harder to find than one on screen. What replaces it says
+    // only what is true of THIS RUN, which is all a permission reason is
+    // ever entitled to say (the same correction `fbf4c11` made two branches
+    // up, where "yet" came out).
     return {
       permitted: false,
       source: "user_not_present",
       reason:
-        "ApplyBot only types into an application while you're there to see it happen, so this first pass read the form and wrote down what it would answer without touching it.",
+        "ApplyBot could not confirm you asked for this particular run, so it read the form and wrote down what it would answer without typing anything into it.",
     };
   }
   if (!submitControlResolved) {

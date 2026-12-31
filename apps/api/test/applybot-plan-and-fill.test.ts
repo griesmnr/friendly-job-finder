@@ -14,14 +14,18 @@ import type { SubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
 import { destinationPolicy } from "../src/applybot/ats/policy.js";
 import { readAtsContext } from "../src/applybot/ats/read.js";
 import { readFieldInventory } from "../src/applybot/fields/inventory.js";
-import type { FieldMapper } from "../src/applybot/fields/mapper.js";
+import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type { PostedSalaryRange } from "../src/applybot/fields/types.js";
 import { isBooleanControl, yesNoOptionFor } from "../src/applybot/fields/vocabulary.js";
 import { type ClaimedApplyJob, isStructuralPauseQuestion } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
-import { type SubmitStep, createApplyBotSubmissionFor } from "../src/applybot/submission/index.js";
+import {
+  type SubmitStep,
+  buildSubmissionDependencies,
+  createApplyBotSubmissionFor,
+} from "../src/applybot/submission/index.js";
 import { createPlanStep, permissionFor } from "../src/applybot/submission/plan.js";
 import {
   decideSubmitControl,
@@ -374,9 +378,12 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
  * predates `fbf4c11` (2026-12-30), when the first of those was the hard
  * one -- `AUTOMATE_ALLOWLIST` was empty and no destination in this repo
  * would ever be handed a prepared application. That table is retired and
- * the policy now permits; what `plan` would still decline on is
- * `userPresence`, the constant `"absent"` in production (`ca53c77` owns
- * it). The permission decision is unit-tested on its own below
+ * the policy now permits; and since `ca53c77` (2026-12-31) `userPresence`
+ * is not the hard one either -- production ships `"present"`, so what
+ * `plan` would decline on for a `submit_on_behalf` user is nothing at all.
+ * This helper therefore no longer exists to route around a gate; it exists
+ * so `fill` can be exercised against a real page without building a whole
+ * plan first. The permission decision is unit-tested on its own below
  * (`permissionFor`), and the worker's structural gate is tested in
  * test/applybot-plan-worker.test.ts; this helper exists so that `fill`'s
  * own behaviour can be tested against a real page without depending on
@@ -559,17 +566,68 @@ describe("the shipped table after fbf4c11, decided by `permissionFor` for each m
     ).toMatchObject({ permitted: false, source: "submission_mode" });
   });
 
-  it("submit_on_behalf in PRODUCTION today: refused by userPresence, not by the table", () => {
-    // What a run against a real posting records right now. Pinned because
-    // it is the sentence a reader needs when they ask "did fbf4c11 switch
-    // submission on?" -- it did not; `ca53c77` does.
+  it("submit_on_behalf with presence withheld: refused by presence, not by the table", () => {
+    // WHAT THIS TEST MEANS CHANGED ON 2026-12-31 (`ca53c77`) AND IT IS
+    // WORTH SAYING WHICH. It used to describe production -- "what a run
+    // against a real posting records right now", the answer to "did
+    // `fbf4c11` switch submission on?" (it did not). Production no longer
+    // supplies `"absent"` to anything, so this is now a pin on the
+    // DECISION FUNCTION: presence refuses on its own, with the mode, the
+    // capability, the shipped table and the submit control all permissive.
+    //
+    // It is not dead weight. It is the branch a future presence rule turns
+    // back on -- `8452607`'s open question is presence at the moment of
+    // SUBMIT, minutes after the user walked away -- and if that rule ever
+    // lands, this is the assertion that says what it does.
+    const permission = permissionFor(
+      { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "absent" },
+      shipped,
+      true,
+    );
+    expect(permission).toMatchObject({ permitted: false, source: "user_not_present" });
+
+    // AND THE SENTENCE IT CARRIES IS PINNED, because this one is shown to
+    // the user verbatim and said something `ca53c77` made false: "ApplyBot
+    // only types into an application while you're there to see it happen."
+    // It does type without anyone watching now, by Nicole's own decision,
+    // so a reason that claims otherwise is the copy defect `fbf4c11` exists
+    // to stop -- and a false sentence waiting inside an unreachable branch
+    // is harder to notice than one on screen. A permission reason may
+    // describe THIS RUN and must not describe the product.
+    const reason = permission.permitted === false ? permission.reason : "";
+    expect(reason).toMatch(/could not confirm you asked for this particular run/i);
+    expect(reason).not.toMatch(/only types/i);
+    expect(reason).not.toMatch(/while you'?re there/i);
+  });
+
+  it("the shipped Lever row, production's own presence value, and a resolved control: PERMITTED", async () => {
+    // THE SENTENCE THIS WHOLE TICKET IS, ASSERTED RATHER THAN DESCRIBED --
+    // and deliberately NOT with a hand-written `"present"`. The presence
+    // value comes from `buildSubmissionDependencies`, the policy from the
+    // shipped `destinationPolicy` on a real Lever host (the vendor whose
+    // postings Nicole actually has), and the mode is the one she has
+    // stored. Every input is the shipped one, so this test says: a
+    // `submit_on_behalf` user on a Lever posting with a resolvable submit
+    // control IS PERMITTED TO FILL AND SUBMIT.
+    //
+    // Hand-writing `"present"` here would have made it a test of a literal
+    // this file typed. Reading it from production is what makes flipping
+    // the constant back to `"absent"` fail this test.
+    const production = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
+    const shippedPresence = await production.userPresence(
+      fakeJob({ jobUrl: "https://jobs.lever.co/exampleco/abc" }),
+    );
     expect(
       permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "absent" },
+        {
+          submissionMode: "submit_on_behalf",
+          fillCapability: "present",
+          userPresence: shippedPresence,
+        },
         shipped,
         true,
       ),
-    ).toMatchObject({ permitted: false, source: "user_not_present" });
+    ).toEqual({ permitted: true });
   });
 
   it("USAJOBS is refused by the table whatever the mode, and that was never in question", () => {
@@ -621,36 +679,94 @@ describe("which prepare_only applied (design §6.3's record)", () => {
     });
   });
 
-  it("permits filling only when the mode, the capability, the policy and the submit control all allow it", () => {
+  /**
+   * ONE FLIP PER ROW, FROM A FULLY PERMISSIVE BASELINE -- the shape
+   * `ca53c77` asked for, and the reason for the shape: with every gate but
+   * one permitting, each row proves that ONE input refuses ON ITS OWN. A
+   * test that withholds two things at once cannot tell which one did the
+   * refusing, so it stays green when a change opens one of them, and this
+   * is the function where opening one gate by accident ends with an
+   * application sent to a real employer.
+   *
+   * The `source` is asserted too, not just `permitted: false`. It is the
+   * sentence the dashboard shows the user and the value written into
+   * `applybot_job_plans`, so a refusal attributed to the wrong gate is a
+   * defect even though the fill was correctly withheld.
+   */
+  it("permits filling only when the mode, the capability, the policy, presence and the submit control all allow it", () => {
+    type Inputs = {
+      capability: Parameters<typeof permissionFor>[0];
+      policy: Parameters<typeof permissionFor>[1];
+      submitControlResolved: boolean;
+    };
+    const permissive: Inputs = {
+      capability: {
+        submissionMode: "submit_on_behalf",
+        fillCapability: "present",
+        userPresence: "present",
+      },
+      policy: automate,
+      submitControlResolved: true,
+    };
+    // The baseline itself: everything permits, so filling is permitted.
+    // Without this row every refusal below could be satisfied by a
+    // `permissionFor` that simply never permits anything.
     expect(
-      permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
-        automate,
-        true,
-      ),
+      permissionFor(permissive.capability, permissive.policy, permissive.submitControlResolved),
     ).toEqual({ permitted: true });
-    // Each of the other three, withheld on its own.
-    expect(
-      permissionFor(
-        { submissionMode: "prep_only", fillCapability: "present", userPresence: "present" },
-        automate,
-        true,
-      ).permitted,
-    ).toBe(false);
-    expect(
-      permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "absent", userPresence: "present" },
-        automate,
-        true,
-      ).permitted,
-    ).toBe(false);
-    expect(
-      permissionFor(
-        { submissionMode: "submit_on_behalf", fillCapability: "present", userPresence: "present" },
-        automate,
-        false,
-      ).permitted,
-    ).toBe(false);
+
+    const refusals: {
+      what: string;
+      input: Inputs;
+      source: "submission_mode" | "destination_policy" | "user_not_present";
+    }[] = [
+      {
+        what: "the user's own mode",
+        input: {
+          ...permissive,
+          capability: { ...permissive.capability, submissionMode: "prep_only" },
+        },
+        source: "submission_mode",
+      },
+      {
+        what: "a capability built with no fill on it",
+        input: {
+          ...permissive,
+          capability: { ...permissive.capability, fillCapability: "absent" },
+        },
+        source: "submission_mode",
+      },
+      {
+        what: "the destination policy",
+        input: { ...permissive, policy: prepareOnly },
+        source: "destination_policy",
+      },
+      {
+        what: "presence (Nicole's gate -- production supplies `present` since ca53c77)",
+        input: {
+          ...permissive,
+          capability: { ...permissive.capability, userPresence: "absent" },
+        },
+        source: "user_not_present",
+      },
+      {
+        what: "an unresolved submit control",
+        input: { ...permissive, submitControlResolved: false },
+        source: "destination_policy",
+      },
+    ];
+
+    for (const refusal of refusals) {
+      const permission = permissionFor(
+        refusal.input.capability,
+        refusal.input.policy,
+        refusal.input.submitControlResolved,
+      );
+      expect(permission.permitted, refusal.what).toBe(false);
+      expect(permission.permitted === false && permission.source, refusal.what).toBe(
+        refusal.source,
+      );
+    }
   });
 });
 

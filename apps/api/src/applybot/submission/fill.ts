@@ -529,10 +529,20 @@ async function attachResume(
   // (../ats/policy.ts). `fill` runs for a `submit_on_behalf` user, with the
   // user present, on any destination that is not refused.
   //
-  // ONE GATE REMAINS, and it is `userPresence` -- the constant `"absent"`
-  // in ./index.ts, which `ca53c77` dissolves. So this branch is one ticket
-  // away from live rather than one allowlist entry away, and the error it
-  // raises is the error a real user can now see. Do NOT rest an
+  // **NO GATES REMAIN. THIS BRANCH IS LIVE AS OF 2026-12-31 (`ca53c77`).**
+  // What stood here said "one gate remains, and it is `userPresence` -- the
+  // constant `"absent"` in ./index.ts, which `ca53c77` dissolves", i.e. one
+  // ticket away. That ticket landed: production answers `"present"` because
+  // Nicole decided presence is the user's own queue or Resume press. So the
+  // error below is one a real user can see TODAY, and the shape of it is
+  // worth naming because it is reachable by an ordinary choice rather than
+  // by a bug: a user whose application has a current tailored resume is
+  // ALWAYS asked which file to send (`chooseResume`, ticket 0c08b43), the
+  // tailored one is offered FIRST and may be marked the recommendation --
+  // and choosing it lands exactly here, failing the job pre-submit with
+  // "ApplyBot cannot attach a resume tailored for this job yet". Nothing
+  // about that is new; what is new is that it is no longer unreachable, so
+  // treat it as the live gap it is rather than a guard. Do NOT rest an
   // unreachability claim on "prepare_only is the only live mode" either:
   // that premise was retired on 2026-12-27 when Nicole reversed the
   // prepare-only posture (`a98738f` comment #2, `fbf4c11`).

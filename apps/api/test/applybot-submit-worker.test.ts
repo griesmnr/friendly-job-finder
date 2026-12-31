@@ -207,15 +207,21 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
       async loadResumeFile() {
         return null;
       },
-      // NICOLE'S 2026-12-29 RULE, OVERRIDDEN FOR THIS FILE ONLY.
-      // `buildSubmissionDependencies` ships `"absent"`, which on its own
-      // stops the fill phase from ever starting -- asserted as its own test
-      // at the bottom of this file. Here the user is treated as watching,
-      // so the SUBMIT path is what is under test rather than the gate in
-      // front of it.
-      async userPresence() {
-        return "present";
-      },
+      // THE PRESENCE OVERRIDE THAT USED TO BE HERE IS GONE (`ca53c77`,
+      // 2026-12-31), and its absence is load-bearing. It read `async
+      // userPresence() { return "present"; }` with a comment explaining
+      // that `buildSubmissionDependencies` shipped `"absent"` and that this
+      // file had to override it to reach the submit path at all.
+      //
+      // Production now ships `"present"` itself, so the spread above
+      // supplies it and nothing in this file substitutes a value. That
+      // turns every submitting test below from "ApplyBot can submit if
+      // something tells it the user is there" into **"ApplyBot submits with
+      // production's own dependencies"** -- which is the claim this ticket
+      // actually makes, and the one a reader of this file is entitled to
+      // check. The one test that still needs `"absent"` passes it
+      // explicitly through `submissionFor`, so the refusal branch is
+      // exercised by a value a test chose rather than by a default.
     };
   }
 
@@ -376,8 +382,21 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
 
   it("never reaches the boundary for a prep_only user, even with the policy permissive", async () => {
     // The STRUCTURAL half of design §5.5, on a real row: this user's
-    // capability has no `submit` property at all, so the override that made
-    // the two tests above possible changes nothing for them.
+    // capability has no `submit` property at all, so nothing that makes the
+    // two tests above submit changes anything for them.
+    //
+    // **THE REGRESSION THIS IS NOW THE GUARD AGAINST (`ca53c77`).** Until
+    // 2026-12-31 a `prep_only` user was protected twice over -- by the
+    // missing capability AND by `userPresence` shipping `"absent"` for
+    // everyone -- so this test could have passed on the second reason while
+    // the first was broken. The second reason is gone: this job runs with
+    // production's own `"present"`, a permissive policy and a declared
+    // submit endpoint, and the user's own setting is the ONLY thing between
+    // it and a real submission. Nicole intends to test both modes, so a
+    // `prep_only` user who got anything typed into a form is the worst
+    // defect this change could produce, and it is pinned at the boundary
+    // that matters: `submit_attempted_at` null, zero POSTs on the wire, and
+    // the phase never past `navigating`.
     const jobUrl = `${server.origin}/accepted`;
     const { jobId } = await makeJob({ jobUrl, submissionMode: "prep_only" });
     const before = server.requestsTo("POST", "/submit/accepted").length;
@@ -440,20 +459,28 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
 // ==========================================================================
 // What production can actually do today, asserted rather than asserted ABOUT.
 //
-// REWRITTEN 2026-12-30 (`fbf4c11`). What stood here was
+// REWRITTEN TWICE, AND THE HEADING WAS THE CLAIM BOTH TIMES.
+//
+// 2026-12-30 (`fbf4c11`): what stood here was
 // `expect(AUTOMATE_ALLOWLIST).toEqual([])` under the heading "nothing in
 // production can submit anything today", with the comment "the emptiness of
 // this list is the only thing between ApplyBot and a real employer". That
 // list is gone: Nicole reversed the prepare-only posture and the shipped
 // table now answers `automate` for every destination that is not `never`.
+// The heading survived that pass, for a different and single reason --
+// `deps.userPresence` was the constant `"absent"`.
 //
-// THE CLAIM IS STILL TRUE TODAY, FOR A DIFFERENT AND SINGLE REASON --
-// `deps.userPresence` is the constant `"absent"` -- and asserting it next
-// to the submit code still matters, so it is asserted below against the
-// REAL production dependencies rather than against a list.
+// **2026-12-31 (`ca53c77`): THE HEADING IS NOW FALSE AND IS GONE WITH THE
+// CONSTANT.** Nicole decided presence is the user's own gesture ("resume is
+// the presence signal"), and declined a warning in front of it on the
+// argument that the consent moment is the submission-mode choice. So
+// production ships `"present"`, every one of `permissionFor`'s four gates
+// can open, and the honest thing to assert next to the submit code is what
+// production's dependencies actually SAY rather than a reassurance about
+// what they withhold.
 // ==========================================================================
 
-describe("nothing in production can submit anything today", () => {
+describe("what production's own dependencies permit", () => {
   it("the shipped destination table permits every real destination -- it is no longer the gate", () => {
     // The inverse of the assertion this test used to make, pinned here as
     // well as in test/applybot-ats-resolution.test.ts because THIS is the
@@ -485,15 +512,34 @@ describe("nothing in production can submit anything today", () => {
     expect(production.maxAnnualSalaryUsd).toBe(MAX_ANNUAL_SALARY_USD);
   });
 
-  it("ships `userPresence` as absent, so the fill phase never starts unattended", async () => {
-    // Nicole, 2026-12-29. Written as "the second, independent reason
-    // nothing types today -- and the one that survives the day a
-    // destination is allowlisted". THAT DAY WAS 2026-12-30 (`fbf4c11`):
-    // the destination table no longer withholds anything, so this is not
-    // the second reason any more, it is the ONLY one. If a future edit
-    // makes this `"present"` without `ca53c77`'s real presence signal
-    // behind it, this test is the whole of what stands between a
-    // `submit_on_behalf` job and a real employer's form.
+  it("ships `userPresence` as present -- the last gate, opened on purpose", async () => {
+    // THE SINGLE LINE THIS TICKET (`ca53c77`) EXISTS TO CHANGE, pinned by
+    // value rather than by prose. It read `"absent"` until 2026-12-31 and
+    // the test above it read "so the fill phase never starts unattended".
+    //
+    // Nicole's reason is not that presence stopped mattering, it is that
+    // she defined it: "I think resume is the presence signal, and we should
+    // have it queue and run again when somebody hits resume" (`8452607`).
+    // Every row this worker can claim exists because somebody asked for
+    // it: `applybot_jobs` has ONE `INSERT` (`enqueueApplyJob`) with two
+    // callers -- the authenticated "Apply with ApplyBot" route and the
+    // operator CLI `scripts/applybot-enqueue.ts` -- while Resume
+    // (`resumeApplyJob`) and the lease sweep only UPDATE an existing row
+    // back to `queued`, inserting nothing. So "the user asked for this run"
+    // is a property of how the row came to exist, not an observation of a
+    // human at a screen. See `userPresence` in src/applybot/submission/
+    // index.ts for the full enumeration, which the `fable` review of this
+    // ticket corrected: Resume does not enqueue.
+    //
+    // WHAT A FAILURE HERE MEANS, IN EITHER DIRECTION. Flipping this back to
+    // `"absent"` silently restores the state in which a `submit_on_behalf`
+    // job reads a real form, records `user_not_present` and succeeds having
+    // typed nothing -- the "job that silently did nothing" `fbf4c11`'s
+    // implementer raised. Leaving it `"present"` is a live capability: a
+    // real form filled and a real submit button pressed. Neither is a
+    // default to be arrived at by accident, which is why the value is
+    // asserted here, next to the submit code, instead of being inferred
+    // from the permission tests in applybot-plan-and-fill.test.ts.
     const production = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
     expect(
       await production.userPresence({
@@ -504,6 +550,6 @@ describe("nothing in production can submit anything today", () => {
         attempt: 1,
         jobUrl: null,
       }),
-    ).toBe("absent");
+    ).toBe("present");
   });
 });

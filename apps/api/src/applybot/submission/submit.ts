@@ -231,12 +231,19 @@ export interface SubmitStepOptions {
  * ticket `fbf4c11` (2026-12-30) so is the policy one: the destination table
  * answers `automate` for every destination that is not `never`
  * (../ats/policy.ts), because Nicole reversed the prepare-only posture and
- * accepted the flagging risk in her own words. What stands between this
- * function and a real employer is now `userPresence` (../submission/
- * index.ts, still the constant `"absent"`; `ca53c77` dissolves it) and the
- * pauses -- §6.3's visible CAPTCHA and §7.4's legal attestation -- plus the
+ * accepted the flagging risk in her own words. **AND AS OF 2026-12-31
+ * (`ca53c77`) THE PRESENCE GATE IS GONE TOO**: `userPresence` was the
+ * constant `"absent"` in ./index.ts and is now `"present"`, because Nicole
+ * decided presence is the user's own press -- the queue or Resume gesture
+ * that put the row here.
+ *
+ * SO NOTHING STANDS BETWEEN THIS FUNCTION AND A REAL EMPLOYER EXCEPT THE
+ * THINGS MEANT TO. The user's own `submission_mode` (a `prep_only` user's
+ * worker holds no `submit` to call at all), §6.3's visible-CAPTCHA pause,
+ * §7.4's legal-attestation pause, `locateSubmitControl`'s refusal, and the
  * write-once `submit_attempted_at` trigger, which allows at most ONE
- * attempt per application and matters MORE now, not less.
+ * attempt per application and matters MORE now, not less. None of those
+ * changed on that ticket; read this function as live rather than pending.
  */
 export function createSubmitStep(
   options: SubmitStepOptions,

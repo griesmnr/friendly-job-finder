@@ -84,11 +84,14 @@ export interface WorkerChildConfig {
    *
    * It is the production wiring with exactly two test-only substitutions,
    * both of them the ones that ticket's acceptance criteria name: the
-   * destination policy and `userPresence` (so Nicole's "only when you're
-   * there" gate is not the thing under test here). The policy substitution
-   * was load-bearing when `AUTOMATE_ALLOWLIST` was empty; since `fbf4c11`
-   * the shipped table would permit this destination anyway, and it is kept
-   * so this helper does not depend on the shipped table at all.
+   * destination policy and `userPresence`. NEITHER IS LOAD-BEARING ANY
+   * MORE, and both are kept so this helper does not depend on a shipped
+   * value it is not testing. The policy substitution mattered when
+   * `AUTOMATE_ALLOWLIST` was empty (`fbf4c11` retired that table), and the
+   * presence substitution mattered when `buildSubmissionDependencies`
+   * shipped the constant `"absent"` -- since `ca53c77` (2026-12-31) it
+   * ships `"present"`, so this override now supplies exactly what
+   * production would.
    */
   realSubmission?: {
     /**

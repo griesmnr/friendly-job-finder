@@ -96,11 +96,15 @@ export interface WorkerLogger {
  * hypothetical. **And as of ticket `fbf4c11` (2026-12-30) the destination
  * policy no longer withholds the fill phase either** -- Nicole reversed the
  * prepare-only posture, so every destination that is not `never` answers
- * `automate` (src/applybot/ats/policy.ts). The one gate left in front of
- * the branch below is `userPresence`, still the hard-coded constant
- * `"absent"` in `buildSubmissionDependencies`; `ca53c77` is the ticket that
- * dissolves it, and after that ticket this file's ordering runs end to end
- * on a real employer's form.
+ * `automate` (src/applybot/ats/policy.ts). **AND THE LAST GATE OPENED ON
+ * 2026-12-31 (ticket `ca53c77`): `userPresence` was the hard-coded constant
+ * `"absent"` in `buildSubmissionDependencies` and is now `"present"`,
+ * because Nicole decided presence is the user's own press -- every row this
+ * worker claims was queued by "Apply with ApplyBot" or by Resume.** So the
+ * ordering below is not hypothetical in any part: for a `submit_on_behalf`
+ * user it runs plan -> fill -> submit end to end on a real employer's form.
+ * The branch that stops short is `"fill" in step`, which is §5.5's
+ * structural union and the user's own setting.
  */
 export interface ApplyBotPlanOnly<P> {
   plan(page: Page, job: ClaimedApplyJob): Promise<ApplyBotPlanOutcome<P>>;

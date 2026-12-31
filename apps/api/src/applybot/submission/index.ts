@@ -66,9 +66,16 @@ import {
  * because Nicole reversed the prepare-only posture: "if they've selected
  * that I want it to submit, I'm hoping that it could still submit." The
  * union above is what now carries her decision -- a `prep_only` user still
- * receives `{ plan }` and literally has no `fill` or `submit` to call --
- * and `deps.userPresence` below is the only remaining thing keeping a
- * `submit_on_behalf` job from typing (`ca53c77` dissolves it).
+ * receives `{ plan }` and literally has no `fill` or `submit` to call.
+ *
+ * **AND `deps.userPresence` BELOW, THE LAST GATE, OPENED ON 2026-12-31
+ * (ticket `ca53c77`).** It was the documented constant `"absent"` and is
+ * now `"present"`, because Nicole decided presence is a gesture the user
+ * has already made rather than something to observe: see that function's
+ * own comment for the argument and for what it does NOT change. So the
+ * union above is the whole of what separates a `prep_only` user from a
+ * submitted application, which is the day this file's one `if` was written
+ * for.
  *
  * The argument stays optional rather than becoming a hardcoded import, and
  * that is not vestigial: it is what lets a test build a `{ plan }`
@@ -207,26 +214,100 @@ export function buildSubmissionDependencies(options: {
     recordPlan: recordApplyJobPlan,
     recordSubmitObservation: recordApplyJobSubmitObservation,
     /**
-     * NICOLE, 2026-12-29: "Only when you're there." A CONSTANT, AND SAID
-     * OUT LOUD RATHER THAN OMITTED.
+     * NICOLE, 2026-12-31 (`8452607`, implemented by `ca53c77`): "I think
+     * resume is the presence signal, and we should have it queue and run
+     * again when somebody hits resume."
      *
-     * There is no presence signal in this system yet -- `claimNextApplyJob`
-     * returns a job's id, user, application, lease, attempt and URL, and
-     * nothing about whether anyone is looking at a screen -- so the honest
-     * value for a job drained from the unattended queue is `"absent"`, and
-     * the honest consequence is that the fill phase never starts there.
-     * That is her decision implemented rather than merely recorded, and it
-     * is the fail-closed direction: a future ticket that adds a real signal
-     * replaces this line, and until then nothing types.
+     * SO IT IS `"present"`, AND NOT BECAUSE MEASURING WAS GIVEN UP ON.
+     * Nothing here observes a screen and nothing here claims to. What
+     * changed is WHAT PRESENCE MEANS, and Nicole is the one who changed it:
+     * presence is a GESTURE THE USER HAS ALREADY MADE, not a fact about a
+     * browser tab.
      *
-     * The natural future source is the RESUME path -- a user answering a
-     * paused job's questions is, by construction, present -- but resuming
-     * puts the row back on the queue (`resumeApplyJob`), where it is
-     * claimed by a worker with no idea who asked for it. Carrying presence
-     * across that hand-off needs a column and is a ticket, not a line.
+     * That is checkable rather than hopeful, and the check is worth stating
+     * exactly, because the obvious version of it is wrong -- an earlier
+     * draft of this comment said Resume calls `enqueueApplyJob`, and the
+     * `fable` review of this ticket measured that it does not. HOW A ROW
+     * REACHES THIS WORKER, in full:
+     *
+     *   1. ONE `INSERT INTO applybot_jobs` exists in this codebase
+     *      (`enqueueApplyJob`, ../jobs.ts). It has exactly two callers:
+     *      POST /applications/:id/applybot -- "Apply with ApplyBot", the
+     *      authenticated route behind the button (src/applications/
+     *      routes.ts) -- and `scripts/applybot-enqueue.ts`, an OPERATOR CLI
+     *      (`pnpm applybot:enqueue <userId> <applicationId>`) with no user
+     *      press behind it at all.
+     *   2. RESUME DOES NOT INSERT. `resumeApplyJob` (../jobs.ts) is an
+     *      `UPDATE ... SET status='queued', phase='queued'` on the row that
+     *      already exists, guarded on `submit_attempted_at IS NULL` and a
+     *      pre-submit phase. So a resumed run is the SAME row returning to
+     *      the queue, which is if anything a stronger version of the
+     *      claim -- the user has now looked at this specific job and
+     *      answered its questions.
+     *   3. THE LEASE SWEEP RE-QUEUES TOO (../jobs.ts's recovery sweep): a
+     *      pre-submit `running` row whose heartbeat went stale, with
+     *      attempts left, goes back to `queued`. So a claimed run can be a
+     *      RETRY of an earlier press rather than a press of its own.
+     *
+     * None of those three is a path that invents work out of nothing, which
+     * is what the gate is about: a row exists because a signed-in user
+     * pressed something, or because an operator deliberately typed that
+     * user's id, and (2) and (3) only move a row that already exists. So
+     * for a CLAIMED job, "the user asked for this run" is a property of how
+     * the row came to exist rather than an inference about a human at a
+     * screen -- with the operator CLI as the one caller where "the user"
+     * and "whoever pressed" can differ, which is a property of that script
+     * and not of this value.
+     *
+     * WHAT THIS TURNS ON, SAID PLAINLY BECAUSE IT IS THE LARGEST STATE
+     * CHANGE IN THIS PROJECT. This was the last of `permissionFor`'s four
+     * gates still closed (../submission/plan.ts). A `submit_on_behalf` user,
+     * on a destination not on `NEVER_HOST_SUFFIXES`, whose form has a
+     * resolvable submit control and no required attestation, now gets the
+     * real form FILLED and the real submit button PRESSED. What still stops
+     * it is unchanged and none of it belongs to this function: §6.3's
+     * visible-CAPTCHA pause, §7.4's never-attest rule, `locateSubmitControl`'s
+     * refusal, the phase CHECK, and the write-once `submit_attempted_at`
+     * trigger's at-most-one-attempt-ever guarantee.
+     *
+     * NO WARNING, NO CONFIRMATION, NO FIRST-RUN GATE sits in front of this,
+     * and that is an answer rather than an omission. Asked directly,
+     * 2026-12-31 (`ca53c77`): "I don't think I want a warning right now ...
+     * they've already said whether they want to submit on our behalf or
+     * not. They get the luxury of deciding before ApplyBot's even in the
+     * picture. It's the first question we ask them." The consent moment is
+     * the `submission_mode` choice, which is gate (1) of `permissionFor`
+     * and is read per job from the user's own row. A second confirmation
+     * here would ask the same question twice and imply the first answer did
+     * not count.
+     *
+     * WHY NOT THE PER-JOB CLEARANCE COLUMN `8452607` originally scoped. She
+     * chose that shape on 2026-12-30 -- the highest-friction of four
+     * options -- `ab799e1` built the button so she could press it before
+     * anything was stored, and she reversed herself the next day having
+     * pressed it: "This little prototype button about like, 'Hey, I'm here,
+     * we can do this stuff,' is kinda strange because we already are gonna
+     * say resume." The column, the second gesture and the expiry question
+     * that would have followed it are all what that reversal deleted.
+     *
+     * THE NAME IS KEPT, AND THAT IS A JUDGMENT CALL. "Presence" is Nicole's
+     * own word for this gesture ("resume is the presence signal"), the
+     * recorded `fillPermission.source` is the persisted string
+     * `user_not_present` in `applybot_job_plans` rows that already exist,
+     * and the predicate is NOT a no-op -- `permissionFor` still refuses on
+     * `"absent"`, and a capability built with it still fills nothing. What
+     * the name must no longer be read as is an OBSERVATION of a watching
+     * human: it answers "did the user ask for this run", which production
+     * can answer for a claimed job without looking at anything.
+     *
+     * It stays a per-job async function rather than collapsing into a
+     * literal, for the reason it always was one: the question `8452607`
+     * raised and this ticket deliberately does NOT answer -- presence at
+     * the moment ApplyBot SUBMITS, which may be minutes after the user
+     * walked away -- is answered by replacing this body, and nothing else.
      */
     async userPresence() {
-      return "absent";
+      return "present";
     },
   };
 }

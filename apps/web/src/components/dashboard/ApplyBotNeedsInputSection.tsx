@@ -9,7 +9,6 @@ import type {
 } from "@friendly-job-finder/shared";
 import { useEffect, useRef, useState } from "react";
 
-import { ApplyBotPresenceControl } from "@/components/dashboard/ApplyBotPresenceControl";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -940,19 +939,23 @@ export function ApplyBotNeedsInputSection({
               </button>
 
               {/*
-                Ticket ab799e1 (child of 8452607, Nicole's decision):
-                always visible, independent of `isOpen` -- she has three
-                of these paused jobs and the point of this prototype is
-                for her to feel "one press per job" by scanning this list,
-                not by expanding each card's Q&A detail first. See
-                ApplyBotPresenceControl's own doc comment for why this is
-                safe to render unconditionally: it has no network import
-                and nothing behind it to reach.
+                NOTHING SITS HERE ANY MORE, AND THE GAP IS THE TICKET.
+                `ab799e1` rendered a per-job "I'm here, go ahead" clearance
+                at this exact spot, always visible and independent of
+                `isOpen`. Nicole pressed it on her own paused jobs and
+                removed it (`ca53c77`, 2026-12-31): *"I thought that we were
+                going to take out the I'm here, go ahead idea, because when
+                they need input, they need to go act something, and there's
+                a resume button... I don't have a good conceptual
+                understanding of what that button is."* Resume below is the
+                real action and, since the same decision, the presence
+                signal the worker acts on -- so a second control in front of
+                it was ceremony on top of a gesture already made. Do not
+                re-add one here without her: a confirmation in front of a
+                submission is the thing she declined by name, on the
+                argument that the consent moment is the submission-mode
+                choice.
               */}
-              <div className="mt-2">
-                <ApplyBotPresenceControl jobId={job.jobId} />
-              </div>
-
               {isOpen ? (
                 <div className="mt-3 flex flex-col gap-3">
                   {job.plan?.applyFormUrl ? (
@@ -1093,9 +1096,10 @@ export function ApplyBotNeedsInputSection({
                       answered form (which re-asks and charges) or lose what
                       she already knew. Deleting a control is also a product
                       decision of exactly the class this ticket is scoped
-                      out of -- the per-job presence control next door is
-                      being removed under its own ticket, on Nicole's own
-                      say-so, which is the bar. Flagged for her to overrule.
+                      out of -- the per-job presence control next door was
+                      removed under its own ticket (`ca53c77`), on Nicole's
+                      own say-so, which is the bar. Flagged for her to
+                      overrule.
                     */}
                     <Button
                       type="button"

@@ -282,22 +282,32 @@ export interface SubmissionDependencies {
    * found -- so the behaviour already exists, is already rendered, and
    * needs no new state.
    *
-   * THERE IS NO PRESENCE SIGNAL IN THIS SYSTEM YET, so production passes a
-   * documented constant `"absent"` (./index.ts) and the fill phase
-   * therefore never starts in the unattended queue. That is the fail-closed
-   * direction.
+   * THE CONSTANT `"absent"` IS GONE AND THIS GATE IS OPEN (2026-12-31,
+   * ticket `ca53c77`). What stood here -- "THERE IS NO PRESENCE SIGNAL IN
+   * THIS SYSTEM YET, so production passes a documented constant `"absent"`
+   * and the fill phase therefore never starts in the unattended queue" --
+   * described the fail-closed state between 98c9697 and `ca53c77`, and is
+   * retired rather than deleted so a reader who remembers it can see it was
+   * answered rather than forgotten. It was, by then, the ONLY gate left:
+   * `fbf4c11` retired the destination table (../ats/policy.ts), so for one
+   * day a `submit_on_behalf` job got past the mode, the capability and the
+   * policy and stopped here, recording `user_not_present`.
    *
-   * **AND AS OF 2026-12-30 IT IS THE ONLY GATE LEFT, which is exactly the
-   * ticket where forgetting it would have mattered.** The sentence that
-   * stood here said this "changes nothing today -- every destination is
-   * `prepare_only`, so the destination policy declines first anyway".
-   * Ticket `fbf4c11` retired that table (../ats/policy.ts: every
-   * destination that is not `never` now answers `automate`), so the
-   * destination policy declines nothing and THIS is what a
-   * `submit_on_behalf` job now stops on. The recorded reason a user sees
-   * flipped from `destination_policy` to `user_not_present` on that same
-   * commit. `ca53c77` is the ticket that replaces the constant with
-   * Nicole's real signal (`8452607`: Resume is the presence signal).
+   * **Nicole closed the question by changing what presence means**: "I think
+   * resume is the presence signal, and we should have it queue and run again
+   * when somebody hits resume" (`8452607`, 2026-12-31). A row reaches this
+   * queue only because a signed-in user pressed "Apply with ApplyBot" or
+   * "Resume", so production now answers `"present"` for a claimed job and
+   * the honest basis for that is the single `INSERT` in ../jobs.ts, not an
+   * observation of anybody's screen. ./index.ts's `userPresence` carries
+   * the full argument, what it does not change, and why the name stayed.
+   *
+   * THE PARAMETER AND THE TYPE ARE NOT VESTIGIAL. `permissionFor` still
+   * refuses on `"absent"` with `source: "user_not_present"`, and the
+   * question `8452607` raised and `ca53c77` deliberately did not answer --
+   * presence at the moment ApplyBot SUBMITS, minutes after the user walked
+   * away -- is answered by giving this function a row to read, and nothing
+   * else.
    */
   userPresence(job: ClaimedApplyJob): Promise<ApplyBotUserPresence>;
 }

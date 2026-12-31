@@ -7439,9 +7439,11 @@ describe("DashboardPage", () => {
 
           // THE REAL CONTROL, asserted by its own label before it is
           // clicked. The review that found this hole called it "I'm here,
-          // go ahead" in prose -- that is ApplyBotPresenceControl, an INERT
+          // go ahead" in prose -- that was ApplyBotPresenceControl, an INERT
           // prototype whose click could not resolve anything and would have
-          // proven nothing here. Abandon is "End this application".
+          // proven nothing here. Nicole has since removed it (`ca53c77`), so
+          // there is no such button on this card at all. Abandon is "End
+          // this application".
           const abandonButton = screen.getByTestId("applybot-abandon-job-1");
           expect(abandonButton).toHaveTextContent("End this application");
 
