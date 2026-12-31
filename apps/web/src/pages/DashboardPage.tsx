@@ -1,5 +1,6 @@
 import {
   APPLICATION_STATUSES,
+  type ApplicationApplyBotJobResponse,
   type ApplicationResponse,
   type ApplicationStatus,
   type ApplicationStatusEventResponse,
@@ -511,6 +512,78 @@ const APPLY_FOR_ME_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES
  * APPLY_FOR_ME_STATUSES's own doc comment gives.
  */
 const APPLY_MANUALLY_STATUSES: readonly ApplicationStatus[] = DISMISSIBLE_STATUSES;
+
+/**
+ * WHY THE "Apply with ApplyBot" BUTTON IS DISABLED ON THIS ROW, as the
+ * words the button itself shows -- or null when nothing about ApplyBot
+ * blocks it (ticket 3aa8f47).
+ *
+ * NICOLE'S OWN REPORT, with three of her top jobs queued: "the other 3 are
+ * still allowing me to apply with apply bot... those should be disabled
+ * whenever any of them are involved in the apply bot." Pressing one
+ * answered 409 and looked like nothing happening.
+ *
+ * DISABLED, NEVER HIDDEN, and the label carries the reason. Both halves are
+ * deliberate and both are hers: "disabled" is the word she used, and a
+ * button that VANISHES from a row she queued thirty seconds ago reads as
+ * the row losing a capability rather than as the state it is in. Ticket
+ * bfd1536 is the precedent (she chose a disabled button carrying its own
+ * done-ness over a separate pill); ticket c5a5100 is the other half -- a
+ * bare greyed control that does not say why is the thing that ticket
+ * removed elsewhere.
+ *
+ * `activeApplyBotJob` (from GET /applications) is the AUTHORITATIVE source:
+ * it is scoped to the exact predicate of the one-active-per-application
+ * index, so it covers every state an enqueue would be refused for,
+ * including the two different `needs_human` cases.
+ *
+ * `isApplyBotQueuedForThisApplication` (from GET /applybot/jobs/queue,
+ * ticket c7b29e1) is kept as a SECOND, FASTER source rather than replaced,
+ * and dropping it would be a real regression: a press refreshes the queue
+ * endpoint immediately (`onApplyBotEnqueued`) but does NOT refetch the
+ * applications list, so between the press and the next list poll the queue
+ * read is the only thing that knows this row was just queued. It can only
+ * ever report `queued`/`running`, so it contributes the generic
+ * already-queued sentence and the authoritative field wins whenever both
+ * have an opinion.
+ */
+function applyBotRowBlockedReason(
+  activeJob: ApplicationApplyBotJobResponse | null | undefined,
+  isQueuedPerQueueEndpoint: boolean,
+): string | null {
+  if (activeJob != null) {
+    switch (activeJob.status) {
+      case "queued":
+        return "Already queued";
+      case "running":
+        return "ApplyBot is working on this";
+      default:
+        // `needs_human`, which is TWO different real situations told apart
+        // by `pastSubmitBoundary` -- see that field's doc comment in
+        // packages/shared. Collapsing them into one sentence is the exact
+        // bug b3235ef's review caught one layer down, at the enqueue
+        // route's error codes: the pre-submit pause really is answerable in
+        // "Needs your input", and the post-boundary one provably never
+        // appears there, so copy naming that section would be a dead end
+        // dressed up as an instruction.
+        //
+        // The post-boundary wording here says only what is true from this
+        // row -- that ApplyBot stopped and cannot queue it again -- and
+        // deliberately claims nothing about whether the application was
+        // submitted or what the user may do next. That state's own copy and
+        // actions are ticket 8d6db9b's subject (Nicole has already written
+        // the sentence for it), and this ticket must not pre-empt them; all
+        // it owes 8d6db9b is that the row stop offering an action whose
+        // only outcome is a 409.
+        return activeJob.pastSubmitBoundary
+          ? "ApplyBot stopped on this one"
+          : "ApplyBot needs your input";
+    }
+  }
+  // Only reachable in the window described above: queued/running per the
+  // queue endpoint, with the list response not yet refetched.
+  return isQueuedPerQueueEndpoint ? "Already queued" : null;
+}
 
 /**
  * Statuses "Tailor resume" is HIDDEN for (ticket 0483591) -- the terminal
@@ -3629,17 +3702,20 @@ export function ApplicationRow({
   /**
    * Ticket c7b29e1: the PER-APPLICATION complement to `isApplyBotBusy`
    * above -- true exactly when THIS row's own application has a queued
-   * or running ApplyBot job right now. Drives the button's disabled
-   * state and its "Added to ApplyBot queue." label, which take priority
-   * over `isApplyBotBusy`'s "Add to ApplyBot queue" (that label still
-   * applies to every OTHER row while the bot is busy; this one applies
-   * to the specific row that caused it, or that was already queued
-   * before this page loaded). DashboardPage computes this from the same
-   * GET /applybot/jobs/queue response as `isApplyBotBusy`, which as of
-   * this ticket also carries `applicationIds` for exactly this purpose
-   * -- see that response type's own doc comment in packages/shared.
-   * Defaults to false for the many existing tests that mount this row
-   * directly.
+   * or running ApplyBot job right now. DashboardPage computes this from
+   * the same GET /applybot/jobs/queue response as `isApplyBotBusy`, which
+   * as of that ticket also carries `applicationIds` for exactly this
+   * purpose -- see that response type's own doc comment in
+   * packages/shared. Defaults to false for the many existing tests that
+   * mount this row directly.
+   *
+   * TICKET 3aa8f47 DEMOTED THIS from "the" per-application source to the
+   * FASTER of two. `application.activeApplyBotJob` on the list response is
+   * now authoritative (it covers `needs_human` as well, which this can
+   * never report), and this remains only because a press refreshes the
+   * queue endpoint without refetching the list -- so for the seconds
+   * between a press and the next list poll, this is the only thing that
+   * knows. Both feed applyBotRowBlockedReason; see its doc comment.
    */
   isApplyBotQueuedForThisApplication?: boolean;
   /**
@@ -3776,6 +3852,18 @@ export function ApplicationRow({
   // "Apply for me" only makes sense on a row nothing has been sent for
   // yet.
   const showApplyForMe = status !== null && APPLY_FOR_ME_STATUSES.includes(status);
+  // Ticket 3aa8f47: WHY that button is disabled, when it is -- null when
+  // ApplyBot is not holding this application. See
+  // applyBotRowBlockedReason's doc comment for the two sources and why both
+  // are read. `application.activeApplyBotJob` is read defensively (`??
+  // null`): a deployed web bundle can be newer than the JSON a cached or
+  // older apps/api returned, and an absent field must mean "nothing known
+  // to be blocking", exactly like `null` -- never `undefined` leaking into
+  // a truthiness test.
+  const applyBotBlockedReason = applyBotRowBlockedReason(
+    application.activeApplyBotJob ?? null,
+    isApplyBotQueuedForThisApplication,
+  );
   // Ticket f33049c: only on an eligible (not-yet-applied) row, AND only when
   // this application actually has a posting URL to open -- some
   // applications (e.g. manually entered without a URL, or rows from before
@@ -4381,7 +4469,8 @@ export function ApplicationRow({
               className="h-11 sm:h-9"
               data-testid="apply-for-me-button"
               onClick={handleApplyWithApplyBot}
-              // Ticket c7b29e1: once THIS application is queued/running,
+              // Ticket c7b29e1, widened by 3aa8f47: once ApplyBot has
+              // THIS application in any state that refuses a second job,
               // disabled -- the courtesy on top of the real guarantee,
               // which stays the database's ON CONFLICT (enqueueApplyJob),
               // not this. A double press is refused there, unchanged;
@@ -4390,14 +4479,20 @@ export function ApplicationRow({
               disabled={
                 !applicationPreferencesConfigured ||
                 isApplyBotSubmitting ||
-                isApplyBotQueuedForThisApplication
+                applyBotBlockedReason !== null
               }
             >
-              {isApplyBotQueuedForThisApplication
-                ? "Added to ApplyBot queue."
-                : isApplyBotBusy
-                  ? "Add to ApplyBot queue"
-                  : "Apply with ApplyBot"}
+              {/*
+                Ticket 3aa8f47: the reason REPLACES the label rather than
+                sitting beside it, so the disabled control says why it is
+                disabled -- see applyBotRowBlockedReason's doc comment. It
+                wins over `isApplyBotBusy`'s global "Add to ApplyBot queue"
+                for the same reason c7b29e1's label did: that one describes
+                every OTHER row while the bot is busy, and this one
+                describes the specific row the bot already has.
+              */}
+              {applyBotBlockedReason ??
+                (isApplyBotBusy ? "Add to ApplyBot queue" : "Apply with ApplyBot")}
             </Button>
           ) : null}
           {isDismissible ? (

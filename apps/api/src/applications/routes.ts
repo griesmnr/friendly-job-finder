@@ -10,7 +10,11 @@ import type {
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { DatabaseError } from "pg";
-import { enqueueApplyJob, isPastSubmitBoundary } from "../applybot/jobs.js";
+import {
+  enqueueApplyJob,
+  findActiveApplyBotJobsForApplications,
+  isPastSubmitBoundary,
+} from "../applybot/jobs.js";
 import { requireSession } from "../auth/session.js";
 import {
   APPLICATION_SORT_ORDERS,
@@ -436,6 +440,23 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
         applications.map((application) => application.id),
       );
 
+      // ONE query for the whole page's ApplyBot state (ticket 3aa8f47),
+      // same "batch it, don't N+1 it" posture as the two reads above --
+      // and the reason this is on the LIST response at all rather than a
+      // per-row fetch: see ApplicationResponse.activeApplyBotJob's own doc
+      // comment in packages/shared, and
+      // findActiveApplyBotJobsForApplications for why the existing queue
+      // endpoint's `applicationIds` cannot answer this question.
+      //
+      // DO NOT "optimise" this away when the page has no ApplyBot UI: the
+      // field is part of the wire contract, and a response that omits it
+      // for some requests would make a row's enabled button mean "no job"
+      // on one page load and "we didn't look" on another.
+      const activeApplyBotJobs = await findActiveApplyBotJobsForApplications(
+        user.id,
+        applications.map((application) => application.id),
+      );
+
       // One getApplicationStatusHistory call per application. Fine at this
       // scale (bounded by `limit`, at most MAX_LIMIT per page) -- a single
       // batched query joining status_events for every application on the
@@ -473,6 +494,18 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
             // packages/shared for why these must stay two separate fields.
             hasPosting: applicationIdsWithPostings.has(application.id),
             origin: application.origin,
+            // Ticket 3aa8f47: null when nothing blocks an enqueue, which
+            // includes an application whose only jobs are terminal
+            // (succeeded/failed/cancelled) -- those are outside the
+            // one-active-per-application index and the application really
+            // is re-enqueueable. The batched read above filters to exactly
+            // that index's predicate, so this cannot disagree with what
+            // POST /applications/:id/applybot-jobs would do.
+            activeApplyBotJob: (() => {
+              const active = activeApplyBotJobs.get(application.id);
+              if (active === undefined) return null;
+              return { status: active.status, pastSubmitBoundary: active.pastSubmitBoundary };
+            })(),
             resumeScores: resumeScores.map(toResumeScoreResponse),
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({
               id: event.id,

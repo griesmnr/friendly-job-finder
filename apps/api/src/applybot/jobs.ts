@@ -1136,6 +1136,76 @@ export async function getApplyBotQueueStatusForUser(
 }
 
 /**
+ * THE PER-APPLICATION ANSWER TO "can this be enqueued at all", for a whole
+ * page of applications in ONE query -- ticket 3aa8f47.
+ *
+ * GET /applications carries the result of this on every row
+ * (`activeApplyBotJob`), which is what lets the dashboard disable "Apply
+ * with ApplyBot" on a row ApplyBot already has instead of offering a button
+ * whose only possible outcome is a 409.
+ *
+ * WHY NOT getApplyBotQueueStatusForUser's `applicationIds` (ticket
+ * c7b29e1), which already answers something that sounds like this. That
+ * field is `queued`/`running` ONLY, deliberately and permanently: "busy"
+ * there answers "is the bot moving right now", and 78a59aa re-affirmed that
+ * a `needs_human` job must not make it true. So it covers two of the three
+ * statuses that actually BLOCK an enqueue and will never cover the third.
+ * This function is scoped to ACTIVE_STATUSES -- the index predicate itself
+ * -- and so cannot disagree with what enqueueApplyJob will do.
+ *
+ * ONE QUERY FOR THE PAGE, not one per row, same posture (and for the same
+ * `?limit=1000` reason) as findApplicationIdsWithPostings in
+ * src/db/queries.ts. At most one row can come back per application: that is
+ * the applybot_jobs_one_active_per_application unique index, which is also
+ * why this returns a Map of one summary rather than a list per application.
+ * `MAX(...)` is NOT used to enforce that -- nothing here needs to, and
+ * quietly collapsing two rows would hide a broken index instead of letting
+ * it surface.
+ *
+ * Scoped to `user_id` as well as the ids: the caller has already proven the
+ * applications are this user's, so this is defence in depth, and it is also
+ * what makes the index on (user_id, ...) -- rather than a full scan --
+ * available to the planner.
+ */
+export interface ActiveApplyBotJobSummary {
+  applicationId: string;
+  /** Always one of ACTIVE_STATUSES -- the query filters to exactly those. */
+  status: (typeof ACTIVE_STATUSES)[number];
+  /** See isPastSubmitBoundary. Always false for 'queued'/'running'. */
+  pastSubmitBoundary: boolean;
+}
+
+export async function findActiveApplyBotJobsForApplications(
+  userId: string,
+  applicationIds: readonly string[],
+): Promise<Map<string, ActiveApplyBotJobSummary>> {
+  if (applicationIds.length === 0) return new Map();
+
+  const result = await getPool().query<{
+    applicationId: string;
+    status: (typeof ACTIVE_STATUSES)[number];
+    phase: string;
+  }>(
+    `SELECT application_id AS "applicationId", status, phase
+     FROM applybot_jobs
+     WHERE user_id = $1
+       AND application_id = ANY($2::uuid[])
+       AND status IN (${ACTIVE_STATUS_SQL})`,
+    [userId, [...applicationIds]],
+  );
+
+  const byApplication = new Map<string, ActiveApplyBotJobSummary>();
+  for (const row of result.rows) {
+    byApplication.set(row.applicationId, {
+      applicationId: row.applicationId,
+      status: row.status,
+      pastSubmitBoundary: isPastSubmitBoundary(row.phase),
+    });
+  }
+  return byApplication;
+}
+
+/**
  * THE STRUCTURAL-PAUSE SENTINEL (ticket b1f1a40, design §6.8, following up
  * on af70329's note that §6.8's "question text exactly as the user would
  * read it on the form" cannot apply to a structural pause -- a multi-page

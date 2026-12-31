@@ -569,6 +569,65 @@ export interface ApplicationResumeScoreResponse {
   scoredAt: string | null;
 }
 
+/**
+ * The ApplyBot job statuses that BLOCK re-enqueueing an application, and so
+ * exactly the predicate of the `applybot_jobs_one_active_per_application`
+ * partial unique index (migration 1797300000000):
+ * `WHERE status IN ('queued', 'running', 'needs_human')`.
+ *
+ * It is deliberately NOT every `applybot_jobs.status` value. `succeeded`,
+ * `failed` and `cancelled` are all outside that index on purpose -- a
+ * failed attempt is freely retriable and a cancelled one is a user's own
+ * decision to stop (migration 1799200000000's header argues that omission
+ * at length) -- so an application whose only job is terminal is genuinely
+ * re-enqueueable, and nothing here should report it as blocked.
+ *
+ * Mirrors ACTIVE_STATUSES in apps/api/src/applybot/jobs.ts, which is the
+ * one place the predicate is written for the server.
+ */
+export type ApplicationApplyBotJobStatus = "queued" | "running" | "needs_human";
+
+/**
+ * The ApplyBot job currently occupying an application, when there is one
+ * (ticket 3aa8f47). Carried on every ApplicationResponse so a row can tell
+ * that pressing "Apply with ApplyBot" can only answer 409 -- which it could
+ * not do before this field existed, because the list response said nothing
+ * at all about jobs and the queue endpoint only knows about `queued`/
+ * `running` (see ApplyBotQueueStatusResponse's own comment).
+ *
+ * At most ONE of these can exist per application: that is the
+ * `applybot_jobs_one_active_per_application` unique index, not a convention
+ * this response invents.
+ */
+export interface ApplicationApplyBotJobResponse {
+  status: ApplicationApplyBotJobStatus;
+  /**
+   * Whether this job stopped AT OR PAST the irreversible submit boundary --
+   * `phase` in ('submitting', 'submitted'), i.e. isPastSubmitBoundary() in
+   * apps/api/src/applybot/jobs.ts.
+   *
+   * Always false for `queued` and `running` (a claimable job cannot be past
+   * the boundary -- the `applybot_jobs_queued_is_pre_submit` CHECK and
+   * claimNextApplyJob's own predicate both enforce that), so it only ever
+   * distinguishes the TWO different real situations that collapse into
+   * `needs_human`:
+   *
+   *  - false: a PAUSE. ApplyBot stopped to ask the user something, the job
+   *    is in "Needs your input", and answering or abandoning it there is
+   *    the resolution.
+   *  - true: a previous attempt stopped at submission and nobody knows
+   *    whether it went through. It is in no list anywhere, and there is no
+   *    resolution path yet (ticket 8d6db9b owns what this state should look
+   *    like and what the user may do about it).
+   *
+   * Collapsing those two into one value is the exact bug b3235ef's review
+   * caught at the HTTP layer (one `error` code for both, so apps/web
+   * substituted a "see Needs your input" sentence for a job that provably
+   * never appears there). This field exists so the row cannot repeat it.
+   */
+  pastSubmitBoundary: boolean;
+}
+
 export interface ApplicationResponse {
   id: string;
   company: string;
@@ -671,6 +730,45 @@ export interface ApplicationResponse {
    * exactly what she asked NOT to show.
    */
   origin: "app" | "email";
+  /**
+   * The ApplyBot job currently occupying this application, or null when
+   * there is none -- ticket 3aa8f47.
+   *
+   * WHY IT IS ON THE LIST RESPONSE AT ALL. Without it a row literally
+   * cannot know that ApplyBot already has this application: `showApplyForMe`
+   * was gated on the application's own status and nothing else, so three
+   * rows Nicole had queued still offered an enabled "Apply with ApplyBot"
+   * that could only ever answer 409 -- the clickable-but-does-nothing shape
+   * ticket c5a5100 removed elsewhere.
+   *
+   * WHY NOT DERIVED CLIENT-SIDE from what the dashboard already fetches.
+   * The two existing sources each cover part of the index's predicate and
+   * neither covers it all: GET /applybot/jobs/queue reports `queued`/
+   * `running` only (deliberately -- "busy" answers "is the bot moving",
+   * and 78a59aa/b3235ef both refused to widen it), and GET
+   * /applybot/jobs/needs-input filters to PRE_SUBMIT_PHASES, so a job
+   * stopped at the submit boundary appears in NEITHER. Composing the two
+   * would still leave one of the four blocking states offering a 409
+   * button, and would make a row's own state depend on a sibling section's
+   * fetch.
+   *
+   * ZERO EXTRA ROUND TRIPS, and that is a hard requirement rather than a
+   * nicety: this list is fetched with `?limit=1000` (see apps/web's
+   * listApplications), so anything per-row would be up to 1,000 requests.
+   * The server answers it with ONE batched query for the whole page, the
+   * same posture as `hasPosting` above -- see
+   * findActiveApplyBotJobsForApplications in
+   * apps/api/src/applybot/jobs.ts. Ticket de88709 (fold the per-row
+   * tailored-resume fetch into this response) is the same shape of problem
+   * and should follow this precedent.
+   *
+   * NULL MEANS "nothing is blocking an enqueue", which includes an
+   * application whose only jobs are `succeeded`, `failed` or `cancelled`.
+   * Those are outside the one-active-per-application index, so the
+   * application really is re-enqueueable and the button must stay enabled
+   * -- see ApplicationApplyBotJobStatus above.
+   */
+  activeApplyBotJob: ApplicationApplyBotJobResponse | null;
 }
 
 export interface ApplicationsPagination {

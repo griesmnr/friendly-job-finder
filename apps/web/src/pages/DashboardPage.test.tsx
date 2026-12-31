@@ -136,6 +136,12 @@ function makeApplication(
     // explicitly -- that is the ONLY place in this file that should.
     hasPosting: true,
     origin: "app",
+    // Ticket 3aa8f47: the default is "ApplyBot is not holding this
+    // application", which is what every fixture in this file implicitly
+    // assumed before the field existed -- the row's apply button stays
+    // enabled. The "ApplyBot already has this row" describe block below
+    // overrides it explicitly, and is the only place that should.
+    activeApplyBotJob: null,
     ...rest,
   };
 }

@@ -43,6 +43,9 @@ function makeApplication(overrides: Partial<ApplicationResponse> = {}): Applicat
     // scoreable row (the only kind any test here constructs).
     hasPosting: true,
     origin: "app",
+    // Ticket 3aa8f47: nothing here exercises the ApplyBot row button, so
+    // the default is "no ApplyBot job holds this application".
+    activeApplyBotJob: null,
     ...overrides,
   };
 }
