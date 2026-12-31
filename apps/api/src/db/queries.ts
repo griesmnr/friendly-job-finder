@@ -3562,24 +3562,19 @@ export interface UnscoredScorePair {
   };
 }
 
-export interface FindUnscoredScorePairsOptions {
-  /**
-   * Only applications created STRICTLY BEFORE this instant are
-   * considered, and this is a correctness requirement rather than a
-   * filter for taste. The caller is a search run that has just finished
-   * (src/search/scheduler.ts): its own newly-created applications already
-   * have a scoring call dispatched for every checked resume, which is
-   * typically still queued behind the shared concurrency limiter and so
-   * has written no row yet. Without this bound every one of those pairs
-   * looks "missing" to the query below and would be scored a SECOND time
-   * -- paid for twice, with the second answer overwriting the first.
-   *
-   * Pass the run's own `startedAt`, which comes from the DATABASE clock
-   * (createSearchRun's `started_at` default), so it is comparable to
-   * `applications.created_at` (also the database clock) with no
-   * API-vs-database clock skew to get wrong.
-   */
-  createdBefore: Date;
+/**
+ * WHICH OF THIS USER'S APPLICATIONS THE PAIR QUERY CONSIDERS -- a
+ * two-branch union, not two optional fields, because the two callers need
+ * mutually exclusive bounds and the combination of both (or of neither)
+ * is meaningless. Expressed so the COMPILER refuses those two states
+ * rather than a comment asking callers not to produce them; same posture
+ * as src/search/missingScores.ts's `Record<<union>, true>` enum tables.
+ *
+ * `createdBefore` (ticket 50c8135) is the POST-RUN BACKLOG branch and
+ * `applicationId` (ticket 8c8a3f8) is the ONE-APPLICATION branch; see each
+ * field below.
+ */
+export type FindUnscoredScorePairsOptions = {
   /**
    * Hard cap on returned rows -- the cost control. Every row is one
    * Anthropic call if the caller scores it, so this is the one number
@@ -3587,7 +3582,58 @@ export interface FindUnscoredScorePairsOptions {
    * src/search/missingScores.ts for the chosen value and its arithmetic.
    */
   limit: number;
-}
+} & (
+  | {
+      /**
+       * Only applications created STRICTLY BEFORE this instant are
+       * considered, and this is a correctness requirement rather than a
+       * filter for taste. The caller is a search run that has just finished
+       * (src/search/scheduler.ts): its own newly-created applications already
+       * have a scoring call dispatched for every checked resume, which is
+       * typically still queued behind the shared concurrency limiter and so
+       * has written no row yet. Without this bound every one of those pairs
+       * looks "missing" to the query below and would be scored a SECOND time
+       * -- paid for twice, with the second answer overwriting the first.
+       *
+       * Pass the run's own `startedAt`, which comes from the DATABASE clock
+       * (createSearchRun's `started_at` default), so it is comparable to
+       * `applications.created_at` (also the database clock) with no
+       * API-vs-database clock skew to get wrong.
+       */
+      createdBefore: Date;
+      applicationId?: undefined;
+    }
+  | {
+      /**
+       * ONE application of this user's, by id -- ticket 8c8a3f8's
+       * score-on-save path, where the row in question already existed and
+       * the user has just given it a job description.
+       *
+       * WHY THIS IS NOT `createdBefore` WITH A CLOCK VALUE, which was the
+       * obvious reuse and is wrong. `createdBefore` exists to keep a
+       * finishing search run from re-scoring the applications it just
+       * created and is still scoring (see the other branch). A save has no
+       * run behind it and creates no application, so there is nothing for
+       * that bound to exclude -- and supplying one anyway would mean
+       * comparing an API-clock `new Date()` against a DATABASE-clock
+       * `applications.created_at`. Under any forward skew of the API clock
+       * relative to Postgres, an application created moments ago would
+       * compare as created AFTER "now" and the save would silently score
+       * nothing. A bound with no job to do, that can only fail closed and
+       * invisibly, is worse than no bound: so this branch omits it.
+       *
+       * Double-scoring is excluded here by the two mechanisms that do not
+       * depend on a clock at all -- the `NOT EXISTS` below (a pair with a
+       * row is never returned) and src/matching/scoringClaims.ts (a pair
+       * another dispatcher is mid-call on is skipped, not scored).
+       *
+       * STILL SCOPED BY `user_id` as well, in the same WHERE: this narrows
+       * an owner's own set, it does not replace the ownership check.
+       */
+      applicationId: string;
+      createdBefore?: undefined;
+    }
+);
 
 export interface UnscoredScorePairsResult {
   /**
@@ -3646,11 +3692,36 @@ export interface UnscoredScorePairsResult {
  * order, so when the cap truncates a large backlog the pairs that get
  * healed first are the ones the user is most likely to be looking at. The
  * `r.id` tiebreak only makes the order total; it carries no meaning.
+ *
+ * TWO SCOPES, ONE QUERY (ticket 8c8a3f8). `options` is a union: either
+ * `createdBefore` (this user's whole backlog, bounded in time -- the
+ * post-run sweep) or `applicationId` (exactly one of their applications --
+ * the score-on-save path). Both branches keep `a.user_id = $1`, the
+ * `NOT EXISTS`, the posting JOIN and the checked-resume subquery
+ * unchanged, so neither can reach a pair the other could not: the second
+ * branch is strictly a narrowing of the first's row set, minus the time
+ * bound that has no meaning without a run behind it (see that field's own
+ * comment). ONE application can yield at most
+ * MAX_SELECTED_RESUMES_FOR_SCORING rows, because the CROSS JOIN's subquery
+ * is itself LIMITed -- which is what makes "one call per checked resume
+ * and nothing else" a property of this statement rather than of its
+ * caller's cap.
  */
 export async function findUnscoredScorePairsForUser(
   userId: string,
   options: FindUnscoredScorePairsOptions,
 ): Promise<UnscoredScorePairsResult> {
+  // ONE PARAMETER SLOT, TWO MEANINGS -- $3 is either the time bound or the
+  // application id, never both and never neither, which is exactly what
+  // FindUnscoredScorePairsOptions's union makes the compiler enforce.
+  // Interpolating only this fixed pair of literal predicates (never a
+  // caller-supplied string) keeps the statement parameterized: the id
+  // itself still travels as $3, not as SQL text.
+  const [scopePredicate, scopeValue]: [string, Date | string] =
+    options.applicationId === undefined
+      ? ["a.created_at < $3", options.createdBefore]
+      : ["a.id = $3", options.applicationId];
+
   const result = await getPool().query<{
     total_pairs: string;
     application_id: string;
@@ -3684,7 +3755,7 @@ export async function findUnscoredScorePairsForUser(
           LIMIT $2
        ) r
       WHERE a.user_id = $1
-        AND a.created_at < $3
+        AND ${scopePredicate}
         AND NOT EXISTS (
           SELECT 1
             FROM application_resume_scores s
@@ -3693,7 +3764,7 @@ export async function findUnscoredScorePairsForUser(
         )
       ORDER BY a.created_at DESC, a.id DESC, r.id
       LIMIT $4`,
-    [userId, MAX_SELECTED_RESUMES_FOR_SCORING, options.createdBefore, options.limit],
+    [userId, MAX_SELECTED_RESUMES_FOR_SCORING, scopeValue, options.limit],
   );
 
   return {

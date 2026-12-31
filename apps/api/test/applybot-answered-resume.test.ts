@@ -6,6 +6,7 @@ import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import {
   type ApplyJob,
   type ApplyJobQuestion,
+  RESUME_CHOICE_QUESTION_TEXT,
   answerApplyJobQuestions,
   enqueueApplyJob,
   findApplyJob,
@@ -13,7 +14,6 @@ import {
   resumeApplyJob,
 } from "../src/applybot/jobs.js";
 import {
-  RESUME_CHOICE_QUESTION_TEXT,
   buildSubmissionDependencies,
   createApplyBotSubmissionFor,
 } from "../src/applybot/submission/index.js";

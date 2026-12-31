@@ -1989,6 +1989,34 @@ export interface ApplyBotPausedQuestionResponse {
    */
   structural: boolean;
   /**
+   * THE THIRD PAUSE CATEGORY -- *answerable, but not yet actionable*
+   * (ticket 6dbe783). True when the user really can answer this question
+   * and **nothing consumes the answer yet**, so resuming the job cannot
+   * change what the next run does: it re-plans, reaches the identical
+   * question, and charges for the field-mapping call again (measured:
+   * $0.22-$0.24 a press, one `applybot_field_mapping` call, byte-identical
+   * re-ask verified by hash on two live rows).
+   *
+   * ORTHOGONAL TO `structural`, not a third value of it. `structural`
+   * answers "is there anything here for the user to answer?"; this answers
+   * "will answering it change anything?". The resume choice is
+   * `structural: false` and `notYetActionable: true` at once -- a real
+   * choice between real files, which nothing reads back (ticket 988c9c9).
+   * A question is never BOTH structural and not-yet-actionable today, but
+   * nothing in the type says so: they are independent facts and the
+   * dashboard reads them independently.
+   *
+   * Computed server-side, like `structural`, so apps/web never re-derives
+   * the rule -- `isNotYetActionableQuestion` in apps/api's applybot/jobs.ts
+   * is the one place it lives, and its comment carries the reasoning.
+   *
+   * EXPECTED TO BECOME ALWAYS-FALSE AND THEN TO BE DELETED. It describes a
+   * gap in our own code at this moment, not a property of the question:
+   * when `988c9c9` lands an answer consumer, the resume choice becomes
+   * actionable and this field has nothing left to be true of.
+   */
+  notYetActionable: boolean;
+  /**
    * What the user answered, exactly as given -- never normalised. `null`
    * while the question is outstanding. A single string for `text`,
    * `date` and `choice`; a list of strings for `multi_choice`.

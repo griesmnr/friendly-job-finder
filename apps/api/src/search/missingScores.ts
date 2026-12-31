@@ -64,9 +64,33 @@ import type { ScoringTarget } from "./run.js";
  * WHEN IT RUNS, AND WHY THERE -- THE TRIGGER DECISION
  * -----------------------------------------------------------------------
  *
- * AT THE END OF A SEARCH RUN, for the user whose run just finished (see
- * ./scheduler.ts's run()). The ticket asked for three candidates to be
- * argued rather than one to be picked, so:
+ * TWO TRIGGERS NOW, NOT ONE (ticket 8c8a3f8 added the second):
+ *
+ *  1. AT THE END OF A SEARCH RUN, for the user whose run just finished
+ *     (./scheduler.ts's run() -> sweep()). Scope: that user's whole
+ *     backlog, capped at MISSING_SCORE_SWEEP_CAP. This was 50c8135's
+ *     trigger and the argument for it is below.
+ *  2. ON A SUCCESSFUL PUT /applications/:id/job-description, for the one
+ *     application that was just given a description (./scheduler.ts's
+ *     scoreApplicationOnSave()). Scope: that application only -- see
+ *     MissingScoreSweepScope.applicationId.
+ *
+ * WHY (2) HAD TO EXIST, which is the part worth not relearning. Trigger
+ * (1) was the ONLY caller of this function for its whole life, and a
+ * search run is the only thing that fires it. So saving a description made
+ * a row ELIGIBLE and scheduled nothing: Nicole pasted a recruiter-sent
+ * description onto a real row whose user's last search run was a week
+ * earlier, watched for scores, and reported "I think it might have hung".
+ * Nothing hung; nothing had started. Correct, tested, and unreachable.
+ * Note that the "A PREFERENCES SAVE THAT ADDS A RESUME" bullet below
+ * rejected a save-shaped trigger on SPEND-VISIBILITY grounds -- that
+ * argument still stands for the preferences save (which fans out across
+ * every application at once) and does not reach this one, which spends at
+ * most one call per checked resume on the single row the user just acted
+ * on, immediately after acting on it.
+ *
+ * The ticket asked for three candidates to be argued rather than one to be
+ * picked, so:
  *
  *  - A SEARCH RUN, AT ITS END (chosen). The user has just pressed the one
  *    button in this app that already spends Anthropic money, and the UI
@@ -292,7 +316,36 @@ export async function estimateUsdPerScoringCall(
   return usd / calls;
 }
 
-export interface MissingScoreSweepDeps {
+/**
+ * WHICH PAIRS ONE CALL OF sweepMissingScores CONSIDERS. Mirrors
+ * FindUnscoredScorePairsOptions's own union one-for-one (src/db/
+ * queries.ts) rather than flattening it, so the "both" and "neither"
+ * states stay un-constructible at this layer too.
+ */
+type MissingScoreSweepScope =
+  | {
+      /** Passed straight to findUnscoredScorePairsForUser; see that option's
+       * own doc comment for why a sweep must not consider applications created
+       * by the run it follows. */
+      createdBefore: Date;
+      applicationId?: undefined;
+    }
+  | {
+      /**
+       * SCORE ONE APPLICATION'S MISSING PAIRS AND NOTHING ELSE -- ticket
+       * 8c8a3f8's score-on-save path. Passed straight to
+       * findUnscoredScorePairsForUser; see that option's own doc comment
+       * for why this branch carries no `createdBefore`.
+       *
+       * This is the bound that keeps a save from becoming a back door to a
+       * full sweep: the user may have a hundred other unscored pairs and
+       * this call cannot reach any of them, whatever `cap` says.
+       */
+      applicationId: string;
+      createdBefore?: undefined;
+    };
+
+export type MissingScoreSweepDeps = MissingScoreSweepScope & {
   /**
    * One entry per resume the user has CHECKED, each scorer ALREADY wrapped
    * in the process-wide concurrency limiter -- i.e. exactly the list the
@@ -309,13 +362,12 @@ export interface MissingScoreSweepDeps {
   scoring: readonly ScoringTarget[];
   /** The ONE shared claim set -- see src/matching/scoringClaims.ts. */
   claims: ScoringClaims;
-  /** Passed straight to findUnscoredScorePairsForUser; see that option's
-   * own doc comment for why a sweep must not consider applications created
-   * by the run it follows. */
-  createdBefore: Date;
   /** Overrides MISSING_SCORE_SWEEP_CAP. For tests, which need a cap of 1
-   * or 2 to prove the cap holds without dispatching sixty fakes. Not meant
-   * to be set in production; ./scheduler.ts does not pass it. */
+   * or 2 to prove the cap holds without dispatching sixty fakes, and for
+   * the score-on-save path, whose honest bound is "this user's checked
+   * resumes" rather than a run-sized sixty (ticket 8c8a3f8; see
+   * ./scheduler.ts's scoreApplicationOnSave). The post-run sweep does not
+   * pass it. */
   cap?: number;
   /**
    * Called synchronously with each dispatched pair's promise, exactly like
@@ -330,7 +382,7 @@ export interface MissingScoreSweepDeps {
    * which is cause (1) in this file's header.
    */
   onScoringDispatched?: (task: Promise<void>) => void;
-}
+};
 
 /** What one sweep did. Every count is exact; the two dollar figures are
  * estimates and are named so. */
@@ -519,11 +571,12 @@ async function scoreOnePair(
  * checked resume) pairs that have no score row. See this module's header
  * for why, when, and what it costs.
  *
- * NEVER THROWS. Its caller (./scheduler.ts's run()) is fire-and-forget,
- * and a sweep is strictly best-effort healing of old data: a failure here
- * must not surface as an unhandled rejection or be mistaken for the search
- * run itself failing. Every failure path is logged and reflected in the
- * returned counts.
+ * NEVER THROWS. Both its callers (./scheduler.ts's run() and
+ * scoreApplicationOnSave()) are fire-and-forget, and a sweep is strictly
+ * best-effort: a failure here must not surface as an unhandled rejection,
+ * be mistaken for the search run itself failing, or -- since ticket
+ * 8c8a3f8 -- fail the save that triggered it. Every failure path is logged
+ * and reflected in the returned counts.
  *
  * Resolves when every pair it dispatched has settled -- so the caller can
  * log one line with what actually happened, and so a test can assert on
@@ -556,7 +609,12 @@ export async function sweepMissingScores(
   let found: Awaited<ReturnType<typeof findUnscoredScorePairsForUser>>;
   try {
     found = await findUnscoredScorePairsForUser(userId, {
-      createdBefore: deps.createdBefore,
+      // Re-selected rather than spread, so that adding a third scope to
+      // FindUnscoredScorePairsOptions fails to compile HERE instead of
+      // silently widening what a sweep can reach.
+      ...(deps.applicationId === undefined
+        ? { createdBefore: deps.createdBefore }
+        : { applicationId: deps.applicationId }),
       limit: cap,
     });
   } catch (err) {
@@ -577,6 +635,10 @@ export async function sweepMissingScores(
   app.log.info(
     {
       userId,
+      // Which scope this sweep ran under, so a log line can be told apart
+      // from a post-run one. The id, never the description -- this
+      // ticket's PRIVACY note, and the route's own.
+      ...(deps.applicationId === undefined ? {} : { applicationId: deps.applicationId }),
       missingPairs: found.totalPairs,
       scoring: found.pairs.length,
       cap,

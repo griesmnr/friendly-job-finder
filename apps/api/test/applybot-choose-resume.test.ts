@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  RESUME_CHOICE_QUESTION_TEXT,
   answerApplyJobQuestions,
   claimNextApplyJob,
   enqueueApplyJob,
@@ -8,7 +9,6 @@ import {
   pauseApplyJobForQuestions,
 } from "../src/applybot/jobs.js";
 import {
-  RESUME_CHOICE_QUESTION_TEXT,
   TAILORED_RESUME_OPTION_VALUE_PREFIX,
   chooseResume,
   resumeChoiceFor,
