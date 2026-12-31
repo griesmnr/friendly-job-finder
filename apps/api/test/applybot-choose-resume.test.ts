@@ -1,10 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  RESUME_CHOICE_QUESTION_TEXT,
   TAILORED_RESUME_OPTION_VALUE_PREFIX,
   chooseResume,
   resumeChoiceFor,
 } from "../src/applybot/submission/index.js";
+import {
+  answerApplyJobQuestions,
+  claimNextApplyJob,
+  enqueueApplyJob,
+  listApplyJobQuestions,
+  pauseApplyJobForQuestions,
+} from "../src/applybot/jobs.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,
@@ -66,6 +74,8 @@ beforeEach(async () => {
     "application_resume_scores",
     "tailored_resumes",
     "tailored_resume_score_ceilings",
+    "applybot_jobs",
+    "applybot_job_questions",
   ]);
 });
 
@@ -668,5 +678,326 @@ describe("resumeChoiceFor -- the rule itself, without a database", () => {
       { value: "a", label: "A" },
       { value: "b", label: "B (match 50) -- highest score, recommended" },
     ]);
+  });
+});
+
+// ==========================================================================
+// TICKET 988c9c9: THE ANSWER PATH.
+//
+// Everything above this line is about how the question is ASKED. Everything
+// below is about reading the reply -- which, until this ticket, nothing
+// anywhere did: `chooseResume` took `(userId, applicationId)` and so could
+// not see the job the answer was stored against, which is why a resumed job
+// re-asked the identical question forever.
+//
+// The end-to-end proof (a real worker, a real browser, a real paused row,
+// answered and resumed) is test/applybot-answered-resume.test.ts. This half
+// is the fast, fine-grained half: every branch of the resolution rule, so a
+// mutation of any one of them has something to fail.
+//
+// PRIVACY, same as the rest of this file: every answer below is an id this
+// test generated or a value this test invented. None came from a real form.
+// ==========================================================================
+
+/**
+ * A real paused job for this application, carrying one question with the
+ * given text, optionally answered. Built through the production functions --
+ * enqueue, claim, pause, answer -- rather than raw SQL, so the row shapes are
+ * the ones ApplyBot actually writes.
+ */
+async function pausedJob(options: {
+  userId: string;
+  applicationId: string;
+  questions: readonly { text: string; answer?: unknown }[];
+}): Promise<{ id: string; userId: string; applicationId: string }> {
+  const enqueued = await enqueueApplyJob(options.userId, options.applicationId);
+  if (enqueued.kind !== "enqueued") throw new Error(`fixture: got ${enqueued.kind}`);
+  const claimed = await claimNextApplyJob();
+  if (claimed === null) throw new Error("fixture: claimNextApplyJob found nothing");
+  if (claimed.id !== enqueued.job.id) throw new Error("fixture: claimed a different job");
+  const paused = await pauseApplyJobForQuestions(
+    claimed.id,
+    claimed.leaseId,
+    "fixture pause",
+    options.questions.map((question) => ({
+      questionText: question.text,
+      controlKind: "choice" as const,
+      kind: "field" as const,
+      options: [],
+    })),
+  );
+  if (paused !== "paused") throw new Error(`fixture: pause returned ${paused}`);
+  const rows = await listApplyJobQuestions(options.userId, claimed.id);
+  const answers = rows
+    .map((row, index) => ({ questionId: row.id, answer: options.questions[index].answer }))
+    .filter((entry) => entry.answer !== undefined);
+  if (answers.length > 0) {
+    const written = await answerApplyJobQuestions(options.userId, claimed.id, answers);
+    if (written !== answers.length) throw new Error(`fixture: wrote ${written} answers`);
+  }
+  return { id: claimed.id, userId: options.userId, applicationId: options.applicationId };
+}
+
+describe("chooseResume reads this job's stored answer back (ticket 988c9c9)", () => {
+  async function twoResumes(email: string) {
+    const user = await createUser(email);
+    const alpha = await linkedResume(user.id, "Invented Alpha");
+    const beta = await linkedResume(user.id, "Invented Beta");
+    const application = await createApplication({
+      userId: user.id,
+      company: "Answer Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/posting",
+    });
+    return { user, alpha, beta, application };
+  }
+
+  it("returns the answered resume instead of asking again", async () => {
+    const { user, alpha, beta, application } = await twoResumes("answered-base@example.com");
+    // BETA, not alpha: the first-listed resume is also what a "just take the
+    // first one" bug would produce, so answering the other one is what makes
+    // this evidence of consumption.
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id }],
+    });
+    expect(await chooseResume(job)).toEqual({
+      kind: "chosen",
+      resume: { resumeId: beta.id, fileName: beta.fileName, contentType: beta.contentType },
+    });
+    expect(alpha.id).not.toBe(beta.id);
+  });
+
+  it("still asks when the question is there but UNANSWERED", async () => {
+    const { user, application } = await twoResumes("unanswered@example.com");
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT }],
+    });
+    expect((await chooseResume(job)).kind).toBe("ask");
+  });
+
+  it("ignores an answer stored on a DIFFERENT question, even when its value names a resume", async () => {
+    // The row is found by its question text, so an answer to some other
+    // question -- a free-text box the user happened to paste an id into --
+    // is not a resume choice.
+    const { user, beta, application } = await twoResumes("other-question@example.com");
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: "How did you hear about this role?", answer: beta.id }],
+    });
+    expect((await chooseResume(job)).kind).toBe("ask");
+  });
+
+  it("takes the LAST answered resume question when the job has asked twice", async () => {
+    // A job can pause, be answered, run on and pause again; ordinals
+    // continue across pauses, so the later answer is the user's more recent
+    // word on it.
+    const { user, alpha, beta, application } = await twoResumes("twice-asked@example.com");
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [
+        { text: RESUME_CHOICE_QUESTION_TEXT, answer: alpha.id },
+        { text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id },
+      ],
+    });
+    const choice = await chooseResume(job);
+    expect(choice.kind === "chosen" && choice.resume.resumeId).toBe(beta.id);
+  });
+
+  it("does not read another job's answer", async () => {
+    const { user, beta, application } = await twoResumes("other-job@example.com");
+    const answered = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id }],
+    });
+    // A second application, its own job, nothing answered on it.
+    const other = await createApplication({
+      userId: user.id,
+      company: "Other Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/other",
+    });
+    const unanswered = await pausedJob({
+      userId: user.id,
+      applicationId: other.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT }],
+    });
+    expect(answered.id).not.toBe(unanswered.id);
+    expect((await chooseResume(unanswered)).kind).toBe("ask");
+  });
+
+  it("does not read the answer as another USER (the question query is scoped by both)", async () => {
+    const { user, beta, application } = await twoResumes("owner@example.com");
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: beta.id }],
+    });
+    const intruder = await createUser("intruder@example.com");
+    await linkedResume(intruder.id, "Invented Intruder One");
+    await linkedResume(intruder.id, "Invented Intruder Two");
+    const intruderApplication = await createApplication({
+      userId: intruder.id,
+      company: "Intruder Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/intruder",
+    });
+    // Same job id, the other user's identity: nothing resolves.
+    const choice = await chooseResume({
+      id: job.id,
+      userId: intruder.id,
+      applicationId: intruderApplication.id,
+    });
+    expect(choice.kind).toBe("ask");
+  });
+
+  it("asks again when the answered resume is no longer one of the options", async () => {
+    // Reached here by answering with an id that is not in this user's list at
+    // all -- the same state a deleted or re-owned resume would leave behind.
+    // The answer names no file, so there is nothing to send and nothing is
+    // substituted for it.
+    const { user, application } = await twoResumes("stale-base@example.com");
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: randomUUID() }],
+    });
+    expect((await chooseResume(job)).kind).toBe("ask");
+  });
+});
+
+describe("resumeChoiceFor's answer resolution -- every branch, without a database", () => {
+  const base = (id: string, name: string) => ({
+    id,
+    name,
+    fileName: `${name}.pdf`,
+    contentType: "application/pdf",
+  });
+  const tailored = (id: string, resumeId: string) => ({
+    id,
+    resumeId,
+    ...TAILORED_FILE,
+    offeredEditsCeilingScore: null,
+  });
+  const twoResumes = [base("alpha", "Alpha"), base("beta", "Beta")];
+
+  it("an answered base id wins over the recommendation, which is the whole point of asking", () => {
+    // Alpha scores higher and would be marked "recommended"; she picked Beta.
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: [
+        { resumeId: "alpha", matchScore: 99 },
+        { resumeId: "beta", matchScore: 1 },
+      ],
+      tailored: null,
+      priorAnswer: "beta",
+    });
+    expect(choice).toEqual({
+      kind: "chosen",
+      resume: { resumeId: "beta", fileName: "Beta.pdf", contentType: "application/pdf" },
+    });
+  });
+
+  it("an answered TAILORED value keeps its prefix and carries the tailored file's own name and type", () => {
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: undefined,
+      tailored: tailored("t1", "alpha"),
+      priorAnswer: `${TAILORED_RESUME_OPTION_VALUE_PREFIX}t1`,
+    });
+    expect(choice).toEqual({
+      kind: "chosen",
+      resume: {
+        resumeId: "tailored:t1",
+        fileName: TAILORED_FILE.fileName,
+        contentType: TAILORED_FILE.contentType,
+      },
+    });
+  });
+
+  it("a tailored value naming a SUPERSEDED attempt asks again", () => {
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: undefined,
+      tailored: tailored("t2", "alpha"),
+      priorAnswer: `${TAILORED_RESUME_OPTION_VALUE_PREFIX}t1`,
+    });
+    expect(choice.kind).toBe("ask");
+  });
+
+  it("a tailored value with no tailored attempt at all asks again", () => {
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: undefined,
+      tailored: null,
+      priorAnswer: `${TAILORED_RESUME_OPTION_VALUE_PREFIX}t1`,
+    });
+    expect(choice.kind).toBe("ask");
+  });
+
+  it("does not resolve a bare tailored uuid without the prefix -- the two id spaces stay separate", () => {
+    // `t1` is a tailored_resumes id. Unprefixed it must match nothing: the
+    // prefix is what tells a reader which table to look in, and accepting the
+    // bare id would be the silent cross-table match it exists to prevent.
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: undefined,
+      tailored: tailored("t1", "alpha"),
+      priorAnswer: "t1",
+    });
+    expect(choice.kind).toBe("ask");
+  });
+
+  it("an unknown id asks again rather than substituting anything", () => {
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: [{ resumeId: "alpha", matchScore: 99 }],
+      tailored: null,
+      priorAnswer: "gamma",
+    });
+    expect(choice.kind).toBe("ask");
+  });
+
+  it.each([
+    ["an empty string", ""],
+    ["a number", 7],
+    ["a boolean", true],
+    ["an object", { resumeId: "beta" }],
+    ["an array", ["beta"]],
+    ["an explicit null", null],
+  ])("ignores %s as an answer to this question", (_label, priorAnswer) => {
+    // `answer` is jsonb and design §4.3 stores it unnormalised, so all of
+    // these can physically land in the column. None identifies a resume, and
+    // none is coerced into one -- `String(["beta"])` is `"beta"`, which is
+    // exactly the coercion this must not do.
+    const choice = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: undefined,
+      tailored: null,
+      priorAnswer,
+    });
+    expect(choice.kind).toBe("ask");
+  });
+
+  it("behaves exactly as before when priorAnswer is omitted entirely", () => {
+    const withOmitted = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: [{ resumeId: "beta", matchScore: 50 }],
+      tailored: null,
+    });
+    const withNull = resumeChoiceFor({
+      resumes: twoResumes,
+      scores: [{ resumeId: "beta", matchScore: 50 }],
+      tailored: null,
+      priorAnswer: null,
+    });
+    expect(withOmitted).toEqual(withNull);
+    expect(withOmitted.kind).toBe("ask");
   });
 });
