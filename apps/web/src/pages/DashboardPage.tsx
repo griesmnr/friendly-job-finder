@@ -3346,6 +3346,25 @@ export default function DashboardPage() {
               existed when it was busy would be a notification wearing a
               queue's clothes.
 
+              **SUPERSEDED 2026-12-31 (ticket 774e67a), in exactly the
+              shape this bullet warned about.** Nicole: "Whenever ApplyBot
+              queue is empty, let's hide the whole red panel and the text.
+              It's unnecessary clutter in that sense, especially if people
+              aren't using ApplyBot." That is a direct reversal of
+              PERMANENCE as stated here -- the panel below now appears
+              only once running+queued+waiting is non-zero, i.e. exactly
+              when something is happening, which this bullet named as the
+              failure mode ("a notification wearing a queue's clothes").
+              Nothing here was wrong when written: `faa49d9`, `633c31a`
+              and `b26ada9` are three separate tickets that each rejected
+              a transient/announcement treatment for a DIFFERENT reason at
+              the time, and her 2026-12-31 instruction is a new, explicit
+              decision that overrides all three for THIS element, not a
+              discovery that any of them were mistaken. Left in place, not
+              deleted, per this file's own convention -- see 774e67a's own
+              comment on the render condition just below this block for
+              the current behaviour and reasoning.
+
           NICOLE'S EARLIER PLACEMENT, AND WHY MOVING IT IS NOT A REVERSAL
           OF IT. Ticket c7b29e1 recorded: "I want it right aligned, like,
           with the rest of the stuff, like, with the search. You can put it
@@ -3367,6 +3386,19 @@ export default function DashboardPage() {
           WORDS rather than disappearing (633c31a's "distinguish
           nothing-ran from nothing-happened"), and that sentence is
           unchanged to the byte.
+
+          **CORRECTED 2026-12-31 (ticket 774e67a): that last sentence is no
+          longer true, and the heading above it ("EVERY DELIBERATE PROPERTY
+          OF THE OLD LINE SURVIVES") overclaims now too.** The genuinely-
+          empty case no longer says so in words at all -- it renders
+          nothing, per Nicole's 2026-12-31 instruction (see the
+          PERMANENCE bullet's own 2026-12-31 note above, which names all
+          three tickets -- `faa49d9`, `633c31a`, `b26ada9` -- that this
+          reverses for this element). Every OTHER property this paragraph
+          lists (plain muted text, no count badge, no toast, no
+          auto-expanding panel, no relative time, no decay) still holds
+          for the non-empty text itself, unchanged; only the empty case's
+          wording-vs-disappearing choice flipped.
 
           THE THIRD ELEMENT is ticket 78a59aa's real fix: "N waiting on
           you". `getApplyBotQueueStatusForUser` counts `queued` and

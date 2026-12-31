@@ -8181,9 +8181,19 @@ describe("DashboardPage", () => {
     });
 
     it("renders nothing at all until the paused count is known too -- no flash of a false 'empty'", async () => {
-      // The queue answers immediately; the paused list never resolves.
-      // Showing "ApplyBot queue is empty." in that window would flash the
-      // exact sentence this ticket exists to delete, on every load.
+      // The queue answers immediately with something NON-ZERO (queued: 1);
+      // the paused list never resolves. If the `applyBotPausedCount !==
+      // null` half of the guard were ever dropped, the sum below would
+      // compute with `applyBotPausedCount` coerced to 0 (or, in a looser
+      // refactor, simply omitted) and the panel would render "0 running, 1
+      // queued, null waiting on you." while the paused read is still in
+      // flight -- a wrong, premature reading, not the old (now-deleted)
+      // "ApplyBot queue is empty." sentence this test used to guard
+      // against. A ZERO queue fixture here cannot tell the two halves of
+      // the guard apart: `applyBotQueue !== null` alone already hides the
+      // panel when every count is zero (ticket 774e67a's own gate), so
+      // dropping the paused half on top of that reddens nothing. Only a
+      // non-zero queue isolates it (opus review fix, ticket 774e67a).
       const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/application-preferences")) {
@@ -8191,7 +8201,7 @@ describe("DashboardPage", () => {
         }
         if (url.includes("/applybot/jobs/queue")) {
           return Promise.resolve(
-            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+            jsonResponse({ queuedCount: 1, runningCount: 0, applicationIds: [] }),
           );
         }
         if (url.includes("/applybot/jobs/needs-input")) {
