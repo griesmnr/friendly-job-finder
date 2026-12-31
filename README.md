@@ -142,23 +142,36 @@ wins over ambient, per ticket 75235c3), because neither Node's `--env-file`
 nor a standard dotenv loader does that, and a stale exported value would
 otherwise silently shadow a correct `.env` forever.
 
-That same wrapper also rebuilds `packages/shared` every time it starts
-(ticket a95ebc6), so **merging a change to `packages/shared` needs nothing
-extra from whoever merges it** -- the next `pnpm --filter
+**Merging a change to `packages/shared` still needs something from whoever
+merges it: run `pnpm -r build` (or at least `pnpm --filter
+@friendly-job-finder/shared build`) before running either suite** -- neither
+suite rebuilds `packages/shared` for you, and skipping this is how a merge
+lands with both suites red against a stale `dist/` (see CLAUDE.md's
+Adversarial Review Gate / Merge Authority rules, which require the full
+suite of every package the diff touches).
+
+What needs nothing extra is narrower: *starting or restarting `apps/api`'s
+dev server.* `apps/api`'s `dev` script also rebuilds `packages/shared`
+every time it starts (ticket a95ebc6), so the next `pnpm --filter
 @friendly-job-finder/api dev` (or restart of it) rebuilds `packages/shared`
 automatically before starting the API, instead of booting against a stale
 `dist/` and crashing with a `SyntaxError` about a missing export. If the
 rebuild itself fails (a real error in `packages/shared/src`), `pnpm dev`
 says so immediately and refuses to start, naming `packages/shared` as the
 cause, rather than starting and failing later with a confusing error deep
-in `apps/api`'s own code. The one gap: if the API's `tsx watch` is already
-running when the merge lands on disk, its *first* in-place restart (which
-does not re-run this wrapper) can still hit the stale-`dist/` error -- if
-that happens, just re-run `pnpm --filter @friendly-job-finder/api dev` and
-the rebuild above takes care of it. This covers `pnpm dev` only; running
-`apps/api`'s or `apps/web`'s test suite after a `packages/shared` merge
-still needs its own `pnpm --filter @friendly-job-finder/shared build` (or
-`pnpm -r build`) first.
+in `apps/api`'s own code. **`apps/web`'s dev server is not covered by this
+at all** -- `vite` is run as a bare script there, unwrapped, so a shared
+export that only web code references can still go stale against it.
+
+The one gap on the `apps/api` side: if its `tsx watch` is already running
+when the merge lands on disk, its *first* in-place restart (which does not
+re-run this wrapper) can still hit the stale-`dist/` error once. **The
+remedy is not to restart `pnpm dev`** -- `tsx watch` also watches
+`packages/shared/dist/index.js`, so just rebuilding shared
+(`pnpm --filter @friendly-job-finder/shared build`) while the dev server is
+still up and broken is enough to make it reload on its own and come back
+healthy, which is lighter than tearing down and restarting the whole
+`pnpm dev` process.
 
 ## Two machines, two scripts (and why they aren't in this repo)
 

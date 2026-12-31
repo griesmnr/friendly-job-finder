@@ -23,6 +23,14 @@
 // loudly, right here, naming packages/shared, instead of surfacing later
 // as a confusing missing-export SyntaxError deep in apps/api's own code.
 //
+// This runs `tsc -p tsconfig.json` directly -- the emit step only, not
+// packages/shared's own `build` script (`tsc -p tsconfig.json && tsc -p
+// tsconfig.check.json`). The second half there is `noEmit` and exists only
+// to typecheck src/index.test.ts (ticket 9ca9c30); it has zero effect on
+// dist/ and zero effect on apps/api's runtime, so a type error in that
+// test-only file has no business hard-blocking `pnpm dev`. Running the
+// package's own `build` script here would do exactly that.
+//
 // This covers every explicit `pnpm dev` (re)start. It does NOT cover the
 // moment in between: `tsx watch` restarts apps/api's own process on an
 // apps/api/src change without re-running this wrapper, so if a merge lands
@@ -41,20 +49,26 @@ const apiRoot = path.resolve(here, "..");
 // apps/api/scripts -> apps/api -> apps -> repo root.
 const repoRoot = path.resolve(apiRoot, "..", "..");
 
-const sharedBuild = spawnSync("pnpm", ["--filter", "@friendly-job-finder/shared", "build"], {
-  cwd: repoRoot,
-  stdio: "inherit",
-});
+const sharedBuild = spawnSync(
+  "pnpm",
+  ["--filter", "@friendly-job-finder/shared", "exec", "tsc", "-p", "tsconfig.json"],
+  {
+    cwd: repoRoot,
+    stdio: "inherit",
+  },
+);
 if (sharedBuild.error) {
   console.error(
-    "[dev] failed to run 'pnpm --filter @friendly-job-finder/shared build':",
+    "[dev] failed to run 'pnpm --filter @friendly-job-finder/shared exec tsc -p tsconfig.json':",
     sharedBuild.error,
   );
   process.exit(1);
 }
 if (sharedBuild.status !== 0) {
+  const outcome =
+    sharedBuild.status !== null ? `exit ${sharedBuild.status}` : `signal ${sharedBuild.signal}`;
   console.error(
-    `[dev] packages/shared failed to build (exit ${sharedBuild.status ?? sharedBuild.signal}). apps/api imports packages/shared/dist/, so the dev server will not start against a dist/ that may now be stale or missing -- fix the build error above in packages/shared/src, then re-run pnpm dev.`,
+    `[dev] packages/shared failed to build (${outcome}). apps/api imports packages/shared/dist/, which this step may have just rewritten even though it failed -- tsc's noEmitOnError isn't set here, so dist/ can be left holding the broken output rather than the last good build or nothing at all. Fix the compile error above in packages/shared/src, then re-run pnpm dev.`,
   );
   process.exit(1);
 }
