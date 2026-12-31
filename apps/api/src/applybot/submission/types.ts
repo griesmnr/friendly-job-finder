@@ -198,6 +198,26 @@ export type ResumeChoice =
   /** More than one, so ApplyBot does not pick (design §8, candidate 5). */
   | { kind: "ask"; question: ApplyJobQuestionDraft };
 
+/**
+ * Who, and for which application, a resume file is being loaded FOR
+ * (ticket `a15cda7`).
+ *
+ * The user alone was enough while only `resumes.id` could be resolved --
+ * that table has a `user_id` column of its own. A `tailored_resumes` row
+ * does not: it belongs to a user only through `applications.user_id`, and
+ * it was written against ONE posting whose employer its text names. So the
+ * application is both how ownership is established and the scope that stops
+ * a file tailored for one employer being sent to another.
+ *
+ * A strict subset of `ClaimedApplyJob` on purpose, the same way
+ * `ResumeChoiceContext` is: nothing about loading a file depends on the
+ * lease, the attempt or the URL.
+ */
+export interface ResumeFileContext {
+  userId: string;
+  applicationId: string;
+}
+
 /** The resume's bytes, loaded in `fill` and never earlier. */
 export interface ResumeFile {
   fileName: string;
@@ -229,7 +249,25 @@ export interface SubmissionDependencies {
    * lives on the job -- see `ResumeChoiceContext`.
    */
   chooseResume(job: ResumeChoiceContext): Promise<ResumeChoice>;
-  loadResumeFile(userId: string, resumeId: string): Promise<ResumeFile | null>;
+  /**
+   * The bytes of the file `chooseResume` settled on, by the id it settled
+   * on -- WHICHEVER OF THE TWO ID SPACES THAT ID IS IN (ticket `a15cda7`).
+   *
+   * TAKES A CONTEXT OBJECT, NOT `(userId, resumeId)`, AND THAT IS THIS
+   * TICKET'S CHANGE TO THIS LINE. A `tailored:`-prefixed id names a row in
+   * `tailored_resumes`, which belongs to an APPLICATION -- so resolving one
+   * needs the application, and the base path needs it for nothing. Three
+   * positional strings would have been the cheaper edit and the wrong one:
+   * every pre-existing fake of this dependency was written
+   * `(userId, resumeId)`, so inserting a third string in the middle would
+   * have left each of them reading an applicationId as a resumeId, type-
+   * checking cleanly and silently asking the wrong question. An object
+   * makes each of those a compile error instead.
+   *
+   * `ClaimedApplyJob` satisfies it structurally, which is what the one
+   * production call site (./fill.ts's `attachResume`) passes.
+   */
+  loadResumeFile(job: ResumeFileContext, resumeId: string): Promise<ResumeFile | null>;
   /**
    * The pay range stored for THIS posting (design §4.4), or null when none
    * was captured -- a tracker import and a hand-added application have no

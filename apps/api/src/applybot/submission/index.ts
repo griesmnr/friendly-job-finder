@@ -9,6 +9,7 @@ import {
   findCurrentTailoredResumeForUser,
   findPostedSalaryRangeForApplication,
   findResumeFileForUser,
+  findTailoredResumeFileForUser,
   findVoluntaryDisclosures,
   listResumeScoresForApplications,
   listResumesForUser,
@@ -30,6 +31,7 @@ import {
   type PreparedApplication,
   type ResumeChoice,
   type ResumeChoiceContext,
+  type ResumeFileContext,
   type StoredAnswers,
   type SubmissionDependencies,
   type SubmissionPage,
@@ -187,13 +189,60 @@ export function buildSubmissionDependencies(options: {
       };
     },
     chooseResume,
-    async loadResumeFile(userId: string, resumeId: string) {
+    /**
+     * TICKET `a15cda7`: THE LOADER KNOWS BOTH ID SPACES NOW, and that is
+     * the whole of what made the tailored file attachable.
+     *
+     * The gap it closes, stated as the user met it: a user whose
+     * application has a current tailored resume is ALWAYS asked which file
+     * to send, the tailored one is offered FIRST and may carry the
+     * recommendation -- and choosing it used to reach ./fill.ts's attach
+     * step, which refused by name, failing the job AFTER her real answers
+     * were already typed into the employer's live form. The file was there
+     * the whole time (`tailored_resumes.file_bytes`); nothing could resolve
+     * its id.
+     *
+     * THE PREFIX IS A ROUTE, NOT A THING TO STRIP AND FORGET. Both id
+     * spaces are uuids and cannot be told apart once the marker is gone
+     * (TAILORED_RESUME_OPTION_VALUE_PREFIX's own comment), so this is the
+     * one place that is allowed to take it off -- and it takes it off only
+     * to hand the remainder to the query that reads the OTHER table. A
+     * prefixed id never reaches `findResumeFileForUser`, which is a
+     * property with its own test: that query would answer "no such resume"
+     * for a row that is simply in a different table, or raise a raw 22P02
+     * trying to parse `tailored:<uuid>` as a uuid.
+     *
+     * WHAT IS DELIBERATELY NOT RE-DECIDED HERE: which tailored row is the
+     * right one. `chooseResume` below resolves the stored answer against
+     * the CURRENT attempt and will not return a superseded one, so this
+     * loads the row the plan names, by id, and lets that decision stand in
+     * the one place it is made. See `findTailoredResumeFileForUser`.
+     */
+    async loadResumeFile(job: ResumeFileContext, resumeId: string) {
+      if (resumeId.startsWith(TAILORED_RESUME_OPTION_VALUE_PREFIX)) {
+        const tailoredResumeId = resumeId.slice(TAILORED_RESUME_OPTION_VALUE_PREFIX.length);
+        const tailored = await findTailoredResumeFileForUser(
+          job.userId,
+          job.applicationId,
+          tailoredResumeId,
+        );
+        if (tailored === null) return null;
+        // One query, and the content type comes off the same row as the
+        // bytes -- a tailored attempt is immutable (a retailoring inserts a
+        // new row and supersedes this one), so there is no replaced-between-
+        // plan-and-fill case for the base path's second query to cover.
+        return {
+          fileName: tailored.fileName,
+          contentType: tailored.contentType,
+          bytes: tailored.fileBytes,
+        };
+      }
       // The CONTENT TYPE comes from the resume row, not from the plan's
       // copy of it: a user can replace a resume between `plan` and `fill`,
       // and setInputFiles must describe the bytes it is actually sending.
       const [file, resumes] = await Promise.all([
-        findResumeFileForUser(userId, resumeId),
-        listResumesForUser(userId),
+        findResumeFileForUser(job.userId, resumeId),
+        listResumesForUser(job.userId),
       ]);
       if (file === null) return null;
       const row = resumes.find((resume) => resume.id === resumeId);
