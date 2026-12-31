@@ -881,6 +881,9 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
     expect(screen.getByTestId("score-projection-numbers")).toHaveTextContent(
       "72% before, 72% after.",
     );
+    expect(screen.getByTestId("score-projection-numbers")).not.toHaveTextContent(
+      "No measurable change",
+    );
     expect(screen.getByTestId("score-projection-no-movement")).toHaveTextContent(
       "None of the four things this score is made of moved by more than our scorer's own margin",
     );
