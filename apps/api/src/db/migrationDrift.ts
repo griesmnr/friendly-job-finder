@@ -1,4 +1,5 @@
 import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Pool } from "pg";
 
 // --------------------------------------------------------------------------
@@ -26,6 +27,17 @@ const MIGRATION_FILE_PATTERN = /^\d+_.+\.(ts|js)$/;
 
 /** Same default node-pg-migrate itself uses, and the one scripts/migrate.ts passes explicitly. */
 export const DEFAULT_MIGRATIONS_TABLE = "pgmigrations";
+
+/**
+ * The real apps/api/migrations/ directory, computed once here (relative to
+ * THIS file's own location: src/db/migrationDrift.ts -> ../../migrations)
+ * so every caller that needs "the migrations directory this running process
+ * ships with" -- src/server.ts's startup check and src/app.ts's GET /health
+ * check (ticket 9e93d4b) -- uses the identical path instead of each
+ * computing its own relative URL and risking the two silently diverging if
+ * this file or either caller ever moves.
+ */
+export const DEFAULT_MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations", import.meta.url));
 
 /** Postgres error code for "relation does not exist" (undefined_table). */
 const UNDEFINED_TABLE_ERROR_CODE = "42P01";
@@ -182,5 +194,77 @@ export async function logMigrationDriftWarning(
       { err },
       "migration drift check failed to run (ignored -- this is a diagnostic, not a startup precondition)",
     );
+  }
+}
+
+/**
+ * Bound for the GET /health migration-drift probe below. Deliberately the
+ * same magnitude as src/health/db-check.ts's HEALTH_CHECK_TIMEOUT_MS --
+ * not imported from there, to avoid a health/ -> db/ dependency pointing
+ * the wrong way -- for the identical reason: a health route must answer
+ * fast, not sit behind a 30s query-timeout budget sized for real work.
+ */
+export const MIGRATION_DRIFT_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * Three-state result for GET /health (ticket 9e93d4b, "nothing tells you
+ * the dev database is behind"):
+ *
+ *   - `null`   -- COULD NOT DETERMINE. The pool was unreachable, the
+ *                 getter threw, the query failed for a reason other than
+ *                 "no migrations table yet", or the probe did not finish
+ *                 within `timeoutMs`. Must never be read as "current" --
+ *                 that is exactly the silent-false-negative this ticket
+ *                 exists to avoid, see this function's own tests.
+ *   - `[]`     -- CHECKED, and every migration file on disk has an applied
+ *                 row (or the migrations table doesn't exist yet, i.e. a
+ *                 brand-new database about to run its first migrate:up --
+ *                 see checkMigrationDrift's own doc comment for why that
+ *                 case is "nothing to report", not drift).
+ *   - `[...]`  -- CHECKED, and these migration file names have no applied
+ *                 row. Named, not just counted -- see checkMigrationDrift.
+ *
+ * Never throws, and bounded the same way src/health/db-check.ts's
+ * checkDatabaseHealth is: raced against an explicit timer rather than
+ * trusted to the pool's own query_timeout, so a probe stuck on a stalled
+ * connection can't turn a liveness route into a second way to hang.
+ *
+ * Deliberately a SEPARATE probe from checkMigrationDrift's startup caller
+ * (logMigrationDriftWarning) rather than the same call reused: a /health
+ * request can arrive at any moment, including mid-deploy, and must get its
+ * own short-lived attempt every time -- it cannot reuse a value computed
+ * once at boot, which would silently go stale the next time a migration
+ * lands.
+ */
+export async function probeMigrationDrift(
+  getPool: () => Pool,
+  migrationsDir: string,
+  timeoutMs: number = MIGRATION_DRIFT_PROBE_TIMEOUT_MS,
+  options: MigrationDriftOptions = {},
+): Promise<string[] | null> {
+  let pool: Pool;
+  try {
+    pool = getPool();
+  } catch {
+    return null;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+
+  // Never rejects: any failure of the check itself (not "drift found",
+  // which is a normal result) resolves to `null` ("could not determine")
+  // instead of propagating into the Promise.race below.
+  const probed: Promise<string[] | null> = checkMigrationDrift(pool, migrationsDir, options)
+    .then((result) => (result === null ? [] : result.missing))
+    .catch(() => null);
+
+  try {
+    const outcome = await Promise.race([probed, timedOut]);
+    return outcome === "timeout" ? null : outcome;
+  } finally {
+    clearTimeout(timer);
   }
 }

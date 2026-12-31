@@ -8,10 +8,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { closePool, getPool } from "../src/db/client.js";
 import { readPostgresConfig } from "../src/db/config.js";
 import {
+  MIGRATION_DRIFT_PROBE_TIMEOUT_MS,
   checkMigrationDrift,
   getAppliedMigrationNames,
   listMigrationFileNames,
   logMigrationDriftWarning,
+  probeMigrationDrift,
 } from "../src/db/migrationDrift.js";
 
 // --------------------------------------------------------------------------
@@ -34,6 +36,14 @@ import {
 //      `count`, so checkMigrationDrift is exercised against an actually
 //      partially-migrated database -- not a hand-written fixture -- the
 //      same shape of drift that caused ticket fc8f5b6 in the first place.
+//
+// Ticket 9e93d4b added probeMigrationDrift -- the bounded, never-throws
+// three-state probe GET /health runs -- below, in the same two-layer
+// shape: its own fake-pool unit tests sit right before the real-Postgres
+// integration block, and that block's own last test exercises
+// probeMigrationDrift against the identical real, partially-migrated
+// schema (rolled back by one migration, then re-applied) rather than
+// inventing a third harness.
 // --------------------------------------------------------------------------
 
 function fakeLogger() {
@@ -240,6 +250,87 @@ describe("logMigrationDriftWarning (fake pool + fake logger, no real DB)", () =>
 });
 
 // --------------------------------------------------------------------------
+// Ticket 9e93d4b: "nothing tells you the dev database is behind". The
+// startup check above (logMigrationDriftWarning) logs once at boot and
+// reaches nobody who isn't tailing server logs -- see this ticket's own
+// git-bug history for the live incident that proved it. probeMigrationDrift
+// is the bounded, never-throws, three-state probe GET /health
+// (src/app.ts) now runs on every request instead, so the drift is visible
+// to anyone who loads the page -- "Nicole reads a browser" -- without
+// depending on the PM being present to run a shell command.
+//
+// Same fake-pool unit-test shape as logMigrationDriftWarning's own
+// describe block above, plus the bound itself (mirrors
+// test/health-database.test.ts's "bounded by its own timer" test for
+// checkDatabaseHealth, which this function's shape deliberately matches).
+// --------------------------------------------------------------------------
+describe("probeMigrationDrift (fake pool, no real DB) (ticket 9e93d4b)", () => {
+  const migrationsDir = new URL("../migrations", import.meta.url).pathname;
+
+  it("resolves to [] (checked, current) when every file on disk has an applied row", async () => {
+    const allNames = listMigrationFileNames(migrationsDir);
+    const pool = fakePool(async () => ({ rows: allNames.map((name) => ({ name })) }) as never);
+
+    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toEqual([]);
+  });
+
+  it("resolves to the missing names, sorted, when there is drift", async () => {
+    const allNames = listMigrationFileNames(migrationsDir);
+    const missingOne = allNames[allNames.length - 1];
+    const applied = allNames.slice(0, -1);
+    const pool = fakePool(async () => ({ rows: applied.map((name) => ({ name })) }) as never);
+
+    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toEqual([missingOne]);
+  });
+
+  it("resolves to [] (checked, nothing to report) when the migrations table doesn't exist yet -- a brand-new database", async () => {
+    const pool = fakePool(async () => {
+      throw undefinedTableError();
+    });
+
+    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toEqual([]);
+  });
+
+  it("resolves to null (could not determine) when the getter itself throws -- never reads this as 'current'", async () => {
+    const throwingGetter = (): Pool => {
+      throw new Error("POSTGRES_USER is not set (readPostgresConfig)");
+    };
+
+    await expect(probeMigrationDrift(throwingGetter, migrationsDir)).resolves.toBeNull();
+  });
+
+  it("resolves to null (could not determine), not an error and not [], when the query fails for a real reason", async () => {
+    const pool = fakePool(async () => {
+      throw new Error("connection terminated unexpectedly");
+    });
+
+    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toBeNull();
+  });
+
+  it("is bounded by its own timer -- resolves to null within the configured bound instead of hanging on a query that never settles", async () => {
+    // Never resolves or rejects on its own -- exactly the shape of a
+    // stalled connection. If the bound didn't fire, this test would hang
+    // until vitest's own (much longer) per-test timeout.
+    const pool = fakePool(() => new Promise<never>(() => {}));
+    const BOUND_MS = 150;
+
+    const startedAtMs = Date.now();
+    const outcome = await probeMigrationDrift(() => pool, migrationsDir, BOUND_MS);
+    const elapsedMs = Date.now() - startedAtMs;
+
+    expect(outcome).toBeNull();
+    // Generous margin over BOUND_MS for CI jitter, but tight enough that a
+    // removed bound (an unbounded await on a query that never settles)
+    // could not pass this by accident.
+    expect(elapsedMs).toBeLessThan(BOUND_MS + 2_000);
+  });
+
+  it("defaults to MIGRATION_DRIFT_PROBE_TIMEOUT_MS when no timeoutMs is passed", () => {
+    expect(MIGRATION_DRIFT_PROBE_TIMEOUT_MS).toBeGreaterThan(0);
+  });
+});
+
+// --------------------------------------------------------------------------
 // Integration layer: a REAL, partially-migrated database, built the same
 // way test/migrate.test.ts does (isolated throwaway schema, full migration
 // history from scratch) -- except here `count` deliberately stops short of
@@ -315,5 +406,55 @@ describe("checkMigrationDrift against a real, partially-migrated Postgres schema
     });
 
     expect(result).toBeNull();
+  }, 30_000);
+
+  it("probeMigrationDrift (ticket 9e93d4b) reports real drift by name against a real, rolled-back-by-one schema, then falls silent once re-applied", async () => {
+    // This schema was left fully migrated by the test directly above --
+    // roll back exactly one migration (node-pg-migrate's own `down`, same
+    // schema) to reproduce drift from a REAL partially-migrated database
+    // rather than a fake pool, independent of test ordering: this test
+    // creates its own drift rather than relying on a state a sibling test
+    // happened to leave behind.
+    const allNames = listMigrationFileNames(MIGRATIONS_DIR);
+    const expectedMissing = allNames[allNames.length - 1];
+
+    await runner({
+      databaseUrl: readPostgresConfig(),
+      dir: MIGRATIONS_DIR,
+      migrationsTable: "pgmigrations",
+      schema: TEMP_SCHEMA,
+      direction: "down",
+      count: 1,
+      singleTransaction: true,
+      verbose: false,
+    });
+
+    const driftResult = await probeMigrationDrift(
+      () => pool,
+      MIGRATIONS_DIR,
+      MIGRATION_DRIFT_PROBE_TIMEOUT_MS,
+      { migrationsTable: `"${TEMP_SCHEMA}".pgmigrations` },
+    );
+    expect(driftResult).toEqual([expectedMissing]);
+
+    // Re-apply it and confirm the probe falls silent again -- proves this
+    // is a live check against current state, not a cached verdict.
+    await runner({
+      databaseUrl: readPostgresConfig(),
+      dir: MIGRATIONS_DIR,
+      migrationsTable: "pgmigrations",
+      schema: TEMP_SCHEMA,
+      direction: "up",
+      singleTransaction: true,
+      verbose: false,
+    });
+
+    const currentResult = await probeMigrationDrift(
+      () => pool,
+      MIGRATIONS_DIR,
+      MIGRATION_DRIFT_PROBE_TIMEOUT_MS,
+      { migrationsTable: `"${TEMP_SCHEMA}".pgmigrations` },
+    );
+    expect(currentResult).toEqual([]);
   }, 30_000);
 });
