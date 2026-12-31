@@ -1773,6 +1773,7 @@ describe("ApplyBotNeedsInputSection", () => {
         ok: true,
         data: { jobs: [makeJob({ questions: [stale, fresh] })] },
       });
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [stale, fresh] } });
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
 
