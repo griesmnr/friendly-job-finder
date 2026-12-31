@@ -67,8 +67,12 @@ if (sharedBuild.error) {
 if (sharedBuild.status !== 0) {
   const outcome =
     sharedBuild.status !== null ? `exit ${sharedBuild.status}` : `signal ${sharedBuild.signal}`;
+  const instruction =
+    sharedBuild.status !== null
+      ? "Fix the compile error above in packages/shared/src, then re-run pnpm dev."
+      : "There is no compile error to fix -- the build process itself was killed (e.g. an OOM kill, or something sent it a signal). Re-run pnpm dev.";
   console.error(
-    `[dev] packages/shared failed to build (${outcome}). apps/api imports packages/shared/dist/, which this step may have just rewritten even though it failed -- tsc's noEmitOnError isn't set here, so dist/ can be left holding the broken output rather than the last good build or nothing at all. Fix the compile error above in packages/shared/src, then re-run pnpm dev.`,
+    `[dev] packages/shared failed to build (${outcome}). apps/api imports packages/shared/dist/, which this step may have just rewritten even though it failed -- tsc's noEmitOnError isn't set here, so dist/ can be left holding the broken output rather than the last good build or nothing at all. ${instruction}`,
   );
   process.exit(1);
 }

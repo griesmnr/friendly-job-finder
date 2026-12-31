@@ -165,13 +165,16 @@ export that only web code references can still go stale against it.
 
 The one gap on the `apps/api` side: if its `tsx watch` is already running
 when the merge lands on disk, its *first* in-place restart (which does not
-re-run this wrapper) can still hit the stale-`dist/` error once. **The
-remedy is not to restart `pnpm dev`** -- `tsx watch` also watches
-`packages/shared/dist/index.js`, so just rebuilding shared
+re-run this wrapper) can still hit the stale-`dist/` error once. Try the
+lighter remedy first: `tsx watch` also watches
+`packages/shared/dist/index.js`, so rebuilding shared
 (`pnpm --filter @friendly-job-finder/shared build`) while the dev server is
-still up and broken is enough to make it reload on its own and come back
-healthy, which is lighter than tearing down and restarting the whole
-`pnpm dev` process.
+still up and broken is often enough to make it reload on its own and come
+back healthy, which is lighter than tearing down and restarting the whole
+`pnpm dev` process. But `tsx watch` can wedge (ticket `182cf2d`) -- the
+watch process alive with no server under it, ignoring every rebuild. If
+rebuilding shared doesn't bring it back, restart `pnpm dev`; that rebuilds
+shared itself (see above) and always works.
 
 ## Two machines, two scripts (and why they aren't in this repo)
 
