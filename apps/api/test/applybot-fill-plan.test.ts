@@ -3404,6 +3404,61 @@ describe("551ddf0: an answer is resolved against the control AS IT IS NOW", () =
     ).toBe("ask");
   });
 
+  it("a CHOICE answer matches by VALUE, not by a label that collides with another option's value", () => {
+    // The defect this pins: a matcher written as
+    // `option.value === answer || option.label === answer` passes every
+    // existing fixture here, because every fixture in this file so far has
+    // `value === label`. This control does not. It is the 0-indexed-value /
+    // 1-indexed-label rating shape the repo already uses elsewhere
+    // (`{ value: "0", label: "Yes" }`, fill-plan.test.ts:1964): the first
+    // option's LABEL is the string "1", and the second option's VALUE is
+    // also the string "1". An answer of "1" is the card sending back
+    // `option.value` for the option the user picked -- the one displayed as
+    // "2" -- so the correct fill is the second option. A label-matching
+    // matcher stops at the first option instead, because that option's
+    // label equals the answer, and mis-fills the option displayed as "1".
+    const control = ctrl({
+      controlId: "rating",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "0", label: "1" },
+        { value: "1", label: "2" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "1")] }),
+    );
+    expect(filled.value).toEqual({ kind: "option", option: "1", optionLabel: "2" });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
+  it("a CHOICE answer matches by VALUE, not case-insensitively", () => {
+    // The defect this pins: a matcher that lowercases (or case-folds) before
+    // comparing passes every existing fixture here too, because none of them
+    // has two options whose values differ only in case. This one does. The
+    // answer is the card sending back `option.value` for the SECOND option
+    // verbatim -- a case-insensitive matcher stops at the FIRST option
+    // instead, because its value equals the answer once both are
+    // lowercased, and mis-fills the wrong option under the user's name.
+    const control = ctrl({
+      controlId: "shout",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "yes", label: "Yes, quietly" },
+        { value: "YES", label: "YES, LOUDLY" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "YES")] }),
+    );
+    expect(filled.value).toEqual({ kind: "option", option: "YES", optionLabel: "YES, LOUDLY" });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
   it("a yes/no CHECKBOX takes this product's own two words, and nothing else", () => {
     const control = ctrl({
       controlId: "box",
