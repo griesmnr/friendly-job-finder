@@ -17,7 +17,10 @@ import { readFieldInventory } from "../src/applybot/fields/inventory.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
-import type { PostedSalaryRange } from "../src/applybot/fields/types.js";
+import type {
+  PostedSalaryRange,
+  PriorQuestionAnswer,
+} from "../src/applybot/fields/types.js";
 import { isBooleanControl, yesNoOptionFor } from "../src/applybot/fields/vocabulary.js";
 import { type ClaimedApplyJob, isStructuralPauseQuestion } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
@@ -314,6 +317,12 @@ interface DepsOverrides {
   recorded?: ApplyBotPlanRecord[];
   /** Design §4.4's input. See the posting-range block at the end of this file. */
   postedSalaryRange?: PostedSalaryRange | null;
+  /**
+   * Ticket 551ddf0: answers the user typed into an earlier pause on this
+   * job. Defaults to `[]` -- the first plan of a job that has been asked
+   * nothing, which is what every test here but the 551ddf0 block describes.
+   */
+  priorAnswers?: PriorQuestionAnswer[];
   salaryRangeAskedFor?: string[];
 }
 
@@ -339,6 +348,9 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
           },
         }
       );
+    },
+    async loadPriorAnswers() {
+      return overrides.priorAnswers ?? [];
     },
     async loadResumeFile() {
       const bytes =
@@ -411,6 +423,7 @@ async function prepare(
     maxAnnualSalaryUsd: 10_000_000,
     structuralClaims: claims,
     semantic: await agreeingMapper().map({ inventory }),
+    priorAnswers: [],
   });
   const submit = await locateSubmitControl(page, adapter);
   if (submit.kind !== "resolved") {
@@ -1834,6 +1847,7 @@ describe("ticket 0c6494c: a plan's option carries a label, not just the DOM valu
       maxAnnualSalaryUsd: 10_000_000,
       structuralClaims: claims,
       semantic: await agreeingMapper().map({ inventory }),
+      priorAnswers: [],
     });
     const pronounEntry = plan.entries.find(
       (planEntry) => planEntry.controlId === pronounControl.controlId,

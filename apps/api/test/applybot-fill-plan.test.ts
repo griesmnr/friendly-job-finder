@@ -22,6 +22,7 @@ import type {
   FieldInventory,
   InventoryControl,
   PostedSalaryRange,
+  PriorQuestionAnswer,
   StructuralClaim,
 } from "../src/applybot/fields/types.js";
 
@@ -91,6 +92,12 @@ interface PlanOptions {
    * ask there is the guard firing and not just a missing answer.
    */
   forceClaims?: StructuralClaim[];
+  /**
+   * Ticket 551ddf0: answers the user has already typed for this job, oldest
+   * first. Defaults to `[]` -- a job's FIRST plan, which is what every test
+   * written before that ticket is describing.
+   */
+  priorAnswers?: PriorQuestionAnswer[];
 }
 
 const prefs = (overrides: Partial<ApplicationPreferences> = {}): ApplicationPreferences => ({
@@ -145,6 +152,7 @@ function planFor(controls: InventoryControl[], options: PlanOptions = {}): Apply
     maxAnnualSalaryUsd: TEST_MAX_ANNUAL_SALARY_USD,
     structuralClaims,
     semantic,
+    priorAnswers: options.priorAnswers ?? [],
   });
 }
 
@@ -1933,6 +1941,7 @@ describe("the preference-key list cannot silently drift from the schema", () => 
           status: "mapped",
           mappings: [{ controlId: "c", action: "fill", preferenceKey: key, polarity: "direct" }],
         },
+        priorAnswers: [],
       });
       expect(plan.entries, key).toHaveLength(1);
       // Nothing is stored, so nothing can be filled -- but it must resolve.

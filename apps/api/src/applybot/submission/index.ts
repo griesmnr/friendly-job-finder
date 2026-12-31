@@ -15,6 +15,7 @@ import {
   listResumesForUser,
 } from "../../db/queries.js";
 import type { FieldMapper } from "../fields/mapper.js";
+import type { PriorQuestionAnswer } from "../fields/types.js";
 import {
   type ClaimedApplyJob,
   RESUME_CHOICE_QUESTION_TEXT,
@@ -29,6 +30,7 @@ import {
   type ApplyBotSubmission,
   type ApplyBotUserPresence,
   type PreparedApplication,
+  type PriorAnswerContext,
   type ResumeChoice,
   type ResumeChoiceContext,
   type ResumeFileContext,
@@ -189,6 +191,7 @@ export function buildSubmissionDependencies(options: {
       };
     },
     chooseResume,
+    loadPriorAnswers,
     /**
      * TICKET `a15cda7`: THE LOADER KNOWS BOTH ID SPACES NOW, and that is
      * the whole of what made the tailored file attachable.
@@ -544,6 +547,57 @@ async function findAnsweredResumeChoice(job: ResumeChoiceContext): Promise<unkno
     answer = question.answer;
   }
   return answer;
+}
+
+/**
+ * EVERY OTHER ANSWER THIS JOB HAS BEEN GIVEN (ticket 551ddf0) -- the IO
+ * half of the general answer path, kept next to `findAnsweredResumeChoice`
+ * because it is the same query with the opposite filter.
+ *
+ * `findAnsweredResumeChoice` above finds the ONE question ApplyBot authored
+ * itself. This finds the employer's, and before this ticket nothing did:
+ * every answer the user typed into a pause card was saved, displayed, and
+ * then ignored by the next plan, which re-read the form and asked again.
+ *
+ * WHAT IT FILTERS, AND WHY EACH:
+ *
+ * - UNANSWERED rows, because `answered_at IS NULL` is a question still
+ *   waiting, not an answer. (The user may also re-answer an already
+ *   answered row -- `answerApplyJobQuestions` allows that deliberately --
+ *   and that is still just an answered row.)
+ * - `structural` and `attestation` rows, because neither is a question the
+ *   server may answer FOR the user: a structural notice has no form control
+ *   behind it at all, and an attestation is refused on every plan by design
+ *   (§1 item 2; ticket 439cdbb). The planner refuses the attestation again
+ *   on its own, from the control's label, so this is the first of two
+ *   independent guards rather than the only one.
+ * - the RESUME-CHOICE row, so that the two readers of this table are
+ *   disjoint as a fact and not as an argument about how unlikely it is that
+ *   an employer labels a control with our own sentence. `chooseResume` owns
+ *   that answer; ticket 17f7bf2 made it work and this ticket does not touch
+ *   it.
+ *
+ * WHAT IT DOES NOT DO IS DEDUPLICATE. The rows come back in ordinal order
+ * (`listApplyJobQuestions`) and go to the planner in that order, which is
+ * where "last answered wins" is applied -- see `priorAnswersByLabel` in
+ * ../fields/plan.ts. Keeping the rule there keeps it testable without a
+ * database, and keeping the order here is the whole of what this function
+ * has to promise.
+ *
+ * NOTHING IS LOGGED HERE, and nothing may be: `answer` is the user's own
+ * words -- an essay, an address, a salary -- and `questionText` is the
+ * employer's verbatim wording.
+ */
+async function loadPriorAnswers(job: PriorAnswerContext): Promise<readonly PriorQuestionAnswer[]> {
+  const questions = await listApplyJobQuestions(job.userId, job.id);
+  const answers: PriorQuestionAnswer[] = [];
+  for (const question of questions) {
+    if (question.answeredAt === null) continue;
+    if (question.kind !== "field") continue;
+    if (question.questionText === RESUME_CHOICE_QUESTION_TEXT) continue;
+    answers.push({ questionText: question.questionText, answer: question.answer });
+  }
+  return answers;
 }
 
 /*

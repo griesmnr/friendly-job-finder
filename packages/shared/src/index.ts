@@ -1651,6 +1651,30 @@ export interface ApplyBotQuestionOption {
 }
 
 /**
+ * THE DASHBOARD'S OWN YES/NO VOCABULARY, and the one case where the answer
+ * the user sends back is a word THIS PRODUCT chose rather than one the
+ * employer's form offered.
+ *
+ * A boolean control (a bare checkbox, or a yes/no whose form options the
+ * inventory did not capture) stores as `controlKind: "choice"` with
+ * `options: null`, and the needs-input card renders exactly two buttons for
+ * it -- there are no form options to render. Those two buttons send these
+ * two strings. Ticket 551ddf0 is the first thing that READS an answer back,
+ * so it is the first thing that needs them to be a fact rather than a
+ * coincidence between a literal in apps/web and a literal in apps/api:
+ * matching "Yes" against a button that said "yes" would silently stop
+ * consuming every boolean answer, and silently re-asking is precisely the
+ * defect 551ddf0 exists to end.
+ *
+ * NOT a general yes/no classifier. `fields/vocabulary.ts`'s
+ * `classifyYesNoOption` reads what an EMPLOYER's options mean, which is a
+ * different question with a different tolerance: this pair is exact, and
+ * matched exactly.
+ */
+export const APPLYBOT_BOOLEAN_ANSWER_YES = "Yes";
+export const APPLYBOT_BOOLEAN_ANSWER_NO = "No";
+
+/**
  * Why ApplyBot is asking. A closed set of codes, never prose: child #6
  * renders the copy, and design §4.4 item 3 is the reason
  * `salary_ask_not_chosen` and `salary_no_posting_range` are two codes
@@ -1801,7 +1825,19 @@ export type ApplyBotDerivation =
   /** A pre-ticked opt-in whose stored value is false, actively unticked. */
   | "opt_in_untick"
   /** The user's selected resume, attached because resumeUploadConsent is true. */
-  | "resume_attachment";
+  | "resume_attachment"
+  /**
+   * THE USER'S OWN TYPED ANSWER to this very question, on this very job
+   * (ticket 551ddf0). Every other derivation above is a code-chosen
+   * interpretation of something the user stored in SETTINGS; this one is
+   * the user answering the employer's question directly, in the pause card,
+   * and ApplyBot repeating it back to the form verbatim.
+   *
+   * It is the only derivation whose entry may carry a NULL `preferenceKey`:
+   * an employer-authored field need not correspond to any preference, and
+   * most of the ones that pause do not. See `ApplyBotFillEntry`.
+   */
+  | "user_answer";
 
 /**
  * What `fill` will put in the control. There is deliberately no variant
@@ -1833,7 +1869,20 @@ export type ApplyBotFillValue =
 export interface ApplyBotFillEntry {
   action: "fill";
   controlId: string;
-  preferenceKey: ApplyBotPreferenceKey;
+  /**
+   * The preference this answer came from, or NULL when it came from the
+   * user's own typed answer to this job's own question (ticket 551ddf0,
+   * `derivation: "user_answer"`).
+   *
+   * NULLABLE SINCE 551ddf0, and the ask/skip entries were already nullable
+   * for the same reason: an employer-authored field is not required to
+   * correspond to anything in the preference model, and the question rows
+   * that pause the most -- "Why do you want to work here", a company's own
+   * dropdown -- correspond to nothing at all. A fill derived from a
+   * preference still names it, so the audit trail is unchanged for every
+   * pre-551ddf0 derivation.
+   */
+  preferenceKey: ApplyBotPreferenceKey | null;
   value: ApplyBotFillValue;
   derivation: ApplyBotDerivation;
   /** Recorded on every control that has a polarity, filled or not. */

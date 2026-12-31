@@ -1,11 +1,13 @@
-import type {
-  ApplicationResponse,
-  ApplyBotAnswerInput,
-  ApplyBotFillValue,
-  ApplyBotPausedJobResponse,
-  ApplyBotPausedQuestionResponse,
-  ApplyBotPlanEntry,
-  ApplyBotPlanRecord,
+import {
+  APPLYBOT_BOOLEAN_ANSWER_NO,
+  APPLYBOT_BOOLEAN_ANSWER_YES,
+  type ApplicationResponse,
+  type ApplyBotAnswerInput,
+  type ApplyBotFillValue,
+  type ApplyBotPausedJobResponse,
+  type ApplyBotPausedQuestionResponse,
+  type ApplyBotPlanEntry,
+  type ApplyBotPlanRecord,
 } from "@friendly-job-finder/shared";
 import { useEffect, useRef, useState } from "react";
 
@@ -1258,12 +1260,17 @@ function QuestionField({
     // A plain yes/no -- the form gave no option LABELS, so these two are
     // the only answers that could ever be right (questionDraftFor's own
     // comment in submission/types.ts).
+    //
+    // THE TWO STRINGS ARE SHARED CONSTANTS SINCE TICKET 551ddf0, not
+    // literals: the planner reads this answer back on the next re-plan and
+    // matches it exactly, so the button and the reader have to be the same
+    // fact. See APPLYBOT_BOOLEAN_ANSWER_YES's comment in packages/shared.
     const current = typeof value === "string" ? value : null;
     return (
       <fieldset data-testid={`${testIdBase}-boolean`} className="text-sm">
         <legend className="text-foreground">{question.questionText}</legend>
         <div className="mt-1 flex gap-2">
-          {["Yes", "No"].map((option) => (
+          {[APPLYBOT_BOOLEAN_ANSWER_YES, APPLYBOT_BOOLEAN_ANSWER_NO].map((option) => (
             <Button
               key={option}
               type="button"
