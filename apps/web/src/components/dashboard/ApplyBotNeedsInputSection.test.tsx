@@ -1003,12 +1003,24 @@ describe("ApplyBotNeedsInputSection", () => {
       // user can do. The resume wins, removes the card, and only then does
       // the save come back and write an error for a jobId that is no
       // longer in the list.
+      //
+      // TICKET 17f7bf2 CHANGED HOW THE RACE IS SET UP, not whether it
+      // exists. Resume now makes an answers call of its OWN before it
+      // resumes, so the two presses put TWO saves in flight and each needs
+      // its own resolver -- resolving "the save" once would block Resume on
+      // the very promise meant to arrive late. The hazard is untouched and
+      // still exactly `0513370`'s: the save she started BY HAND comes back
+      // with a 500 after the resume has already removed the card, and
+      // writes an error line for a jobId no longer in the list. Resume can
+      // no longer overtake its own save; it never could overtake hers.
       mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
-      let failTheSave: (() => void) | undefined;
+      const saveResolvers: ((
+        result: Awaited<ReturnType<typeof answerApplyBotJobQuestions>>,
+      ) => void)[] = [];
       mockAnswer.mockImplementation(
         () =>
           new Promise((resolve) => {
-            failTheSave = () => resolve({ ok: false, status: 500 });
+            saveResolvers.push(resolve);
           }),
       );
       mockResume.mockResolvedValue({ ok: true, data: { status: "resumed" } });
@@ -1024,11 +1036,25 @@ describe("ApplyBotNeedsInputSection", () => {
       fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
       fireEvent.click(screen.getByTestId("applybot-resume-job-1"));
 
+      // Her hand-pressed save [0] and Resume's own save [1], both waiting.
+      await waitFor(() => expect(saveResolvers).toHaveLength(2));
+
+      // Resume's save lands and succeeds, so the resume goes through and
+      // the card comes off -- while [0] is still out there.
+      await act(async () => {
+        saveResolvers[1]({
+          ok: true,
+          data: { questions: [makeQuestion({ answer: "Three years" })] },
+        });
+      });
       await waitFor(() =>
         expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
       );
+
+      // Only NOW does the hand-pressed save fail, for a job that is no
+      // longer on screen. This is the write that must not survive.
       await act(async () => {
-        failTheSave?.();
+        saveResolvers[0]({ ok: false, status: 500 });
       });
 
       // The job comes back -- resumed into another pause, re-queued from
