@@ -346,12 +346,50 @@ export const OWN_WORDS_PHRASES = [
  * is deliberately wrong on.
  */
 export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
+  // NICOLE'S SIX, verbatim from d27018f's table. These are hers; everything
+  // below this block is a measured addition, so a later reader can tell which
+  // entries carry her authority and which carry only a measurement.
   "work here",
   "join us",
   "this role",
   "this company",
   "our team",
   "our mission",
+
+  // MEASURED ADDITIONS (f4caf89's `fable` review, 2026-12-31). Each one was
+  // classified `reusable` by the shipped module before it was added -- that
+  // is, each was offering a DEFAULT-CHECKED save box on an answer about one
+  // employer. They are not guesses about what a posting might say; they are
+  // the phrasings that were run through this list and came out wrong.
+  //
+  // Her "work here", conjugated. `labelMatches` allows only a trailing "s"
+  // on the WHOLE phrase, so "works here" / "worked here" / "working here"
+  // never matched the entry she wrote, and "Do you know anyone who works
+  // here?" was reusable. Listed as inflections rather than stemmed on
+  // purpose: a stemmer here would be a second subtle matching rule living
+  // next to `labelMatches`'s boundary rule, and this list is read by people
+  // who need to see exactly what it catches.
+  "works here",
+  "worked here",
+  "working here",
+
+  // The same pronoun trick as "this role" and "our team", in the other words
+  // a form uses for itself. Measured reusable before: "Why are you
+  // interested in this position?", "Why do you want to work for us?", "Do
+  // you have any relatives employed at our company?".
+  "this position",
+  "this job",
+  "this opportunity",
+  "our company",
+  "with us",
+  "for us",
+  "by us",
+
+  // "about us" IS DELIBERATELY ABSENT AND MUST STAY ABSENT. Her own table
+  // calls "How did you hear about us?" REUSABLE -- the answer ("LinkedIn")
+  // is about the candidate's channel, not about the company -- and a test
+  // pins it. If adding a phrase here turns that test red, the phrase is
+  // wrong, not the test.
 ] as const;
 
 /** Never-answer item 11. The response control every measured ATS ships (§6.3). */

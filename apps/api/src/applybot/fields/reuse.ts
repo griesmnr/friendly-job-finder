@@ -130,6 +130,15 @@ const NAME_STOPWORD_TOKENS: ReadonlySet<string> = new Set([
  * word matches far too much ordinary English to say anything. The FULL
  * name is exempt (see `employerNeedles`), so a company genuinely called
  * "HP" is still matched by its whole name.
+ *
+ * RAISING THIS FAILS IN THE EXPENSIVE DIRECTION, which is why a test pins it
+ * rather than a comment asking nicely. Fewer needles means fewer
+ * company-specific findings means MORE `reusable` -- at 4, an employer whose
+ * only distinctive token is three letters stops matching a question that
+ * names it outright, and the save box is offered default-checked on an
+ * answer about that one employer. 3 -> 4 survived f4caf89's first mutation
+ * battery green; `applybot-question-reuse.test.ts` now has a
+ * three-letter-token classification case that fails at 4.
  */
 const MIN_NAME_TOKEN_LENGTH = 3;
 
@@ -241,9 +250,22 @@ export function employerNeedles(employerName: string | null | undefined): string
   // a genuinely two-letter company on its own name.
   needles.add(kept.join(" "));
   for (const token of kept) {
-    if (token.length < MIN_NAME_TOKEN_LENGTH) continue;
-    if (NAME_STOPWORD_TOKENS.has(token)) continue;
-    needles.add(token);
+    // A DOT INSIDE A TOKEN HIDES THE BARE NAME, which was a real bug and not
+    // a known limitation. `normalizeLabel` keeps "."; the tokeniser above
+    // strips it only at token EDGES. So an employer stored as "<name>.com"
+    // produced the SINGLE needle "<name>.com", and "Are you a <name>
+    // customer?" -- which names the employer in plain words -- came back
+    // `reusable`, offering a default-checked save box on an answer about one
+    // company. The pre-dot part is emitted as its own needle so the bare
+    // name matches too. Only the part before the FIRST dot: a trailing TLD
+    // ("com", "io") is not identity and would fire on ordinary prose, and
+    // widening further buys nothing a false refusal does not already cost.
+    for (const candidate of token.includes(".") ? [token, token.split(".")[0]] : [token]) {
+      if (candidate === undefined) continue;
+      if (candidate.length < MIN_NAME_TOKEN_LENGTH) continue;
+      if (NAME_STOPWORD_TOKENS.has(candidate)) continue;
+      needles.add(candidate);
+    }
   }
   return [...needles];
 }
@@ -321,5 +343,17 @@ export function classifyQuestionReuse(
   // `company_specific`, the user loses the checkbox on a durable answer,
   // and types it again next time. One click. The reverse mistake -- a
   // tolerant match the other way -- cannot be undone by a click.
+  //
+  // AND THE KNOWN LIMITATION THAT IS NOT CHEAP, RECORDED SO IT IS NOT
+  // RE-DISCOVERED AS A BUG. Layer 1 matches the stored name's own tokens, so
+  // an employer the form writes under a PUNCTUATION ALIAS is not matched:
+  // "P&G" against a stored "Procter & Gamble", or "Macys" against a stored
+  // "Macy's". Those land here, as `reusable`, which is the expensive
+  // direction -- but closing them needs alias data this project does not
+  // have, and guessing at them from punctuation alone would make the matcher
+  // clever in exactly the way the rest of this file refuses to be. A dot
+  // INSIDE a token ("<name>.com" against a bare "<name>") was the same shape
+  // and is NOT in this bucket: it is fixed in `employerNeedles`, because it
+  // needed no outside knowledge at all.
   return reusable();
 }

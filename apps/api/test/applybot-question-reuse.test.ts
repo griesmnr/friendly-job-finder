@@ -154,6 +154,43 @@ describe("layer 1: the employer's own name in the question text", () => {
     expect(result.matched).toBe("northgale");
   });
 
+  it("matches a dot-suffixed stored name against its bare form in the question", () => {
+    // "THORNBECK.COM" IS NOT A REAL COMPANY. `normalizeLabel` keeps ".", and
+    // the tokeniser strips dots only at token EDGES, so this name used to
+    // produce the single needle "thornbeck.com" -- and this question, which
+    // names the employer in plain words, came back `reusable` with a
+    // default-checked save box. The pre-dot token is now its own needle.
+    const result = classify(ctrl("Are you a Thornbeck customer?", "radio_group"), "Thornbeck.com");
+    expect(result.verdict).toBe("company_specific");
+    expect(result.reason).toBe("employer_name_in_question");
+    expect(result.matched).toBe("thornbeck");
+  });
+
+  it("still matches the dot-suffixed name written out in full", () => {
+    // The pre-dot needle is an ADDITION, not a replacement: a form that
+    // spells the domain out must keep matching.
+    const result = classify(
+      ctrl("Have you ordered from Thornbeck.com before?", "radio_group"),
+      "Thornbeck.com",
+    );
+    expect(result.reason).toBe("employer_name_in_question");
+    expect(result.matched).toBe("thornbeck.com");
+  });
+
+  it("matches on a THREE-letter name token -- MIN_NAME_TOKEN_LENGTH is pinned at 3", () => {
+    // "ZEL HARDWARE" IS NOT A REAL COMPANY. This is the floor constant's only
+    // guard, and it is here because 3 -> 4 survived the first mutation battery
+    // green. At 4, "zel" is dropped, "hardware" does not appear, the full-name
+    // needle "zel hardware" does not appear -- and this question, which names
+    // the employer outright, comes back `reusable` with the save box offered
+    // default-checked. That is the expensive direction, so the floor gets a
+    // test rather than a comment.
+    const result = classify(ctrl("Are you a Zel Rewards member?", "radio_group"), "Zel Hardware");
+    expect(result.verdict).toBe("company_specific");
+    expect(result.reason).toBe("employer_name_in_question");
+    expect(result.matched).toBe("zel");
+  });
+
   it("does not match the name as a fragment inside an ordinary word", () => {
     // The word-boundary rule `labelMatches` applies is what rules out the
     // naive-substring failure. "position" contains "ion"; a substring match
@@ -183,6 +220,13 @@ describe("layer 1: the employer's own name in the question text", () => {
     expect(employerNeedles("The Home Depot").sort()).toEqual(
       ["the home depot", "home", "depot"].sort(),
     );
+    // A dot INSIDE a token yields BOTH the written form and the bare name.
+    expect(employerNeedles("Thornbeck.com").sort()).toEqual(["thornbeck.com", "thornbeck"].sort());
+    // Only the part before the FIRST dot, and still subject to the token
+    // floor -- a bare TLD is not identity and never becomes a needle.
+    expect(employerNeedles("Zel Hardware").sort()).toEqual(
+      ["zel hardware", "zel", "hardware"].sort(),
+    );
     // Nothing to match on at all -- this is what makes layer 1 report that
     // it could not run, rather than that the question was clean.
     expect(employerNeedles(null)).toEqual([]);
@@ -191,23 +235,59 @@ describe("layer 1: the employer's own name in the question text", () => {
 });
 
 describe("layer 2: the generically-phrased company question layer 1 cannot see", () => {
-  const cases: Array<[string, string]> = [
-    ["Why do you want to work here?", "work here"],
-    ["What made you decide to join us?", "join us"],
-    ["What interests you about this role?", "this role"],
-    ["Why this company over the others you are considering?", "this company"],
-    ["What would you bring to our team?", "our team"],
-    ["Which part of our mission resonates with you?", "our mission"],
+  // `kind` is part of each case because it decides what the WRONG answer
+  // would have been. On a `radio_group` the phrase list is the only thing
+  // standing between the question and a default-checked save box; on a
+  // `textarea` the free-prose rule would catch it anyway, so a textarea case
+  // cannot show that the phrase itself is load-bearing. Every inflection and
+  // addition below is therefore a short, structured control.
+  const cases: Array<[string, string, ControlKind]> = [
+    // Nicole's six.
+    ["Why do you want to work here?", "work here", "textarea"],
+    ["What made you decide to join us?", "join us", "textarea"],
+    ["What interests you about this role?", "this role", "textarea"],
+    ["Why this company over the others you are considering?", "this company", "textarea"],
+    ["What would you bring to our team?", "our team", "textarea"],
+    ["Which part of our mission resonates with you?", "our mission", "textarea"],
+
+    // HER "work here", CONJUGATED. `labelMatches` allows only a trailing "s"
+    // on the whole phrase, so each of these was measured `reusable` /
+    // `no_company_signal` against the shipped module -- her own phrase,
+    // offering the save box on an answer about one employer.
+    ["Do you know anyone who works here?", "works here", "radio_group"],
+    ["Have you worked here before?", "worked here", "radio_group"],
+    ["Are you currently working here?", "working here", "radio_group"],
+
+    // The same pronoun trick in the other words a form uses for itself. All
+    // measured `reusable` before being added.
+    ["Why are you interested in this position?", "this position", "text"],
+    ["What attracted you to this job?", "this job", "text"],
+    ["What excites you most about this opportunity?", "this opportunity", "text"],
+    ["Do you have any relatives employed at our company?", "our company", "radio_group"],
+    ["Do you have any connection with us?", "with us", "radio_group"],
+    ["Why do you want to work for us?", "for us", "text"],
+    ["Have you ever been employed by us?", "by us", "radio_group"],
   ];
 
-  for (const [label, phrase] of cases) {
+  for (const [label, phrase, kind] of cases) {
     it(`classifies "${label}" as company-specific on "${phrase}"`, () => {
-      const result = classify(ctrl(label, "textarea"));
+      const result = classify(ctrl(label, kind));
       expect(result.verdict).toBe("company_specific");
       expect(result.reason).toBe("company_specific_phrase");
       expect(result.matched).toBe(phrase);
     });
   }
+
+  it("keeps 'about us' OUT: the save box still appears on how-did-you-hear", () => {
+    // Her table calls this one reusable, and the additions above were chosen
+    // so as not to touch it. Stated twice on purpose -- once here against the
+    // phrase list and once in the describe below against layer 2 as a whole --
+    // because this is the single assertion that says an added phrase went too
+    // far. If a new entry turns this red, the entry is wrong, not this test.
+    const result = classify(ctrl("How did you hear about us?", "select"));
+    expect(result.verdict).toBe("reusable");
+    expect(result.reusableAcrossEmployers).toBe(true);
+  });
 
   it("fires even when the employer name is unknown, because it does not need one", () => {
     const result = classify(ctrl("Why do you want to work here?", "textarea"), null);
@@ -252,7 +332,14 @@ describe("undecided is a real third answer, and it is NEVER reported as reusable
     // Matches no curated phrase and names no employer, and its answer is
     // still about exactly one company. Offering a default-checked save box
     // here is the harm d27018f is designed against.
-    const result = classify(ctrl("What excites you most about this opportunity?", "textarea"));
+    //
+    // THIS FIXTURE USED TO BE "What excites you most about this opportunity?"
+    // and was changed when "this opportunity" entered the phrase list: that
+    // question is now caught one layer earlier, by name, and its case lives in
+    // the layer-2 table above. The rule under test here is unchanged and still
+    // reachable -- it is what catches an essay prompt that names NOTHING, and
+    // this is one.
+    const result = classify(ctrl("What would your first ninety days look like?", "textarea"));
     expect(result.verdict).toBe("undecided");
     expect(result.reason).toBe("free_prose_needs_a_reading");
     expect(result.reusableAcrossEmployers).toBe(false);
@@ -272,7 +359,7 @@ describe("undecided is a real third answer, and it is NEVER reported as reusable
     const reasons = new Set(
       [
         classify(ctrl("Are you currently a client?", "radio_group"), null),
-        classify(ctrl("What excites you most about this opportunity?", "textarea")),
+        classify(ctrl("What would your first ninety days look like?", "textarea")),
         classify(ctrl("")),
       ].map((result) => result.reason),
     );
