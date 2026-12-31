@@ -1060,7 +1060,19 @@ export function TailoredResumeDialog({
                       {projection.baselineScore === null
                         ? `This resume would score ${projection.projectedScore}% for this job.`
                         : comparison === "within_noise"
-                          ? `No measurable change: ${projection.baselineScore}% before, ${projection.projectedScore}% after.`
+                          ? /* Nicole, reading this on her own screen (ticket
+                               19c60be): "it seems that it always says theres
+                               no measuable change on all these situations
+                               where there is measurable change ... i think
+                               you can just skip that phrase and get right to
+                               the before and after." So: no claim up here at
+                               all, just the two numbers -- the explanatory
+                               sentence below is what now carries the
+                               "can't tell which way this went" message, and
+                               it is the honest part. Do not reword either
+                               line; this is her dictated copy, not a
+                               rephrasing of it. */
+                            `${projection.baselineScore}% before, ${projection.projectedScore}% after.`
                           : `${projection.baselineScore}% to ${projection.projectedScore}% match for this job.`}
                     </p>
                     {projection.baselineScore === null ? (
@@ -1495,10 +1507,21 @@ export function TailoredResumeDialog({
  * alone range over 8 points, so `!==` was reporting the scorer arguing with
  * itself as something the user's edits did. See SCORE_NOISE_FLOOR.
  *
- * A ROW CAN APPEAR WHILE THE TOTAL READS "no measurable change", and that
+ * A ROW CAN APPEAR WHILE THE TOTAL HEADLINE SHOWS NO CLEAR MOVE, and that
  * is not a contradiction -- skillsMatch is weighted 40, so a clear +10
  * there is only +4 on the total, inside the total's own floor of 5. It is
  * the case this whole component was built for, stated in reverse.
+ *
+ * CORRECTED (ticket 19c60be): this used to say the total READS "no
+ * measurable change" -- that phrase no longer renders at all. Nicole
+ * read it on her own screen next to two numbers that visibly differed
+ * and called it a self-contradiction; the within_noise headline now
+ * shows the bare before/after numbers with no claim attached, and the
+ * "can't tell which way this went" caveat lives only in the explanatory
+ * sentence below it. The underlying fact this paragraph is making --
+ * that a per-dimension row can appear even when the total's own move is
+ * inside its noise floor -- is unchanged and is still the case this
+ * component exists for.
  *
  * WHEN NOTHING MOVED, ONE SENTENCE SAYS SO. That is not a row of "no
  * change" rows by another name: it is a single line, and it is the most
