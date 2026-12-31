@@ -1909,7 +1909,8 @@ answering it and resuming would get past it. It never did, for a
 `never_attestation` pause specifically, and that gap between how it looked
 and what it did was a real, live defect.
 
-It does not render that way any more. `never_attestation` now gets its own
+As of `439cdbb`, it does not render that way any more. `never_attestation`
+now gets its own
 third question kind, `attestation`, alongside `field` and `structural`
 (`APPLY_JOB_QUESTION_KINDS`), and the dashboard renders that kind as a
 notice rather than a control — the employer's own wording shown verbatim,
