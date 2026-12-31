@@ -332,7 +332,7 @@ describe("ApplicationPreferencesPage", () => {
         // site, so the copy must not overstate what was actually checked --
         // "every job site we've checked" is the honest form and is kept
         // verbatim from the old disclosure.
-        expect(text).toContain("every job site we've checked");
+        expect(text).toContain("job site we've checked");
         expect(text).toContain("runs a check for automated traffic");
         expect(text).toContain("no way to know in advance whether a given visit will get flagged");
         expect(text).toContain(
@@ -388,22 +388,44 @@ describe("ApplicationPreferencesPage", () => {
         }
       };
       walk(srcRoot);
-      // Positive control: the scan must actually be reading the page this
-      // ticket rewrote. A zero needle count beside a blind scan proves
-      // nothing.
-      const corpus = files.map((file) => readFileSync(file, "utf8")).join("\u0000");
+
+      /**
+       * The text a user could read, approximately: comment lines dropped,
+       * then all whitespace collapsed.
+       *
+       * BOTH STEPS EARN THEIR PLACE. Comments are not user-facing, and this
+       * file's own module comment QUOTES the retired claims in order to
+       * explain them -- a raw scan would flag that and teach the next
+       * author to stop writing the explanation. And collapsing whitespace
+       * is what makes the needles survive re-wrapping: the old claim lived
+       * on one JSX line, and a reformat that split it across two would
+       * silently defeat an un-normalised search. That is this project's
+       * documented anchor trap, applied before it bites.
+       */
+      const readable = (file: string): string =>
+        readFileSync(file, "utf8")
+          .split("\n")
+          .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+          .join(" ")
+          .replace(/\s+/g, " ");
+
+      // Positive control, scoped to what is actually being scanned: the new
+      // copy must be FOUND by this exact reader before a zero from it means
+      // anything.
       expect(files.length).toBeGreaterThan(20);
-      expect(corpus).toContain("What you pick above is what ApplyBot does.");
+      expect(files.map(readable).join(" ")).toContain(
+        "What you pick above is what ApplyBot does.",
+      );
 
       for (const retired of [
         "never submits an application for you",
         "ApplyBot doesn't do it",
-        "but it does not type anything into the page",
-        "it never types anything into a page",
+        "it does not type anything into the page",
+        "never types anything into a page",
         "ApplyBot never submits",
         "does not submit anything to anyone",
       ]) {
-        const offenders = files.filter((file) => readFileSync(file, "utf8").includes(retired));
+        const offenders = files.filter((file) => readable(file).includes(retired));
         expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
       }
     });

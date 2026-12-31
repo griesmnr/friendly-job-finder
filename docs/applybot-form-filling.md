@@ -23,7 +23,7 @@ right convention to start; nothing here depends on it.
 - [4. Q2: preferences → form fields](#4-q2-preferences--form-fields) — incl. §4.4, the salary case worked through
 - [5. Q3: the submit boundary](#5-q3-the-submit-boundary)
 - [6. Q4: pause-and-surface, concretely](#6-q4-pause-and-surface-concretely)
-- [7. Q5: submission mode](#7-q5-submission-mode) — incl. §7.4, the settled limit
+- [7. Q5: submission mode](#7-q5-submission-mode) — **read §7.0 first: Nicole reversed the prepare-only posture on 2026-12-27** (`fbf4c11`); incl. §7.4, the settled limit
 - [8. Q6: resume attachment](#8-q6-resume-attachment)
 - [9. Testing without submitting real applications](#9-testing-without-submitting-real-applications)
 - [10. Dependencies on Nicole's decisions](#10-dependencies-on-nicoles-decisions) — §10.1 settled, §10.2 **still open**
@@ -1589,6 +1589,97 @@ deleting it and was reported that way in review. Restored below.***
 
 ## 7. Q5: submission mode
 
+### 7.0 DECIDED 2026-12-27 BY NICOLE, RECORDED 2026-12-30 (`fbf4c11`): ApplyBot fills the form, and submits when the user asked it to
+
+**Read this before §7.2 and §7.3. It reverses the posture both of them were
+written under, and nothing below it was deleted, so a reader who remembers
+the old rule can see it was retired rather than wonder whether they
+misremembered.**
+
+Her words, reversing it:
+
+> "I know this is kind of going to go back on some stuff that I said before,
+> because when you said before, I thought there was an issue with IPs, not
+> PII, so I got confused. **I know it's a little risky, but I still want them
+> to apply and fill stuff out for me.** I wanted to fill the form out, and if
+> they've selected that I want it to submit, I'm hoping that it could still
+> submit."
+
+**She was right about which concern was which, and the PM was wrong.** The
+disclosure shipped in `4d41276` gives BOT DETECTION as the reason, not PII.
+The PII argument is §5.5's secondary *structural* point — the capability is
+absent, so a fill-code bug cannot leak PII into an employer's page — and the
+PM presented that to her as the primary reason. That is how she came to
+believe she had decided something she had not. **She never decided "ApplyBot
+does not type".** She chose an option the PM had labelled *"Prepare, don't
+submit"*, whose plain-English reading is "fills the form, stops before
+submit" — which is not what `prep_only` does.
+
+**The risk she accepted, in her own words, recorded once so it is not
+re-litigated.** Every job site we have checked runs a check for automated
+traffic (§2.2); there is no way to know in advance whether a given visit will
+get flagged; and a flagged submission may mean a real employer treats that
+application differently from everyone else's. She heard that and said: *"I
+know it's a little risky, but I still want them to apply and fill stuff out
+for me."* **So the risk is now DISCLOSED to the user (the preferences page)
+rather than decided on their behalf by the destination table.** Re-adding a
+blanket `prepare_only` row would be overturning her decision, not restoring a
+default — and the evidence in §2.2 that would tempt you to is the same
+evidence she already priced.
+
+**What actually changed, which is one row of §7.3's table.**
+
+| | before 2026-12-30 | after |
+| --- | --- | --- |
+| `never` | USAJOBS, unparseable, non-http(s) | **unchanged, and not in question** |
+| `prepare_only` | every other destination | **not returned by the table at all** |
+| `automate` | nothing (`AUTOMATE_ALLOWLIST = []`) | **every http(s) destination that is not `never`** |
+
+`AUTOMATE_ALLOWLIST` is gone. An allowlist whose purpose was to be empty
+cannot express "submission is the default and refusal is the exception", so
+the refusal list (`NEVER_HOST_SUFFIXES`) is the only per-host table left.
+`prepare_only` stays in the TYPE, because rows written before 2026-12-30
+carry it and §6.3's record still has to name which `prepare_only` applied.
+
+**What did NOT change, and three of these are the reason this is safe to
+record as a decision rather than a risk:**
+
+- **`submission_mode` is still genuinely two-valued, and a `prep_only` user
+  still receives `{ plan }` with no `fill` and no `submit` to call (§5.5).**
+  Her decision is *"respect what the user selected"*, not "always submit".
+  She intends to test both settings: *"I am going to test both ways, like
+  submit for me and then also the other way."*
+- **§6.3's visible-CAPTCHA pause stays unconditional.** Not in question.
+- **§7.4's legal-attestation pause stays, with no escape hatch.** She
+  declined both on 2026-12-10 and re-derived the rule herself on 2026-12-27:
+  *"it's a liability to answer, like, I confirm that I'm 18 or older or
+  whatever, for legal reasons."* So submit-on-behalf means *fill everything
+  fillable, pause at the attestation, the user clears it, then submit* — not
+  unattended end-to-end submission, and on most real postings it never will
+  be.
+- **The write-once `submit_attempted_at` trigger (migration
+  `1798700000000`, `ENABLE ALWAYS`) stays.** At most ONE submit attempt per
+  application. **This decision makes that guarantee more important, not
+  less.**
+
+**AND THE TABLE WAS NOT THE LAST GATE.** `permissionFor`
+(`submission/plan.ts`) checks four things in order and the table is the
+third; the fourth is `userPresence`, whose production value is still the
+hard-coded constant `"absent"` (Nicole, 2026-12-29: *"Only when you're
+there"*). So as of this commit a `submit_on_behalf` job gets past the mode,
+the capability and the table, and stops at presence — the recorded reason a
+user sees flipped from `destination_policy` to `user_not_present`, and
+ApplyBot still types nothing. **`ca53c77` — which replaces the constant with
+Nicole's real signal (`8452607`: Resume is the presence signal) — is the
+ticket after which a real submission can happen, not this one.**
+
+**Also reopened by this.** `389767f` (live view + take control) was parked on
+the premise that prepare-only left nothing to watch. That premise is gone,
+and her original position — she watched Claude Duet do it and wants the same
+— stands; her "park it" answer was given against the PM's false framing and
+was never recorded as a decision.
+
+
 ### 7.1 First, a correction
 
 The ticket says "Four modes are being introduced (a2830b9, c23e757)". That
@@ -1664,6 +1755,16 @@ with no deliverable. So:
   anything into the employer's page.* The second half is a feature, and is
   the easier half to explain.
 
+**RETIRED 2026-12-30 (`fbf4c11`) — and the bullet above is exactly the
+sentence that went wrong.** It is still a correct description of
+**`prep_only`**, which survives unchanged. What it must no longer be read as
+is a description of **ApplyBot**: "deliberately does not type anything into
+the employer's page" was true of every mode while the destination table
+refused everything, and a `submit_on_behalf` user now gets fill AND submit.
+See §7.0. The table in §7.2 above still holds row by row — it was written
+for the two-mode end state and §7.0 is that end state arriving — EXCEPT that
+its `submit_on_behalf` column is no longer hypothetical.
+
 ### 7.3 The destination policy seam (this is where `e8ee08b` plugs in)
 
 `e8ee08b` may conclude that some destinations should not be automated at
@@ -1691,6 +1792,18 @@ an invisible bot check (§2.2), so the `prepare_only` default applies to
 submits anything to anyone, regardless of what a user sets their submission
 mode to.* §5.4's positive verdict becomes unreachable by **policy**, not
 because the test is too strict — the test is never run.
+
+> **RETIRED 2026-12-30 by `fbf4c11` — see §7.0.** `e8ee08b` was decided
+> (every destination `prepare_only`, allowlist empty) and then Nicole
+> REVERSED it on 2026-12-27, having realised she had been given the PII
+> argument when the real reason was bot detection. The paragraph above is
+> kept because it is the reasoning a future reader will otherwise
+> re-derive from §2.2's evidence, and §7.0 explains why that evidence does
+> not reach that conclusion any more: the risk is hers to price, she priced
+> it, and it is disclosed on the preferences page instead. The sentence
+> "ApplyBot never submits anything to anyone" is **false** as of
+> 2026-12-30, and the preferences-page copy that said it was rewritten in
+> the same commit.
 
 This is the right default and it is also a hard gate on the feature being
 what she thinks it is. Two honest readings of it, both worth saying:
@@ -1740,6 +1853,15 @@ shape as `prep_only` (§7.2). The three independent reasons ApplyBot stops
 short of submitting — a user's chosen mode, a destination policy default,
 and an unticked acknowledgement — all land the user in the same place, so
 there is one experience to build and one sentence to explain, not three.
+
+**AMENDED 2026-12-30 (`fbf4c11`): there are no longer three, and the one
+that was removed is the middle one.** The destination policy default is gone
+(§7.0); what remains is the user's chosen mode, an unticked acknowledgement,
+a visible CAPTCHA, and — until `ca53c77` — `userPresence`. **Everything else
+in §7.4 is untouched and is Nicole's decision twice over.** Her 2026-12-27
+re-derivation, unprompted, while narrowing take-control scope: *"it's a
+liability to answer, like, I confirm that I'm 18 or older or whatever, for
+legal reasons."*
 
 ---
 
