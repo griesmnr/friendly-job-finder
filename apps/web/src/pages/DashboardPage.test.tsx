@@ -766,9 +766,16 @@ describe("DashboardPage", () => {
     // assertion this test still cares about) from "this label renders
     // exactly once" (not what this test is for -- the two-copy mechanism
     // itself is covered by its own dedicated tests).
+    //
+    // Superseded 2026-12-31 (ticket 6881563): this list used to assert
+    // "Needs action" for the `needs_action` status -- that text is gone
+    // from every rendered label as of this date, replaced by "Needs your
+    // input" (Nicole's words; see STATUS_META's own dated comment in
+    // DashboardPage.tsx for why). The stored value `needs_action` did not
+    // change, only the human-readable label below.
     for (const label of [
       "Backlog",
-      "Needs action",
+      "Needs your input",
       "Applied",
       "Heard back",
       "Interviewing",

@@ -468,9 +468,14 @@ export const REQUEST_TIMEOUT_MS = 15_000;
 // "not_interested" addition needing an entry here (StatusFilterPills
 // indexes this map unconditionally for every APPLICATION_STATUSES value --
 // a missing key would throw at render, not just look wrong).
+// Label corrected 2026-12-31 (ticket 6881563): `needs_action`'s human text
+// changed from "Needs action" to "Needs your input" -- Nicole's words,
+// to match her other tracker and what an ApplyBot pause actually is (it
+// stops and waits on HER, which "Needs action" didn't say). The stored
+// value, `needs_action`, is unchanged -- only this label string moved.
 const STATUS_META: Record<ApplicationStatus, { label: string; variant: BadgeProps["variant"] }> = {
   backlog: { label: "Backlog", variant: "backlog" },
-  needs_action: { label: "Needs action", variant: "needs_action" },
+  needs_action: { label: "Needs your input", variant: "needs_action" },
   applied: { label: "Applied", variant: "applied" },
   heard_back: { label: "Heard back", variant: "heard_back" },
   interviewing: { label: "Interviewing", variant: "interviewing" },

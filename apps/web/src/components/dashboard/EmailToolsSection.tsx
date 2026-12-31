@@ -216,10 +216,16 @@ import { cn } from "@/lib/utils";
  * error rather than a raw enum value appearing on screen. Still not a shared
  * import of DashboardPage's STATUS_META, which is private to that file and
  * carries colours and ordering this section has no use for.
+ *
+ * Label corrected 2026-12-31 (ticket 6881563): `needs_action`'s text here
+ * moved from "Needs action" to "Needs your input", matching STATUS_META's
+ * same-day correction in DashboardPage.tsx -- same reasoning, same date,
+ * two sites because this map is deliberately its own copy, not a shared
+ * import (see the paragraph above). The stored value is unchanged.
  */
 const IMPORT_STATUS_LABELS: Record<ApplicationStatus, string> = {
   backlog: "Backlog",
-  needs_action: "Needs action",
+  needs_action: "Needs your input",
   applied: "Applied",
   heard_back: "Heard back",
   interviewing: "Interviewing",
