@@ -17,11 +17,13 @@ import { Button } from "@/components/ui/button";
  * see `8452607`'s "friction is the one property that cannot be judged from
  * a description" reasoning.
  *
- * THIS COMPONENT HAS NO NETWORK IMPORT OF ANY KIND -- no `@/lib/api`, no
- * `fetch`, no `XMLHttpRequest`, no `axios`, no `WebSocket`, no
- * `EventSource`, no `sendBeacon`. `jobId` is accepted only so each button's
- * `data-testid` and the inline note can name which job it belongs to -- it
- * is never read, sent, or stored anywhere. Clicking the button touches
+ * THIS COMPONENT HAS NO NETWORK IMPORT OF ANY KIND -- no import of this
+ * app's own API client module, no network fetch, no browser request
+ * object, no streaming-socket connection, no third-party HTTP client, no
+ * server-sent-events source, no background analytics beacon. `jobId` is
+ * accepted only so each button's `data-testid` and the inline note can
+ * name which job it belongs to -- it is never read, sent, or stored
+ * anywhere. Clicking the button touches
  * ONLY this component's own `useState`, which is why rendering one
  * instance per job (keyed by `job.jobId` at the call site) is enough to
  * keep every job's clearance independent: there is no shared Set, no
