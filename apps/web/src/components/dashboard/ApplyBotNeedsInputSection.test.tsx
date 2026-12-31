@@ -1954,9 +1954,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // proves the thing the comment below claims: the answer reaches the
       // server BEFORE the worker is told to carry on, not merely that the
       // call was issued first.
-      let resolveAnswer: (
-        result: Awaited<ReturnType<typeof answerApplyBotJobQuestions>>,
-      ) => void;
+      let resolveAnswer: (result: Awaited<ReturnType<typeof answerApplyBotJobQuestions>>) => void;
       const answerPromise = new Promise<Awaited<ReturnType<typeof answerApplyBotJobQuestions>>>(
         (resolve) => {
           resolveAnswer = resolve;
