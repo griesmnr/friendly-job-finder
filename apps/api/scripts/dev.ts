@@ -41,11 +41,10 @@ const apiRoot = path.resolve(here, "..");
 // apps/api/scripts -> apps/api -> apps -> repo root.
 const repoRoot = path.resolve(apiRoot, "..", "..");
 
-const sharedBuild = spawnSync(
-  "pnpm",
-  ["--filter", "@friendly-job-finder/shared", "build"],
-  { cwd: repoRoot, stdio: "inherit" },
-);
+const sharedBuild = spawnSync("pnpm", ["--filter", "@friendly-job-finder/shared", "build"], {
+  cwd: repoRoot,
+  stdio: "inherit",
+});
 if (sharedBuild.error) {
   console.error(
     "[dev] failed to run 'pnpm --filter @friendly-job-finder/shared build':",
@@ -55,9 +54,7 @@ if (sharedBuild.error) {
 }
 if (sharedBuild.status !== 0) {
   console.error(
-    `[dev] packages/shared failed to build (exit ${sharedBuild.status ?? sharedBuild.signal}). ` +
-      "apps/api imports packages/shared/dist/, so the dev server will not start against a dist/ " +
-      "that may now be stale or missing -- fix the build error above in packages/shared/src, then re-run `pnpm dev`.",
+    `[dev] packages/shared failed to build (exit ${sharedBuild.status ?? sharedBuild.signal}). apps/api imports packages/shared/dist/, so the dev server will not start against a dist/ that may now be stale or missing -- fix the build error above in packages/shared/src, then re-run pnpm dev.`,
   );
   process.exit(1);
 }
