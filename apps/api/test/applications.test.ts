@@ -6,6 +6,7 @@ import {
   beginApplyJobSubmit,
   claimNextApplyJob,
   enqueueApplyJob,
+  findActiveApplyBotJobsForApplications,
   findApplyJob,
   listApplyJobsNeedingInputForUser,
   markApplyJobFilling,
@@ -2444,6 +2445,37 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     expect((secondResponse.json() as { applications: unknown[] }).applications).toHaveLength(5);
     expect(queriesForFiveRows).toBe(queriesForOneRow);
     expect(queriesForFiveRows).toBe(1);
+  });
+
+  it("the ownership clause is load-bearing, not decoration: a foreign application id passed straight to the query comes back empty", async () => {
+    // Raised by this ticket's adversarial review, which mutated `user_id =
+    // $1` out of the batched read and watched every test still pass. The
+    // route-level test above cannot catch that: it only ever passes the
+    // CALLER'S OWN ids, so `application_id = ANY(...)` already excludes the
+    // other user's row and the ownership clause never gets a chance to
+    // matter. The claim in findActiveApplyBotJobsForApplications' own
+    // comment -- that the clause is defence in depth -- is only worth
+    // making if something can tell when it is gone, so this calls the query
+    // DIRECTLY with an id the function must refuse: a real, really-active
+    // job, on a real application, belonging to someone else.
+    const mine = await createUser("active-job-ownership-mine@example.com");
+    const theirs = await createUser("active-job-ownership-theirs@example.com");
+    const theirApplication = await createApplication({
+      userId: theirs.id,
+      company: "Ownership Fixture Co",
+      role: "Engineer",
+    });
+    const enqueued = await enqueueApplyJob(theirs.id, theirApplication.id);
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+
+    // The control: for its real owner the SAME id and the SAME row do come
+    // back, so an empty result below is the ownership clause and not a
+    // query that cannot find anything at all.
+    const asOwner = await findActiveApplyBotJobsForApplications(theirs.id, [theirApplication.id]);
+    expect(asOwner.get(theirApplication.id)?.status).toBe("queued");
+
+    const asStranger = await findActiveApplyBotJobsForApplications(mine.id, [theirApplication.id]);
+    expect(asStranger.size).toBe(0);
   });
 
   it("THE INDEX SAYS SO, not this file: the live one_active_per_application predicate is exactly ACTIVE_STATUSES, and excludes every terminal status", async () => {
