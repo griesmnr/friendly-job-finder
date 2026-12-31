@@ -165,12 +165,29 @@ function failureDetail(...failures: [ApiFailure, Record<string, string>][]): str
 
 /**
  * Application preferences (ticket f92db7c, epic c02e645): the answers
- * ApplyBot uses when it looks at a job for you. Updated by ticket 4d41276
- * (design §7.3): ApplyBot does now read real forms and write down what it
- * would answer, but it never types anything into a page or submits
- * anything -- the "Submission mode" section's own disclosure says exactly
- * what happens today, in user-facing language; this comment should not
- * drift out of sync with it a second time.
+ * ApplyBot uses when it looks at a job for you.
+ *
+ * REWRITTEN 2026-12-30 BY TICKET `fbf4c11`, WHICH IS ABOUT THIS COMMENT AS
+ * MUCH AS ABOUT THE COPY. What stood here said ApplyBot "never types
+ * anything into a page or submits anything", because ticket 4d41276's
+ * `prepare_only`-for-every-destination table made that true. Nicole
+ * reversed that posture on 2026-12-27 -- "I know it's a little risky, but I
+ * still want them to apply and fill stuff out for me ... if they've
+ * selected that I want it to submit, I'm hoping that it could still
+ * submit" -- so the claim is now FALSE, and the disclosure that said it is
+ * gone.
+ *
+ * THE RULE THAT REPLACES IT, because this copy had already been wrong in
+ * conversation three times before it was wrong on screen: **the disclosure
+ * describes what the USER'S OWN SETTING does, and never asserts a
+ * build state.** "Right now ApplyBot never submits" was a build state
+ * dressed as a product fact; it outlived the behaviour it described by
+ * exactly one policy edit. What the section says instead is stable --
+ * what each mode means, the flagging risk Nicole accepted in her own
+ * words, the attestation and CAPTCHA pauses, and the one-attempt
+ * boundary -- and none of it goes stale when a gate opens.
+ * `ApplicationPreferencesPage.test.tsx` pins both halves: the true
+ * sentences must be present, and the retired claims must not come back.
  *
  * Structurally mirrors PreferencesPage (search preferences): one page, all
  * fields, GET's 401 is the auth gate (redirects to "/"), and EVERY
@@ -479,8 +496,9 @@ export default function ApplicationPreferencesPage() {
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">ApplyBot preferences</h1>
           <p className="mt-2 text-lg text-muted-foreground">
             Your answers to the questions job applications usually ask. ApplyBot uses these when it
-            looks at a job for you -- see "Submission mode" below for exactly what that means today.
-            Leave anything you'd rather not answer blank.
+            looks at a job for you -- see "Submission mode" below for exactly how far it will take
+            an application for you, and what that risks. Leave anything you'd rather not answer
+            blank.
           </p>
         </div>
 
@@ -499,21 +517,41 @@ export default function ApplicationPreferencesPage() {
               }}
               clearable={false}
             />
-            <p data-testid="submission-mode-disclosure" className="text-sm text-muted-foreground">
-              <strong className="text-foreground">
-                Right now, ApplyBot never submits an application for you, whichever option you pick
-                above.
-              </strong>{" "}
-              It opens the real job posting using automation, from an address shared by everyone
-              using ApplyBot, and reads it -- but it does not type anything into the page. It writes
-              down every answer it would have given, plus every question it couldn't answer, and you
-              apply yourself, in your own browser, using what it found. Why: every job site we've
-              checked runs a check for automated traffic, and there's no way to know in advance
-              whether a given visit will get flagged. Submitting isn't worth a real employer
-              treating your application differently from everyone else's, so ApplyBot doesn't do it
-              -- it reads the form and hands you exactly what it found. If that ever changes for a
-              specific site, this page will say so.
-            </p>
+            <div
+              data-testid="submission-mode-disclosure"
+              className="flex flex-col gap-2 text-sm text-muted-foreground"
+            >
+              <p>
+                <strong className="text-foreground">
+                  What you pick above is what ApplyBot does.
+                </strong>{" "}
+                Pick "Submit the application on my behalf" and ApplyBot opens the real job posting,
+                types your answers into the real form, attaches your resume and presses Submit for
+                you. Pick "Prep the application" and it reads the form, writes down every answer it
+                would have given plus every question it couldn't answer, and types nothing into the
+                page at all -- you apply yourself, in your own browser, using what it found.
+              </p>
+              <p>
+                <strong className="text-foreground">
+                  The risk, so you can weigh it rather than find it out afterwards.
+                </strong>{" "}
+                ApplyBot drives a real browser, from an address shared by everyone using ApplyBot.
+                Every job site we've checked runs a check for automated traffic, and there's no way
+                to know in advance whether a given visit will get flagged. If one is flagged, a real
+                employer may treat that application differently from everyone else's. That is the
+                trade you are making when you ask ApplyBot to submit for you; prepping avoids it,
+                because nothing is ever typed into the page.
+              </p>
+              <p>
+                <strong className="text-foreground">What it will not do, whichever you pick.</strong>{" "}
+                It will never tick "I have read and agree", or any other box where you confirm
+                something -- you haven't read it, so it stops and hands you that last click. It
+                stops if a "prove you're human" check appears on screen. It won't act on USAJOBS at
+                all, which needs a signed-in account before an application can even be started. And
+                it presses Submit at most once per application, ever: if it can't tell whether a
+                submission went through, it asks you instead of trying again.
+              </p>
+            </div>
           </Section>
 
           <Section title="Basics">

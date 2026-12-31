@@ -3,51 +3,112 @@ import type { AtsVendor } from "./types.js";
 /**
  * The destination policy TABLE (design §7.3). Ticket 4a812f0 (child #4)
  * shipped this seam with cautious defaults and deliberately no populated
- * table. Ticket 4d41276 (child #9) is what populates it -- and the
- * populating is NICOLE'S DECISION on `e8ee08b` (2026-12-26): for a
- * destination where automated submission is disallowed or looks likely to
- * be penalised, ApplyBot prepares the application and the user presses
- * submit themselves.
+ * table. Ticket 4d41276 (child #9) populated it with
+ * `prepare_only`-for-everything. **Ticket `fbf4c11` (2026-12-27, recorded
+ * here 2026-12-30) RETIRED that row**, on Nicole's own reversal:
+ *
+ *   "I know this is kind of going to go back on some stuff that I said
+ *    before, because when you said before, I thought there was an issue
+ *    with IPs, not PII, so I got confused. I know it's a little risky, but
+ *    I still want them to apply and fill stuff out for me. I wanted to
+ *    fill the form out, and if they've selected that I want it to submit,
+ *    I'm hoping that it could still submit."
  *
  *     destinationPolicy(url, vendor) -> "automate" | "prepare_only" | "never"
  *
  * Consulted in `plan` step 2 -- before the form is read in detail and long
  * before anything is filled.
  *
- * WHAT THE DECISION ACTUALLY CHANGED: NOTHING IN THIS TABLE. 4a812f0's
- * cautious defaults were built so the decision could only ever LOOSEN
- * them, and applied to §2.2's evidence it does not loosen them -- it
- * CONFIRMS them:
+ * ---------------------------------------------------------------------
+ * THE TABLE TODAY
+ * ---------------------------------------------------------------------
  *
- *   never         USAJOBS (login wall, §6.4), and any destination whose
- *                 terms we know prohibit automated submission. We know of
- *                 only USAJOBS; a second entry here waits for a second
- *                 destination we actually know that about, not for
- *                 symmetry.
- *   prepare_only  every vendor this app has an adapter for (Greenhouse,
- *                 Lever, Ashby) and every vendor it does not, because
- *                 §2.2 measured an invisible bot check on ALL THREE of
- *                 the ATSes we checked. A vendor adapter existing is not
- *                 evidence FOR automating it; it is how we know enough
- *                 about the destination to say "prepare_only" with a
- *                 specific reason instead of a generic one.
- *   automate      EMPTY. Deliberately so, and this is the output of a
- *                 decision, not an omission or a placeholder waiting on
- *                 one: §2.2's evidence is "every ATS we measured ships a
- *                 bot check, and whether it will CHALLENGE is not
- *                 knowable in advance," and Nicole's decision applied to
- *                 that evidence is prepare_only for all of them. There is
- *                 no destination this ticket's evidence supports adding
- *                 here. If a future ticket believes otherwise, that is a
- *                 product decision for Nicole to make, not a table edit to
- *                 make on her behalf.
+ *   never      USAJOBS (login wall, §6.4); any destination whose terms we
+ *              know prohibit automated submission; and anything that is
+ *              not an http(s) page we could parse. UNCHANGED by fbf4c11
+ *              and explicitly not in question -- we know of only USAJOBS,
+ *              and a second entry waits for a second destination we
+ *              actually know that about, not for symmetry.
+ *   automate   EVERY OTHER http(s) DESTINATION. This is the default now,
+ *              and it is the output of a decision rather than an absence
+ *              of one.
+ *   prepare_only  NOT RETURNED BY THIS FUNCTION ANY MORE. The value stays
+ *              in the type because `applybot_jobs.plan` rows written
+ *              before 2026-12-30 carry it, and because §6.3's record still
+ *              has to be able to say which `prepare_only` applied -- but
+ *              what prepares-only a job today is the USER'S OWN SETTING
+ *              (`prep_only`, §5.5's union) or a pause, never this table.
  *
- * THE PRODUCT FACT THAT FOLLOWS, and it is not a rough edge: **ApplyBot
- * does not submit anything to anyone.** §5.4's positive verdict is
- * unreachable by POLICY, not because the test is too strict -- the test is
- * never run. This is true for every vendor measured, whatever a user sets
- * their submission mode to, and it is true by choice, not by an unfinished
- * seam: the seam is finished, and this is what it was finished to say.
+ * ---------------------------------------------------------------------
+ * THE REASONING THAT IS BEING RETIRED, KEPT RATHER THAN DELETED
+ * ---------------------------------------------------------------------
+ *
+ * What stood here until 2026-12-30 said, in substance:
+ *
+ *   - `prepare_only` for every vendor with an adapter (Greenhouse, Lever,
+ *     Ashby) AND every vendor without one, "because §2.2 measured an
+ *     invisible bot check on ALL THREE of the ATSes we checked";
+ *   - `AUTOMATE_ALLOWLIST` empty, "deliberately so, and this is the output
+ *     of a decision, not an omission";
+ *   - and therefore, as a product fact: **"ApplyBot does not submit
+ *     anything to anyone."**
+ *
+ * **The evidence behind that is not wrong; the CONCLUSION drawn from it was
+ * not Nicole's.** §2.2 still says every ATS measured ships a bot check and
+ * that whether it will CHALLENGE is not knowable in advance. What changed
+ * is who gets to price that risk. The PM read the evidence as "therefore
+ * never submit", presented the PII argument (§5.5's structural point) to
+ * her as the primary reason, and she chose an option labelled "Prepare,
+ * don't submit" believing it meant "fills the form, stops before submit".
+ * It did not. When she was told what it actually meant she reversed it in
+ * one sentence, naming the risk and accepting it:
+ *
+ *   "I know it's a little risky, but I still want them to apply and fill
+ *    stuff out for me."
+ *
+ * **So do not re-derive the old posture from the old evidence.** The bot
+ * check is still there, a flagged visit may still mean a real employer
+ * treats that application differently from everyone else's, and it is still
+ * not knowable in advance which visit gets flagged. All three are now
+ * DISCLOSED to the user (apps/web/src/pages/ApplicationPreferencesPage.tsx)
+ * rather than decided on their behalf here. Re-adding a blanket
+ * `prepare_only` row would be overturning her decision, not restoring a
+ * default.
+ *
+ * `AUTOMATE_ALLOWLIST` is GONE, and that is the shape of the change. An
+ * allowlist whose purpose was to be empty cannot express "submission is the
+ * default and refusal is the exception" -- inverting it is the whole point,
+ * so the refusal list (`NEVER_HOST_SUFFIXES`) is the only per-host table
+ * left. A destination Nicole decides to refuse is one entry there.
+ *
+ * ---------------------------------------------------------------------
+ * WHAT THIS FUNCTION IS *NOT* THE GATE FOR, read this before concluding
+ * that flipping it switched anything on
+ * ---------------------------------------------------------------------
+ *
+ * `permissionFor` (../submission/plan.ts) checks four things in order, and
+ * this table is only the third:
+ *
+ *   1. the user's own `submission_mode` -- `prep_only` still gets `{ plan }`
+ *      and cannot fill or submit, which is Nicole's "respect what the user
+ *      selected", not "always submit";
+ *   2. whether a `submit` step exists at all (it does, 98c9697);
+ *   3. THIS TABLE;
+ *   4. `userPresence`, which Nicole's 2026-12-29 decision ("Only when
+ *      you're there") made a precondition of typing at all -- and whose
+ *      production value is still the hard-coded constant `"absent"`
+ *      (../submission/index.ts's `buildSubmissionDependencies`).
+ *
+ * So as of this commit a `submit_on_behalf` job gets past (1), (2) and (3)
+ * and stops at (4) -- the recorded reason flips from `destination_policy`
+ * to `user_not_present`, and ApplyBot still types nothing. `ca53c77` is the
+ * ticket that dissolves (4) by making Resume the presence signal
+ * (Nicole's decision, `8452607`). **That ticket, not this one, is the one
+ * after which a real submission can happen.** §6.3's visible-CAPTCHA pause
+ * and §7.4's legal-attestation pause then still apply on top, and the
+ * write-once `submit_attempted_at` trigger (migration `1798700000000`,
+ * `ENABLE ALWAYS`) still allows at most one submit attempt per
+ * application -- a guarantee this decision makes MORE important, not less.
  */
 export type DestinationPolicy = "automate" | "prepare_only" | "never";
 
@@ -58,8 +119,9 @@ export interface DestinationDecision {
 }
 
 /**
- * Hosts that are `never`, and the only populated rows in this file.
- * Matched on the registrable suffix so a subdomain cannot step around it.
+ * Hosts that are `never`, and the only populated rows in this file -- and
+ * since fbf4c11 the only per-host table of any kind. Matched on the
+ * registrable suffix so a subdomain cannot step around it.
  */
 const NEVER_HOST_SUFFIXES: readonly { suffix: string; reason: string }[] = [
   {
@@ -68,41 +130,6 @@ const NEVER_HOST_SUFFIXES: readonly { suffix: string; reason: string }[] = [
       "USAJOBS requires a signed-in account before an application can be started (design §6.4), so an automated run cannot reach the form at all.",
   },
 ];
-
-/**
- * DELIBERATELY EMPTY. Not "empty until someone fills it in" -- #9 is the
- * ticket that was gated on Nicole's decision for exactly this table, and
- * her decision (`e8ee08b`) is that automated submission is unreachable on
- * every destination this app currently knows anything about. A test
- * asserts it stays empty, and the same test is the record that an empty
- * list here is this ticket's intended output, not a leftover TODO.
- *
- * The shape (a list, not a boolean or a missing concept) is still the
- * point: a future destination Nicole decides to allow is one entry here,
- * and nothing else in the pipeline has to change shape to carry it.
- *
- * READ THIS BEFORE ADDING AN ENTRY -- ADDING ONE, ON ITS OWN, CHANGES
- * NOTHING. Recorded by the `fable` review of 98c9697 (child #8), because
- * the next person here will reasonably expect otherwise. There are TWO
- * independent gates in front of the fill phase and this table is only the
- * first of them:
- *
- *   1. this allowlist, consulted by `destinationPolicy` below; and
- *   2. `userPresence`, which Nicole's 2026-12-29 decision ("Only when
- *      you're there") made a precondition of typing at all -- and whose
- *      production value is the hard-coded constant `"absent"`
- *      (../submission/index.ts's `buildSubmissionDependencies`), because
- *      no presence signal exists in this system yet.
- *
- * `permissionFor` (../submission/plan.ts) checks them in that order, so
- * allowlisting a host flips the recorded reason from `destination_policy`
- * to `user_not_present` and ApplyBot still types nothing. Making a
- * destination actually submittable means both: an entry here AND a real
- * presence signal carried across `resumeApplyJob`, which needs a column.
- * `fbf4c11` is the ticket that owns the flip, and this is the second half
- * of what it has to do.
- */
-export const AUTOMATE_ALLOWLIST: readonly string[] = [];
 
 export function destinationPolicy(rawUrl: string, vendor: AtsVendor | null): DestinationDecision {
   let host: string;
@@ -132,21 +159,22 @@ export function destinationPolicy(rawUrl: string, vendor: AtsVendor | null): Des
     }
   }
 
-  if (AUTOMATE_ALLOWLIST.includes(host)) {
-    return { policy: "automate", reason: `${host} is on the automate allowlist.` };
-  }
-
+  // EVERYTHING ELSE AUTOMATES (Nicole, 2026-12-27 -- see this file's
+  // header). The two branches below differ only in the sentence the
+  // dashboard shows, which is the same thing the retired `prepare_only`
+  // rows differed in: whether we recognise the system well enough to say
+  // something specific about it. Neither withholds anything any more.
   if (vendor === null) {
     return {
-      policy: "prepare_only",
+      policy: "automate",
       reason:
-        "ApplyBot does not recognise this application system, so it fills in what it can and hands the submit back to you.",
+        "ApplyBot does not recognise this application system, so it works from the form in front of it -- and it may not be able to tell afterwards whether the application went through, in which case it asks you.",
     };
   }
 
   return {
-    policy: "prepare_only",
+    policy: "automate",
     reason:
-      "Every application system ApplyBot has measured runs an invisible bot check, so ApplyBot prepares the application and hands the submit back to you.",
+      "ApplyBot knows this application system and will do what your submission-mode setting says. Every application system it has measured also runs a check for automated traffic, and there is no way to know in advance whether a given visit gets flagged.",
   };
 }
