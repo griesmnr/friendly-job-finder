@@ -291,6 +291,44 @@ function isBlankDraft(value: string | string[] | undefined): boolean {
 }
 
 /**
+ * Narrows a carried-over answer to the values the KEPT row actually offers
+ * (ticket 17f7bf2's review). `seedDrafts` below carries a duplicate group's
+ * most recent answer onto the fresh row by TEXT alone -- deliberately, see
+ * that function's comment -- but the fresh row's `options` can have moved
+ * on since that answer was given (a re-tailor supersedes `tailored:t1` with
+ * `tailored:t2`), and a stale value that is not among the fresh options is
+ * not a draft at all: it renders as nothing checked, and a press of Resume
+ * or Save would write back a value the user never saw selected, silently,
+ * forever (seedDrafts would carry THAT onto the next duplicate too).
+ *
+ * `choice` and `multi_choice` are the only kinds with an option list to
+ * check an answer against -- `text` and `date` have none, and a `choice`
+ * with `options === null` is the yes/no case (QuestionField's own
+ * `-boolean` branch), where "Yes"/"No" is not drawn from a list either, so
+ * both are returned unfiltered.
+ *
+ * For `multi_choice` the stored answer may itself be a list, and the right
+ * behaviour is to keep the members still offered rather than drop the whole
+ * answer for one stale member -- a re-tailor invalidating ONE of several
+ * selected resumes should not also un-check the others.
+ */
+function filterAnswerToOptions(
+  question: ApplyBotPausedQuestionResponse,
+  answer: string | string[],
+): string | string[] | undefined {
+  if (question.controlKind !== "choice" && question.controlKind !== "multi_choice") return answer;
+  if (question.options === null) return answer;
+  const validValues = new Set(question.options.map((option) => option.value));
+  if (question.controlKind === "multi_choice") {
+    const kept = (Array.isArray(answer) ? answer : [answer]).filter((value) =>
+      validValues.has(value),
+    );
+    return kept.length > 0 ? kept : undefined;
+  }
+  return typeof answer === "string" && validValues.has(answer) ? answer : undefined;
+}
+
+/**
  * Seeds a job's drafts from whatever it has already answered, so a reopened
  * section shows the user's own prior answer rather than a blank box.
  *
@@ -301,6 +339,11 @@ function isBlankDraft(value: string | string[] | undefined): boolean {
  * above describes. Within a duplicate group the MOST RECENT non-null answer
  * wins and lands on the kept (latest) row, so she still sees what she last
  * said, on the row that now counts.
+ *
+ * CHECKED AGAINST THE KEPT ROW'S OWN OPTIONS (ticket 17f7bf2's review). The
+ * carried-over answer is resolved by `filterAnswerToOptions` above before it
+ * becomes a draft, so a stale value absent from the fresh row's options is
+ * dropped rather than silently pre-selected (and silently written back).
  */
 function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
   const latestAnswerByText = new Map<string, string | string[]>();
@@ -310,10 +353,26 @@ function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
   const drafts: AnswerDrafts = {};
   for (const question of collapseRepeatedQuestions(job.questions)) {
     const answer = latestAnswerByText.get(question.questionText);
-    if (answer !== undefined) drafts[question.id] = answer;
+    if (answer === undefined) continue;
+    const filtered = filterAnswerToOptions(question, answer);
+    if (filtered !== undefined) drafts[question.id] = filtered;
   }
   return drafts;
 }
+
+/**
+ * What an attempt to write a job's drafts to the answers API did, in the
+ * only four shapes its callers care about (ticket 17f7bf2).
+ *
+ * IT EXISTS BECAUSE RESUME NOW DEPENDS ON THE ANSWER LANDING. A boolean
+ * would collapse the two failures, and they need opposite handling: on
+ * `job-gone` the card is already removed and every per-job entry with it,
+ * so a caller must touch nothing further; on `failed` the card is still on
+ * screen with an error line on it and the caller has to hand its own
+ * in-flight flag back. `nothing-to-store` is a third thing again -- not a
+ * failure at all, just a press with an empty form, which must still resume.
+ */
+type AnswerWriteOutcome = "stored" | "nothing-to-store" | "job-gone" | "failed";
 
 /**
  * Drops `jobId`'s entry from a per-job map, if present -- the shared piece
@@ -547,12 +606,34 @@ export function ApplyBotNeedsInputSection({
     setDrafts((prev) => ({ ...prev, [jobId]: { ...(prev[jobId] ?? {}), [questionId]: value } }));
   }
 
-  async function handleSaveAnswers(jobId: string) {
+  /**
+   * Writes whatever is in `jobId`'s drafts to the answers API (ticket
+   * 17f7bf2) -- the shared body of the TWO actions that can now store an
+   * answer, where before this there was only one and it lived behind its
+   * own button.
+   *
+   * THE DEFECT THIS EXISTS TO FIX. `handleResume` called
+   * `resumeApplyBotJob(jobId)` and nothing else, so selecting an option and
+   * pressing Resume -- the primary action, the one that reads as "I've
+   * looked at this, here's my answer, carry on" -- removed the card and
+   * discarded the selection. It never reached the server at all: Nicole's
+   * live database showed `answer IS NULL` on all five of her question rows
+   * and one job carrying three byte-identical copies of the same question,
+   * which is what each lap costs ($0.22-$0.24 of field mapping, re-asked).
+   *
+   * THE WHOLE POINT IS THAT THE CALLER CAN STOP. This returns an outcome
+   * rather than swallowing one, because a resume that goes ahead on a
+   * FAILED save is worse than the bug it replaces: the answer does not
+   * store, the worker runs anyway, it re-asks, it charges -- and now the
+   * card vanishes as though it had all worked. A silent failure becomes a
+   * confident false one. See `handleResume` below for the bail-outs.
+   */
+  async function persistAnswers(jobId: string): Promise<AnswerWriteOutcome> {
     const jobDrafts = drafts[jobId] ?? {};
     const answers: ApplyBotAnswerInput[] = Object.entries(jobDrafts)
       .filter(([, value]) => !isBlankDraft(value))
       .map(([questionId, answer]) => ({ questionId, answer }));
-    if (answers.length === 0) return;
+    if (answers.length === 0) return "nothing-to-store";
 
     setSaving((prev) => ({ ...prev, [jobId]: true }));
     setActionError((prev) => ({ ...prev, [jobId]: null }));
@@ -574,13 +655,13 @@ export function ApplyBotNeedsInputSection({
       // line -- those really might succeed on retry.
       if (result.status === 404) {
         removeJob(jobId);
-        return;
+        return "job-gone";
       }
       setActionError((prev) => ({
         ...prev,
         [jobId]: "Couldn't save your answers just now. Try again.",
       }));
-      return;
+      return "failed";
     }
     setState((prev) =>
       prev.phase === "loaded"
@@ -592,11 +673,62 @@ export function ApplyBotNeedsInputSection({
           }
         : prev,
     );
+    return "stored";
   }
 
+  /**
+   * "Save for later" -- store the answer and leave the job exactly where it
+   * is. Since ticket 17f7bf2 this is the ONLY thing on the card that does
+   * not queue a run, which is the whole reason it survived that ticket; see
+   * the button's own comment for what it is for now that Resume saves too.
+   */
+  async function handleSaveAnswers(jobId: string) {
+    await persistAnswers(jobId);
+  }
+
+  /**
+   * ONE GESTURE: store the answers, then tell the worker to carry on
+   * (ticket 17f7bf2).
+   *
+   * NICOLE'S MODEL, in her own words while dropping the separate per-job
+   * presence control: *"I think resume is the presence signal, and we should
+   * have it queue and run again when somebody hits resume."* Resume is the
+   * single press meaning "I've looked at this, here's my answer, carry on",
+   * so it has to carry the answer. The alternative this ticket weighed --
+   * Resume disabled until Save had been pressed -- is a second step wearing
+   * a guard's clothes, and it is the exact shape `988c9c9` had just finished
+   * deleting (a Resume withheld with a sentence explaining why it was
+   * useless).
+   *
+   * A FAILED SAVE STOPS THE RESUME, and that ordering is the reason this
+   * ticket was BLOCKED rather than merely queued. Resuming on top of a save
+   * that did not land re-asks the same question, spends another field-
+   * mapping call on it, and removes the card as though it had worked --
+   * strictly worse than losing the answer loudly. So:
+   *
+   *  - `failed`    -- the error line is already up and the card is still
+   *                   there; hand the in-flight flag back so she can press
+   *                   it again, and do NOT resume.
+   *  - `job-gone`  -- a 404 means the job moved on in another tab
+   *                   (`b26ada9`), so there is nothing to resume either.
+   *                   `removeJob` has already cleared every per-job entry
+   *                   including `resuming`, so touch nothing further: writing
+   *                   a flag back here is precisely the stale-entry hazard
+   *                   the fetch effect's arrival clearing exists to catch.
+   *  - `nothing-to-store` -- not a failure. A press with an empty form (a
+   *                   structural pause, a file question, or simply nothing
+   *                   typed) still resumes, exactly as it did before this
+   *                   ticket.
+   */
   async function handleResume(jobId: string) {
     setResuming((prev) => ({ ...prev, [jobId]: true }));
     setActionError((prev) => ({ ...prev, [jobId]: null }));
+    const written = await persistAnswers(jobId);
+    if (written === "job-gone") return;
+    if (written === "failed") {
+      setResuming((prev) => ({ ...prev, [jobId]: false }));
+      return;
+    }
     const result = await resumeApplyBotJob(jobId);
     setResuming((prev) => ({ ...prev, [jobId]: false }));
     if (!result.ok) {
@@ -827,6 +959,28 @@ export function ApplyBotNeedsInputSection({
                       now, so Resume is the primary action again and the
                       swap, its disable, and the paragraph above it are all
                       deleted rather than made conditional on nothing.
+
+                      TICKET 17f7bf2 RELABELLED IT, and kept it. Resume now
+                      saves too, so "Save answers" had become a lie by
+                      implication: two buttons both claiming to be how you
+                      save an answer, one of which you must press first.
+                      That reading is what cost Nicole her answer, and two
+                      buttons where she expects one is the friction she has
+                      spent two evenings removing.
+
+                      WHY IT IS NOT DELETED. What distinguishes the two is
+                      not what they store, it is what happens afterwards --
+                      so the label now says that, and the button becomes an
+                      escape hatch rather than a step. It is the only way to
+                      bank an answer WITHOUT spending a run: a pause with
+                      two questions, one of which she has to go and look up,
+                      otherwise forces her to either resume on a half-
+                      answered form (which re-asks and charges) or lose what
+                      she already knew. Deleting a control is also a product
+                      decision of exactly the class this ticket is scoped
+                      out of -- the per-job presence control next door is
+                      being removed under its own ticket, on Nicole's own
+                      say-so, which is the bar. Flagged for her to overrule.
                     */}
                     <Button
                       type="button"
@@ -836,7 +990,7 @@ export function ApplyBotNeedsInputSection({
                       disabled={saving[job.jobId] === true}
                       onClick={() => handleSaveAnswers(job.jobId)}
                     >
-                      {saving[job.jobId] === true ? "Saving…" : "Save answers"}
+                      {saving[job.jobId] === true ? "Saving…" : "Save for later"}
                     </Button>
                     {/*
                       TICKET 988c9c9: `cannotResume` is gone from this
@@ -849,6 +1003,13 @@ export function ApplyBotNeedsInputSection({
                       choice gets the job past the question -- which is the
                       one thing Resume is for. `disabled` is back to the
                       in-flight guard alone.
+
+                      TICKET 17f7bf2: and it still is. The other candidate
+                      fix for the lost answer was to disable this until the
+                      answers had been saved; `handleResume` stores them
+                      itself instead, so there is nothing left for a disable
+                      to guard against and no state in which this button is
+                      present but inert.
                     */}
                     <Button
                       type="button"
