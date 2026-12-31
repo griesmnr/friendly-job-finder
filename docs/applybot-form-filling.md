@@ -1673,6 +1673,36 @@ ApplyBot still types nothing. **`ca53c77` — which replaces the constant with
 Nicole's real signal (`8452607`: Resume is the presence signal) — is the
 ticket after which a real submission can happen, not this one.**
 
+**AMENDED 2026-12-31 (`ca53c77`): that ticket has landed and the fourth gate
+is open.** Everything in the paragraph above was true for one day and is kept
+as the record of it. What changed is not that presence was abandoned but that
+Nicole redefined it, having pressed the prototype `ab799e1` put on her real
+dashboard: *"I think resume is the presence signal, and we should have it
+queue and run again when somebody hits resume."* **Presence is a gesture the
+user has already made, not a fact about a browser tab**, and that is
+checkable rather than hopeful: `applybot_jobs` has a single `INSERT`
+(`applybot/jobs.ts`) whose only production callers are two authenticated
+routes the user presses — "Apply with ApplyBot" and "Resume". So for a
+claimed job, `buildSubmissionDependencies` answers `"present"`.
+
+She also declined, in the same message and with an argument rather than a
+preference, any warning or confirmation in front of it: *"they've already
+said whether they want to submit on our behalf or not. They get the luxury
+of deciding before ApplyBot's even in the picture. It's the first question we
+ask them."* **The consent moment is the `submission_mode` choice**, which is
+gate (1).
+
+**So, stated once and plainly: a `submit_on_behalf` user, on a destination
+not on `NEVER_HOST_SUFFIXES`, whose form has a resolvable submit control and
+no required attestation, now gets the real form filled and the real submit
+button pressed.** What still stops short of that is unchanged by this ticket:
+§6.3's visible-CAPTCHA pause, §7.4's never-attest rule and its ordered
+background-check carve-out, `locateSubmitControl`'s refusal, the phase CHECK,
+and the write-once `submit_attempted_at` trigger's at-most-one-attempt-per-
+application guarantee. **Of the four adapters only Lever is `declared`**, so
+on Greenhouse, Ashby and a generic careers site the submit still ends by
+asking the user whether it went through (§5.4).
+
 **Also reopened by this.** `389767f` (live view + take control) was parked on
 the premise that prepare-only left nothing to watch. That premise is gone,
 and her original position — she watched Claude Duet do it and wants the same
@@ -1857,7 +1887,8 @@ there is one experience to build and one sentence to explain, not three.
 **AMENDED 2026-12-30 (`fbf4c11`): there are no longer three, and the one
 that was removed is the middle one.** The destination policy default is gone
 (§7.0); what remains is the user's chosen mode, an unticked acknowledgement,
-a visible CAPTCHA, and — until `ca53c77` — `userPresence`. **Everything else
+a visible CAPTCHA, and — until `ca53c77`, which landed 2026-12-31 and made
+presence the user's own queue/Resume press — `userPresence`. **Everything else
 in §7.4 is untouched and is Nicole's decision twice over.** Her 2026-12-27
 re-derivation, unprompted, while narrowing take-control scope: *"it's a
 liability to answer, like, I confirm that I'm 18 or older or whatever, for

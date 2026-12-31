@@ -393,8 +393,11 @@ describe("ApplicationPreferencesPage", () => {
     // rather than over one rendered page, because the acceptance criterion
     // is about user-facing text in general: "no user-facing text claims
     // ApplyBot does not type or does not submit, once it does either."
-    // Same instrument as ApplyBotPresenceControl.test.tsx's own source scan,
-    // and the same honest limit -- a denylist catches the shapes it names,
+    // Same instrument as RecruiterOutreachPane.test.tsx's own source scan
+    // (ticket faa49d9, whose convention both of these follow; a third such
+    // scan guarded the per-job presence control and went with its subject in
+    // `ca53c77`), and the same honest limit -- a denylist catches the shapes
+    // it names,
     // which here are the exact sentences that were true until 2026-12-30
     // and are false now. It is a regression tripwire, not a proof.
     //

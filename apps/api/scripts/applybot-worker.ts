@@ -89,18 +89,24 @@ async function main(): Promise<void> {
   // `automate`, and the preferences-page disclosure was rewritten in the
   // same commit to stop claiming otherwise.
   //
-  // THE ONE GATE LEFT:
+  // AND THE LAST GATE OPENED ON 2026-12-31 (`ca53c77`). What stood here
+  // said `deps.userPresence` was the constant "absent" here "because no
+  // presence signal exists yet", and that THIS WORKER, RUN AGAINST A REAL
+  // POSTING, "still types nothing". Both are retired, not merely stale:
+  // Nicole decided presence is the gesture the user already made (every row
+  // on this queue came from a press of "Apply with ApplyBot" or of Resume),
+  // so `buildSubmissionDependencies` answers "present" and a
+  // `submit_on_behalf` job no longer records `fillPermission.source =
+  // "user_not_present"` and no longer ends `succeeded` at phase
+  // `navigating` having typed nothing.
   //
-  //   - `deps.userPresence` is the constant "absent" here, because no
-  //     presence signal exists yet, and Nicole's 2026-12-29 decision is
-  //     that ApplyBot types only while the user is watching. `ca53c77` is
-  //     the ticket that dissolves it (`8452607`: Resume is the signal).
-  //
-  // So THIS WORKER, RUN AGAINST A REAL POSTING TODAY, still types nothing:
-  // a `submit_on_behalf` job records `fillPermission.source =
-  // "user_not_present"` and ends `succeeded` at phase `navigating`. After
-  // `ca53c77` it does not, and §6.3's CAPTCHA pause, §7.4's attestation
-  // pause and the write-once `submit_attempted_at` trigger are what remain.
+  // **SO THIS WORKER, RUN AGAINST A REAL POSTING, CAN NOW FILL THE FORM AND
+  // PRESS SUBMIT.** What remains in front of that is §6.3's CAPTCHA pause,
+  // §7.4's attestation pause, `locateSubmitControl`'s refusal, the phase
+  // CHECK and the write-once `submit_attempted_at` trigger's
+  // at-most-one-attempt-per-application guarantee -- and, first of all, the
+  // user's own `submission_mode`, which for a `prep_only` user still hands
+  // this worker a capability with no `fill` and no `submit` on it.
   //
   // The layer-4 mapper's feature label is decided in
   // src/integrations/anthropic/wiring.ts (`applybot_field_mapping`), which

@@ -95,16 +95,18 @@ import type { AtsVendor } from "./types.js";
  *   2. whether a `submit` step exists at all (it does, 98c9697);
  *   3. THIS TABLE;
  *   4. `userPresence`, which Nicole's 2026-12-29 decision ("Only when
- *      you're there") made a precondition of typing at all -- and whose
- *      production value is still the hard-coded constant `"absent"`
- *      (../submission/index.ts's `buildSubmissionDependencies`).
+ *      you're there") made a precondition of typing at all.
  *
- * So as of this commit a `submit_on_behalf` job gets past (1), (2) and (3)
- * and stops at (4) -- the recorded reason flips from `destination_policy`
- * to `user_not_present`, and ApplyBot still types nothing. `ca53c77` is the
- * ticket that dissolves (4) by making Resume the presence signal
- * (Nicole's decision, `8452607`). **That ticket, not this one, is the one
- * after which a real submission can happen.** §6.3's visible-CAPTCHA pause
+ * **(4) IS OPEN AS OF 2026-12-31 (`ca53c77`) AND THIS COMMENT NO LONGER
+ * WITHHOLDS ANYTHING.** What stood here said a `submit_on_behalf` job "gets
+ * past (1), (2) and (3) and stops at (4)", because `userPresence`'s
+ * production value was the hard-coded constant `"absent"`. It is now
+ * `"present"`: Nicole decided presence is the user's own gesture -- every
+ * row on this queue was put there by a press of "Apply with ApplyBot" or of
+ * Resume -- so a job that clears (1), (2) and (3) clears (4) too and
+ * ApplyBot fills the form and presses Submit. Read `NEVER_HOST_SUFFIXES`
+ * below as the live refusal it now is rather than as one of several things
+ * standing in the way. §6.3's visible-CAPTCHA pause
  * and §7.4's legal-attestation pause then still apply on top, and the
  * write-once `submit_attempted_at` trigger (migration `1798700000000`,
  * `ENABLE ALWAYS`) still allows at most one submit attempt per
