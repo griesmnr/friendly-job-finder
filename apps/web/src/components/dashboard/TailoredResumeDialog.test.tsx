@@ -833,7 +833,7 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
    * is indistinguishable from a rendering bug, and would leave the exact
    * ambiguity the ticket exists to remove.
    */
-  it("says plainly that nothing moved when the components are identical, rather than rendering an empty breakdown (ticket 5d0c45f)", async () => {
+  it("says plainly that nothing moved when the components are identical, rather than rendering an empty breakdown (ticket 5d0c45f) -- SUPERSEDED BY 19c60be on the headline assertion only: it no longer claims 'No measurable change', just the bare before/after numbers; the no-movement breakdown below it is unchanged", async () => {
     const flat = { skillsMatch: 72, experienceDepth: 72, domainFit: 72, keywordCoverage: 72 };
     vi.mocked(requestTailoringSuggestions).mockResolvedValue({
       ok: true,
@@ -867,10 +867,19 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
 
     await screen.findByTestId("score-projection");
     // 72 -> 72 is zero movement, which is inside the scorer's own noise
-    // floor by definition, so the headline states that rather than
-    // rendering an arrow between two identical numbers (ticket ff3402d).
+    // floor by definition, so the pair is rendered as "within noise"
+    // rather than an arrow between two identical numbers (ticket ff3402d).
+    //
+    // WHAT THIS USED TO PIN, AND WHY IT IS NOT DELETED (ticket 19c60be):
+    // before 19c60be the headline read "No measurable change: 72% before,
+    // 72% after." -- Nicole read that exact self-contradiction on a real
+    // run (a three-point move labelled "no measurable change") and asked
+    // for the claim dropped, keeping both numbers. So the headline now
+    // reads the bare numbers with no claim attached; score-projection-
+    // within-noise (pinned in the test below) is what now carries the
+    // "can't tell which way this went" message.
     expect(screen.getByTestId("score-projection-numbers")).toHaveTextContent(
-      "No measurable change: 72% before, 72% after.",
+      "72% before, 72% after.",
     );
     expect(screen.getByTestId("score-projection-no-movement")).toHaveTextContent(
       "None of the four things this score is made of moved by more than our scorer's own margin",
@@ -888,8 +897,20 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
    * the 210 pairings show a drop. So a 3-point move rendered as "71% to
    * 68% match" is the product telling the user their edits did something
    * it cannot see.
+   *
+   * SUPERSEDED BY 19c60be ON THE HEADLINE WORDING, NOT THE BEHAVIOUR THIS
+   * TEST WAS WRITTEN FOR. ff3402d's finding -- a sub-noise move must not be
+   * called a difference -- still holds and is still pinned below. What
+   * changed is HOW the non-claim is made: this very banner is the one
+   * Nicole quoted back verbatim ("No measurable change: 63% before, 66%
+   * after") as self-contradictory -- "no measurable change" sitting right
+   * next to two numbers that differ. Her instruction was to drop the
+   * phrase and show the before/after numbers plainly, leaving the
+   * "can't tell which way this went" caveat to the explanatory sentence
+   * underneath (score-projection-within-noise), which already carried it
+   * and is unchanged.
    */
-  it("refuses to call a sub-noise difference a difference, and keeps both numbers on screen anyway (ticket ff3402d)", async () => {
+  it("refuses to call a sub-noise difference a difference, and keeps both numbers on screen anyway (ticket ff3402d) -- SUPERSEDED BY 19c60be on the headline string only: it no longer says 'No measurable change', just the bare before/after numbers", async () => {
     vi.mocked(requestTailoringSuggestions).mockResolvedValue({
       ok: true,
       data: {
@@ -934,8 +955,13 @@ describe("TailoredResumeDialog (ticket da7ec2e)", () => {
 
     await screen.findByTestId("score-projection");
     const numbers = screen.getByTestId("score-projection-numbers");
-    // THE CLAIM IS WITHDRAWN...
-    expect(numbers).toHaveTextContent("No measurable change: 71% before, 68% after.");
+    // THE CLAIM IS WITHDRAWN (19c60be: not even asserted as "no measurable
+    // change" any more -- just the bare numbers, no claim of any kind)...
+    expect(numbers).toHaveTextContent("71% before, 68% after.");
+    expect(numbers).not.toHaveTextContent("No measurable change");
+    // ...and it is not replaced by the CLEAR-change wording either: that
+    // template ("X% to Y% match for this job") is reserved for a
+    // difference that clears the noise floor, which this one does not.
     expect(numbers).not.toHaveTextContent("71% to 68%");
     // ...AND THE DATA IS NOT. Hiding the pair would be its own dishonesty;
     // what she cannot be told is which way it moved.
