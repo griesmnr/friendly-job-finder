@@ -20,7 +20,6 @@ import { type PlanStepOptions, createPlanStep } from "./plan.js";
 import { recordApplyJobPlan, recordApplyJobSubmitObservation } from "./store.js";
 import { createSubmitStep } from "./submit.js";
 import {
-  TAILORED_RESUME_OPTION_VALUE_PREFIX,
   type ApplyBotFillOutcome,
   type ApplyBotSubmission,
   type ApplyBotUserPresence,
@@ -30,6 +29,7 @@ import {
   type StoredAnswers,
   type SubmissionDependencies,
   type SubmissionPage,
+  TAILORED_RESUME_OPTION_VALUE_PREFIX,
 } from "./types.js";
 
 /**

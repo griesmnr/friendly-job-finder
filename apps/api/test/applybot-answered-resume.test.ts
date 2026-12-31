@@ -1,8 +1,8 @@
 import type { ApplyBotPlanRecord } from "@friendly-job-finder/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
-import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type { FieldMapper } from "../src/applybot/fields/mapper.js";
+import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import {
   type ApplyJob,
   type ApplyJobQuestion,
@@ -270,9 +270,11 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
     // is what makes the assertion below evidence of consumption rather than
     // of a coincidence.
     const chosenResumeId = resumeIds[1];
-    expect(await answerApplyJobQuestions(userId, jobId, [
-      { questionId: asked[0].id, answer: chosenResumeId },
-    ])).toBe(1);
+    expect(
+      await answerApplyJobQuestions(userId, jobId, [
+        { questionId: asked[0].id, answer: chosenResumeId },
+      ]),
+    ).toBe(1);
 
     const resumed = await resumeApplyJob(userId, jobId);
     expect(resumed.kind).toBe("resumed");

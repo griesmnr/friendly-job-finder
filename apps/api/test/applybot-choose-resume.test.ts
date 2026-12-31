@@ -1,18 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
-  RESUME_CHOICE_QUESTION_TEXT,
-  TAILORED_RESUME_OPTION_VALUE_PREFIX,
-  chooseResume,
-  resumeChoiceFor,
-} from "../src/applybot/submission/index.js";
-import {
   answerApplyJobQuestions,
   claimNextApplyJob,
   enqueueApplyJob,
   listApplyJobQuestions,
   pauseApplyJobForQuestions,
 } from "../src/applybot/jobs.js";
+import {
+  RESUME_CHOICE_QUESTION_TEXT,
+  TAILORED_RESUME_OPTION_VALUE_PREFIX,
+  chooseResume,
+  resumeChoiceFor,
+} from "../src/applybot/submission/index.js";
 import { closePool, getPool } from "../src/db/client.js";
 import {
   createAnonymousResumeUpload,

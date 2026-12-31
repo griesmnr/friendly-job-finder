@@ -1275,27 +1275,21 @@ describe("fill, against a real page", () => {
         return { fileName: SENTINEL_RESUME_NAME, contentType: DOCX, bytes: SENTINEL_RESUME_BYTES };
       },
     };
-    const error = await createFillStep({ deps })(
-      page,
-      prepared.job,
-      {
-        ...prepared,
-        resume: {
-          resumeId: "tailored:00000000-0000-4000-8000-00000000000b",
-          fileName: "invented-tailored.docx",
-          contentType: DOCX,
-        },
+    const error = await createFillStep({ deps })(page, prepared.job, {
+      ...prepared,
+      resume: {
+        resumeId: "tailored:00000000-0000-4000-8000-00000000000b",
+        fileName: "invented-tailored.docx",
+        contentType: DOCX,
       },
-    ).catch((err: unknown) => err);
+    }).catch((err: unknown) => err);
 
     expect(error).toBeInstanceOf(ControlNotOperableError);
     expect((error as Error).message).toMatch(/tailored for this job yet/);
     // The guard fired BEFORE the lookup, so the wrong table was never asked.
     expect(asked).toEqual([]);
     // And nothing was attached.
-    const attachedCount = await page.evaluate(
-      "document.getElementById('resume').files.length",
-    );
+    const attachedCount = await page.evaluate("document.getElementById('resume').files.length");
     expect(attachedCount).toBe(0);
   });
 

@@ -17,13 +17,13 @@ import {
 import { installSubmissionObserver } from "./observer.js";
 import { resolveSubmitControl } from "./submit-control.js";
 import {
-  TAILORED_RESUME_OPTION_VALUE_PREFIX,
   type ApplyBotFillOutcome,
   ControlNotOperableError,
   type PreparedApplication,
   ReadBackMismatchError,
   type SubmissionDependencies,
   type SubmissionPage,
+  TAILORED_RESUME_OPTION_VALUE_PREFIX,
   questionDraftFor,
 } from "./types.js";
 
