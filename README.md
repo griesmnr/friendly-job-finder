@@ -101,7 +101,8 @@ have no applied row -- including every file on disk when the database has
 never been migrated at all, which is real drift, never read as "current" --
 and `null` means the check itself could not complete, for any of several
 reasons (an unreachable database, an unconfigured/misconfigured connection,
-a probe timeout, or a query failure), never "the database was unreachable"
+an unreadable `apps/api/migrations/` directory, a probe timeout, or a query
+failure), never "the database was unreachable"
 specifically and never "current". It never applies anything on its own; if
 it names a migration, the fix is still the `migrate:up` step in the next
 section.

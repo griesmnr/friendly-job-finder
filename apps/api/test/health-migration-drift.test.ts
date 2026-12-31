@@ -6,6 +6,7 @@ import { buildApp } from "../src/app.js";
 import { closePool } from "../src/db/client.js";
 import { readPostgresConfig } from "../src/db/config.js";
 import { listMigrationFileNames } from "../src/db/migrationDrift.js";
+import { derivePerRunDatabaseName } from "./helpers/per-run-test-database.js";
 
 // --------------------------------------------------------------------------
 // Ticket 9e93d4b: "nothing tells you the dev database is behind" -- a
@@ -100,7 +101,23 @@ describe("GET /health migrationDrift against the suite's own (fully current) dat
 
 describe("GET /health migrationDrift against a real database left one migration short (ticket 9e93d4b)", () => {
   const MIGRATIONS_DIR = new URL("../migrations", import.meta.url).pathname;
-  const THROWAWAY_DB = `migration_drift_http_${randomUUID().replaceAll("-", "_")}`;
+  // Named in the SAME shape test/setup/per-run-database.ts's own per-run
+  // databases use (vt_<worktree>_p<pid>_t<time36>_r<random>_test), derived
+  // through that module's own naming helper rather than hand-rolled, so
+  // this throwaway is automatically collected by the existing sweeper
+  // (parsePerRunDatabaseName/isSweepableDatabase, both keyed on this exact
+  // shape) if an interrupted run skips this file's own afterAll DROP --
+  // which the sweeper's own doc comment calls the common case, not the
+  // rare one. The old `migration_drift_http_<uuid>` name matched none of
+  // that: the sweeper's LIKE 'vt\_%' never selected it as a candidate, so
+  // an abandoned one leaked forever instead of being swept after two hours
+  // (see per-run-test-database.ts and this file's own git-bug history).
+  const THROWAWAY_DB = derivePerRunDatabaseName({
+    worktreeDirectoryName: "9e93d4bhttp",
+    pid: process.pid,
+    nowMs: Date.now(),
+    randomToken: randomUUID().replaceAll("-", "").slice(0, 6),
+  });
   const allNames = listMigrationFileNames(MIGRATIONS_DIR);
   const appliedCount = allNames.length - 1;
   const expectedMissing = allNames[allNames.length - 1];

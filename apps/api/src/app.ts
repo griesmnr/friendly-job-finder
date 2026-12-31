@@ -63,9 +63,11 @@ export interface HealthResponse {
   database: DatabaseHealth;
   /**
    * Migration drift (ticket 9e93d4b): names of migration files on disk
-   * with no applied row, or `null` when the check could not run (the
-   * database is unreachable, or the probe's own bound expired) --
-   * `null` must NEVER be read as "current". Deliberately NOT folded into
+   * with no applied row, or `null` whenever the check itself could not
+   * complete -- several distinct causes can produce `null`; see
+   * probeMigrationDrift's own doc comment (src/db/migrationDrift.ts) for
+   * the full, current list rather than enumerating them here. `null`
+   * must NEVER be read as "current". Deliberately NOT folded into
    * `status`/503 above: see this field's own probe
    * (src/db/migrationDrift.ts's probeMigrationDrift) and the
    * `DatabaseHealth` import's header comment for why reachability and
