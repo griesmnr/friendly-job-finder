@@ -1871,9 +1871,9 @@ that check rather than answered by it (§6.7's ordering).
 the pause mechanism and the "fills everything else" half both wrong.**
 `pauseApplyJobForQuestions` does not end the job — its own docstring calls
 this "the only kind of stop that is resumable," and sets `status =
-'needs_human'` with the phase UNCHANGED (`jobs.ts:919-922`); `resumeApplyJob`
-(`jobs.ts:1326`) then REQUEUES the same row (`status = 'queued'`,
-`finished_at = NULL`), it does not start a new one. That is exactly §6.8's
+'needs_human'` with the phase UNCHANGED; `resumeApplyJob` then REQUEUES the
+same row (`status = 'queued'`, `finished_at = NULL`), it does not start a
+new one. That is exactly §6.8's
 and §11.5's own point, not a contradiction of it: *resumability is a fact
 about the row, not about whether resuming helps.* What stays true, and is
 the part that actually matters here, is narrower: resuming re-plans from a
@@ -1887,23 +1887,38 @@ Second: "fill everything fillable" overstates it too.
 `submission/fill.ts`'s step 6 pauses on ANY unanswered question before
 step 7's first write — *"ANY ask pauses, and pauses BEFORE anything is
 typed"* — so a posting with a required attestation gets **nothing** typed
-or attached, outcome-identical to `prep_only` for that one posting, not
-"does everything else, minus a click." **What actually happens: the job
+or attached: the employer's page sees exactly what `prep_only` would show
+it, not "does everything else, minus a click." **That is not the same as
+the JOB being identical to a `prep_only` run** — worker.ts only marks a
+job `filling` on the path that calls `fill` at all, so a `submit_on_behalf`
+job that reaches this pause has already moved past `navigating` and ends
+`needs_human` at phase `filling`, with a question row and a pause card to
+clear, where a `prep_only` job on the same posting never leaves
+`navigating` and ends `succeeded` with no card at all. Same page, same
+thing the user has to go do; different job. **What actually happens: the job
 pauses there, re-planning cannot get past it, and the user finishes that
 application themselves, in their own browser — not a continuation of
 anything ApplyBot held open, and not because the pause is a dead end at
 the row level.**
 
-One more thing worth naming here rather than leaving to inference: this
-exact question renders on the dashboard as an ordinary, answerable field
-question with Resume as the primary action (§6.8's field-question kind),
-which invites exactly the conclusion this note argues against — that
-answering it and resuming will get past it. It never will, for a
-`never_attestation` pause specifically. That rendering is a real, live
-defect, filed separately as `439cdbb` (owner `nicole`) rather than fixed
-here. So: the question is reachable on the dashboard — not "unreachable" —
-and what is wrong is that resuming it is always futile, which its
-rendering as an ordinary, answerable field question gives no hint of.
+One more thing worth naming here, now past tense: **until `439cdbb`
+(merged `32e8a8df`), this exact question rendered on the dashboard as an
+ordinary, answerable field question with Resume as the primary action,**
+which invited exactly the conclusion this note argues against — that
+answering it and resuming would get past it. It never did, for a
+`never_attestation` pause specifically, and that gap between how it looked
+and what it did was a real, live defect.
+
+It does not render that way any more. `never_attestation` now gets its own
+third question kind, `attestation`, alongside `field` and `structural`
+(`APPLY_JOB_QUESTION_KINDS`), and the dashboard renders that kind as a
+notice rather than a control — the employer's own wording shown verbatim,
+beside a line saying plainly that ApplyBot does not tick anything like it
+and that there is nothing to answer here. Resume is disabled on any job
+carrying one of these rows, with its own reason explaining that resuming
+would only ask the same thing again. So: the question is still reachable
+on the dashboard — not "unreachable" — it simply no longer reads as
+something a stored answer could resolve.
 
 Consistent with the never-attest decision above; the defect was in the
 sentence, not the behaviour. Found by the `fable` reviewer of `fbf4c11` and
