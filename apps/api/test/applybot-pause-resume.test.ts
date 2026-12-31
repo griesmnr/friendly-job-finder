@@ -1354,7 +1354,20 @@ describe("a pause moves the application to needs_action, and a resume moves it b
     expect(await getCurrentApplicationStatus(applicationId)).toBe("backlog");
   });
 
-  it("a second pause on the same application (a different job, after an abandon) does not duplicate the needs_action entry", async () => {
+  // --------------------------------------------------------------------------
+  // Renamed and rewritten after `opus` review round 2 (ticket 483bb56):
+  // abandon used to leave the application STRANDED at 'needs_action' with
+  // no job behind it at all (see abandonApplyJob's own doc comment for the
+  // reproduced shape). Now that abandon restores 'backlog' exactly like
+  // resume does, "pause, abandon, pause again" is no longer one continuous
+  // episode that must not duplicate its row -- it is two SEPARATE episodes,
+  // each bracketed by its own restore, and each is correctly entitled to
+  // its own needs_action row. The old name/assertion ("still exactly one
+  // needs_action row") described the stranding bug, not the fix. The
+  // still-true duplicate-prevention case moved to the next test below,
+  // which uses a row abandon is NOT allowed to touch at all.
+  // --------------------------------------------------------------------------
+  it("abandon restores 'backlog' when it clears a row ApplyBot wrote, and a later job on the same application starts a fresh episode", async () => {
     const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
     const claimed = await claimOne();
     expect(
@@ -1362,11 +1375,12 @@ describe("a pause moves the application to needs_action, and a resume moves it b
     ).toBe("paused");
     expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
 
-    // Abandon the paused job (does not touch the application's status --
-    // see abandonApplyJob's own doc comment) and enqueue a fresh one for
-    // the SAME application. Nothing here calls resumeApplyJob, so the
-    // application never leaves 'needs_action' between the two pauses.
+    // THE FIX: abandon clears its own needs_action row back to 'backlog',
+    // the same restore value and the same guard resumeApplyJob uses --
+    // see abandonApplyJob's doc comment. No more stranding.
     expect((await abandonApplyJob(userId, jobId)).kind).toBe("abandoned");
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("backlog");
+
     const second = await enqueueApplyJob(userId, applicationId);
     if (second.kind !== "enqueued") {
       throw new Error(`expected a second job to enqueue, got ${second.kind}`);
@@ -1383,10 +1397,66 @@ describe("a pause moves the application to needs_action, and a resume moves it b
       ]),
     ).toBe("paused");
 
-    // Still exactly one needs_action row: backlog, then one needs_action --
-    // not two.
+    // Four real events, not a duplicate of any one of them: the initial
+    // backlog, the first pause's needs_action, abandon's restore back to
+    // backlog, and the second job's own (new) needs_action.
+    const after = await getApplicationStatusHistory(applicationId);
+    expect(after.map((event) => event.status)).toEqual([
+      "backlog",
+      "needs_action",
+      "backlog",
+      "needs_action",
+    ]);
+    expect(after.every((event) => event.source === "applybot" || event.source === "search")).toBe(
+      true,
+    );
+  });
+
+  it("a second pause attempt does not duplicate a 'needs_action' row that is not ApplyBot's to clear, even across an abandon", async () => {
+    const { jobId, userId, applicationId } = await makeJobWithBacklogStatus();
+    // A manual (tracker-import) needs_action row -- see the test above
+    // this block for the full scenario this mirrors. Neither pause nor
+    // abandon may touch it: pause because it is not eligible to write
+    // over an existing needs_action, and abandon because its guard
+    // (identical to resumeApplyJob's) only clears a row sourced
+    // 'applybot'.
+    await addStatusEvent({ applicationId, status: "needs_action", source: "manual" });
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+
+    const claimed = await claimOne();
+    expect(claimed.id).toBe(jobId);
+    expect(
+      await pauseApplyJobForQuestions(claimed.id, claimed.leaseId, "Needs an answer", ONE_QUESTION),
+    ).toBe("paused");
+    expect((await getApplicationStatusHistory(applicationId)).map((event) => event.status)).toEqual(
+      ["backlog", "needs_action"],
+    );
+
+    expect((await abandonApplyJob(userId, jobId)).kind).toBe("abandoned");
+    // Not restored: this needs_action row is 'manual', not 'applybot'.
+    expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
+
+    const second = await enqueueApplyJob(userId, applicationId);
+    if (second.kind !== "enqueued") {
+      throw new Error(`expected a second job to enqueue, got ${second.kind}`);
+    }
+    const reclaimed = await claimOne();
+    expect(reclaimed.id).toBe(second.job.id);
+    expect(
+      await pauseApplyJobForQuestions(reclaimed.id, reclaimed.leaseId, "Still needs an answer", [
+        {
+          questionText: "What is your notice period?",
+          controlKind: "text",
+          kind: "field",
+        },
+      ]),
+    ).toBe("paused");
+
+    // Still exactly the original two rows: backlog, then the one manual
+    // needs_action -- never duplicated, never touched.
     const after = await getApplicationStatusHistory(applicationId);
     expect(after.map((event) => event.status)).toEqual(["backlog", "needs_action"]);
+    expect(after[after.length - 1].source).toBe("manual");
   });
 
   it("does not overwrite a user-set 'not_interested' status", async () => {

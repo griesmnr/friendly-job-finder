@@ -1825,30 +1825,82 @@ export const ABANDONED_REASON =
  * scope, "Out"): the record of what ApplyBot asked and decided stays,
  * exactly as it is after any other terminal transition. Only the job row
  * moves.
+ *
+ * THE APPLICATION-STATUS SIDE OF AN ABANDON (ticket 483bb56, `opus` review
+ * round 2). Abandon is the SECOND of exactly two exits from `needs_human` --
+ * resumeApplyJob is the first, and its guard already restores `backlog`
+ * when it clears a row this module wrote. Before this fix, abandon moved
+ * the JOB to `cancelled` and never touched the APPLICATION at all, so a
+ * pause-authored `needs_action` row simply stayed there forever: the user
+ * presses "End this application", the job is gone, and the status column
+ * still reads "Needs your input" with no job behind it to answer. Found by
+ * `opus`'s review and reproduced here before fixing (same shape its repro
+ * found: `[{"status":"backlog","source":"search"},
+ * {"status":"needs_action","source":"applybot"}]`, job `cancelled`,
+ * status stuck at `needs_action`).
+ *
+ * THE GUARD IS IDENTICAL TO resumeApplyJob's, for the identical reason:
+ * only clear a `needs_action` row this module itself wrote --
+ * `current === "needs_action" && currentSource === APPLYBOT_STATUS_SOURCE`.
+ * A `manual`-sourced `needs_action` row (scripts/import-tracker.ts's
+ * `need` mapping) must be left alone here exactly as resumeApplyJob leaves
+ * it alone -- abandoning a job sitting under one of those rows is not a
+ * reason to touch a status Nicole set by hand.
+ *
+ * Wrapped in a transaction with the job-row UPDATE for the same reason
+ * pauseApplyJobForQuestions's and resumeApplyJob's writes each share one:
+ * an abandon that moves the job but not the application is exactly the
+ * half-written state this ticket exists to rule out.
+ *
+ * OUT OF SCOPE, DELIBERATELY: the COPY on the "End this application"
+ * button itself -- ticket `23ac101` is the separate problem that the
+ * button can read as withdrawing an application the user has, in the
+ * meantime, actually applied to by hand. This fix is only the STATUS
+ * write; it does not touch, and should not be read as resolving, that
+ * copy question.
  */
 export async function abandonApplyJob(
   userId: string,
   jobId: string,
 ): Promise<AbandonApplyJobOutcome> {
-  const result = await getPool().query<ApplyJobRow>(
-    `UPDATE applybot_jobs
-     SET status = 'cancelled',
-         finished_at = now(),
-         error = $4,
-         lease_id = NULL,
-         heartbeat_at = NULL
-     WHERE id = $1
-       AND user_id = $2
-       AND status = 'needs_human'
-       AND phase = ANY ($3::text[])
-       AND submit_attempted_at IS NULL
-     RETURNING ${JOB_COLUMNS}`,
-    [jobId, userId, [...PRE_SUBMIT_PHASES], ABANDONED_REASON],
-  );
-  if (result.rows.length === 0) {
-    return { kind: "not-abandonable" };
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<ApplyJobRow>(
+      `UPDATE applybot_jobs
+       SET status = 'cancelled',
+           finished_at = now(),
+           error = $4,
+           lease_id = NULL,
+           heartbeat_at = NULL
+       WHERE id = $1
+         AND user_id = $2
+         AND status = 'needs_human'
+         AND phase = ANY ($3::text[])
+         AND submit_attempted_at IS NULL
+       RETURNING ${JOB_COLUMNS}`,
+      [jobId, userId, [...PRE_SUBMIT_PHASES], ABANDONED_REASON],
+    );
+    if (result.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { kind: "not-abandonable" };
+    }
+    const job = mapJobRow(result.rows[0]);
+    await writeApplyBotStatusEvent(
+      client,
+      job.applicationId,
+      APPLYBOT_PAUSE_ELIGIBLE_STATUS,
+      (current, currentSource) =>
+        current === "needs_action" && currentSource === APPLYBOT_STATUS_SOURCE,
+    );
+    await client.query("COMMIT");
+    return { kind: "abandoned", job };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
   }
-  return { kind: "abandoned", job: mapJobRow(result.rows[0]) };
 }
 
 export async function findApplyJob(jobId: string): Promise<ApplyJob | null> {
