@@ -1461,27 +1461,85 @@ describe("fill, against a real page", () => {
     expect((error as Error).message).toMatch(/no longer there/);
   });
 
-  it("TICKET 988c9c9: refuses a TAILORED resume by name, before asking the resumes table for a row that cannot be in it", async () => {
-    // Since 988c9c9 a user's answer to the resume question is consumed, and
-    // one option they can answer with is the file tailored for this posting
-    // (Nicole's own preference, `a98738f` option 4). ApplyBot CANNOT ATTACH
-    // THAT FILE YET -- `loadResumeFile` reads the `resumes` table and a
-    // `tailored_resumes.id` is not in it -- and building the attachment is
-    // out of that ticket's scope.
+  it("TICKET `a15cda7`: ATTACHES a TAILORED resume, asking for it by its own id space and nothing else", async () => {
+    // WHAT THIS REPLACED, because the deletion is the fix and a reader should
+    // not have to go to git for it: until `a15cda7` this test asserted the
+    // opposite -- that `fill` REFUSED a `tailored:`-prefixed id by name,
+    // "before asking the resumes table for a row that cannot be in it". The
+    // refusal was honest about a real gap (`loadResumeFile` resolved only
+    // `resumes.id`) and it fired in the worst possible place: at the resume
+    // control, which `fill` reaches in INVENTORY ORDER, i.e. after the user's
+    // name and email were already in the employer's live page.
     //
-    // What IS in scope is that the gap says its own name. Without the guard
-    // the prefixed id reaches `findResumeFileForUser`, which either fails to
-    // parse it as a uuid or misses and reports "no longer there" -- a
-    // sentence about the wrong thing. Asserting that `loadResumeFile` was
-    // never reached is what distinguishes the guard from that miss.
+    // WHAT IS PINNED NOW, and the second half is what stops the id spaces
+    // being quietly merged by a future edit to THIS file:
+    //
+    //   - the tailored file is attached, with its own name, and the job
+    //     reaches the end of `fill` (`{ kind: "filled" }`, i.e. the submit
+    //     boundary, which is `submit`'s to cross);
+    //   - `fill` asked for it by the PREFIXED id, verbatim. This module does
+    //     not know which table an id lives in and must not learn: stripping
+    //     the prefix here, or routing on it here, would put the id-space
+    //     rule in a second place. ./index.ts owns it, and
+    //     test/applybot-tailored-resume-attach.test.ts pins that it resolves
+    //     against real rows.
     await page.goto(`${server.origin}/fillable`);
     const prepared = await prepare(page);
-    const asked: string[] = [];
+    const asked: { userId: string; applicationId: string; resumeId: string }[] = [];
+    const tailoredId = "tailored:00000000-0000-4000-8000-00000000000b";
     const deps: SubmissionDependencies = {
       ...testDeps(),
-      async loadResumeFile(_userId: string, resumeId: string) {
-        asked.push(resumeId);
-        return { fileName: SENTINEL_RESUME_NAME, contentType: DOCX, bytes: SENTINEL_RESUME_BYTES };
+      async loadResumeFile(job, resumeId: string) {
+        asked.push({ userId: job.userId, applicationId: job.applicationId, resumeId });
+        return {
+          fileName: "invented-tailored.docx",
+          contentType: DOCX,
+          bytes: Buffer.from("PK invented tailored docx fixture"),
+        };
+      },
+    };
+    const outcome = await createFillStep({ deps })(page, prepared.job, {
+      ...prepared,
+      resume: {
+        resumeId: tailoredId,
+        fileName: "invented-tailored.docx",
+        contentType: DOCX,
+      },
+    });
+
+    expect(outcome).toEqual({ kind: "filled" });
+    // THE PREFIX SURVIVED THE TRIP, and the loader was given the job's own
+    // user AND application -- a `tailored_resumes` row belongs to an
+    // application, so the second one is what makes resolving it possible at
+    // all.
+    expect(asked).toEqual([
+      {
+        userId: prepared.job.userId,
+        applicationId: prepared.job.applicationId,
+        resumeId: tailoredId,
+      },
+    ]);
+    // And the file is really on the control, under the TAILORED name rather
+    // than this file's sentinel base-resume one.
+    const attached = (await page.evaluate(
+      "document.getElementById('resume').files[0].name",
+    )) as string;
+    expect(attached).toBe("invented-tailored.docx");
+    expect(attached).not.toBe(SENTINEL_RESUME_NAME);
+  });
+
+  it("TICKET `a15cda7`: stops on a TAILORED resume that has gone, with the SAME sentence as a base one", async () => {
+    // The one refusal still reachable at attach time, and it is not
+    // tailored-specific: the row vanished between `plan` and `fill`. The
+    // point of this test is that the sentence does not special-case the id
+    // space -- a user does not need to know which table her file was in --
+    // and that the capability refusal that used to live here is gone.
+    await page.goto(`${server.origin}/fillable`);
+    const prepared = await prepare(page);
+    const deps: SubmissionDependencies = {
+      ...testDeps(),
+      async loadResumeFile() {
+        return null;
       },
     };
     const error = await createFillStep({ deps })(page, prepared.job, {
@@ -1494,12 +1552,10 @@ describe("fill, against a real page", () => {
     }).catch((err: unknown) => err);
 
     expect(error).toBeInstanceOf(ControlNotOperableError);
-    expect((error as Error).message).toMatch(/tailored for this job yet/);
-    // The guard fired BEFORE the lookup, so the wrong table was never asked.
-    expect(asked).toEqual([]);
-    // And nothing was attached.
-    const attachedCount = await page.evaluate("document.getElementById('resume').files.length");
-    expect(attachedCount).toBe(0);
+    expect((error as Error).message).toMatch(/no longer there/);
+    // The retired sentence, named so a revert reintroducing the guard fails
+    // here rather than silently passing.
+    expect((error as Error).message).not.toMatch(/tailored for this job yet/);
   });
 
   it("refuses to click a submit button that moved while the form was being filled", async () => {
