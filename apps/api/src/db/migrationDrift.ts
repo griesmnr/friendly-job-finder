@@ -102,6 +102,16 @@ export async function getAppliedMigrationNames(
   }
 }
 
+/**
+ * Narrow on purpose: must match the SPECIFIC undefined_table SQLSTATE, not
+ * merely "has a code property" -- a real pg DatabaseError always carries a
+ * code (42501 insufficient_privilege, 53300 too_many_connections, 57P01
+ * admin_shutdown, 08006 connection_failure, ...), and any of those getting
+ * swallowed into the same bucket as "no table yet" would misreport a real
+ * outage as a brand-new, never-migrated database. See this file's own
+ * tests (migration-drift.test.ts) for a coded-but-not-42P01 error pinning
+ * this exact narrowness.
+ */
 function isUndefinedTableError(err: unknown): boolean {
   return (
     typeof err === "object" &&
@@ -212,17 +222,31 @@ export const MIGRATION_DRIFT_PROBE_TIMEOUT_MS = 2_000;
  *
  *   - `null`   -- COULD NOT DETERMINE. The pool was unreachable, the
  *                 getter threw, the query failed for a reason other than
- *                 "no migrations table yet", or the probe did not finish
- *                 within `timeoutMs`. Must never be read as "current" --
- *                 that is exactly the silent-false-negative this ticket
- *                 exists to avoid, see this function's own tests.
+ *                 "no migrations table yet", the migrations directory
+ *                 couldn't be read, or the probe did not finish within
+ *                 `timeoutMs`. Must never be read as "current" -- that is
+ *                 exactly the silent-false-negative this ticket exists to
+ *                 avoid, see this function's own tests.
  *   - `[]`     -- CHECKED, and every migration file on disk has an applied
- *                 row (or the migrations table doesn't exist yet, i.e. a
- *                 brand-new database about to run its first migrate:up --
- *                 see checkMigrationDrift's own doc comment for why that
- *                 case is "nothing to report", not drift).
+ *                 row.
  *   - `[...]`  -- CHECKED, and these migration file names have no applied
- *                 row. Named, not just counted -- see checkMigrationDrift.
+ *                 row. Named, not just counted. This INCLUDES the case
+ *                 where the migrations table doesn't exist at all: that is
+ *                 every file on disk, named, not `[]`. A missing table with
+ *                 real migration files present is real, maximal drift --
+ *                 exactly the state a fresh clone or a dropped Postgres
+ *                 volume reaches with no PM in the loop, and exactly the
+ *                 state in which every feature this app has 500s with
+ *                 `relation ... does not exist` (this ticket's own
+ *                 incident). checkMigrationDrift collapses that case into
+ *                 the same "nothing to report" bucket it uses for a
+ *                 genuinely current database, which is the right call for
+ *                 logMigrationDriftWarning's startup log (silence there is
+ *                 cheap) but WRONG for this field, which README.md
+ *                 documents as the authoritative "is this database
+ *                 current" signal -- so this function calls
+ *                 getAppliedMigrationNames directly instead of reusing
+ *                 checkMigrationDrift, and never maps "no table" to `[]`.
  *
  * Never throws, and bounded the same way src/health/db-check.ts's
  * checkDatabaseHealth is: raced against an explicit timer rather than
@@ -257,8 +281,24 @@ export async function probeMigrationDrift(
   // Never rejects: any failure of the check itself (not "drift found",
   // which is a normal result) resolves to `null` ("could not determine")
   // instead of propagating into the Promise.race below.
-  const probed: Promise<string[] | null> = checkMigrationDrift(pool, migrationsDir, options)
-    .then((result) => (result === null ? [] : result.missing))
+  //
+  // Calls getAppliedMigrationNames directly rather than checkMigrationDrift
+  // -- see this function's own doc comment above for why: checkMigrationDrift
+  // treats "no pgmigrations table" as nothing-to-report, which would
+  // silently collapse real, maximal drift into `[]`, the value README.md
+  // defines as "current".
+  const probed: Promise<string[] | null> = getAppliedMigrationNames(pool, options)
+    .then((applied) => {
+      const expected = listMigrationFileNames(migrationsDir);
+      if (applied === null) {
+        // No migrations table at all: nothing has ever been applied, so
+        // every file on disk is pending. Named explicitly, not `[]` --
+        // see the doc comment above.
+        return expected;
+      }
+      const appliedNames = new Set(applied);
+      return expected.filter((name) => !appliedNames.has(name));
+    })
     .catch(() => null);
 
   try {

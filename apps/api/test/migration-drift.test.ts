@@ -97,6 +97,17 @@ describe("getAppliedMigrationNames (fake pool, no real DB)", () => {
     );
   });
 
+  it("propagates a REAL pg error that carries a 'code' other than 42P01 (undefined_table) -- pins isUndefinedTableError's narrowness against a mutant that widens the check to 'any error with a code property'", async () => {
+    const pool = fakePool(async () => {
+      throw Object.assign(new Error("permission denied for relation pgmigrations"), {
+        code: "42501", // insufficient_privilege -- a real SQLSTATE, not undefined_table
+      });
+    });
+    await expect(getAppliedMigrationNames(pool)).rejects.toThrow(
+      "permission denied for relation pgmigrations",
+    );
+  });
+
   it("honors a schema-qualified migrationsTable override", async () => {
     const seen: string[] = [];
     const pool = fakePool(async (sql) => {
@@ -283,12 +294,14 @@ describe("probeMigrationDrift (fake pool, no real DB) (ticket 9e93d4b)", () => {
     await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toEqual([missingOne]);
   });
 
-  it("resolves to [] (checked, nothing to report) when the migrations table doesn't exist yet -- a brand-new database", async () => {
+  it("resolves to EVERY migration file on disk, by name -- never [] -- when the migrations table doesn't exist yet: a brand-new/never-migrated database with real files on disk is real, maximal drift, not 'current' (ticket 9e93d4b fix 1)", async () => {
+    const allNames = listMigrationFileNames(migrationsDir);
+    expect(allNames.length).toBeGreaterThan(0);
     const pool = fakePool(async () => {
       throw undefinedTableError();
     });
 
-    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toEqual([]);
+    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toEqual(allNames);
   });
 
   it("resolves to null (could not determine) when the getter itself throws -- never reads this as 'current'", async () => {
@@ -302,6 +315,16 @@ describe("probeMigrationDrift (fake pool, no real DB) (ticket 9e93d4b)", () => {
   it("resolves to null (could not determine), not an error and not [], when the query fails for a real reason", async () => {
     const pool = fakePool(async () => {
       throw new Error("connection terminated unexpectedly");
+    });
+
+    await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toBeNull();
+  });
+
+  it("resolves to null -- never [] and never every file on disk -- when the query fails with a REAL pg error carrying a 'code' other than 42P01: pins isUndefinedTableError's narrowness end to end, since a mutant widening the check to 'any error with a code' would wrongly treat this as the never-migrated case and report every file as pending instead of propagating 'could not determine'", async () => {
+    const pool = fakePool(async () => {
+      throw Object.assign(new Error('too many connections for role "jobsearch"'), {
+        code: "53300", // too_many_connections -- a real SQLSTATE, not undefined_table
+      });
     });
 
     await expect(probeMigrationDrift(() => pool, migrationsDir)).resolves.toBeNull();

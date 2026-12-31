@@ -67,6 +67,25 @@ function restorePostgresEnv(): void {
   }
 }
 
+/**
+ * `readPostgresConfig()` sets neither `connectionTimeoutMillis` nor
+ * `query_timeout` -- unlike src/db/client.ts's `getPool()`, which sets
+ * both. This file's two admin `Client`s (below) use `readPostgresConfig()`
+ * directly, so without an explicit override their `connect()` has NO
+ * bound at all and is at the mercy of whatever vitest hook timeout happens
+ * to be wrapping it. Measured under eight concurrent vitest processes on
+ * this machine: the `afterAll` hook (DROP DATABASE) timed out at 30000ms
+ * with no pg error at all -- a hang, not a failure -- while the identical
+ * file in isolation passed in under two seconds. Bounding the connect
+ * phase turns that silent hang into a clear, fast pg connection error
+ * instead, well inside vitest's own hook timeout. Deliberately a SEPARATE,
+ * shorter bound from `getPool()`'s own `POSTGRES_CONNECT_TIMEOUT_MS`
+ * (src/db/client.ts) -- this is a disposable-admin-connection-for-a-test
+ * concern, not the application's real connection pool, and does not need
+ * that constant's production-sized budget.
+ */
+const ADMIN_CLIENT_CONNECT_TIMEOUT_MS = 10_000;
+
 describe("GET /health migrationDrift against the suite's own (fully current) database (ticket 9e93d4b)", () => {
   it("reports [] -- checked, nothing to name -- when the database is fully migrated", async () => {
     const app = buildApp({ logger: false });
@@ -92,8 +111,13 @@ describe("GET /health migrationDrift against a real database left one migration 
     // Connects to the already-configured per-run test database (an
     // existing, reachable database is required to issue CREATE DATABASE
     // at all) purely as an admin connection -- nothing is read or written
-    // in it.
-    const admin = new Client(readPostgresConfig());
+    // in it. Bounded (see ADMIN_CLIENT_CONNECT_TIMEOUT_MS above) so a
+    // contended machine produces a fast pg error instead of hanging until
+    // vitest's own hook timeout fires.
+    const admin = new Client({
+      ...readPostgresConfig(),
+      connectionTimeoutMillis: ADMIN_CLIENT_CONNECT_TIMEOUT_MS,
+    });
     await admin.connect();
     try {
       await admin.query(`CREATE DATABASE "${THROWAWAY_DB}"`);
@@ -134,7 +158,10 @@ describe("GET /health migrationDrift against a real database left one migration 
   });
 
   afterAll(async () => {
-    const admin = new Client(readPostgresConfig());
+    const admin = new Client({
+      ...readPostgresConfig(),
+      connectionTimeoutMillis: ADMIN_CLIENT_CONNECT_TIMEOUT_MS,
+    });
     await admin.connect();
     try {
       await admin.query(`DROP DATABASE IF EXISTS "${THROWAWAY_DB}" WITH (FORCE)`);
