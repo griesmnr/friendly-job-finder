@@ -320,7 +320,7 @@ async function makeJob(jobUrl: string | null): Promise<{
     role: "Engineer",
     jobUrl,
   });
-  const outcome = await enqueueApplyJob(user.id, app.id);
+  const outcome = await enqueueApplyJob(user.id, app.id, "user");
   if (outcome.kind !== "enqueued") {
     throw new Error(`expected enqueued, got ${outcome.kind}`);
   }
@@ -576,7 +576,7 @@ describe("a worker SIGKILLed AT the submit boundary", () => {
 
     // The user cannot re-queue THAT application while its outcome is
     // unknown -- a second click would be the same double application.
-    const again = await enqueueApplyJob(userId, applicationId);
+    const again = await enqueueApplyJob(userId, applicationId, "user");
     expect(again.kind).toBe("needs-human");
     if (again.kind === "needs-human") {
       expect(again.job.id).toBe(jobId);
@@ -592,7 +592,7 @@ describe("a worker SIGKILLed AT the submit boundary", () => {
       role: "Engineer",
       jobUrl: `${server.origin}/page/other`,
     });
-    const otherOutcome = await enqueueApplyJob(userId, otherApp.id);
+    const otherOutcome = await enqueueApplyJob(userId, otherApp.id, "user");
     expect(otherOutcome.kind).toBe("enqueued");
     const otherJobId = otherOutcome.kind === "enqueued" ? otherOutcome.job.id : "";
     await waitFor(
@@ -682,7 +682,7 @@ describe("a worker SIGKILLed with a REAL submit in flight (ticket 98c9697)", () 
     expect((await requireJob(jobId)).attempts).toBe(1);
 
     // And the user cannot start a second one while the outcome is unknown.
-    const again = await enqueueApplyJob(userId, applicationId);
+    const again = await enqueueApplyJob(userId, applicationId, "user");
     expect(again.kind).toBe("needs-human");
   }, 300_000);
 });

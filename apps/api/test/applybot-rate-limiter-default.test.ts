@@ -63,6 +63,7 @@ function fakeJob(id: string, jobUrl: string): ClaimedApplyJob {
     leaseId: `lease-${id}`,
     attempt: 1,
     jobUrl,
+    origin: "user",
   };
 }
 

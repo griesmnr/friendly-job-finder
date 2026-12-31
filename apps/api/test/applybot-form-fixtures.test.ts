@@ -69,7 +69,7 @@ async function makeUserWithApplication(
 }
 
 async function enqueuedJob(userId: string, applicationId: string): Promise<ApplyJob> {
-  const outcome = await enqueueApplyJob(userId, applicationId);
+  const outcome = await enqueueApplyJob(userId, applicationId, "user");
   if (outcome.kind !== "enqueued") throw new Error(`expected enqueued, got ${outcome.kind}`);
   return outcome.job;
 }

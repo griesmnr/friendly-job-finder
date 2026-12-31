@@ -100,7 +100,7 @@ async function makeUser(options: {
     role: "Engineer",
     jobUrl: options.jobUrl,
   });
-  const outcome = await enqueueApplyJob(user.id, application.id);
+  const outcome = await enqueueApplyJob(user.id, application.id, "user");
   if (outcome.kind !== "enqueued") throw new Error(`expected enqueued, got ${outcome.kind}`);
   return { userId: user.id, applicationId: application.id, jobId: outcome.job.id };
 }

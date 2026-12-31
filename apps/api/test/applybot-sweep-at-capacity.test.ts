@@ -103,6 +103,7 @@ const FAKE_JOB: ClaimedApplyJob = {
   leaseId: "44444444-4444-4444-4444-444444444444",
   attempt: 1,
   jobUrl: "https://example.com/job",
+  origin: "user",
 };
 
 // Tiny but valid: the constructor refuses abandonedAfterMs under

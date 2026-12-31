@@ -232,10 +232,14 @@ export interface SubmitStepOptions {
  * answers `automate` for every destination that is not `never`
  * (../ats/policy.ts), because Nicole reversed the prepare-only posture and
  * accepted the flagging risk in her own words. **AND AS OF 2026-12-31
- * (`ca53c77`) THE PRESENCE GATE IS GONE TOO**: `userPresence` was the
- * constant `"absent"` in ./index.ts and is now `"present"`, because Nicole
+ * (`ca53c77`) THE PRESENCE GATE IS OPEN FOR A ROW THE USER PRESSED FOR**:
+ * `userPresence` was the constant `"absent"` in ./index.ts and is now read
+ * per job from the row's own `origin` (ticket `a492791`), because Nicole
  * decided presence is the user's own press -- the queue or Resume gesture
- * that put the row here.
+ * that put the row here. This sentence read "is now `"present"`" full
+ * stop, which was true of `ca53c77`'s constant and one row-class too
+ * generous: a row from the operator CLI `scripts/applybot-enqueue.ts` has
+ * no press behind it and never reaches this function at all.
  *
  * SO NOTHING STANDS BETWEEN THIS FUNCTION AND A REAL EMPLOYER EXCEPT THE
  * THINGS MEANT TO. The user's own `submission_mode` (a `prep_only` user's

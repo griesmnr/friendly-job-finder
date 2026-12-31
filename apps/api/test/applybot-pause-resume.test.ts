@@ -112,7 +112,7 @@ async function makeJob(): Promise<Fixture> {
     role: "Engineer",
     jobUrl: `https://example.com/${counter}`,
   });
-  const outcome = await enqueueApplyJob(user.id, app.id);
+  const outcome = await enqueueApplyJob(user.id, app.id, "user");
   if (outcome.kind !== "enqueued") {
     throw new Error(`expected enqueued, got ${outcome.kind}`);
   }
@@ -275,7 +275,7 @@ describe("a submitted job is unrequeueable -- by the database, not by the applic
     // that would still be true if all of the above were only convention --
     // so it is asserted last, not first.
     expect(await resumeApplyJob(userId, jobId)).toEqual({ kind: "not-resumable" });
-    expect((await enqueueApplyJob(userId, applicationId)).kind).toBe("needs-human");
+    expect((await enqueueApplyJob(userId, applicationId, "user")).kind).toBe("needs-human");
     expect(await claimNextApplyJob()).toBeNull();
   });
 
@@ -844,7 +844,7 @@ describe("abandonApplyJob's predicate", () => {
     // THE ACCEPTANCE CRITERION: #7's ACTIVE_STATUSES no longer sees this
     // row, so the application can be queued again -- asserted against the
     // real enqueue path, not assumed from the status value alone.
-    const reenqueued = await enqueueApplyJob(userId, applicationId);
+    const reenqueued = await enqueueApplyJob(userId, applicationId, "user");
     expect(reenqueued.kind).toBe("enqueued");
     expect(reenqueued.kind === "enqueued" ? reenqueued.job.id : null).not.toBe(jobId);
   });
@@ -1381,7 +1381,7 @@ describe("a pause moves the application to needs_action, and a resume moves it b
     expect((await abandonApplyJob(userId, jobId)).kind).toBe("abandoned");
     expect(await getCurrentApplicationStatus(applicationId)).toBe("backlog");
 
-    const second = await enqueueApplyJob(userId, applicationId);
+    const second = await enqueueApplyJob(userId, applicationId, "user");
     if (second.kind !== "enqueued") {
       throw new Error(`expected a second job to enqueue, got ${second.kind}`);
     }
@@ -1436,7 +1436,7 @@ describe("a pause moves the application to needs_action, and a resume moves it b
     // Not restored: this needs_action row is 'manual', not 'applybot'.
     expect(await getCurrentApplicationStatus(applicationId)).toBe("needs_action");
 
-    const second = await enqueueApplyJob(userId, applicationId);
+    const second = await enqueueApplyJob(userId, applicationId, "user");
     if (second.kind !== "enqueued") {
       throw new Error(`expected a second job to enqueue, got ${second.kind}`);
     }

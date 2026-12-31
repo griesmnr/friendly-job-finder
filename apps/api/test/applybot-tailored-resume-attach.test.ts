@@ -216,7 +216,7 @@ async function makeFixture(options: {
     offeredEditsCeilingScore: null,
   });
   if (tailored === null) throw new Error("fixture: insertCurrentTailoredResume returned null");
-  const outcome = await enqueueApplyJob(user.id, application.id);
+  const outcome = await enqueueApplyJob(user.id, application.id, "user");
   if (outcome.kind !== "enqueued") throw new Error(`expected enqueued, got ${outcome.kind}`);
   return {
     userId: user.id,

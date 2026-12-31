@@ -1,5 +1,6 @@
 import { type ApplyBotSubmitObservation, MAX_ANNUAL_SALARY_USD } from "@friendly-job-finder/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { destinationPolicy } from "../src/applybot/ats/policy.js";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
@@ -8,6 +9,7 @@ import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/ma
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import {
   type ApplyJob,
+  type ApplyJobOrigin,
   enqueueApplyJob,
   findApplyJob,
   listApplyJobQuestions,
@@ -28,8 +30,17 @@ import type {
   SubmissionDependencies,
 } from "../src/applybot/submission/types.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
-import { createApplication, createUser, upsertApplicationPreferences } from "../src/db/queries.js";
+import {
+  createAnonymousResumeUpload,
+  createApplication,
+  createSession,
+  createUser,
+  linkResumeToUser,
+  upsertApplicationPreferences,
+} from "../src/db/queries.js";
 import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
 import {
   type FixtureRoute,
@@ -107,6 +118,13 @@ let emailCounter = 0;
 async function makeJob(options: {
   jobUrl: string;
   submissionMode: "prep_only" | "submit_on_behalf";
+  /**
+   * Which caller this row is pretending to have come from (`a492791`).
+   * Defaults to `"user"` -- a signed-in press -- because that is what every
+   * test in this file was written against; `"operator"` is the CLI row that
+   * must never reach the fill phase.
+   */
+  origin?: ApplyJobOrigin;
 }): Promise<{ userId: string; jobId: string }> {
   emailCounter++;
   const user = await createUser(`applybot-submit-${emailCounter}@example.com`);
@@ -124,7 +142,7 @@ async function makeJob(options: {
     role: "Engineer",
     jobUrl: options.jobUrl,
   });
-  const outcome = await enqueueApplyJob(user.id, application.id);
+  const outcome = await enqueueApplyJob(user.id, application.id, options.origin ?? "user");
   if (outcome.kind !== "enqueued") throw new Error(`expected enqueued, got ${outcome.kind}`);
   return { userId: user.id, jobId: outcome.job.id };
 }
@@ -418,6 +436,161 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     }
   }, 180_000);
 
+  // ========================================================================
+  // TICKET `a492791`: THE OPERATOR CLI CANNOT CAUSE A SUBMISSION.
+  //
+  // These two tests are one claim with two halves, and the second half is
+  // the one that costs something if it is wrong. Half one: a row
+  // `scripts/applybot-enqueue.ts` created does not fill and does not submit.
+  // Half two: a row the AUTHENTICATED ROUTE created still does both, all
+  // the way from an HTTP request. A guard that only satisfies the first is
+  // satisfied by deleting ApplyBot.
+  //
+  // BOTH RUN WITH PRODUCTION'S OWN `userPresence` -- neither passes the
+  // `userPresence` option to `submissionFor`, so the only thing deciding
+  // either outcome is `buildSubmissionDependencies` reading
+  // `job.origin` off the claimed row. Substituting a presence value here
+  // would make these tests pass with the hazard wide open.
+  // ========================================================================
+
+  it("`a492791`: an operator-enqueued job for a submit_on_behalf user fills nothing and submits nothing", async () => {
+    // THE HAZARD THIS TICKET CLOSED, as behaviour. Everything about this job
+    // says "submit it": the mode is `submit_on_behalf`, a `submit` step
+    // exists, the policy is permissive, and the form has a real submit
+    // control. The ONLY difference from the submitting test at the top of
+    // this file is that the row was inserted with `origin: "operator"` --
+    // `pnpm applybot:enqueue <userId> <applicationId>`, somebody typing a
+    // user's id at a command line with no press behind it.
+    //
+    // PINNED AT THE BOUNDARY, NOT AT THE CLI. A test that asserted the
+    // script refuses would prove only that the script refuses; this one
+    // proves that the ROW cannot submit, which is what also holds for the
+    // second script somebody writes next month. The two assertions that
+    // carry it are `submitAttemptedAt` still NULL and ZERO POSTs recorded
+    // by the fixture server -- nothing typed into anybody's form, measured
+    // off the wire rather than inferred from a status.
+    const jobUrl = `${server.origin}/accepted`;
+    const { jobId } = await makeJob({
+      jobUrl,
+      submissionMode: "submit_on_behalf",
+      origin: "operator",
+    });
+    const before = server.requestsTo("POST", "/submit/accepted").length;
+    const running = worker(
+      submissionFor({ submissionMode: "submit_on_behalf", declareEndpoint: true }),
+    );
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+
+      // Same shape as every other refusal: `succeeded` at phase
+      // `navigating`, not `failed` and not `needs_human`. There is nothing
+      // for the user to answer -- this job was never theirs to answer for --
+      // and a pause would hold the one-active-per-application slot against
+      // a real press.
+      expect(job.status).toBe("succeeded");
+      expect(job.phase).toBe("navigating");
+      expect(job.submitAttemptedAt).toBeNull();
+      expect(server.requestsTo("POST", "/submit/accepted").length - before).toBe(0);
+
+      // AND THE RECORDED REASON IS THE PRESENCE ONE, not the mode or the
+      // policy. The distinction matters: a refusal recorded as
+      // `submission_mode` would be claiming the user chose prepare-only,
+      // which is false -- this user chose `submit_on_behalf` and this run
+      // still refused.
+      const plan = await findApplyJobPlan(jobId);
+      expect(plan?.fillPermission).toMatchObject({
+        permitted: false,
+        source: "user_not_present",
+      });
+      // The plan is still recorded, which is what makes the script useful
+      // at all: ApplyBot read the form and wrote down what it would answer.
+      expect(plan?.plan.entries.length).toBeGreaterThan(0);
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+
+  it("`a492791`: a job from the authenticated route still fills and submits -- POST /applications/:id/applybot-jobs, end to end", async () => {
+    // THE REGRESSION A BLUNT GUARD CAUSES, pinned so that a blunt guard
+    // cannot pass. This is the path that matters and the only one Nicole
+    // ever uses: a signed-in press of "Apply with ApplyBot".
+    //
+    // It goes through the REAL ROUTE rather than calling `enqueueApplyJob`
+    // like the rest of this file, because the route's `"user"` argument is
+    // the single thing in the codebase that asserts a press happened. A
+    // test that enqueued directly would pin the worker's behaviour given a
+    // `'user'` row while leaving the route free to stop producing one --
+    // which is exactly how a guard at the wrong layer breaks the button and
+    // keeps the suite green.
+    emailCounter++;
+    const email = `applybot-route-submit-${emailCounter}@example.com`;
+    const user = await createUser(email);
+    await upsertApplicationPreferences(user.id, {
+      ...DEFAULT_APPLICATION_PREFERENCES,
+      firstName: "Testy",
+      lastName: "Fixture",
+      email,
+      authorizedToWorkInUs: true,
+      submissionMode: "submit_on_behalf",
+    });
+    const token = generateToken();
+    await createSession({
+      userId: user.id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    // `requireResume` guards this route, so the press is only reachable for
+    // a user who has uploaded one -- same fixture shape as
+    // test/applications.test.ts's `signInAs`.
+    await createAnonymousResumeUpload({
+      correlationTokenHash: `test-resume-for-${user.id}`,
+      fileName: "resume.pdf",
+      contentType: "application/pdf",
+      fileBytes: Buffer.from("test resume bytes"),
+    });
+    await linkResumeToUser(`test-resume-for-${user.id}`, user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: `Route Co ${emailCounter}`,
+      role: "Engineer",
+      jobUrl: `${server.origin}/accepted`,
+    });
+
+    const app = buildApp({ logger: false });
+    const response = await app.inject({
+      method: "POST",
+      url: `/applications/${application.id}/applybot-jobs`,
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(response.statusCode).toBe(201);
+    const { jobId } = response.json() as { status: string; jobId: string };
+
+    const before = server.requestsTo("POST", "/submit/accepted").length;
+    const running = worker(
+      submissionFor({ submissionMode: "submit_on_behalf", declareEndpoint: true }),
+    );
+    running.start();
+    try {
+      const job = await waitForFinished(jobId);
+
+      expect(job.status).toBe("succeeded");
+      expect(job.phase).toBe("submitted");
+      expect(job.submitAttemptedAt).not.toBeNull();
+      expect(job.error).toBeNull();
+      // THE WHOLE POINT, measured off the wire: the button's job really did
+      // reach the employer's form, exactly once, carrying the user's own
+      // answers.
+      expect(server.requestsTo("POST", "/submit/accepted").length - before).toBe(1);
+      const sent = server.lastRequest("POST", "/submit/accepted");
+      expect(Object.keys(sent?.fields ?? {}).sort()).toEqual(["email", "first_name", "last_name"]);
+      const plan = await findApplyJobPlan(jobId);
+      expect(plan?.fillPermission).toEqual({ permitted: true });
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+
   it("does not start the fill phase when the user is not there (Nicole, 2026-12-29)", async () => {
     // Her decision, as behaviour: "Only when you're there." The capability
     // IS the full three -- the mode is submit_on_behalf and a `submit`
@@ -512,45 +685,48 @@ describe("what production's own dependencies permit", () => {
     expect(production.maxAnnualSalaryUsd).toBe(MAX_ANNUAL_SALARY_USD);
   });
 
-  it("ships `userPresence` as present -- the last gate, opened on purpose", async () => {
-    // THE SINGLE LINE THIS TICKET (`ca53c77`) EXISTS TO CHANGE, pinned by
-    // value rather than by prose. It read `"absent"` until 2026-12-31 and
-    // the test above it read "so the fill phase never starts unattended".
+  it("answers `userPresence` from the row's own origin -- present for a press, absent for the operator CLI", async () => {
+    // THE SINGLE LINE `ca53c77` EXISTED TO CHANGE, pinned by value rather
+    // than by prose -- and `a492791` has since made it a FUNCTION of the
+    // row. What this test asserted until 2026-12-31 was that production
+    // answers `"present"` for ANY claimed job, with the comment "every row
+    // this worker can claim exists because somebody asked for it:
+    // `applybot_jobs` has ONE `INSERT` (`enqueueApplyJob`) with two callers
+    // -- the authenticated 'Apply with ApplyBot' route and the operator CLI
+    // `scripts/applybot-enqueue.ts`". Both halves of that were true. The
+    // conclusion drawn from them was not: those two callers are exactly
+    // where "the user" and "whoever asked" come apart, and with the fill
+    // gate open a row the CLI created was claimed, filled and SUBMITTED to
+    // a real employer on the named user's behalf with nobody having pressed
+    // anything. The enumeration was right and the constant it justified was
+    // one caller too generous.
     //
-    // Nicole's reason is not that presence stopped mattering, it is that
-    // she defined it: "I think resume is the presence signal, and we should
-    // have it queue and run again when somebody hits resume" (`8452607`).
-    // Every row this worker can claim exists because somebody asked for
-    // it: `applybot_jobs` has ONE `INSERT` (`enqueueApplyJob`) with two
-    // callers -- the authenticated "Apply with ApplyBot" route and the
-    // operator CLI `scripts/applybot-enqueue.ts` -- while Resume
-    // (`resumeApplyJob`) and the lease sweep only UPDATE an existing row
-    // back to `queued`, inserting no `applybot_jobs` row. So "the user
-    // asked for this run"
-    // is a property of how the row came to exist, not an observation of a
-    // human at a screen. See `userPresence` in src/applybot/submission/
-    // index.ts for the full enumeration, which the `fable` review of this
-    // ticket corrected: Resume does not enqueue.
+    // So `applybot_jobs.origin` (migration 1799700000000) now records which
+    // caller inserted the row, `claimNextApplyJob` reads it in the same
+    // locked statement, and this is the mapping -- the whole of this
+    // ticket's behaviour change, in two assertions.
     //
-    // WHAT A FAILURE HERE MEANS, IN EITHER DIRECTION. Flipping this back to
-    // `"absent"` silently restores the state in which a `submit_on_behalf`
-    // job reads a real form, records `user_not_present` and succeeds having
-    // typed nothing -- the "job that silently did nothing" `fbf4c11`'s
-    // implementer raised. Leaving it `"present"` is a live capability: a
-    // real form filled and a real submit button pressed. Neither is a
-    // default to be arrived at by accident, which is why the value is
-    // asserted here, next to the submit code, instead of being inferred
-    // from the permission tests in applybot-plan-and-fill.test.ts.
+    // WHAT A FAILURE HERE MEANS, IN EITHER DIRECTION. Making the first
+    // assertion fail breaks the product: a real press stops filling and the
+    // user watches a job succeed having typed nothing, which is the "job
+    // that silently did nothing" `fbf4c11`'s implementer raised. Making the
+    // SECOND one fail reopens the hazard: `pnpm applybot:enqueue`, or any
+    // script written after it, submits a real application for a user who
+    // pressed nothing. Neither is a default to be arrived at by accident,
+    // which is why both are asserted here, next to the submit code, rather
+    // than inferred from the permission tests in
+    // applybot-plan-and-fill.test.ts.
     const production = buildSubmissionDependencies({ fieldMapper: disabledFieldMapper });
-    expect(
-      await production.userPresence({
-        id: "00000000-0000-4000-8000-000000000001",
-        userId: "00000000-0000-4000-8000-000000000002",
-        applicationId: "00000000-0000-4000-8000-000000000003",
-        leaseId: "00000000-0000-4000-8000-000000000004",
-        attempt: 1,
-        jobUrl: null,
-      }),
-    ).toBe("present");
+    const claimed = (origin: "user" | "operator") => ({
+      id: "00000000-0000-4000-8000-000000000001",
+      userId: "00000000-0000-4000-8000-000000000002",
+      applicationId: "00000000-0000-4000-8000-000000000003",
+      leaseId: "00000000-0000-4000-8000-000000000004",
+      attempt: 1,
+      jobUrl: null,
+      origin,
+    });
+    expect(await production.userPresence(claimed("user"))).toBe("present");
+    expect(await production.userPresence(claimed("operator"))).toBe("absent");
   });
 });

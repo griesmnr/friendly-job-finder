@@ -677,7 +677,16 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
         return badRequest(reply, "invalid_id", "id must be a valid application id.");
       }
 
-      const outcome = await enqueueApplyJob(user.id, request.params.id);
+      // `"user"` -- THE ONLY PLACE IN THIS CODEBASE THAT PASSES IT (ticket
+      // `a492791`). It asserts that a signed-in human pressed "Apply with
+      // ApplyBot" on their own application, and that assertion is what lets
+      // the claimed row reach the fill phase and press a real employer's
+      // submit button (src/applybot/submission/index.ts's `userPresence`).
+      // Only a request carrying a session can honestly make it: `user.id`
+      // here is `request.authUser`, established by the `requireSession`
+      // preHandler above, not a string somebody typed. Anything that is not
+      // a request -- a script, a backfill, a scheduler -- is `"operator"`.
+      const outcome = await enqueueApplyJob(user.id, request.params.id, "user");
 
       if (outcome.kind === "not-found") {
         // Deliberately the same response whether the id simply doesn't exist

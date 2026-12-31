@@ -72,7 +72,7 @@ async function makeJob(): Promise<Fixture> {
     role: "Engineer",
     jobUrl: `https://example.com/${counter}`,
   });
-  const outcome = await enqueueApplyJob(user.id, app.id);
+  const outcome = await enqueueApplyJob(user.id, app.id, "user");
   if (outcome.kind !== "enqueued") {
     throw new Error(`expected enqueued, got ${outcome.kind}`);
   }
@@ -192,7 +192,7 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
       role: "Engineer",
       jobUrl: `https://example.com/${counter}`,
     });
-    const enqueuedB = await enqueueApplyJob(fixtureA.userId, appB.id);
+    const enqueuedB = await enqueueApplyJob(fixtureA.userId, appB.id, "user");
     if (enqueuedB.kind !== "enqueued") throw new Error("expected enqueued");
     const claimedB = await claimNextApplyJob();
     if (claimedB === null) throw new Error("expected a second claimable job");
@@ -743,6 +743,7 @@ describe("GET /applybot/jobs/needs-input", () => {
         leaseId,
         attempt: 1,
         jobUrl: "https://example.com/1",
+        origin: "user",
       },
       fakePlan("https://example.com/1/apply"),
     );
@@ -1345,7 +1346,7 @@ describe("POST /applybot/jobs/:jobId/abandon", () => {
 
     // The acceptance criterion: child #7's ACTIVE_STATUSES no longer sees
     // this application as having an active job.
-    const reenqueued = await enqueueApplyJob(fixture.userId, fixture.applicationId);
+    const reenqueued = await enqueueApplyJob(fixture.userId, fixture.applicationId, "user");
     expect(reenqueued.kind).toBe("enqueued");
   });
 

@@ -1633,6 +1633,29 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
     expect(job?.applicationId).toBe(application.id);
     expect(job?.userId).toBe(user.id);
     expect(job?.status).toBe("queued");
+
+    // AND THE ROW IS MARKED `origin = 'user'` (ticket `a492791`), read
+    // straight out of the column because `ApplyJob` deliberately does not
+    // carry it. This is the ONE thing that lets the worker fill this form
+    // and press a real employer's submit button: `buildSubmissionDependencies`'s
+    // `userPresence` answers `"absent"` for any other value, so a row that
+    // came out `'operator'` here would prepare-only and Nicole's press would
+    // silently do nothing.
+    //
+    // WHY HERE, when test/applybot-submit-worker.test.ts already pins the
+    // same thing end to end: that test is a 180-second Chromium run against
+    // a fixture server, and it was the only thing in the suite that failed
+    // when the route's argument was mutated to `"operator"`. This is a
+    // one-second SQL assertion that catches the identical mutant through a
+    // completely different path -- no browser, no worker, no fixture
+    // server. The ticket's second acceptance criterion ("the authenticated
+    // route still works exactly as today") is the regression a blunt guard
+    // causes, and one pin for it was one too few.
+    const origin = await pool.query<{ origin: string }>(
+      "SELECT origin FROM applybot_jobs WHERE id = $1",
+      [body.jobId],
+    );
+    expect(origin.rows[0]?.origin).toBe("user");
   });
 
   it("pressing the button twice does not create a second job -- the SAME jobId comes back, and exactly one row exists", async () => {
@@ -1683,7 +1706,7 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
       company: "Gamma LLC",
       role: "Analyst",
     });
-    const enqueued = await enqueueApplyJob(user.id, application.id);
+    const enqueued = await enqueueApplyJob(user.id, application.id, "user");
     if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
     const claimed = await claimNextApplyJob();
     if (claimed === null || claimed.id !== enqueued.job.id) {
@@ -1716,7 +1739,7 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
       company: "Delta Co",
       role: "Designer",
     });
-    const enqueued = await enqueueApplyJob(user.id, application.id);
+    const enqueued = await enqueueApplyJob(user.id, application.id, "user");
     if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
     const claimed = await claimNextApplyJob();
     if (claimed === null || claimed.id !== enqueued.job.id) {
@@ -1776,7 +1799,7 @@ describe("POST /applications/:id/applybot-jobs (ticket b3235ef, ApplyBot child #
       company: "Epsilon Co",
       role: "Recruiter",
     });
-    const enqueued = await enqueueApplyJob(user.id, application.id);
+    const enqueued = await enqueueApplyJob(user.id, application.id, "user");
     if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
     const claimed = await claimNextApplyJob();
     if (claimed === null || claimed.id !== enqueued.job.id) {
@@ -1952,7 +1975,7 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     // 1. toStick: enqueue, claim, pause -- frees the per-user running slot
     //    again once it leaves 'running' for 'needs_human'.
     const toStick = await createApplication({ userId: user.id, company: "C", role: "3" });
-    const stuckEnqueued = await enqueueApplyJob(user.id, toStick.id);
+    const stuckEnqueued = await enqueueApplyJob(user.id, toStick.id, "user");
     if (stuckEnqueued.kind !== "enqueued") throw new Error("expected enqueued");
     const claimedStuck = await claimNextApplyJob();
     if (claimedStuck === null || claimedStuck.id !== stuckEnqueued.job.id) {
@@ -1969,7 +1992,7 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     // 2. toRun: enqueue, claim -- it's the only queued job for this user
     //    right now, so this is the one that ends up 'running'.
     const toRun = await createApplication({ userId: user.id, company: "B", role: "2" });
-    const runEnqueued = await enqueueApplyJob(user.id, toRun.id);
+    const runEnqueued = await enqueueApplyJob(user.id, toRun.id, "user");
     if (runEnqueued.kind !== "enqueued") throw new Error("expected enqueued");
     const claimedToRun = await claimNextApplyJob();
     if (claimedToRun === null || claimedToRun.id !== runEnqueued.job.id) {
@@ -1979,12 +2002,12 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     // 3. queuedOnly: enqueue only, never claimed -- created last so no
     //    claim call above could ever have picked it up instead.
     const queuedOnly = await createApplication({ userId: user.id, company: "A", role: "1" });
-    await enqueueApplyJob(user.id, queuedOnly.id);
+    await enqueueApplyJob(user.id, queuedOnly.id, "user");
 
     // Another user's own queued job must never be counted here.
     const other = await createUser("queue-other-user@example.com");
     const otherApp = await createApplication({ userId: other.id, company: "D", role: "4" });
-    await enqueueApplyJob(other.id, otherApp.id);
+    await enqueueApplyJob(other.id, otherApp.id, "user");
 
     const response = await app.inject({
       method: "GET",
@@ -2027,7 +2050,7 @@ describe("GET /applybot/jobs/queue (ticket b3235ef, ApplyBot child #7)", () => {
     const token = await signInAs(user.id);
     const application = await createApplication({ userId: user.id, company: "Z", role: "9" });
 
-    const enqueued = await enqueueApplyJob(user.id, application.id);
+    const enqueued = await enqueueApplyJob(user.id, application.id, "user");
     if (enqueued.kind !== "enqueued") throw new Error("expected enqueued");
     const claimed = await claimNextApplyJob();
     if (claimed === null || claimed.id !== enqueued.job.id) {
@@ -2065,7 +2088,7 @@ describe("GET /applybot/jobs/queue applicationIds (ticket c7b29e1)", () => {
       company: "Untouched Co",
       role: "2",
     });
-    await enqueueApplyJob(user.id, queued.id);
+    await enqueueApplyJob(user.id, queued.id, "user");
 
     const response = await app.inject({
       method: "GET",
@@ -2098,9 +2121,9 @@ describe("GET /applybot/jobs/queue applicationIds (ticket c7b29e1)", () => {
     const first = await createApplication({ userId: user.id, company: "A", role: "1" });
     const second = await createApplication({ userId: user.id, company: "B", role: "2" });
     const third = await createApplication({ userId: user.id, company: "C", role: "3" });
-    await enqueueApplyJob(user.id, first.id);
-    await enqueueApplyJob(user.id, second.id);
-    await enqueueApplyJob(user.id, third.id);
+    await enqueueApplyJob(user.id, first.id, "user");
+    await enqueueApplyJob(user.id, second.id, "user");
+    await enqueueApplyJob(user.id, third.id, "user");
 
     const response = await app.inject({
       method: "GET",
@@ -2167,7 +2190,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
 
   /** enqueue -> `queued`. */
   async function queueFor(userId: string, applicationId: string): Promise<string> {
-    const enqueued = await enqueueApplyJob(userId, applicationId);
+    const enqueued = await enqueueApplyJob(userId, applicationId, "user");
     if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
     return enqueued.job.id;
   }
@@ -2362,7 +2385,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
 
     // Not merely "reported as free": actually free. A second job really can
     // be created, which is what makes the enabled button honest.
-    const again = await enqueueApplyJob(user.id, application.id);
+    const again = await enqueueApplyJob(user.id, application.id, "user");
     expect(again.kind).toBe("enqueued");
   });
 
@@ -2387,7 +2410,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     expect((await findApplyJob(job.id))?.status).toBe("cancelled");
 
     expect((await readOnlyApplication(app, token, application.id)).activeApplyBotJob).toBeNull();
-    const again = await enqueueApplyJob(user.id, application.id);
+    const again = await enqueueApplyJob(user.id, application.id, "user");
     expect(again.kind).toBe("enqueued");
   });
 
@@ -2512,7 +2535,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
       company: "Ownership Fixture Co",
       role: "Engineer",
     });
-    const enqueued = await enqueueApplyJob(theirs.id, theirApplication.id);
+    const enqueued = await enqueueApplyJob(theirs.id, theirApplication.id, "user");
     if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
 
     // The control: for its real owner the SAME id and the SAME row do come
