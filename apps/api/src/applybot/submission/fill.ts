@@ -480,6 +480,16 @@ async function attachResume(
   // `submit_on_behalf` user on an allowlisted destination with the user
   // present, and AUTOMATE_ALLOWLIST is empty. It is here so that whichever
   // of those gates opens first does not open onto a misleading error.
+  //
+  // THE EMPTY ALLOWLIST IS THE WHOLE OF THAT ARGUMENT -- NOT "prepare_only
+  // is the only live mode", which is a premise this project RETIRED on
+  // 2026-12-27 (`a98738f` comment #2: Nicole reversed the prepare-only
+  // posture in `fbf4c11`; ApplyBot is to fill, and to submit under
+  // submit-on-behalf). Resting an unreachability claim on the mode would be
+  // resting it on something already false. `AUTOMATE_ALLOWLIST = []` is
+  // what actually holds, it is pinned by ../ats/policy.ts's own test, and
+  // allowlisting one destination is the single edit that makes this guard
+  // live.
   if (chosen.resumeId.startsWith(TAILORED_RESUME_OPTION_VALUE_PREFIX)) {
     throw new ControlNotOperableError(
       control.controlId,

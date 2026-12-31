@@ -219,13 +219,37 @@ function PlanSummary({
  *     chain is that `17f7bf2` and `988c9c9` must not land before each
  *     other; a render-time collapse is coupled to neither.
  *
- * KEEPS THE EARLIEST OCCURRENCE, which is a deliberate choice and not an
- * accident of iteration order: `listApplyJobQuestions` orders by `ordinal`
- * and `pauseApplyJobForQuestions` CONTINUES the numbering on each new pause,
- * so the earliest row is the oldest ask. Keeping it means the question's
- * `id` -- which is what `drafts` is keyed by and what "Save answers" writes
- * to -- does not change when a later pause appends another duplicate, so a
- * refetch cannot silently move the user's typing onto a different row.
+ * KEEPS THE LATEST OCCURRENCE -- CHANGED FROM THE EARLIEST BY TICKET
+ * 988c9c9, and the reason is a measured loop, not tidiness.
+ *
+ * 6dbe783 kept the EARLIEST row so the question `id` that `drafts` is keyed
+ * by, and that "Save answers" writes to, would not move when a later pause
+ * appended another duplicate. That was self-consistent while NOTHING read
+ * an answer back. It stopped being consistent the moment `chooseResume`
+ * started reading one, because the server's reader takes the LAST answered
+ * row and resolves it against the options AS THEY ARE NOW. Earliest-wins
+ * display plus latest-wins reading is a cycle, and the `fable` review of
+ * 988c9c9 walked it:
+ *
+ *   answer `tailored:t1` -> re-tailor, so t2 supersedes t1 -> Resume -> the
+ *   re-ask appends row 2 with FRESH options -> the card still shows row 1's
+ *   STALE options, whose only tailored value is `t1` -> Save writes row 1 ->
+ *   the reader finds row 1's answer stale -> asks again. $0.22-$0.24 a lap,
+ *   and the only exit is picking a base resume -- i.e. the loop traps
+ *   exactly the option Nicole said she wants (`a98738f` option 4).
+ *
+ * One of the two rules had to give, and it is this one: the row the user
+ * sees must be the row the server will read, with the options the server
+ * will resolve against. Keeping the latest gives all three at once.
+ *
+ * THE DRAFT KEY MOVES WITH IT, deliberately. `drafts` is keyed by the
+ * rendered row's id, so the kept row changing means "Save answers" writes to
+ * the newest row -- which is the one the reader consults. The property
+ * 6dbe783 wanted from earliest-wins (a refetch not moving the user's typing
+ * onto a different row) is preserved differently: `seedDrafts` carries the
+ * group's most recent answer onto the kept row, so a refetch that appends a
+ * duplicate shows the same answer on the row that now counts, rather than
+ * stranding it on a row the card no longer renders.
  *
  * MATCHES ON `questionText` ALONE. Within one job that is the question's
  * identity: the same employer control asked twice produces the same
@@ -233,47 +257,29 @@ function PlanSummary({
  * deliberately does not compare `options` as well -- a re-ask whose option
  * list has legitimately changed (a resume uploaded since the first ask) is
  * still the same question, and showing it twice because the lists differ
- * would be the defect this exists to remove.
+ * would be the defect this exists to remove. That is also why keeping the
+ * LATEST is the version that works: the whole point of a re-ask is that its
+ * option list is the current one.
+ *
+ * ORDER IS THE FIRST OCCURRENCE'S, not the kept row's. A question that has
+ * been asked twice does not jump down the card past questions asked after
+ * it the first time; only its CONTENT is replaced by the newer row.
  */
 function collapseRepeatedQuestions(
   questions: readonly ApplyBotPausedQuestionResponse[],
 ): ApplyBotPausedQuestionResponse[] {
-  const seen = new Set<string>();
+  const indexByText = new Map<string, number>();
   const kept: ApplyBotPausedQuestionResponse[] = [];
   for (const question of questions) {
-    if (seen.has(question.questionText)) continue;
-    seen.add(question.questionText);
-    kept.push(question);
+    const seenAt = indexByText.get(question.questionText);
+    if (seenAt === undefined) {
+      indexByText.set(question.questionText, kept.length);
+      kept.push(question);
+      continue;
+    }
+    kept[seenAt] = question;
   }
   return kept;
-}
-
-/**
- * True when pressing Resume on this pause CANNOT resolve it -- the third
- * pause category, *answerable but not yet actionable* (ticket 6dbe783; see
- * `notYetActionable`'s comment in shared for what the server means by it
- * and `isNotYetActionableQuestion` in apps/api for where the rule lives).
- *
- * WHAT A PRESS COSTS WHEN THIS IS TRUE, which is why the button is withheld
- * rather than merely re-styled: the worker re-navigates and re-plans, which
- * is one `applybot_field_mapping` call -- 107,100 input tokens, measured at
- * $0.22-$0.24 -- and then stops at the identical question, verified
- * byte-identical by hash on two live rows. Two presses were roughly half of
- * ApplyBot's lifetime spend. The attempt cap does not save the user either:
- * `resumeApplyJob` decrements `attempts` while the claim re-increments it,
- * on purpose, so `MAX_APPLY_JOB_ATTEMPTS` never bites on a resume loop.
- *
- * `some`, NOT `every` -- the money argument decides this. The next run
- * stops at the FIRST question it cannot get past, so one not-yet-actionable
- * question among several makes the whole press futile, not a fraction of
- * it. No pause mixes the two kinds today (apps/api's submission/plan.ts
- * returns the resume choice as its pause's only question), so this cannot
- * currently withhold Resume from a pause that has something resolvable in
- * it; if one ever does, withholding is still the honest answer, because the
- * press would still be paid for and still end up back here.
- */
-function resumeCannotResolve(questions: readonly ApplyBotPausedQuestionResponse[]): boolean {
-  return questions.some((question) => question.notYetActionable);
 }
 
 /** A draft answer per question, keyed by questionId, scoped to one job. */
@@ -284,11 +290,27 @@ function isBlankDraft(value: string | string[] | undefined): boolean {
   return Array.isArray(value) ? value.length === 0 : value.trim().length === 0;
 }
 
-/** Seeds a job's drafts from whatever it has already answered, so a reopened section shows the user's own prior answer rather than a blank box. */
+/**
+ * Seeds a job's drafts from whatever it has already answered, so a reopened
+ * section shows the user's own prior answer rather than a blank box.
+ *
+ * KEYED TO THE ROWS THAT RENDER (ticket 988c9c9). It seeds the COLLAPSED
+ * list, not every row: a draft on a row the card does not render is a draft
+ * "Save answers" would still write -- onto a duplicate the server's reader
+ * will not consult -- which is half of the loop `collapseRepeatedQuestions`
+ * above describes. Within a duplicate group the MOST RECENT non-null answer
+ * wins and lands on the kept (latest) row, so she still sees what she last
+ * said, on the row that now counts.
+ */
 function seedDrafts(job: ApplyBotPausedJobResponse): AnswerDrafts {
-  const drafts: AnswerDrafts = {};
+  const latestAnswerByText = new Map<string, string | string[]>();
   for (const question of job.questions) {
-    if (question.answer !== null) drafts[question.id] = question.answer;
+    if (question.answer !== null) latestAnswerByText.set(question.questionText, question.answer);
+  }
+  const drafts: AnswerDrafts = {};
+  for (const question of collapseRepeatedQuestions(job.questions)) {
+    const answer = latestAnswerByText.get(question.questionText);
+    if (answer !== undefined) drafts[question.id] = answer;
   }
   return drafts;
 }
@@ -671,12 +693,11 @@ export function ApplyBotNeedsInputSection({
       <CardContent className="flex flex-col divide-y divide-border p-0">
         {state.jobs.map((job) => {
           const isOpen = expanded[job.jobId] === true;
-          // Ticket 6dbe783: both of these are derived once per job and used
-          // by everything below -- the collapsed list is what renders, so
-          // the plan summary's "already shown as a question" set and the
-          // futility check are computed from the same list the user sees.
+          // Ticket 6dbe783: derived once per job and used by everything
+          // below -- the collapsed list is what renders, so the plan
+          // summary's "already shown as a question" set is computed from the
+          // same list the user sees.
           const questions = collapseRepeatedQuestions(job.questions);
-          const cannotResume = resumeCannotResolve(questions);
           return (
             <div
               key={job.jobId}
@@ -797,44 +818,20 @@ export function ApplyBotNeedsInputSection({
                     </p>
                   ) : null}
 
-                  {/*
-                    TICKET 6dbe783 -- the card says WHY, rather than only
-                    greying a button. The sentence is deliberately about
-                    what the NEXT RUN would do, not about our schedule: a
-                    user who is told "not supported yet" learns nothing
-                    actionable, while one told "it would stop here again"
-                    knows both why Resume is off and what to do instead.
-                    It does not promise that saving will later be used --
-                    that is `988c9c9`'s to deliver and claiming it now
-                    would be the confident-false-success this chain's
-                    ordering constraint exists to prevent.
-                  */}
-                  {cannotResume ? (
-                    <p
-                      data-testid={`applybot-resume-unavailable-${job.jobId}`}
-                      className="text-sm text-muted-foreground"
-                    >
-                      ApplyBot can't act on this answer yet, so resuming would re-run this
-                      application, cost the same again, and stop at this same question. Save your
-                      answer here, then open the application to finish it yourself.
-                    </p>
-                  ) : null}
-
                   <div className="flex items-center gap-2">
                     {/*
-                      THE PRIMARY ACTION FOLLOWS THE TRUTH ABOUT THIS PAUSE
-                      (ticket 6dbe783). Resume shipped as the primary-styled
-                      button with "Save answers" outlined beside it, which
-                      is the right emphasis for a pause Resume can resolve
-                      and exactly backwards for one it cannot. On a
-                      not-yet-actionable pause the two swap: saving the
-                      answer is the only non-destructive thing that is not
-                      futile, so it takes the primary styling.
+                      TICKET 988c9c9: back to the shipped emphasis, outlined
+                      beside a primary Resume. 6dbe783 swapped these two for
+                      the resume-choice pause, on the true-at-the-time
+                      grounds that Resume could not resolve it -- it can
+                      now, so Resume is the primary action again and the
+                      swap, its disable, and the paragraph above it are all
+                      deleted rather than made conditional on nothing.
                     */}
                     <Button
                       type="button"
                       size="sm"
-                      variant={cannotResume ? "default" : "outline"}
+                      variant="outline"
                       data-testid={`applybot-save-answers-${job.jobId}`}
                       disabled={saving[job.jobId] === true}
                       onClick={() => handleSaveAnswers(job.jobId)}
@@ -842,29 +839,23 @@ export function ApplyBotNeedsInputSection({
                       {saving[job.jobId] === true ? "Saving…" : "Save answers"}
                     </Button>
                     {/*
-                      DISABLED, NOT REMOVED, when the pause is
-                      not-yet-actionable. `disabled` is the ONE mechanism
-                      that stops the spend -- there is deliberately no
-                      second guard inside `handleResume`, because two
-                      mechanisms mean either one can be deleted with the
-                      suite still green, which is the mutation gap this
-                      ticket was told to close rather than reproduce.
-                      Removing the button entirely would also have worked
-                      for the money and was rejected on product grounds:
-                      `c378554` is the complaint that "End this
-                      application" appears where it does not belong, and
-                      silently dropping the one non-destructive exit while
-                      leaving the destructive one is the shape of fixing
-                      one of those two by breaking the other. A visible,
-                      explained, inert Resume says "this cannot help here";
-                      an absent one says nothing at all.
+                      TICKET 988c9c9: `cannotResume` is gone from this
+                      button's `disabled`, because the condition behind it
+                      is gone. 6dbe783 disabled Resume on the resume-choice
+                      pause because nothing read the answer back, so a press
+                      bought a second identical question and another
+                      $0.22-$0.24 field-mapping call. `chooseResume` reads
+                      the answer now, so a press on an ANSWERED resume
+                      choice gets the job past the question -- which is the
+                      one thing Resume is for. `disabled` is back to the
+                      in-flight guard alone.
                     */}
                     <Button
                       type="button"
                       size="sm"
-                      variant={cannotResume ? "outline" : "default"}
+                      variant="default"
                       data-testid={`applybot-resume-${job.jobId}`}
-                      disabled={resuming[job.jobId] === true || cannotResume}
+                      disabled={resuming[job.jobId] === true}
                       onClick={() => handleResume(job.jobId)}
                     >
                       {resuming[job.jobId] === true ? "Resuming…" : "Resume"}
