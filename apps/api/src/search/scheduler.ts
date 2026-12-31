@@ -248,7 +248,7 @@ async function buildScoringTargets(
   } catch (err) {
     app.log.warn(
       { userId, ...describeResumeFetchError(err) },
-      "failed to fetch resume bytes for match-scoring; scoring is disabled for this search run only",
+      "failed to fetch resume bytes for match-scoring; scoring is disabled for this dispatch only (a search run or a save, not every future one)",
     );
     return [];
   }
@@ -526,10 +526,29 @@ export function createSearchScheduler(
    *
    * ONE SWEEP PER USER AT A TIME -- see `sweepInFlight`'s own comment.
    * A second run finishing while this user's sweep is still going skips
-   * its own sweep entirely rather than queueing one: the sweep is driven
-   * by a query over current state, so the in-flight one will already pick
-   * up anything the skipped one would have, and anything it misses is
-   * found by the next run's.
+   * its own sweep entirely rather than queueing one.
+   *
+   * CORRECTED 2026-12-30 (fable review of ticket 8c8a3f8; the defect itself
+   * is filed separately as ticket 67a845d, deliberately not fixed here).
+   * This comment used to justify the skip with: "the sweep is driven by a
+   * query over current state, so the in-flight one will already pick up
+   * anything the skipped one would have." THAT CLAUSE IS FALSE, and is
+   * retired here rather than deleted -- a reader who only sees the correct
+   * half would otherwise re-derive the same wrong conclusion from the code.
+   * A sweep queries ONCE, at its start, and then awaits the pairs that
+   * single query returned; "current state" meant current as of that query,
+   * not continuously. Measured against the real scheduler: two real search
+   * runs, the second's sweep skipped by this very guard while the first's
+   * was still in flight, and a row that became eligible in the gap between
+   * them got zero score rows out of either run -- it had to wait for a
+   * third. See scoreApplicationOnSave's own doc comment below for why the
+   * save path does NOT share this guard, for exactly this reason: a save
+   * has no next run to fall back on.
+   *
+   * The clause that DOES survive: anything a sweep misses is found by the
+   * NEXT run's sweep, because that one re-queries from scratch rather than
+   * resuming this one. The loss this guard accepts is bounded to one run's
+   * worth of delay, not permanent.
    */
   function sweep(userId: string, scoring: readonly ScoringTarget[], runStartedAt: Date): void {
     if (sweepInFlight.has(userId)) return;
@@ -545,6 +564,11 @@ export function createSearchScheduler(
       ...(deps.missingScoreSweepCap === undefined ? {} : { cap: deps.missingScoreSweepCap }),
       onScoringDispatched: trackScoringCall,
     })
+      // PURE BELT, UNTESTED (fable review of ticket 8c8a3f8, 2026-12-30):
+      // sweepMissingScores already swallows and logs its own failures, so
+      // removing only this .catch survives the suite -- same as
+      // scoreApplicationOnSave's own .catch above. Acceptable; recorded so
+      // it reads as a deliberate redundancy rather than an unverified one.
       .catch((err) => {
         app.log.warn({ userId, ...describeError(err) }, "re-score sweep failed unexpectedly");
       })
@@ -634,6 +658,14 @@ export function createSearchScheduler(
       // would be a process-level unhandled rejection rather than a caught
       // error -- and it must never reach the save, which has already
       // answered 200 by the time this runs.
+      //
+      // PURE BELT, UNTESTED (fable review of ticket 8c8a3f8, 2026-12-30).
+      // Neither buildScoringTargets nor sweepMissingScores actually throws
+      // -- both already swallow and log their own failures -- so removing
+      // only this .catch survives the suite. Acceptable, and the same is
+      // true of sweep()'s own .catch below: recorded here so a reader does
+      // not have to wonder whether either is load-bearing or just assume
+      // it is because it's there.
       .catch((err) => {
         app.log.warn(
           { userId, applicationId, ...describeError(err) },

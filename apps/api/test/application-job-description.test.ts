@@ -1402,6 +1402,60 @@ describe("PUT /applications/:id/job-description -- IT SCHEDULES THE SCORING (tic
     await waitUntil(async () => (await scoreRowCount(applicationId)) === 1, "the score row");
   });
 
+  /**
+   * FABLE REVIEW OF THIS TICKET: the save path's own comment claims its
+   * scoring calls are drained through `trackScoringCall` on shutdown, same
+   * as a search run's and a post-run sweep's -- and nothing in this file
+   * pinned it. Dropping `onScoringDispatched: trackScoringCall` from
+   * `scoreApplicationOnSave` (src/search/scheduler.ts) survived every other
+   * test here, because every one of them waits for the score row by
+   * polling, never by racing `app.close()` against it. A shutdown-order
+   * regression is exactly the invisible-until-production class: the save
+   * still answers 200, the row still eventually appears under normal
+   * conditions, and only a graceful shutdown landing in the gap would ever
+   * show the difference -- by silently dropping an in-flight write instead
+   * of waiting for it.
+   *
+   * Shape: start a save-path scoring call against a GATED client, call
+   * app.close(), and prove it is still pending while the gate stays shut --
+   * only then open the gate and let it resolve.
+   */
+  it("app.close() waits for a save-path scoring call to settle -- not just for ones dispatched by a search run or its post-run sweep", async () => {
+    const fake = fakeScoringClient(true);
+    const app = newScoringApp(fake.client);
+    const user = await createUser("on-save-shutdown-drain@example.com");
+    const cookie = await signIn(user.id);
+    const applicationId = await importedApplication(user.id);
+    await checkTheResume(user.id);
+
+    expect((await putDescription(app, cookie, applicationId, FIXTURE_JD)).statusCode).toBe(200);
+    await waitUntil(() => fake.active() === 1, "the save-path call to reach the held client");
+    expect(await scoreRowCount(applicationId)).toBe(0);
+
+    const closed = app.close();
+    // The gate is still shut. If onScoringDispatched were dropped from the
+    // save path, nothing would be tracking this call at all and close()
+    // would resolve right now, regardless. Race it against a timer to prove
+    // it has NOT resolved -- not merely "has not resolved yet by the time we
+    // happened to check".
+    const STILL_PENDING = Symbol("still pending");
+    const outcome = await Promise.race([
+      closed.then(() => "closed" as const),
+      new Promise((resolve) => setTimeout(() => resolve(STILL_PENDING), 200)),
+    ]);
+    expect(outcome).toBe(STILL_PENDING);
+    expect(await scoreRowCount(applicationId)).toBe(0);
+
+    fake.open();
+    await closed;
+
+    // The INSTANT close() resolves, the write must already be visible --
+    // not "eventually, if you poll a little longer after this" -- same
+    // exactness search-scheduler.test.ts's drain tests pin for the other
+    // two dispatchers.
+    expect(await scoreRowCount(applicationId)).toBe(1);
+  }, 10_000);
+
   it("makes ONE call per CHECKED RESUME and not one more -- and cannot reach the user's other unscored applications", async () => {
     const fake = fakeScoringClient(false);
     const app = newScoringApp(fake.client);
