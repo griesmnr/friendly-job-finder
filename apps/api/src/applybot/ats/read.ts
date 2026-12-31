@@ -41,15 +41,21 @@ export interface AtsPageContext {
  * the override exists for exactly one reason, named here so it is not
  * mistaken for a configuration seam:
  *
- * `AUTOMATE_ALLOWLIST` is deliberately EMPTY and a test pins it empty, so
- * there is no destination in this repo that `plan` will permit filling --
- * which is the product fact §7.3 states and not an unfinished seam. But
- * ticket 98c9697 (child #8) has to prove that the worker DOES reach
- * `submit` for a `submit_on_behalf` job whose policy permits it, and
- * "prove reachability with a test-only policy override rather than by
- * changing the shipped table" is that ticket's own acceptance criterion.
- * An override is the narrow way to do that; loosening the table is the
- * wide way, and the wide way ships.
+ * It was written for ticket 98c9697 (child #8), which had to prove that
+ * the worker DOES reach `submit` for a `submit_on_behalf` job whose policy
+ * permits it -- back when `AUTOMATE_ALLOWLIST` was empty and no real
+ * destination permitted anything. "Prove reachability with a test-only
+ * policy override rather than by changing the shipped table" was that
+ * ticket's own acceptance criterion.
+ *
+ * TICKET `fbf4c11` (2026-12-30) CHANGED THE SHIPPED TABLE -- every http(s)
+ * destination that is not on the `never` list now answers `automate`
+ * (../ats/policy.ts), on Nicole's reversal of the prepare-only posture. So
+ * the override is no longer how a test reaches the fill phase; it survives
+ * for the OPPOSITE job, which is still worth doing from a test rather than
+ * from the shipped table: pinning what a `never` or (historically)
+ * `prepare_only` destination does, without having to find a real host that
+ * answers that way.
  *
  * NOTHING IN PRODUCTION PASSES ONE. `buildSubmissionDependencies`
  * (../submission/index.ts) is the single production construction site and

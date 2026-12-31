@@ -58,10 +58,17 @@ import {
  * "ApplyBot cannot submit an application yet", stronger than the
  * destination policy, which only says it will not. **Child #8 implemented
  * it and production now passes one** (./submit.ts, scripts/applybot-
- * worker.ts), so that structural statement is gone on purpose and what
- * keeps ApplyBot from sending anything to anyone is the thing that was
- * always meant to: `AUTOMATE_ALLOWLIST` is empty, every destination is
- * `prepare_only`, and a test pins it that way (../ats/policy.ts).
+ * worker.ts), so that structural statement is gone on purpose.
+ *
+ * **AND THE POLICY STATEMENT THAT REPLACED IT IS GONE TOO, as of ticket
+ * `fbf4c11` (2026-12-30).** `AUTOMATE_ALLOWLIST` has been removed and every
+ * destination that is not `never` answers `automate` (../ats/policy.ts),
+ * because Nicole reversed the prepare-only posture: "if they've selected
+ * that I want it to submit, I'm hoping that it could still submit." The
+ * union above is what now carries her decision -- a `prep_only` user still
+ * receives `{ plan }` and literally has no `fill` or `submit` to call --
+ * and `deps.userPresence` below is the only remaining thing keeping a
+ * `submit_on_behalf` job from typing (`ca53c77` dissolves it).
  *
  * The argument stays optional rather than becoming a hardcoded import, and
  * that is not vestigial: it is what lets a test build a `{ plan }`

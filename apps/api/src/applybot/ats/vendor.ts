@@ -37,9 +37,13 @@ import type { AtsAdapter, AtsVendor } from "./types.js";
  *
  * AND A CONFLICT IS NOT A TIE-BREAK. If the URL says one vendor and the
  * rendered page says another, we do not know what we are looking at, and
- * the right answer is to say so: `vendor` is null, the generic adapter
- * runs, and destinationPolicy() returns prepare_only for a vendor-less
- * destination. Picking a winner here would be choosing which of two
+ * the right answer is to say so: `vendor` is null and the generic adapter
+ * runs. (Until 2026-12-30 destinationPolicy() also answered `prepare_only`
+ * for a vendor-less destination; ticket `fbf4c11` retired that -- an
+ * unrecognised destination now answers `automate` with its own reason, and
+ * the generic adapter's `uncalibrated` submit endpoint is what makes the
+ * outcome an honest "ask the user whether it went through" rather than a
+ * refusal.) Picking a winner here would be choosing which of two
  * contradicting signals to trust on exactly the page where trusting
  * either is unjustified.
  */

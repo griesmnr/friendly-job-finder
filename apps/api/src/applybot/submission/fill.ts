@@ -476,20 +476,20 @@ async function attachResume(
   // exactly the confusion TAILORED_RESUME_OPTION_VALUE_PREFIX exists to
   // prevent, so this is the consumer it was written for.
   //
-  // UNREACHABLE TODAY and written anyway: `fill` only runs for a
-  // `submit_on_behalf` user on an allowlisted destination with the user
-  // present, and AUTOMATE_ALLOWLIST is empty. It is here so that whichever
-  // of those gates opens first does not open onto a misleading error.
+  // NO LONGER UNREACHABLE BY POLICY -- updated 2026-12-30 by `fbf4c11`.
+  // The claim that used to stand here was "`AUTOMATE_ALLOWLIST = []`, so
+  // `fill` never runs against a real destination", and that list is gone:
+  // every destination that is not `never` now answers `automate`
+  // (../ats/policy.ts). `fill` runs for a `submit_on_behalf` user, with the
+  // user present, on any destination that is not refused.
   //
-  // THE EMPTY ALLOWLIST IS THE WHOLE OF THAT ARGUMENT -- NOT "prepare_only
-  // is the only live mode", which is a premise this project RETIRED on
-  // 2026-12-27 (`a98738f` comment #2: Nicole reversed the prepare-only
-  // posture in `fbf4c11`; ApplyBot is to fill, and to submit under
-  // submit-on-behalf). Resting an unreachability claim on the mode would be
-  // resting it on something already false. `AUTOMATE_ALLOWLIST = []` is
-  // what actually holds, it is pinned by ../ats/policy.ts's own test, and
-  // allowlisting one destination is the single edit that makes this guard
-  // live.
+  // ONE GATE REMAINS, and it is `userPresence` -- the constant `"absent"`
+  // in ./index.ts, which `ca53c77` dissolves. So this branch is one ticket
+  // away from live rather than one allowlist entry away, and the error it
+  // raises is the error a real user can now see. Do NOT rest an
+  // unreachability claim on "prepare_only is the only live mode" either:
+  // that premise was retired on 2026-12-27 when Nicole reversed the
+  // prepare-only posture (`a98738f` comment #2, `fbf4c11`).
   if (chosen.resumeId.startsWith(TAILORED_RESUME_OPTION_VALUE_PREFIX)) {
     throw new ControlNotOperableError(
       control.controlId,

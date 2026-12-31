@@ -13,9 +13,15 @@ import type { SubmissionPage } from "./types.js";
  * NOT re-decided here:
  *
  *   - An INVISIBLE check present -> the destination policy decides. That
- *     is ../ats/policy.ts, which returns `prepare_only` for every
- *     destination precisely because §2.2 measured an invisible check on
- *     all three vendors.
+ *     is ../ats/policy.ts, which until 2026-12-30 answered `prepare_only`
+ *     for every destination precisely because §2.2 measured an invisible
+ *     check on all three vendors. Ticket `fbf4c11` retired that answer:
+ *     Nicole priced the same evidence differently ("I know it's a little
+ *     risky, but I still want them to apply and fill stuff out for me"),
+ *     so an invisible check now answers `automate` and the risk is
+ *     DISCLOSED to the user rather than decided for them. **This file's
+ *     rule is untouched by that** -- §6.3's unconditional row is about a
+ *     VISIBLE, rendered challenge, and it still always pauses.
  *   - The response CONTROL -> ../fields/plan.ts refuses to answer it
  *     (`never_bot_check`), whichever way it is mapped.
  *

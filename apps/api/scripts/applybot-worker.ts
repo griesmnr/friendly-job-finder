@@ -75,21 +75,32 @@ async function main(): Promise<void> {
   //
   // `submit` IS PASSED AS OF 98c9697, so a `submit_on_behalf` user's job is
   // handed the full `{ plan, fill, submit }` half of design §5.5's union.
-  // What stops ApplyBot sending anything to an employer is no longer the
-  // ABSENCE of the function -- it is the destination policy, which is where
-  // the decision was always meant to live:
+  //
+  // THERE WERE TWO GATES IN FRONT OF IT AND `fbf4c11` (2026-12-30) REMOVED
+  // THE FIRST. What stood here said:
   //
   //   - `AUTOMATE_ALLOWLIST` is empty and a test pins it empty, so every
   //     destination resolves to `prepare_only` (src/applybot/ats/policy.ts)
   //     and `plan` returns `prepared-only` before `fill` is reached.
+  //
+  // That list is gone. Nicole reversed the prepare-only posture -- "if
+  // they've selected that I want it to submit, I'm hoping that it could
+  // still submit" -- so every destination that is not `never` now answers
+  // `automate`, and the preferences-page disclosure was rewritten in the
+  // same commit to stop claiming otherwise.
+  //
+  // THE ONE GATE LEFT:
+  //
   //   - `deps.userPresence` is the constant "absent" here, because no
   //     presence signal exists yet, and Nicole's 2026-12-29 decision is
-  //     that ApplyBot types only while the user is watching.
+  //     that ApplyBot types only while the user is watching. `ca53c77` is
+  //     the ticket that dissolves it (`8452607`: Resume is the signal).
   //
-  // Either one alone is enough. Flipping the first is a separate,
-  // deliberate ticket of Nicole's (`fbf4c11`), and it is the ticket that
-  // also rewrites the preferences-page disclosure -- which is true today
-  // and must stay true until the behaviour changes.
+  // So THIS WORKER, RUN AGAINST A REAL POSTING TODAY, still types nothing:
+  // a `submit_on_behalf` job records `fillPermission.source =
+  // "user_not_present"` and ends `succeeded` at phase `navigating`. After
+  // `ca53c77` it does not, and §6.3's CAPTCHA pause, §7.4's attestation
+  // pause and the write-once `submit_attempted_at` trigger are what remain.
   //
   // The layer-4 mapper's feature label is decided in
   // src/integrations/anthropic/wiring.ts (`applybot_field_mapping`), which
