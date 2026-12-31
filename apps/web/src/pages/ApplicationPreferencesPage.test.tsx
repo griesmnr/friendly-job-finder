@@ -398,6 +398,35 @@ describe("ApplicationPreferencesPage", () => {
     );
 
     // ======================================================================
+    // THE RETIRED CLAIMS THEMSELVES, shared between the source-text
+    // tripwire below and the rendered-text tripwire that follows it
+    // (ticket `5268e2f`) -- one list, so the two mechanisms are provably
+    // banning the same sentences rather than two lists that can drift
+    // apart.
+    //
+    // NOTE WHAT IS *NOT* BANNED: "types nothing into the page at all" and
+    // "nothing is ever typed into the page" are in the new copy and are
+    // TRUE -- of `prep_only`, which is a mode a user can still choose and
+    // which Nicole intends to test. The falsehood is the UNCONDITIONAL
+    // claim, so the needles below are unconditional sentences, not the word
+    // "type".
+    // ======================================================================
+    const RETIRED_CLAIMS = [
+      "never submits an application for you",
+      "ApplyBot doesn't do it",
+      "it does not type anything into the page",
+      "never types anything into a page",
+      "ApplyBot never submits",
+      "does not submit anything to anyone",
+      // Added by `3d38caf`'s `opus` review: paired with the fill-and-submit
+      // paragraph above it on this same page, "hands you that last click"
+      // reads as "did everything else, one click left" -- false on a
+      // posting with a required attestation, where nothing is typed or
+      // attached at all (see fill.ts step 6, and §7.4's correction).
+      "hands you that last click",
+    ];
+
+    // ======================================================================
     // THE TRIPWIRE: the retired claims must not come back, anywhere a user
     // can read them.
     //
@@ -413,12 +442,15 @@ describe("ApplicationPreferencesPage", () => {
     // which here are the exact sentences that were true until 2026-12-30
     // and are false now. It is a regression tripwire, not a proof.
     //
-    // NOTE WHAT IS *NOT* BANNED: "types nothing into the page at all" and
-    // "nothing is ever typed into the page" are in the new copy and are
-    // TRUE -- of `prep_only`, which is a mode a user can still choose and
-    // which Nicole intends to test. The falsehood is the UNCONDITIONAL
-    // claim, so the needles below are unconditional sentences, not the word
-    // "type".
+    // THIS SCAN'S DIVISION OF LABOUR WITH THE RENDERED-TEXT TRIPWIRE BELOW
+    // (ticket `5268e2f`): this one reads every shipped `.ts(x)` file under
+    // `apps/web/src` regardless of whether anything ever renders it, so it
+    // is the blanket that still catches a retired claim sitting in a path
+    // this test suite never exercises (a different page, an error branch,
+    // behind a feature flag). What it CANNOT do is see past how the text is
+    // assembled at compile- or run-time -- see the rendered-text tripwire's
+    // own comment for the five-plus-two ways that defeats it. Keep both;
+    // neither one subsumes the other.
     // ======================================================================
     it("no shipped web source claims ApplyBot never types or never submits", () => {
       const srcRoot = join(import.meta.dirname, "..");
@@ -488,22 +520,114 @@ describe("ApplicationPreferencesPage", () => {
       expect(files.length).toBeGreaterThan(20);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
-      for (const retired of [
-        "never submits an application for you",
-        "ApplyBot doesn't do it",
-        "it does not type anything into the page",
-        "never types anything into a page",
-        "ApplyBot never submits",
-        "does not submit anything to anyone",
-        // Added by `3d38caf`'s `opus` review: paired with the fill-and-submit
-        // paragraph above it on this same page, "hands you that last click"
-        // reads as "did everything else, one click left" -- false on a
-        // posting with a required attestation, where nothing is typed or
-        // attached at all (see fill.ts step 6, and §7.4's correction).
-        "hands you that last click",
-      ]) {
+      for (const retired of RETIRED_CLAIMS) {
         const offenders = files.filter((file) => readable(file).includes(retired));
         expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
+      }
+    });
+
+    // ======================================================================
+    // THE RENDERED-TEXT TRIPWIRE (ticket `5268e2f`). The scan above reads
+    // characters in a FILE; this one reads characters in the DOM, which is
+    // a different population and closes a different class of hole.
+    //
+    // `fbf4c11`'s `fable` review mutated the source scanner above and found
+    // five probes that survive it, every one because the compiler or the
+    // runtime assembles the final text at a point a source-text scan never
+    // looks:
+    //
+    //   P1  zero-width space U+200B spliced into a word
+    //   P7  soft hyphen U+00AD spliced into a word
+    //   P3  the needle split across two adjacent JSX expressions,
+    //       `{"ApplyBot never "}{"submits ..."}`
+    //   P4  an HTML entity, `doesn&apos;t`
+    //   P6  a template literal, `` `ApplyBot ${"never"} submits ...` ``
+    //
+    // and one that is not an encoding trick at all, and is the real reason
+    // this test exists:
+    //
+    //   P5  a JSX text line that happens to start with `*` -- dropped by
+    //       the scan above's COMMENT filter (`!/^\s*(\/\/|\/\*|\*)/`),
+    //       which cannot tell a real user-facing line from an actual
+    //       comment. Ordinary formatting, not malice, defeats it.
+    //
+    // Two more were already closed in the scan above with explicit regex
+    // folds:
+    //
+    //   M7b the needle split by JSX's whitespace token, `never{" "}submits`
+    //   M8  a curly apostrophe, `doesn't` typed or pasted as U+2019
+    //
+    // ALL EIGHT DIE HERE, measured by planting each one into this page and
+    // watching this test fail, then reverting -- and the reason each one
+    // dies is different, which is the actual argument for reading rendered
+    // output instead of adding an eighth regex to the scan above:
+    //
+    //   - P3 and M7b need NO handling at all. `document.body.textContent`
+    //     concatenates DOM text nodes in document order with no separator,
+    //     so two adjacent JSX expressions, or a `{" "}` whitespace token,
+    //     read as exactly the text a user sees -- the split only ever
+    //     existed in source syntax, never in the DOM.
+    //   - P4 needs NO handling either, for a different reason: JSX decodes
+    //     named HTML entities in text children AT COMPILE TIME (the same
+    //     rule that lets you write `&amp;` in JSX text), so `&apos;` is
+    //     already a literal apostrophe by the time `render()` runs.
+    //   - P6 needs NO handling: a template literal is evaluated by the JS
+    //     engine before React ever sees the resulting string.
+    //   - P5 needs NO handling, and this is the point of the whole ticket:
+    //     there is no such thing as a "comment" in rendered output, so the
+    //     one filter step this mechanism omits entirely is exactly the one
+    //     that had a hole.
+    //   - P1, P7 and M8 are the three real exceptions: a zero-width space,
+    //     a soft hyphen and a curly quote all reach the DOM as literal,
+    //     present characters. Switching to rendered text does not strip or
+    //     fold an invisible or cosmetic character on its own -- `readable`
+    //     below still normalises these three, same as the scan above did.
+    //
+    // WHAT THIS MECHANISM CANNOT SEE, named here so the next person does
+    // not have to rediscover it by mutation:
+    //   - Any state this test never renders into. This test renders the
+    //     page's one ready state; a retired claim sitting in an error
+    //     branch, a different page, or behind `APPLYBOT_UI_ENABLED` would
+    //     never reach `document.body.textContent` here. The source-text
+    //     scan above is the blanket for that -- it is read regardless of
+    //     whether any test ever renders the file -- which is why BOTH
+    //     tripwires stay; neither replaces the other.
+    //   - Non-text DOM content. An `aria-label`, `title`, `alt` or
+    //     `placeholder` attribute never reaches `textContent`. A retired
+    //     claim living only in an attribute would be invisible here and
+    //     would still need the source scan (or a dedicated attribute scan)
+    //     to catch it.
+    // ======================================================================
+    it("no rendered ApplyBot preferences copy claims ApplyBot never types or never submits", async () => {
+      stubApi();
+      await renderReady();
+
+      const renderedText = (): string =>
+        (document.body.textContent ?? "")
+          // The three characters rendering does not resolve on its own --
+          // P1, P7 and M8 in the comment above (zero-width space,
+          // soft hyphen, curly quotes -- written as \u escapes, not
+          // literal invisible/curly characters, so this file stays
+          // readable in a plain editor).
+          .replace(/[\u200b\u00ad]/g, "")
+          .replace(/[\u2018\u2019]/g, "'")
+          .replace(/[\u201c\u201d]/g, '"')
+          .replace(/\s+/g, " ")
+          .trim();
+
+      const text = renderedText();
+
+      // Positive control: the current copy must be FOUND by this exact
+      // reader before a zero from it means anything (ticket `5268e2f`'s
+      // acceptance criterion). Remove the live copy and this line is what
+      // fails.
+      expect(text).toContain("What you pick above is what ApplyBot does.");
+
+      for (const retired of RETIRED_CLAIMS) {
+        expect(
+          text,
+          `retired claim back on screen (rendered): ${JSON.stringify(retired)}`,
+        ).not.toContain(retired);
       }
     });
 
