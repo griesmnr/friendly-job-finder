@@ -86,6 +86,19 @@ const INPUT_CLASS =
  * may; "never will" would have to be retracted. Nothing here decides that
  * question, and nothing here should read as though it had.
  *
+ * RETIRED 2026-12-31 (`a4fd1a7`): she decided. Asked as a quiz question,
+ * she chose "Settled -- it never attests" -- the never-attest rule IS
+ * settled now, and the paragraph above describes a question that is no
+ * longer open, not the current state. The hedge it argued for was sound
+ * reasoning, not a mistake: it protected against having to retract a
+ * stronger promise while her answer was still pending. Now that she has
+ * answered, it has nothing left to protect, so the copy below has
+ * strengthened from "doesn't" to "will never", matching the preferences
+ * page's own pinned wording (`ApplicationPreferencesPage.tsx`'s *"It will
+ * never tick 'I have read and agree'..."*). If she ever reverses this
+ * decision, the copy is what changes first -- and per CLAUDE.md's copy
+ * rule, it must then describe what her setting DOES, not a build state.
+ *
  * "attestation" is her own word for these, so it is not jargon smuggled in
  * from the design doc.
  *
@@ -95,7 +108,7 @@ const INPUT_CLASS =
  * announcement-shaped prototype rejected as "pretty unsettling" (633c31a).
  */
 const ATTESTATION_NOTICE =
-  "ApplyBot doesn't tick a box that certifies something on your behalf, so there's nothing to answer here. This one is yours to tick, on the employer's own form.";
+  "ApplyBot will never tick a box that certifies something on your behalf, so there's nothing to answer here. This one is yours to tick, on the employer's own form.";
 
 const RESUME_BLOCKED_BY_ATTESTATION =
   "ApplyBot stops at an attestation every time it reads this form, so resuming would only ask you the same thing again. Open the application and finish it yourself.";
