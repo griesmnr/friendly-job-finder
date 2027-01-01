@@ -47,6 +47,51 @@ export interface AtsDomRules {
    * entry carries its reason in a comment at the adapter.
    */
   excludeSelectors?: readonly string[];
+  /**
+   * Controls whose value CANNOT BE TYPED, because the widget fetches its
+   * own list as you type and throws away anything that was not chosen from
+   * it (ticket `20576dc`).
+   *
+   * THIS IS A VENDOR-SPECIFIC SIGNAL AND IS LABELLED AS ONE. It is not a
+   * general rule in disguise: the measured widget -- Lever's "Current
+   * location" -- carries NO accessible signal at all. Its visible box is
+   * `<input type="text" class="location-input" maxlength="100"
+   * name="location">` with no `role`, no `aria-autocomplete`, no
+   * `aria-expanded`, no `aria-owns`/`aria-controls`, no `list` and no
+   * `autocomplete` (measured on the live page, 2026-12-31). So
+   * `classifyKind`'s one general signal, `role="combobox"`, cannot fire,
+   * and there is nothing else general to fire on. A heuristic over
+   * "a text box with a dropdown-ish sibling" would be a guess whose false
+   * positives turn working text fields into questions, which is a
+   * regression paid for by every user on every vendor.
+   *
+   * What IS general is the mechanism: any adapter may declare its own, and
+   * nothing outside this list is affected. Lever is currently the only
+   * vendor that declares one -- see ./adapters/lever.ts for the selectors
+   * and the evidence behind each.
+   */
+  fetchedOptionControls?: readonly FetchedOptionControlRule[];
+}
+
+/**
+ * One widget whose options exist only after it has been typed into.
+ *
+ * EVERY SELECTOR HERE IS A PROMISE ABOUT A REAL PAGE, so each one carries
+ * its evidence at the adapter that declares it rather than here.
+ */
+export interface FetchedOptionControlRule {
+  /** The visible text box the user types into. */
+  controlSelector: string;
+  /** One rendered option, once the widget has fetched a list. */
+  optionSelector: string;
+  /**
+   * Rendered when the widget fetched a list and it came back EMPTY.
+   * Without this, "no options yet" and "no such place" are the same
+   * observation, and the second must be an ask rather than a wait.
+   */
+  noResultsSelector?: string;
+  /** Rendered while the widget's own fetch is still in flight. */
+  loadingSelector?: string;
 }
 
 /**

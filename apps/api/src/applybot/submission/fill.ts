@@ -14,6 +14,7 @@ import {
   midFillChallengePauseSummary,
   readRenderedChallenge,
 } from "./bot-check.js";
+import { chooseFetchedOption, fetchedOptionRuleFor } from "./fetched-options.js";
 import { installSubmissionObserver } from "./observer.js";
 import { resolveSubmitControl } from "./submit-control.js";
 import {
@@ -335,6 +336,25 @@ async function applyValue(
   attached: Map<string, string>,
 ): Promise<void> {
   const value = entry.value;
+  // TICKET `20576dc`. A list-backed widget can only ever be answered by
+  // CHOOSING, so a typed value reaching it is a bug upstream, not a
+  // fallback to attempt. Refusing here rather than letting `.fill()` run
+  // matters because `.fill()` on this widget is actively harmful: it
+  // opens the flyout, and the blur that follows wipes both the visible
+  // box and the hidden input the employer actually receives.
+  //
+  // `fields/plan.ts` already makes this unreachable -- the control is not
+  // a free-text control, so `textFill` never fires for it, and
+  // `answeredFillValue` only ever produces an `option` for a combobox.
+  // This exists so that the property is enforced where the damage would
+  // happen rather than only where it is currently prevented.
+  if (control.optionsAreFetched === true && (value.kind === "text" || value.kind === "number")) {
+    throw new ControlNotOperableError(
+      control.controlId,
+      control.visibleLabel,
+      "this box only accepts one of its own suggestions, so ApplyBot will not type into it",
+    );
+  }
   try {
     switch (value.kind) {
       case "text":
@@ -425,6 +445,36 @@ async function setOneOption(
     return;
   }
   if (control.kind === "combobox" || control.kind === "text") {
+    if (control.optionsAreFetched === true) {
+      // TICKET `20576dc`. This widget's value cannot be typed at all: its
+      // own script empties the box -- and the hidden input that actually
+      // carries the answer -- on blur, unless the value was CHOSEN from
+      // the list it fetches as you type. `.fill()` below would not merely
+      // fail to stick; it opens the flyout and thereby arms the clear.
+      //
+      // `option` here is the answer the USER picked off the card, which is
+      // one of this same widget's own option texts, captured on a previous
+      // run by ./fetched-options.ts. Clicking it is what sets the hidden
+      // input, and it leaves the visible box holding exactly that text --
+      // so step 8's read-back compares like with like and is not softened
+      // by a single character.
+      const rule = fetchedOptionRuleFor(prepared.adapter, prepared.handles.get(control.controlId));
+      if (rule === null) {
+        throw new ControlNotOperableError(
+          control.controlId,
+          control.visibleLabel,
+          "this box needs its suggestions and ApplyBot no longer knows how to read them",
+        );
+      }
+      await chooseFetchedOption(
+        page,
+        rule,
+        control,
+        await handleFor(page, prepared, control.controlId),
+        option,
+      );
+      return;
+    }
     // A combobox that published its options in the DOM. Typing is all
     // ApplyBot can do -- opening a flyout is a vendor-specific interaction
     // -- and design §3.1 names exactly this case as the one read-back
