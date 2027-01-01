@@ -265,6 +265,14 @@ describe("DELETE /applications/:id (ticket 945e806)", () => {
       { fk: "application_postings.application_id", on_delete: "c" },
       { fk: "application_resume_scores.application_id", on_delete: "c" },
       { fk: "applybot_jobs.application_id", on_delete: "c" },
+      // Ticket 6aff263 (migration 1800000000000): which applications have
+      // filled a form from a saved answer. CASCADE, and the easy call --
+      // the row says "this application used that answer", so once the
+      // application is gone the row is a count of nothing. What it must NOT
+      // take with it is the saved ANSWER, which belongs to the user and not
+      // to any application; that is a different key, into `users`, and
+      // test/applybot-saved-answers.test.ts pins the asymmetry directly.
+      { fk: "applybot_saved_answer_uses.application_id", on_delete: "c" },
       // THE THREE THAT MUST NOT CASCADE (tickets 945e806, 904e7bc, 579a412).
       { fk: "email_import_messages.application_id", on_delete: "n" },
       { fk: "email_import_messages.status_application_id", on_delete: "n" },
