@@ -46,6 +46,11 @@ function makeApplication(overrides: Partial<ApplicationResponse> = {}): Applicat
     // Ticket 3aa8f47: nothing here exercises the ApplyBot row button, so
     // the default is "no ApplyBot job holds this application".
     activeApplyBotJob: null,
+    // Ticket 843d8d9: and nothing here exercises the row's ApplyBot
+    // last-run notice either, so the default is "ApplyBot's last run on
+    // this application has nothing to report" -- which is also what every
+    // fixture in this file implicitly assumed before the field existed.
+    lastApplyBotOutcome: null,
     ...overrides,
   };
 }

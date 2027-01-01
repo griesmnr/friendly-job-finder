@@ -144,6 +144,13 @@ function makeApplication(
     // enabled. The "ApplyBot already has this row" describe block below
     // overrides it explicitly, and is the only place that should.
     activeApplyBotJob: null,
+    // Ticket 843d8d9: the default is "ApplyBot's last run on this
+    // application has nothing to report", which is what every fixture in
+    // this file implicitly assumed before the field existed -- the row
+    // renders no ApplyBot notice at all. The "ApplyBot's last run" describe
+    // block below overrides it explicitly, and is the only place that
+    // should.
+    lastApplyBotOutcome: null,
     ...rest,
   };
 }
