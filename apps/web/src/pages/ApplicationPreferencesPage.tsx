@@ -899,9 +899,14 @@ export default function ApplicationPreferencesPage() {
               design is "explain the default, then let them opt out of it" --
               a box whose default behaviour is not stated is the whole thing
               failing. Both paragraphs describe what THIS USER'S OWN SETTING
-              does, never a build state: that distinction is `fbf4c11`'s
-              lesson, where "ApplyBot never submits" was a true sentence
-              about a build that outlived the build.
+              does, never a build state, which is `fbf4c11`'s lesson: the
+              sentences that ticket retired were all true of the build that
+              shipped them and false one policy edit later. They are listed in
+              this page's test file and deliberately not requoted here -- a
+              JSX comment is NOT dropped by that test's source scan (it drops
+              `//`, `/*` and `*`-prefixed lines, and these lines start with
+              neither), so quoting a retired claim in this position fails the
+              tripwire. Found by doing it.
 
               A SEPARATE SETTING FROM THE CONSENT ABOVE IT, and deliberately
               placed under it: that one decides whether a resume is attached
