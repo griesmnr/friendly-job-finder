@@ -440,13 +440,14 @@ export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
   // on the NOUN; the stable part of THIS family is the adjective pair, and
   // it is the more common shape on real forms. Every entry below was
   // measured `reusable` / `no_company_signal` against the shipped module
-  // before being added: "current or past employee", "current or previous
-  // employee", "present employee", "existing employee", and -- the retail
-  // and hospitality standard phrasing of the same pre-screen question --
-  // "current or former team member" / "associate" / "intern". The two
-  // existing noun entries stay ABOVE this block on purpose, so
-  // `firstMatchingPhrase`'s list order still reports the more specific noun
-  // match ("former employee") on a question that contains both.
+  // before being added. The pairs catch questions like "Are you a current or
+  // past employee?" -- matching on the adjective pair, not the full phrase
+  // with "employee". The status-based forms ("internal candidate" /
+  // "internal applicant") are the same pre-screen question worded as a
+  // status rather than a tenure. The two existing noun entries stay ABOVE
+  // this block on purpose, so `firstMatchingPhrase`'s list order still
+  // reports the more specific noun match ("former employee") on a question
+  // that contains both.
   "current or former",
   "former or current",
   "current or previous",
