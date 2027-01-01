@@ -7,6 +7,7 @@ import {
   UNKNOWN_SUBMIT_REASON,
   employerServerAnsweredReason,
 } from "../jobs.js";
+import { detectSubmitTimeBotCheck, submitTimeBotCheckDetail } from "./bot-check.js";
 import type { ObservedRequest } from "./observer.js";
 import { observerFor } from "./observer.js";
 import { resolveSubmitControl } from "./submit-control.js";
@@ -115,6 +116,54 @@ export function decideSubmitVerdict(input: {
   endpoint: SubmitEndpoint;
   observed: readonly ObservedRequest[];
   page: PostSubmitProbeResult;
+  /**
+   * Index into `observed` at which the requests THE PRESS CAUSED begin --
+   * i.e. how many the observer had already recorded when the control was
+   * pressed (ticket af267d5). Defaults to 0, which is correct for every
+   * caller that observes nothing before the press.
+   *
+   * IT IS NOT CORRECT IN PRODUCTION, and that is the point of the
+   * parameter: since ticket 35b79cd the filled page is held open for up to
+   * the session TTL with its own scripts running, so requests arrive
+   * BEFORE the press. Only the slice from here on is evidence about what
+   * the press did. Nothing else in this function reads it -- §5.4's three
+   * conditions look at every request the observer saw, deliberately, since
+   * a matching submit response is evidence whenever it arrived.
+   */
+  postClickFrom?: number;
+  /**
+   * Did `control.click()` return without throwing -- i.e. did Playwright's
+   * actionability checks pass and the press actually get dispatched?
+   *
+   * **IT GATES THE SUBMIT-TIME BOT CHECK AND NOTHING ELSE, and it is here
+   * because the sentence it gates can otherwise assert a press that never
+   * happened** (the `fable` review of af267d5 measured exactly that). The
+   * slice `postClickFrom` opens begins at the snapshot, which is taken
+   * BEFORE `click` starts its actionability wait -- up to
+   * `SUBMIT_OBSERVATION_TIMEOUT_MS`, twenty seconds in production. So on a
+   * control that is covered, disabled or otherwise never actionable, every
+   * request the held page's own scripts make during that wait lands in the
+   * "post-press" slice with nothing having been pressed. The reviewer's
+   * reproduction was a fixed overlay plus a challenge-vendor POST 700ms
+   * later, and the sentence it produced named a bot check as the reason the
+   * press failed, on a row that had already spent the application.
+   *
+   * **DEFAULTS TO UNDEFINED, WHICH IS TREATED AS "DID NOT COMPLETE" --
+   * FAIL-CLOSED ON PURPOSE.** A caller that does not say gets the honest
+   * shrug rather than a confident wrong cause; the cost of the default
+   * being wrong is a vaguer sentence, and the cost of it being wrong the
+   * other way is the defect above. Note what this means for a TEST: a
+   * refusal case must still pass `clickCompleted: true`, or it passes
+   * because of this default rather than because of the condition it names.
+   *
+   * IT DOES NOT CLOSE THE MILLISECOND RESIDUAL -- a request whose CDP event
+   * arrives between the snapshot read and the click's dispatch is still
+   * attributed to the press. Reasoned about by the same review and
+   * ACCEPTED: closing it means timestamping requests against a clock the
+   * observer does not keep, for a window orders of magnitude smaller than
+   * the one this flag shuts.
+   */
+  clickCompleted?: boolean;
 }): SubmitVerdict {
   const { endpoint, observed, page } = input;
 
@@ -135,6 +184,37 @@ export function decideSubmitVerdict(input: {
   }
   const matched = observed.filter((request) => request.matchedSubmitEndpoint === true);
   if (matched.length === 0) {
+    // ---- TICKET af267d5: THE SUBMIT-TIME BOT CHECK, NAMED RATHER THAN
+    // SHRUGGED AT. Reached only from inside this branch, which is the
+    // third of the signature's three conditions and the one that cannot
+    // be expressed in ./bot-check.ts: *nothing matched this application
+    // system's own submit endpoint*. The other two -- a challenge
+    // vendor's host, and it being FIRST among the requests the press
+    // caused -- are `detectSubmitTimeBotCheck`'s.
+    //
+    // AND ONLY FOR A `declared` ENDPOINT, which is not an oversight: the
+    // `uncalibrated` return above already fired for a vendor whose submit
+    // endpoint is unknown, and for such a vendor "none of them matched
+    // the submit endpoint" is not a fact about the run at all -- there is
+    // nothing to match against. Saying a bot check stopped a submission
+    // we could not have recognised either way would be inventing the more
+    // specific half of the sentence. Greenhouse and Ashby are
+    // `uncalibrated` today, so they keep the honest shrug until one real
+    // application calibrates them.
+    //
+    // AND ONLY IF THE PRESS ACTUALLY HAPPENED. `clickCompleted` is the
+    // review fix for the one way this sentence could lie outright -- see
+    // its own doc comment above. A click that threw leaves the slice full
+    // of requests nothing pressed for, so the branch is skipped and the
+    // generic sentence below -- plus the caller's trailing note about the
+    // click's own failure -- is what the user reads.
+    const botCheck =
+      input.clickCompleted === true
+        ? detectSubmitTimeBotCheck(observed.slice(input.postClickFrom ?? 0))
+        : null;
+    if (botCheck !== null) {
+      return { kind: "unknown", detail: submitTimeBotCheckDetail(botCheck) };
+    }
     return {
       kind: "unknown",
       detail: `no request matched this application system's submit endpoint (${observed.length} non-GET request(s) were seen)`,
@@ -286,6 +366,24 @@ export function createSubmitStep(
     }
     const control = await resolveSubmitControl(page, prepared.adapter, prepared.submitControl);
 
+    /**
+     * HOW MANY NON-GET REQUESTS THIS PAGE HAD ALREADY MADE BEFORE THE PRESS
+     * (ticket af267d5). A read of an array's length and nothing else -- it
+     * initiates nothing, which is why it is allowed to sit on this side of
+     * the boundary.
+     *
+     * It exists because the observer is attached at the end of `fill` and
+     * the page is then HELD OPEN for the user, live, for up to the session
+     * TTL (../held-sessions.ts). Anything the page does while she reads it
+     * -- a tracking beacon, a challenge vendor's heartbeat -- is in the
+     * record before the press, and telling her a bot check answered HER
+     * PRESS when what it answered was the page sitting there is a confident
+     * wrong sentence about an application she cannot get back. Everything
+     * from this index on is what the press caused; everything before it is
+     * not evidence about the press at all.
+     */
+    const observedBeforePress = observer.observed().length;
+
     // ======================================================================
     // THE ONE IRREVERSIBLE ACTION. Nothing below it initiates a request.
     // ======================================================================
@@ -326,6 +424,12 @@ export function createSubmitStep(
       endpoint: prepared.adapter.submit,
       observed,
       page: pageState,
+      postClickFrom: observedBeforePress,
+      // THE PRESS ACTUALLY LANDED. Read off the same `clickFailure` the
+      // detail sentence below already reports -- see `clickCompleted`'s own
+      // comment for why naming a bot check without it can assert a press
+      // that never happened.
+      clickCompleted: clickFailure === null,
     });
     if (verdict.kind === "submitted") {
       return;

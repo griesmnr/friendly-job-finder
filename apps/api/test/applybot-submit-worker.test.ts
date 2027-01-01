@@ -5,6 +5,7 @@ import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/
 import { destinationPolicy } from "../src/applybot/ats/policy.js";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import type { AtsAdapter } from "../src/applybot/ats/types.js";
+import type { BrowserJobOptions } from "../src/applybot/browser-job.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type { HeldPageSubmitOutcome } from "../src/applybot/held-sessions.js";
@@ -108,9 +109,44 @@ function form(action: string): string {
 </form></body></html>`;
 }
 
+/**
+ * TICKET af267d5: THE PRESS INVOKES A BOT CHECK AND REACHES NOTHING.
+ *
+ * `preventDefault`, then a POST to the challenge vendor's API, then one
+ * local beacon on a path the declared matcher does not cover -- the shape
+ * all three of Nicole's 2027-01-01 runs produced, on a real row.
+ *
+ * THE VENDOR HOST NEVER RESOLVES. The worker builds its own pages, so
+ * `page.route` is not available here the way it is in
+ * test/applybot-submit.test.ts; the equivalent is the egress filter's own
+ * test seam (`EgressPolicyOptions.resolve`, ../src/applybot/egress.ts).
+ * `botCheckProofResolver` below refuses EVERY hostname, so this test
+ * cannot make a DNS query, let alone a request -- and the hostnames it was
+ * asked about are the positive control that the call really was attempted.
+ *
+ * A refusal to RESOLVE and not a blocked ADDRESS, deliberately: only an
+ * `EgressBlockedError` lands in the proxy's `blocked` list, and
+ * runBrowserJob turns a non-empty list into an `SsrfBlockedError` that
+ * would stand in for the verdict this test is about.
+ */
+const BOT_CHECK_AT_SUBMIT = form("/submit/never-reached").replace(
+  "</form>",
+  `</form><script>
+  document.getElementById('application-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    fetch('https://api.hcaptcha.com/checkcaptcha', { method: 'POST', body: 'x' })
+      .catch(function () {})
+      .then(function () {
+        return fetch('/tracking/beacon', { method: 'POST', body: 'x' }).catch(function () {});
+      });
+  });
+</script>`,
+);
+
 const PAGES: Record<string, string> = {
   "/accepted": form("/submit/accepted"),
   "/rejected": form("/submit/rejected"),
+  "/bot-check-at-submit": BOT_CHECK_AT_SUBMIT,
 };
 
 function route(method: string, pathname: string): FixtureRoute {
@@ -348,7 +384,10 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     };
   }
 
-  function worker(submission: ReturnType<typeof submissionFor>) {
+  function worker(
+    submission: ReturnType<typeof submissionFor>,
+    egress: BrowserJobOptions["egress"] = { unsafeAllowedAddresses: [hostOf()] },
+  ) {
     return createApplyBotWorker({
       concurrency: 1,
       pollIntervalMs: 50,
@@ -357,7 +396,7 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
       recoverySweepIntervalMs: 30_000,
       navigationTimeoutMs: 20_000,
       chromiumSandbox: TEST_CHROMIUM_SANDBOX,
-      egress: { unsafeAllowedAddresses: [hostOf()] },
+      egress,
       rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
       submissionFor: submission,
       // SEE `pressSubmit` BELOW: since ticket 35b79cd a real fill HOLDS
@@ -465,6 +504,94 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
       // because `pauseApplyJobForQuestions` refuses a job at or past the
       // boundary and the worker never calls it from there.
       expect(await listApplyJobQuestions(userId, jobId)).toEqual([]);
+    } finally {
+      await running.stop();
+    }
+  }, 180_000);
+
+  // ========================================================================
+  // TICKET af267d5: WHAT A SUBMIT-TIME BOT CHECK COSTS, ON A REAL ROW.
+  //
+  // The verdict's WORDING is pinned in test/applybot-submit.test.ts. This
+  // is the half only a row can answer, and it is the half the ticket calls
+  // "the whole cost of being wrong": **`submit_attempted_at` IS STAMPED.**
+  //
+  // IT IS STAMPED BECAUSE THE BOUNDARY COMMITS BEFORE THE PRESS, by design
+  // (`beginApplyJobSubmit` is awaited first -- worker.ts's
+  // `crossBoundaryAndSubmit`, ticket c71be74), so naming the bot check does
+  // not and must not change it. The column is write-once (migration
+  // 1798700000000) and the row is unrecoverable past the boundary by
+  // Nicole's own decision (`8d6db9b`), so this row is one application she
+  // cannot get back -- exactly as it was before this ticket. **Anything
+  // that made this assertion flip would mean the diagnosis had been bought
+  // by weakening the at-most-once guarantee, which is the one thing
+  // af267d5 puts out of scope outright.**
+  // ========================================================================
+  it("stamps submit_attempted_at and needs_human when the press hits a bot check", async () => {
+    /**
+     * Refuses EVERY hostname, and records what it was asked. Nothing in
+     * this test can reach the network by name: the fixture server is an IP
+     * literal, so `resolvePublicAddress` never consults a resolver for it,
+     * and the only hostname the page mentions is the challenge vendor's.
+     */
+    const askedToResolve: string[] = [];
+    const egress = {
+      unsafeAllowedAddresses: [hostOf()],
+      async resolve(hostname: string) {
+        askedToResolve.push(hostname);
+        throw new Error(`test resolver refuses ${hostname}`);
+      },
+    };
+
+    const jobUrl = `${server.origin}/bot-check-at-submit`;
+    const { userId, jobId } = await makeJob({ jobUrl, submissionMode: "submit_on_behalf" });
+    const running = worker(
+      submissionFor({ submissionMode: "submit_on_behalf", declareEndpoint: true }),
+      egress,
+    );
+    running.start();
+    try {
+      const pressed = await pressSubmit(running, jobId);
+      // What she is told on the panel she pressed: unresolved, never
+      // "nothing was sent" -- §5.4's two-verdict rule is untouched by
+      // knowing more about WHY.
+      expect(pressed.kind).toBe("unresolved");
+
+      const job = await waitForFinished(jobId);
+
+      // ---- THE PIN. The press crossed the boundary, so the application is
+      // spent, and the row says so rather than looking retriable.
+      expect(job.submitAttemptedAt).not.toBeNull();
+      expect(job.status).toBe("needs_human");
+      expect(job.phase).toBe("submitting");
+
+      // ---- AND THE ROW NOW SAYS WHY, which is the ticket.
+      expect(job.error).toMatch(/a bot check was invoked when Submit was pressed/);
+      expect(job.error).toContain("api.hcaptcha.com");
+      expect(job.error).not.toMatch(/no request matched this application system's submit endpoint/);
+
+      // ---- THE POSITIVE CONTROL, without which everything above would
+      // pass just as well on a page that made no challenge call at all:
+      // the vendor's host really was asked for, and really was refused
+      // here, so nothing left this machine.
+      expect(askedToResolve).toContain("api.hcaptcha.com");
+
+      // Nothing reached the employer's submit endpoint, off the wire.
+      expect(server.requestsTo("POST", "/submit/never-reached")).toHaveLength(0);
+      // Not a pause: a post-boundary stop writes no questions.
+      expect(await listApplyJobQuestions(userId, jobId)).toEqual([]);
+
+      // §5.4's calibration record carries the same sentence and no body.
+      const record = (await findApplyJobSubmitObservation(jobId)) as ApplyBotSubmitObservation;
+      expect(record.verdict).toMatch(/a bot check was invoked/);
+      expect(record.requests[0]).toMatchObject({
+        url: "https://api.hcaptcha.com/checkcaptcha",
+        status: null,
+        matchedSubmitEndpoint: false,
+      });
+      const serialized = JSON.stringify(record);
+      expect(serialized).not.toContain("Testy");
+      expect(serialized).not.toContain("Fixture");
     } finally {
       await running.stop();
     }
