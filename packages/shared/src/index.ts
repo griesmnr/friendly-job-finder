@@ -1293,8 +1293,11 @@ export interface ApplicationPreferences {
    * (fields/plan.ts §4.1's row), this one decides WHO PICKS which file.
    * Neither implies the other. A user who grants this one but not the
    * upload consent gets a plan that attaches nothing, exactly as before --
-   * but no longer stops to ask which of the files it is not going to
-   * attach.
+   * and is no longer asked WHICH file. They may still be stopped ABOUT the
+   * resume: a form whose file control is required becomes an `ask` on
+   * `resume_consent_withheld` (fields/plan.ts's `resumeFill`), so the job
+   * pauses with nothing attached. This consent removes one question, never
+   * every pause.
    *
    * BINARY, AND DELIBERATELY NOT A RANKING. Nicole named the trap in the
    * same breath as the design -- "they could consent or not, and then after

@@ -24,8 +24,11 @@ export const shorthands: ColumnDefinitions | undefined = undefined;
  * implies the other, and a user may hold either without the other:
  *
  *   upload=false, choice=true   -> nothing is attached, and ApplyBot no
- *                                  longer pauses to ask which of the files
- *                                  it is not going to attach
+ *                                  longer asks WHICH file -- though a form
+ *                                  that REQUIRES one still pauses, on
+ *                                  `resume_consent_withheld`, with nothing
+ *                                  attached. One question removed, not
+ *                                  every pause
  *   upload=true,  choice=false   -> today's behaviour for everybody: it
  *                                  attaches, and it asks first
  *

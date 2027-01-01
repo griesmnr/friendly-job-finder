@@ -1086,8 +1086,10 @@ export function resumeChoiceFor(inputs: {
  * WHAT THIS FUNCTION IS NOT. It is not a gate on ATTACHING a resume --
  * `resumeUploadConsent` is that, and fields/plan.ts owns it (§4.1's row).
  * A user who grants this consent but not the upload consent gets a plan
- * that attaches nothing, unchanged; it just no longer stops to ask which
- * of the files it is not going to attach. And it is not an ordering, a
+ * that attaches nothing, unchanged; it just no longer asks WHICH file --
+ * a required file control still becomes an `ask` on
+ * `resume_consent_withheld` there, so such a user can still be paused about
+ * the resume, just not about choosing between them. And it is not an ordering, a
  * ranking or a per-application preference: Nicole named that as the
  * complexity trap in the same breath as the design and excluded it.
  */

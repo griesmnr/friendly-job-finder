@@ -985,13 +985,40 @@ describe("ApplicationPreferencesPage", () => {
       stubApi();
       await renderReady();
       expect(consentCopy()).toContain(
-        "Tick it and ApplyBot sends your highest-scoring resume for that job.",
+        "Tick it and ApplyBot picks the resume itself -- the highest-scoring one it has for that job.",
       );
       // Her sentence: "including tailored ones that are often the highest
       // score." The copy has to say that, because the tailored file is the
       // surprising half of the default.
       expect(consentCopy()).toContain("tailored for that exact posting");
       expect(consentCopy()).toMatch(/compared against your others on its score/);
+    });
+
+    it("17cb833: does not promise the file is SENT without saying the upload consent decides that", async () => {
+      // REQUIRED FIX from the `fable` review, 2027-01-01, and the reason it
+      // is a copy RULE here and not a nit. This paragraph used to open "Tick
+      // it and ApplyBot sends your highest-scoring resume for that job",
+      // which is false for a user with `resumeUploadConsent` unticked:
+      // `fields/plan.ts`'s `resumeFill` returns
+      // `unanswered("resume_consent_withheld", "resume_not_attached")`, a
+      // required file control becomes an `ask`, and the job pauses with
+      // nothing attached. A sentence true for most users and false for one
+      // configuration is exactly the shape `fbf4c11` retired.
+      //
+      // So the promise is now SPLIT: ticking this box decides who PICKS, and
+      // the box above decides whether the pick is ever sent. The assertion
+      // below is on the dependency being stated, not on any one wording of
+      // it.
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain("depends on the box above");
+      expect(consentCopy()).toContain(
+        "with resume uploading unticked, nothing is attached whatever you choose here",
+      );
+      // And the unconditional form must not come back.
+      expect(consentCopy()).not.toContain(
+        "ApplyBot sends your highest-scoring resume for that job",
+      );
     });
 
     it("17cb833: states BOTH limits -- the no-score fallback and an answer she already gave", async () => {

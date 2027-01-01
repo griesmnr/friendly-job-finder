@@ -938,14 +938,18 @@ export default function ApplicationPreferencesPage() {
                 </p>
                 <p>
                   <strong className="text-foreground">
-                    Tick it and ApplyBot sends your highest-scoring resume for that job.
+                    Tick it and ApplyBot picks the resume itself -- the highest-scoring one it has
+                    for that job.
                   </strong>{" "}
                   Often that is the one tailored for that exact posting: a tailored resume is
-                  compared against your others on its score, and it is frequently the highest. Two
-                  things it still will not do. If none of your resumes has a score for that job
-                  there is no highest-scoring one, so it asks you anyway. And if you have already
-                  told it which resume to send on a particular application, that answer stands --
-                  ticking this never swaps out a file you picked yourself.
+                  compared against your others on its score, and it is frequently the highest.
+                  Whether it then SENDS that file depends on the box above: with resume uploading
+                  unticked, nothing is attached whatever you choose here, and an application whose
+                  form requires a resume still stops for you. Two more things it will not do. If
+                  none of your resumes has a score for that job there is no highest-scoring one, so
+                  it asks you anyway. And if you have already told it which resume to send on a
+                  particular application, that answer stands -- ticking this never swaps out a file
+                  you picked yourself.
                 </p>
               </div>
             </div>
