@@ -475,8 +475,17 @@ describe("a filled page is held open past the fill step, and released three ways
         "userId",
       ]);
       expect(Object.getPrototypeOf(session)).toBe(Object.prototype);
+      // FIVE AS OF TICKET f2c6c46 (step 2), and the fifth is still a READ:
+      // `screencast` streams JPEG frames of what the page already shows and
+      // accepts nothing back. The CDP session it needs is created inside
+      // held-sessions.ts and never handed out -- which matters, because the
+      // protocol carrying screencast frames also carries
+      // `Input.dispatchMouseEvent`. This list is where a reviewer is made to
+      // see step 3 widening the surface, so it is spelled out rather than
+      // counted.
       expect(Reflect.ownKeys(session.read).map(String).sort()).toEqual([
         "inputValue",
+        "screencast",
         "textContent",
         "title",
         "url",

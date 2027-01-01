@@ -8,6 +8,7 @@ import type {
   ApplyBotAbandonResponse,
   ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsResponse,
+  ApplyBotHeldSessionResponse,
   ApplyBotQueueStatusResponse,
   ApplyBotResumeResponse,
   DataSourceId,
@@ -2256,6 +2257,79 @@ export async function enqueueApplyBotJob(applicationId: string): Promise<Enqueue
     return { ok: false, status: 0, error: null };
   }
 }
+
+export type GetApplyBotHeldSessionResult =
+  | { ok: true; data: ApplyBotHeldSessionResponse }
+  | { ok: false; status: number };
+
+/**
+ * Is ApplyBot holding a filled page open for this user right now (ticket
+ * f2c6c46, step 2 of epic 389767f)?
+ *
+ * A FAILED FETCH IS NOT "NOTHING IS HELD". `{ ok: false }` means this call
+ * did not land; `{ ok: true, data: { held: null } }` means ApplyBot
+ * genuinely is not holding anything. The caller has to tell those apart,
+ * because the first is our problem and the second is the ordinary quiet
+ * state -- same posture as getApplyBotQueueStatus above.
+ *
+ * `workerReachable: false` inside a successful response is a THIRD thing
+ * again: the API answered, and its answer is that the ApplyBot worker is not
+ * running. See the shared type for why those are one flag and not three.
+ */
+export async function getApplyBotHeldSession(): Promise<GetApplyBotHeldSessionResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/held-session`);
+  } catch {
+    return { ok: false, status: 0 };
+  }
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+  try {
+    const data = (await response.json()) as Partial<ApplyBotHeldSessionResponse> | null;
+    if (typeof data?.workerReachable !== "boolean") {
+      return { ok: false, status: 0 };
+    }
+    const held = data.held ?? null;
+    if (held === null) {
+      return { ok: true, data: { held: null, workerReachable: data.workerReachable } };
+    }
+    if (
+      typeof held.jobId !== "string" ||
+      typeof held.applicationId !== "string" ||
+      typeof held.expiresAt !== "string"
+    ) {
+      // A body shaped wrongly is a failure, never a half-rendered strip
+      // claiming ApplyBot is holding something open.
+      return { ok: false, status: 0 };
+    }
+    return {
+      ok: true,
+      data: {
+        workerReachable: data.workerReachable,
+        held: {
+          jobId: held.jobId,
+          applicationId: held.applicationId,
+          heldAt: typeof held.heldAt === "string" ? held.heldAt : held.expiresAt,
+          expiresAt: held.expiresAt,
+          url: typeof held.url === "string" ? held.url : "",
+          title: typeof held.title === "string" ? held.title : "",
+        },
+      },
+    };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+/**
+ * The URL of the frame stream itself (ticket f2c6c46). Not a `fetch` --
+ * `EventSource` opens it, which is why this module exports the URL rather
+ * than a function that reads it: the component owns the connection's
+ * lifetime, because closing it is how the screencast stops.
+ */
+export const APPLYBOT_HELD_SESSION_STREAM_URL = `${API_BASE_URL}/applybot/held-session/stream`;
 
 export type GetApplyBotQueueStatusResult =
   | { ok: true; data: ApplyBotQueueStatusResponse }

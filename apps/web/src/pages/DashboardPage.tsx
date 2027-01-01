@@ -12,6 +12,7 @@ import { motion } from "framer-motion";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { ApplyBotHeldSessionView } from "@/components/dashboard/ApplyBotHeldSessionView";
 import { ApplyBotNeedsInputSection } from "@/components/dashboard/ApplyBotNeedsInputSection";
 import { EmailToolsSection } from "@/components/dashboard/EmailToolsSection";
 import { JobDescriptionDialog } from "@/components/dashboard/JobDescriptionDialog";
@@ -3466,6 +3467,31 @@ export default function DashboardPage() {
           rather than guessing empty. Hold, not hide, because a transient
           500 is not evidence the queue drained.
         */}
+        {/*
+          THE PAGE APPLYBOT IS HOLDING OPEN (ticket f2c6c46, step 2 of epic
+          389767f). Above the queue strip on purpose: a held page is the one
+          ApplyBot state that is waiting on HER rather than on itself, and
+          it expires -- the queue counts below can wait.
+
+          No gate of its own beyond APPLYBOT_UI_ENABLED. The component
+          renders nothing at all unless a session is genuinely held, which
+          is the same "nothing new renders when there is nothing to say"
+          discipline as the section below it; see its own header for why an
+          offline worker is deliberately silent here rather than a strip.
+        */}
+        {APPLYBOT_UI_ENABLED && (
+          <ApplyBotHeldSessionView
+            applications={applications}
+            // A held session IS a `running` job (step 1 kept the row saying
+            // so deliberately), so this is an exact gate and not a
+            // heuristic: with nothing running, nothing can be held and the
+            // component does not poll at all. `null` until the queue read
+            // has answered once -- the same tri-state discipline as every
+            // other value on this page.
+            hasRunningJob={applyBotQueue === null ? null : applyBotQueue.runningCount > 0}
+          />
+        )}
+
         {APPLYBOT_UI_ENABLED &&
           applyBotQueue !== null &&
           applyBotPausedCount !== null &&

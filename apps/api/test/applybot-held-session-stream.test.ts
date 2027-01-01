@@ -1,12 +1,9 @@
 import type { Browser, Page } from "playwright";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import { launchFilteredChromium } from "../src/applybot/browser-job.js";
-import {
-  type HeldPageFrame,
-  createHeldSessionRegistry,
-} from "../src/applybot/held-sessions.js";
+import { type HeldPageFrame, createHeldSessionRegistry } from "../src/applybot/held-sessions.js";
 import {
   type ApplyJob,
   type ClaimedApplyJob,
@@ -100,9 +97,7 @@ interface SseEvent {
  * counted as frames -- which matters, because a test that counted them could
  * not tell a repaint-driven stream from a timer.
  */
-async function* readSse(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-): AsyncGenerator<SseEvent> {
+async function* readSse(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<SseEvent> {
   const decoder = new TextDecoder();
   let buffer = "";
   for (;;) {
@@ -202,6 +197,39 @@ interface FrameMeasurement {
   /** Mean of (R+G+B)/3 across every pixel. 255 is pure white, 0 pure black. */
   mean: number;
 }
+
+// THE TWO BROWSER GLOBALS `measureFrame`'s callback uses, declared here
+// because this package deliberately has NO `DOM` lib: tsconfig.check.json's
+// own header explains why ("`window` in a Node file is a real mistake this
+// project can make, and admitting it package-wide to spare two `declare`
+// lines in one test would stop that mistake being caught"), and
+// test/applybot-egress.test.ts already does the same for `window`. These
+// shapes are the minimum the callback touches, not the real DOM types --
+// the callback runs inside Chromium, where the real ones are.
+declare const Image: {
+  new (): {
+    src: string;
+    naturalWidth: number;
+    naturalHeight: number;
+    decode(): Promise<void>;
+  };
+};
+declare const document: {
+  getElementById(id: string): { style: { background: string } } | null;
+  createElement(tag: "canvas"): {
+    width: number;
+    height: number;
+    getContext(kind: "2d"): {
+      drawImage(image: unknown, x: number, y: number): void;
+      getImageData(
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+      ): { data: Uint8ClampedArray };
+    } | null;
+  };
+};
 
 /**
  * Decodes a screencast frame and measures it.
@@ -576,8 +604,11 @@ describe("streaming a held session to the dashboard, watch-only", () => {
     control = null;
     await running?.stop();
     running = null;
-    delete process.env.APPLYBOT_WORKER_CONTROL_TOKEN;
-    delete process.env.APPLYBOT_WORKER_CONTROL_PORT;
+    // `vi.unstubAllEnvs` rather than hand-restoring: biome bans `delete` on
+    // `process.env`, and assigning `undefined` to it stores the literal
+    // STRING "undefined" in Node -- which this feature would read as a
+    // perfectly good token. Same reasoning as test/pool-error-listener.test.ts.
+    vi.unstubAllEnvs();
   });
 
   function startWorker(ttlMs: number): ApplyBotWorker {
@@ -610,8 +641,8 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       logger: SILENT,
     });
     control = surface;
-    process.env.APPLYBOT_WORKER_CONTROL_TOKEN = CONTROL_TOKEN;
-    process.env.APPLYBOT_WORKER_CONTROL_PORT = String(surface.port);
+    vi.stubEnv("APPLYBOT_WORKER_CONTROL_TOKEN", CONTROL_TOKEN);
+    vi.stubEnv("APPLYBOT_WORKER_CONTROL_PORT", String(surface.port));
     return surface;
   }
 
@@ -914,7 +945,7 @@ describe("streaming a held session to the dashboard, watch-only", () => {
 
     // (c) Nothing is configured at all -- no token, so the worker never
     // opened a port. Same two honest answers.
-    delete process.env.APPLYBOT_WORKER_CONTROL_TOKEN;
+    vi.stubEnv("APPLYBOT_WORKER_CONTROL_TOKEN", "");
     const unconfigured = await fetch(`${apiOrigin}/applybot/held-session`, {
       headers: { cookie: user.cookie },
     });
