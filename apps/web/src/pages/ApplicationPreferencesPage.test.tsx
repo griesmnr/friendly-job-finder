@@ -583,6 +583,84 @@ describe("ApplicationPreferencesPage", () => {
         .replace(/\s+/g, " ")
         .trim();
 
+    /**
+     * The text a user could read, approximately: `{/* ... *\/}` JSX comment
+     * blocks dropped, `//`/`/*`/`*`-prefixed LINES dropped, JSX whitespace
+     * tokens and curly quotes folded to their plain equivalents, then all
+     * whitespace collapsed. Shared by the source-text scan below and by
+     * this file's own fold-verification tests, so there is exactly one
+     * implementation of this text transform in the file, not a second copy
+     * a future edit can let drift from the first.
+     *
+     * EVERY STEP EARNS ITS PLACE. Steps 2-4 were added by the `fable`
+     * review of `fbf4c11`, which defeated the first version of this
+     * scanner with two mutants that a human would never notice; step 5 is
+     * ticket `ad53cb9`:
+     *
+     * 1. `{/* ... *\/}` JSX COMMENT BLOCKS DROPPED (ticket `ad53cb9`, see 5
+     *    below for why this is its own step and cannot just be folded into
+     *    step 2's line filter).
+     * 2. COMMENT LINES DROPPED. Comments are not user-facing, and this
+     *    file's own module comment QUOTES the retired claims in order to
+     *    explain them -- a raw scan would flag that and teach the next
+     *    author to stop writing the explanation.
+     * 3. `{" "}` FOLDED TO A SPACE (review mutant M7b). JSX's whitespace
+     *    token is how Biome preserves a space at a line break, so a
+     *    REFORMAT alone can turn `ApplyBot never submits` into
+     *    `ApplyBot never{" "}submits` and silently defeat the needle. No
+     *    author action required; the formatter does it.
+     * 4. CURLY QUOTES FOLDED (review mutant M8). A sentence pasted from
+     *    a document or a chat arrives with U+2019 instead of `'`, so
+     *    `doesn’t` never matches a needle written `doesn't`. This is the
+     *    likeliest of the two to happen by accident, because the copy
+     *    here is exactly the kind of text that gets drafted elsewhere
+     *    and pasted in.
+     * 5. WHITESPACE COLLAPSED. The old claim lived on one JSX line, and
+     *    a reformat that split it across two would defeat an
+     *    un-normalised search.
+     *
+     * Renumbered from the original 1-4 when step 1 (the JSX-comment fold)
+     * was inserted at the front -- it has to run BEFORE the line filter in
+     * step 2, not after: a `{/* ... *\/}` block's body lines start with
+     * neither `//` nor `*`, so step 2 cannot see them as comment lines at
+     * all, and folding step 1 in as "just another line pattern" in step 2
+     * would require recognising multi-line state across lines, which a
+     * per-line filter cannot do. Matching across the whole file with
+     * `[\s\S]*?` (non-greedy, so one block cannot swallow past its own
+     * `*\/}` into a second, unrelated block) and removing it as one unit
+     * before the file is ever split into lines sidesteps that entirely.
+     *
+     * THE BUG THIS STEP FIXES (ticket `ad53cb9`): a `{/* ... *\/}` JSX
+     * comment's body lines start with neither `//` nor `*`, so before this
+     * step they read as ordinary shipped copy -- the one place an author
+     * would naturally explain why a retired sentence is banned (a comment
+     * beside the copy it governs) was the one place the rule forbade
+     * writing it. Found by `17cb833`'s implementer hitting exactly that;
+     * see the inline note at `ApplicationPreferencesPage.tsx`'s
+     * `resumeChoiceConsent` comment, left because this ticket did not exist
+     * yet.
+     *
+     * All five steps are the same instrument trap `CLAUDE.md` documents
+     * under "Anchor a comparison on a string that occurs ONCE": a search
+     * that cannot tell "not there" from "the instrument could not see it".
+     * Every mutant named above was measured surviving before its fix and
+     * dying after it -- a hardening that was never shown killing something
+     * is not a hardening. See this file's own fold-verification tests,
+     * below, for step 1's mutation proof.
+     */
+    const foldCopyForScan = (text: string): string =>
+      text
+        .replace(/\{\s*\/\*[\s\S]*?\*\/\s*\}/g, " ")
+        .split("\n")
+        .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+        .join(" ")
+        // Before the whitespace collapse, or `{" "}` still reads as a
+        // token with a quoted space inside it rather than as a space.
+        .replace(/\{\s*["']\s*["']\s*\}/g, " ")
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201c\u201d]/g, '"')
+        .replace(/\s+/g, " ");
+
     it("RETIRED_CLAIMS stays non-trivial and every entry is already paste-safe (HAZARD A/B self-check)", () => {
       // HAZARD A: a shrunk or emptied array must not pass silently. Both
       // tripwire tests below repeat this same assertion against the same
@@ -660,52 +738,7 @@ describe("ApplicationPreferencesPage", () => {
       };
       walk(srcRoot);
 
-      /**
-       * The text a user could read, approximately: comment lines dropped,
-       * JSX whitespace tokens and curly quotes folded to their plain
-       * equivalents, then all whitespace collapsed.
-       *
-       * EVERY STEP EARNS ITS PLACE, and two of the four were added by the
-       * `fable` review of `fbf4c11`, which defeated the first version of
-       * this scanner with two mutants that a human would never notice:
-       *
-       * 1. COMMENT LINES DROPPED. Comments are not user-facing, and this
-       *    file's own module comment QUOTES the retired claims in order to
-       *    explain them -- a raw scan would flag that and teach the next
-       *    author to stop writing the explanation.
-       * 2. `{" "}` FOLDED TO A SPACE (review mutant M7b). JSX's whitespace
-       *    token is how Biome preserves a space at a line break, so a
-       *    REFORMAT alone can turn `ApplyBot never submits` into
-       *    `ApplyBot never{" "}submits` and silently defeat the needle. No
-       *    author action required; the formatter does it.
-       * 3. CURLY QUOTES FOLDED (review mutant M8). A sentence pasted from
-       *    a document or a chat arrives with U+2019 instead of `'`, so
-       *    `doesn’t` never matches a needle written `doesn't`. This is the
-       *    likeliest of the two to happen by accident, because the copy
-       *    here is exactly the kind of text that gets drafted elsewhere
-       *    and pasted in.
-       * 4. WHITESPACE COLLAPSED. The old claim lived on one JSX line, and
-       *    a reformat that split it across two would defeat an
-       *    un-normalised search.
-       *
-       * All four are the same instrument trap `CLAUDE.md` documents under
-       * "Anchor a comparison on a string that occurs ONCE": a search that
-       * cannot tell "not there" from "the instrument could not see it".
-       * Both mutants were measured surviving before this normalisation and
-       * dying after it -- a hardening that was never shown killing
-       * something is not a hardening.
-       */
-      const readable = (file: string): string =>
-        readFileSync(file, "utf8")
-          .split("\n")
-          .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
-          .join(" ")
-          // Before the whitespace collapse, or `{" "}` still reads as a
-          // token with a quoted space inside it rather than as a space.
-          .replace(/\{\s*["']\s*["']\s*\}/g, " ")
-          .replace(/[\u2018\u2019]/g, "'")
-          .replace(/[\u201c\u201d]/g, '"')
-          .replace(/\s+/g, " ");
+      const readable = (file: string): string => foldCopyForScan(readFileSync(file, "utf8"));
 
       // Positive control, scoped to what is actually being scanned: the new
       // copy must be FOUND by this exact reader before a zero from it means
@@ -716,10 +749,91 @@ describe("ApplicationPreferencesPage", () => {
       // the self-check test above still passes against a stale copy.
       expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
+      // A SECOND positive control, specific to ticket `ad53cb9`'s fold:
+      // "AI tools you've used" is this page's real, shipped label, sitting
+      // immediately after a real `{/* Ticket 6a18ebe ... */}` JSX comment
+      // block in ApplicationPreferencesPage.tsx. If the new fold step over-
+      // stripped (e.g. ate past its own comment's close, or ate the
+      // following line too), this is the control that would catch it --
+      // proving the fold removes the COMMENT without collaterally removing
+      // the real copy beside it.
+      expect(files.map(readable).join(" ")).toContain("AI tools you've used");
 
       for (const retired of RETIRED_CLAIMS) {
         const offenders = files.filter((file) => readable(file).includes(retired));
         expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
+      }
+    });
+
+    // ======================================================================
+    // TICKET `ad53cb9` -- PROOF THE JSX-COMMENT FOLD DID NOT BLUNT THE
+    // INSTRUMENT. A scanner made MORE PERMISSIVE is exactly what this
+    // project distrusts (`CLAUDE.md`, "a test that cannot fail is not
+    // evidence"), so this is not a demonstration, it is the deliverable:
+    // every RETIRED_CLAIMS sentence is mutated into BOTH shapes below and
+    // the fold is asserted against `foldCopyForScan` directly -- the exact
+    // function the scan above calls, not a second copy of its logic that
+    // could drift from the real one.
+    //
+    // Fixture strings, not real source files, on purpose: proving this does
+    // not require (and must not require) ever shipping a retired sentence
+    // into committed production JSX, even transiently, even as a comment --
+    // that is the one thing `RETIRED_CLAIMS` exists to keep off this
+    // project's real surfaces.
+    // ======================================================================
+    it("a {/* ... */} JSX comment may quote any retired sentence without tripping the scan (ad53cb9)", () => {
+      // HAZARD A, repeated for the same reason as every other loop over
+      // this array: shrinking RETIRED_CLAIMS must not be able to disarm
+      // this test while the others stay green.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
+
+      for (const retired of RETIRED_CLAIMS) {
+        // Shaped exactly like the real comments in ApplicationPreferencesPage.tsx
+        // and ApplyBotHeldSessionView.tsx: `{/*` alone on its line, the quoted
+        // sentence on its own indented line, `*/}` alone on its line.
+        const fixture = [
+          '            <div className="flex flex-col gap-1">',
+          "              {/*",
+          `                Retired claim under discussion, not display: "${retired}"`,
+          "                is banned from shipped copy -- see RETIRED_CLAIMS.",
+          "              */}",
+          '              <p data-testid="real-copy">Real copy beside the comment, unaffected.</p>',
+          "            </div>",
+        ].join("\n");
+
+        const folded = foldCopyForScan(fixture);
+        expect(
+          folded,
+          `comment-quoted retired claim tripped the scan: ${JSON.stringify(retired)}`,
+        ).not.toContain(retired);
+        // Positive control, scoped to this exact fixture: the fold must not
+        // have eaten the real copy sitting right next to the comment it
+        // removed -- "found nothing" must mean "nothing to find", not "the
+        // fold ate too much".
+        expect(folded).toContain("Real copy beside the comment, unaffected.");
+      }
+    });
+
+    it("the same retired sentence in shipped JSX (no comment wrapper) still fails the scan (ad53cb9 regression proof)", () => {
+      // HAZARD A, repeated for the same reason as above.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
+
+      for (const retired of RETIRED_CLAIMS) {
+        // The same sentence, this time as real shipped JSX text, with no
+        // `{/* ... */}` wrapper at all -- the regression this ticket must
+        // not introduce. If the fold above ever widens to swallow this
+        // shape too, this is the test that catches it.
+        const fixture = [
+          '            <div className="flex flex-col gap-1">',
+          `              <p data-testid="regressed-copy">${retired}</p>`,
+          "            </div>",
+        ].join("\n");
+
+        const folded = foldCopyForScan(fixture);
+        expect(
+          folded,
+          `retired claim shipped as plain JSX was NOT caught: ${JSON.stringify(retired)}`,
+        ).toContain(retired);
       }
     });
 
