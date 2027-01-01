@@ -3,11 +3,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { destinationPolicy } from "../src/applybot/ats/policy.js";
-import type { HeldPageSubmitOutcome } from "../src/applybot/held-sessions.js";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import type { AtsAdapter } from "../src/applybot/ats/types.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
+import type { HeldPageSubmitOutcome } from "../src/applybot/held-sessions.js";
 import {
   type ApplyJob,
   type ApplyJobOrigin,

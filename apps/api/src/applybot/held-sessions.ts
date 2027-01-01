@@ -362,8 +362,50 @@ export interface HeldPageReader {
    * dashboard that translates a point on the displayed JPEG into a point on
    * the real viewport. The alternative -- relaying her mouse through
    * `Input.dispatchMouseEvent`, which epic 389767f's body sketches -- was
-   * rejected here for four reasons, in descending order of how much they
-   * cost if ignored:
+   * rejected, and the question was deliberately NOT decided on "which is
+   * smaller". It was decided on **which is the smallest capability that can
+   * actually finish an application on the class of site that defeated her**,
+   * which is the right question and the one that makes the answer
+   * non-obvious.
+   *
+   * **THE MEASUREMENT THAT DECIDED IT, run against a local fixture on
+   * 2027-01-01 in this worker's own Chromium. A press does not change what a
+   * bot check sees, because what identifies this session was never the
+   * click.**
+   *
+   *   - A Playwright `.click()` -- which IS CDP's
+   *     `Input.dispatchMouseEvent`, the same call take-control would use --
+   *     arrives at the page as `{ isTrusted: true, detail: 1, screenX/Y
+   *     set }`. A script-synthesised click (`evaluate(el => el.click())`)
+   *     arrives as `{ isTrusted: false, detail: 0, screenX/Y 0 }`. So at the
+   *     DOM level a dispatched click is ALREADY indistinguishable from a
+   *     physical one -- and was before this ticket, whoever asked for it.
+   *   - And in the same browser, in the same probe: `navigator.webdriver ===
+   *     true`, the User-Agent reads `HeadlessChrome/159.0.8154.6`, and
+   *     `navigator.plugins.length === 0`. Any one of those three is a
+   *     one-line detection.
+   *
+   * **So the provenance of the click is not what is being checked; the
+   * BROWSER is.** Relaying more of her clicks into the same browser, from
+   * the same shared egress address, does not move that needle at all -- it
+   * is the same fact the preferences page already tells her ("ApplyBot
+   * drives a real browser, from an address shared by everyone using
+   * ApplyBot"). Any-click therefore helps in exactly one world: hCaptcha
+   * renders a VISIBLE, CLICK-SOLVABLE widget after the press AND accepts a
+   * solution from a browser announcing `webdriver: true`.
+   *
+   * **WHETHER IT DOES EITHER IS UNKNOWN, AND THIS TICKET COULD NOT
+   * ESTABLISH IT.** Finding out needs hCaptcha itself -- a third party, on a
+   * live employer page -- which is forbidden here and which no fixture can
+   * simulate. Nobody has ever seen what one of these pages looks like AFTER
+   * the click either: `plan`'s challenge read runs before the fill, and the
+   * three burned attempts recorded requests, not pixels. Building a
+   * remote-control browser on a guess about a widget nobody has seen is the
+   * wrong order, and step 3 is the thing that produces the observation (see
+   * below).
+   *
+   * The three reasons that survive that reframing, in descending order of
+   * what they cost if ignored:
    *
    *   1. **A COORDINATE CLICK CANNOT BE VERIFIED AND CANNOT MISS SAFELY.**
    *      What this method performs instead is the submit control `plan`
@@ -373,34 +415,87 @@ export interface HeldPageReader {
    *      claim as the RIGHT element"). A point has nothing to re-verify
    *      against, and the things next to a submit button on a real
    *      application form are "Save draft", "Withdraw", a file input and
-   *      links off the page. Any scaling error, any scroll the page made
-   *      after the frame was captured, and the click lands on one of those
-   *      -- silently, because a mis-click looks exactly like a click.
-   *   2. **IT WOULD MAKE APPLYBOT A REMOTE-CONTROL BROWSER**, which is a
-   *      much larger capability than the one Nicole asked for and a much
-   *      larger one to get wrong. Epic 389767f already names the specific
-   *      hazard: arbitrary input can navigate the page, and "confirm the UI
-   *      design doesn't accidentally add" an address bar. A method that can
-   *      only press one pre-resolved control has no such reachable set.
-   *   3. **IT IS NOT WHAT SHE ASKED FOR.** Her own option text
-   *      (`389767f` #5) scoped this to "the one click rather than full
-   *      take-control -- she does not need to type into fields ApplyBot
-   *      already filled", and her priority statement is "the path that
-   *      fills and then the user has to submit". Building the general thing
-   *      would be answering a question she did not ask.
-   *   4. It is smaller, and the submit path it reuses is already the most
-   *      heavily pinned code in this repo.
+   *      links off the page. Any scaling error -- and the panel renders the
+   *      frame with `max-w-full`, so on any window narrower than 1280 CSS
+   *      pixels the displayed image is NOT the viewport's size -- and the
+   *      click lands on one of those, silently, because a mis-click looks
+   *      exactly like a click. On the one press that burns an application.
+   *   2. **"ANY CLICK" DOES NOT ACTUALLY COVER THE CAPABILITY IT IS BEING
+   *      ARGUED FOR.** Clearing a challenge may mean clicking images (clicks),
+   *      dragging a slider (a `mousemove`/`mousedown`/`mouseup` sequence) or
+   *      typing (`Input.dispatchKeyEvent`). A click relay covers the first
+   *      and dead-ends on the other two -- while taking on the coordinate
+   *      hazard and the remote-control-browser surface in full. If the
+   *      conclusion is "she must be able to clear arbitrary challenges",
+   *      the honest build is FULL take-control, which is epic 389767f's
+   *      original scope, and it should be chosen with an observation in
+   *      hand rather than as a halfway house that finishes nothing.
+   *   3. **IT WOULD MAKE APPLYBOT A REMOTE-CONTROL BROWSER.** Epic 389767f
+   *      names the specific hazard: arbitrary input can navigate the page,
+   *      and "confirm the UI design doesn't accidentally add" an address
+   *      bar. A method that can only press one pre-resolved control has no
+   *      such reachable set. (Per-job egress filtering still applies either
+   *      way -- this is about the size of the capability, not about SSRF.)
    *
-   * **WHAT THE NARROW VERSION COSTS, said plainly because it is a real cost
-   * and she will meet it.** She cannot scroll the held page, cannot correct
-   * a field ApplyBot filled wrongly, cannot dismiss a cookie banner or an
-   * overlay sitting over the submit button, and cannot advance a
-   * multi-page form. On a posting that needs any of those, the hold simply
-   * expires and she applies by hand in her own browser -- which is exactly
-   * what she does today, so the floor is unchanged. The narrow version
-   * makes the good case work and leaves the awkward case where it already
-   * was; the general version would make the awkward case reachable and put
-   * a silent mis-click into the good one.
+   * **AND ONE ARGUMENT THAT WAS OFFERED FOR THE NARROW VERSION AND IS
+   * WITHDRAWN, because it is an inference presented as her words.** "It is
+   * what she asked for" rested on the quiz option text that scoped this to
+   * "the one click rather than full take-control". That phrasing is the
+   * PM's compression, not hers -- and her own recorded words cut the other
+   * way: asked which pauses take-control is for, she answered "Both. It
+   * can't get past, or it can't answer, or it's a liability to answer", and
+   * `389767f` #3/#4 name CAPTCHA explicitly as the "cannot get past" class,
+   * with the epic's own note that "take-control may be the only real fix
+   * here". Whatever is built next, it must not be justified by this
+   * sentence. CLAUDE.md rule 1, applied to the argument rather than to a
+   * label.
+   *
+   * ---------------------------------------------------------------------
+   * WHAT HAPPENS WHEN A CHALLENGE RENDERS AFTER HER CLICK -- the case she
+   * will hit first, said plainly rather than left to be discovered
+   * ---------------------------------------------------------------------
+   *
+   * On all three of the applications burned on 2027-01-01 the hCaptcha
+   * request was the FIRST thing after the click (ticket af267d5). So assume
+   * it fires again. Then, exactly:
+   *
+   *   1. `submit_attempted_at` is stamped before the click, as it must be.
+   *   2. One click is dispatched. `submit.ts` waits 20 seconds for a request
+   *      matching Lever's declared submit endpoint; with a challenge in the
+   *      way, none matches.
+   *   3. §5.4's verdict is `unknown`. The panel tells her Submit was pressed
+   *      and that ApplyBot could not establish that it went through; the row
+   *      becomes `needs_human` at phase `submitting` with §5.4's question.
+   *   4. **THE APPLICATION IS BURNED, exactly as it was burned tonight.**
+   *      Step 3 does not fix that, and nothing in this file pretends it
+   *      does.
+   *   5. She cannot clear the challenge. The hold is released once the
+   *      verdict is in, so the page closes with the challenge on it. That is
+   *      this step's known limitation, and it is the thing a follow-up would
+   *      be for.
+   *
+   * **WHAT IS NEW, AND IS WHY THIS IS STILL WORTH SHIPPING IN THIS SHAPE:
+   * for the first time there is a PICTURE of what blocked it.** Frames keep
+   * arriving throughout the press -- the hold is released only after the
+   * verdict -- and the panel deliberately keeps the last frame on screen
+   * afterwards. So the first real press answers the question that decides
+   * the next ticket: did a visible, solvable widget appear, or did nothing
+   * appear at all? Neither the plan's pre-fill challenge read nor the
+   * request record can answer that, and it is not answerable by argument.
+   *
+   * **WHAT THE NARROW VERSION COSTS THE REST OF THE TIME, said plainly
+   * because it is a real cost and she will meet it.** She cannot scroll the
+   * held page, cannot correct a field ApplyBot filled wrongly, cannot
+   * dismiss a cookie banner or an overlay sitting over the submit button,
+   * and cannot advance a multi-page form. On a posting that needs any of
+   * those, the hold expires and she applies by hand in her own browser --
+   * which is what she does today, so the floor is unchanged.
+   *
+   * **AND WHAT NEITHER VERSION MAY EVER DO: touch the check itself.** No
+   * solving, no detection-evasion, no retry loop around it, no reading it.
+   * If she solves one, she solves it. That line is not a consequence of
+   * choosing the narrow version and does not move if a later ticket widens
+   * this surface.
    *
    * ---------------------------------------------------------------------
    * WHAT IT GUARANTEES

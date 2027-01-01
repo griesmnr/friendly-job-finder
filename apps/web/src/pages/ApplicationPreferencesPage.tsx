@@ -552,13 +552,13 @@ export default function ApplicationPreferencesPage() {
                 <strong className="text-foreground">
                   What you pick above is what ApplyBot does.
                 </strong>{" "}
-                Pick "Fill the application in for me" and ApplyBot opens the real job posting,
-                types your answers into the real form, attaches your resume and then holds that page
-                open on your dashboard, where you can look at everything it filled in and press
-                Submit. The last press is yours, on a page you can see. Pick "Prep the application"
-                and it reads the form, writes down every answer it would have given plus every
-                question it couldn't answer, and types nothing into the page at all -- you apply
-                yourself, in your own browser, using what it found.
+                Pick "Fill the application in for me" and ApplyBot opens the real job posting, types
+                your answers into the real form, attaches your resume and then holds that page open
+                on your dashboard, where you can look at everything it filled in and press Submit.
+                The last press is yours, on a page you can see. Pick "Prep the application" and it
+                reads the form, writes down every answer it would have given plus every question it
+                couldn't answer, and types nothing into the page at all -- you apply yourself, in
+                your own browser, using what it found.
               </p>
               <p>
                 <strong className="text-foreground">
@@ -600,8 +600,8 @@ export default function ApplicationPreferencesPage() {
                 instead. It also stops if a "prove you're human" check appears on screen. It won't
                 act on USAJOBS at all, which needs a signed-in account before an application can
                 even be started. And Submit is pressed at most once per application, ever: if
-                ApplyBot can't tell whether a submission went through, it asks you instead of
-                trying again.
+                ApplyBot can't tell whether a submission went through, it asks you instead of trying
+                again.
               </p>
             </div>
           </Section>
