@@ -349,7 +349,6 @@ describe("a filled page is held open past the fill step, and released three ways
     // the shutdown released the session, not because the TTL expired.
     const running = worker({ ttlMs: 600_000 });
     running.start();
-    let stopped = false;
     try {
       const session = await waitForHeld(running, jobId);
       expect(await session.read.inputValue("#last_name")).toBe("Quinn");
@@ -368,7 +367,6 @@ describe("a filled page is held open past the fill step, and released three ways
       ]);
       clearTimeout(deadlineTimer);
       expect(outcome).toBe("stopped");
-      stopped = true;
       expect(Date.now() - startedStopping).toBeLessThan(30_000);
       expect(running.heldSessions.size()).toBe(0);
 
@@ -388,7 +386,13 @@ describe("a filled page is held open past the fill step, and released three ways
       expect(await listApplyJobQuestions(userId, jobId)).toEqual([]);
       expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
     } finally {
-      if (!stopped) await running.stop();
+      // Cleanup must not depend on the behaviour under test. If the shutdown
+      // release is ever broken, `stop()` hangs on the held job and this
+      // test's real failure -- the assertion above -- would be buried under a
+      // test timeout instead. Releasing here first makes the mutation show up
+      // as the assertion it actually is.
+      running.heldSessions.close("requested");
+      await running.stop();
     }
   }, 180_000);
 
