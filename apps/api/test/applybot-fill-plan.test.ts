@@ -3529,6 +3529,36 @@ describe("0550509: an own-words control refused on ANOTHER ground stays refused"
     }
   });
 
+  it("an OPTIONAL textarea attestation with a stored answer is not transcribed either (fable review, reachability via 0550509+d27018f)", () => {
+    // Every test above makes the control `required: true`, so a guard
+    // that only ran for required controls would pass all of them and
+    // still be wrong. The guard must be required-independent: it is a
+    // re-decision of the REFUSAL, not a promotion to `ask`/`skip`, and
+    // those two things happen at different points in this file (the
+    // guard runs inside `consumePriorAnswer`, well before `toEntry`'s
+    // required/optional split).
+    //
+    // Low reachability TODAY, recorded so it is not re-litigated: an
+    // optional never-answer control ordinarily resolves to
+    // `skip reason=never_answered` with no question ever stored, so a
+    // stored answer against this exact label requires `required` to have
+    // flipped between rounds. `d27018f` (saving answers across
+    // applications) widens that window -- this test is what keeps the
+    // guard honest once it does.
+    const label = "I certify that everything written above is accurate and complete";
+    const control = ctrl({
+      controlId: "att-optional",
+      kind: "textarea",
+      required: false,
+      visibleLabel: label,
+    });
+    const plan = planFor([control], {
+      priorAnswers: [answered(label, "I certify. -- the user")],
+    });
+    expect(entry(plan, "att-optional").action).not.toBe("fill");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
   it("an attestation in a LONG-LABEL text input is refused too, not only in a textarea", () => {
     // The same hole through a different own-words signal: a plain `text`
     // input whose label is over the essay-length bound.
