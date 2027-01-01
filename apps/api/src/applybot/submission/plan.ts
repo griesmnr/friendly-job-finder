@@ -1,14 +1,17 @@
 import type {
+  ApplicationPreferences,
   ApplyBotFillPermission,
   ApplyBotFillPlan,
   ApplyBotPlanRecord,
   SubmissionMode,
 } from "@friendly-job-finder/shared";
 import { type DestinationPolicyFn, readAtsContext } from "../ats/read.js";
+import type { AtsAdapter } from "../ats/types.js";
 import { assertNavigableUrl } from "../browser-job.js";
-import { readFieldInventory } from "../fields/inventory.js";
+import { type ControlHandle, readFieldInventory } from "../fields/inventory.js";
 import { buildFillPlan } from "../fields/plan.js";
 import { claimStructuralAll } from "../fields/structural.js";
+import type { InventoryControl, InventoryOption, PriorQuestionAnswer } from "../fields/types.js";
 import {
   type ApplyJobQuestionDraft,
   type ClaimedApplyJob,
@@ -19,6 +22,12 @@ import {
   challengePauseSummary,
   readRenderedChallenge,
 } from "./bot-check.js";
+import {
+  assertAtMostOneFetchedOptionControl,
+  fetchOptionsFor,
+  fetchedOptionRuleFor,
+  unreadableWidget,
+} from "./fetched-options.js";
 import { locateSubmitControl } from "./submit-control.js";
 import {
   type ApplyBotPlanOutcome,
@@ -206,7 +215,7 @@ export function createPlanStep(
     // RULE lives entirely in fields/plan.ts and this file knows only the
     // call.
     const priorAnswers = await deps.loadPriorAnswers(job);
-    const fillPlan = buildFillPlan({
+    const planInput = {
       inventory,
       preferences: answers.preferences,
       disclosures: answers.disclosures,
@@ -216,13 +225,92 @@ export function createPlanStep(
       structuralClaims,
       semantic,
       priorAnswers,
-    });
+    };
+    let fillPlan = buildFillPlan(planInput);
 
+    // ---- HOISTED ABOVE THE PLAN RECORD (ticket `20576dc`), because the
+    // step below is the first thing in `plan` that may TYPE, and it may
+    // only do so for a job that is actually permitted to fill. Nothing
+    // about the permission itself changed -- it is the same pure call on
+    // the same inputs, asked earlier.
     const fillPermission = permissionFor(
       { submissionMode, fillCapability, userPresence },
       context.policy,
       submit.kind === "resolved",
     );
+
+    // ---- Step 4b: the list-backed boxes (ticket `20576dc`).
+    //
+    // A widget whose options exist only once it has been typed into
+    // cannot be planned from the DOM alone: `buildFillPlan` above saw a
+    // choice control with NO options and correctly asked. To turn that
+    // into a question the user can actually answer -- and, on a resumed
+    // job, into the option she already chose -- the options have to be
+    // fetched, which means typing a query into the employer's page.
+    //
+    // NICOLE AUTHORISED EXACTLY THIS, 2027-01-01, and it is the one
+    // deliberate exception to "nothing is typed before you answer": what
+    // reaches the employer is a location SEARCH, and the widget's own
+    // clear-on-blur empties both its fields afterwards, so the form is
+    // left as it was found rather than half-filled. See
+    // docs/applybot-form-filling.md §5.1 step 6.
+    //
+    // GATED ON `fillPermission`, which is what keeps the promise that
+    // matters most: a `prep_only` job types NOTHING. That user's
+    // capability has no `fill` at all, and this step declines here for
+    // the same reason -- so "it reads the form and types nothing into the
+    // page" stays true word for word for them.
+    // AND ON THE CHALLENGE, which `permissionFor` does not read (F1 of this
+    // ticket's `fable` review). Without this conjunct the order of
+    // operations types a lookup query into a page that is ALREADY showing a
+    // bot check, and the pause below then writes "...so ApplyBot stopped
+    // without typing anything into it" into the job's own `error` column --
+    // a sentence the user reads, made false by the line that typed. The
+    // `98c9697` review caught the identical shape mid-fill; this is the
+    // same mistake one step earlier.
+    //
+    // WIDENED HERE RATHER THAN MOVED AFTER THE PAUSE, deliberately. The
+    // challenge pause is taken AFTER the plan is recorded, because §6.8
+    // wants the plan recorded alongside every pause -- and the plan is
+    // what the lookup contributes to. Running the lookup after the pause
+    // would mean recording a plan whose options are missing and then
+    // recording it again, so the artifact the user reviews would no longer
+    // show the choices they were asked about. A second conjunct on the
+    // gate costs one line and changes no ordering.
+    //
+    // NOT a third reading of the page: `challenge` was read at the top of
+    // this function, before anything of the user's was in scope.
+    const mayLookUp = fillPermission.permitted && challenge.kind !== "rendered";
+    if (mayLookUp) {
+      const fetched = await fetchListBackedOptions(
+        page,
+        adapter,
+        inventory.controls,
+        handles,
+        fillPlan,
+        answers.preferences,
+        priorAnswers,
+      );
+      if (fetched.size > 0) {
+        // REBUILT, NOT PATCHED. The second call is the same pure function
+        // on the same inputs with the options now present, so the user's
+        // prior answer is resolved by `answeredFillValue` exactly as it is
+        // for any other choice control -- against the options this run
+        // actually observed, never against a stored list. Teaching this
+        // file how to turn an answer into a fill would have been a second
+        // implementation of the rule that lives in fields/plan.ts.
+        fillPlan = buildFillPlan({
+          ...planInput,
+          inventory: {
+            ...inventory,
+            controls: inventory.controls.map((control) => {
+              const options = fetched.get(control.controlId);
+              return options === undefined ? control : { ...control, options };
+            }),
+          },
+        });
+      }
+    }
     const record: ApplyBotPlanRecord = {
       version: 1,
       applyFormUrl,
@@ -313,6 +401,119 @@ export function createPlanStep(
  * names the user's own setting rather than the site's policy when both
  * apply. "That's your setting" is the answer the user can act on.
  */
+/**
+ * Fetch the options for every list-backed control on this form, keyed by
+ * `controlId`. Empty when the form has none, which is every vendor but
+ * Lever today.
+ *
+ * WHAT IT TYPES, and the order is the point. A resumed job types the
+ * answer the USER ALREADY CHOSE; a first run types her stored preference,
+ * purely as a search term. Neither is an answer to the form: both are
+ * queries, and whatever comes back is put to her rather than acted on.
+ *
+ * WHY HER CHOSEN ANSWER RATHER THAN HER STORED CITY ON A RESUME -- stated
+ * as the ASSUMPTION it is, not as a measurement. The intent is that
+ * querying the canonical string returns the option it names, so her choice
+ * is in the list that comes back and `answeredFillValue` can match it.
+ * Whether Lever's geocoder actually re-queries its own canonical names to
+ * themselves is NOT measured -- the committed fixture's geocoder is
+ * invented, and a mutant that types the stored city here survives because
+ * a prefix matcher cannot tell the two apart (noted by this ticket's
+ * `fable` review).
+ *
+ * It is safe to be wrong about: if the canonical string comes back with no
+ * match, `answeredOptionValueMatch` finds nothing, the control keeps its
+ * `ask`, and the user is asked again. The failure is a re-ask, never a
+ * wrong city -- which is the asymmetry this whole ticket turns on.
+ *
+ * A CONTROL THAT IS NOT BEING ASKED ABOUT IS LEFT ALONE. The only entries
+ * considered are `ask`s -- if `buildFillPlan` already refused this control
+ * for a never-answer reason, or filled it from a prior answer that needed
+ * no list, there is nothing here to learn and no reason to touch the page.
+ */
+async function fetchListBackedOptions(
+  page: SubmissionPage,
+  adapter: AtsAdapter,
+  controls: readonly InventoryControl[],
+  handles: ReadonlyMap<string, ControlHandle>,
+  plan: ApplyBotFillPlan,
+  preferences: ApplicationPreferences,
+  priorAnswers: readonly PriorQuestionAnswer[],
+): Promise<Map<string, InventoryOption[]>> {
+  const found = new Map<string, InventoryOption[]>();
+  const candidates = controls.filter((control) => control.optionsAreFetched === true);
+  if (candidates.length === 0) return found;
+  // Refuses a form carrying two of these rather than risking one widget's
+  // options being offered as the other's. See ./fetched-options.ts.
+  assertAtMostOneFetchedOptionControl(controls);
+
+  const asked = new Set(
+    plan.entries.filter((entry) => entry.action === "ask").map((entry) => entry.controlId),
+  );
+  for (const control of candidates) {
+    if (!asked.has(control.controlId)) continue;
+    const rule = fetchedOptionRuleFor(adapter, handles.get(control.controlId));
+    if (rule === null) continue;
+    const query = lookupQueryFor(control, plan, preferences, priorAnswers);
+    if (query === null) continue;
+    const handle = handles.get(control.controlId);
+    if (handle === undefined) continue;
+    const outcome = await fetchOptionsFor(
+      page,
+      rule,
+      control,
+      page.locator(handle.members[0].selector),
+      query,
+    );
+    // A TIMEOUT STOPS THE JOB (F2 of this ticket's `fable` review). It is
+    // not `no_results`: the widget was asked and never answered, so
+    // nothing is known about the place the user stored, and treating it
+    // as an empty list would become "ApplyBot could not look this up" --
+    // a claim about her data made from a slow network.
+    if (outcome.kind === "timed_out") throw unreadableWidget(control);
+    // `no_results` deliberately records NOTHING: with no options the
+    // control keeps the `ask` it already has, and the user is asked with
+    // the honest shape -- a box whose suggestions did not include her
+    // place -- rather than an empty list pretending to be a choice.
+    if (outcome.kind === "options") found.set(control.controlId, outcome.options);
+  }
+  return found;
+}
+
+/**
+ * The string to look up: the user's own prior answer for this control if
+ * she has given one, else her stored preference.
+ *
+ * NEVER A MODEL-AUTHORED STRING and never a composition -- the same rule
+ * the fill values themselves follow. A control with neither returns null
+ * and is simply asked, which is what happens today.
+ */
+function lookupQueryFor(
+  control: InventoryControl,
+  plan: ApplyBotFillPlan,
+  preferences: ApplicationPreferences,
+  priorAnswers: readonly PriorQuestionAnswer[],
+): string | null {
+  const label = control.visibleLabel.trim();
+  for (let i = priorAnswers.length - 1; i >= 0; i--) {
+    const prior = priorAnswers[i];
+    if (prior.questionText.trim() !== label) continue;
+    if (typeof prior.answer === "string" && prior.answer.trim() !== "") {
+      return prior.answer.trim();
+    }
+  }
+  const entry = plan.entries.find(
+    (candidate) => candidate.controlId === control.controlId && candidate.action === "ask",
+  );
+  const key = entry?.action === "ask" ? entry.preferenceKey : null;
+  if (key === null || key === undefined) return null;
+  // Read by key rather than switched on: this asks only "is there a
+  // stored STRING under this key", and a key whose preference is not a
+  // plain string (a number, a list, a composition) correctly answers no.
+  const stored = (preferences as unknown as Record<string, unknown>)[key];
+  return typeof stored === "string" && stored.trim() !== "" ? stored.trim() : null;
+}
+
 export function permissionFor(
   capability: {
     submissionMode: SubmissionMode;

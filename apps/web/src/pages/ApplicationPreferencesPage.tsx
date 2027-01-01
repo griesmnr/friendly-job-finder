@@ -452,7 +452,8 @@ export default function ApplicationPreferencesPage() {
       | "optInSms"
       | "optInWhatsapp"
       | "backgroundCheckConsent"
-      | "resumeUploadConsent",
+      | "resumeUploadConsent"
+      | "resumeChoiceConsent",
     label: ReactNode,
   ) => (
     <label className="flex items-start gap-2 text-sm">
@@ -533,6 +534,17 @@ export default function ApplicationPreferencesPage() {
               </p>
               <p>
                 <strong className="text-foreground">
+                  One box works differently, and only when ApplyBot is submitting for you.
+                </strong>{" "}
+                Some applications have a location box that only accepts one of its own suggestions
+                -- typing into it does nothing. To find out what it offers, ApplyBot types your
+                saved location into it as a search, then stops and asks you which of the suggestions
+                is right. It never picks one for you, even when there is only one, and the box
+                empties itself afterwards, so the employer's form is left as it was found. If you
+                picked "Prep the application", this doesn't happen at all.
+              </p>
+              <p>
+                <strong className="text-foreground">
                   The risk, so you can weigh it rather than find it out afterwards.
                 </strong>{" "}
                 ApplyBot drives a real browser, from an address shared by everyone using ApplyBot.
@@ -547,8 +559,8 @@ export default function ApplicationPreferencesPage() {
                   What it will not do, whichever you pick.
                 </strong>{" "}
                 It will never tick "I have read and agree", or any other box where you confirm
-                something -- you haven't read it, so it stops there, before typing or attaching
-                anything, and you finish that whole application yourself, in your own browser. There
+                something -- you haven't read it, so it stops there, without filling in any of your
+                answers, and you finish that whole application yourself, in your own browser. There
                 is exactly one exception: a box that asks only whether you consent to a background
                 check, and only when you have already ticked "I consent to background checks"
                 further down this page. If that box bundles anything else into the same sentence --
@@ -885,6 +897,72 @@ export default function ApplicationPreferencesPage() {
                 This covers every resume you have uploaded here, including ones already uploaded --
                 not just future ones. Uncheck it any time to withdraw it.
               </p>
+            </div>
+            {/*
+              TICKET 17cb833 -- Nicole's own design, 2026-12-31: "we should
+              explain ApplyBot's default behavior is to upload the highest
+              scoring resume, including tailored ones that are often the
+              highest score. If you don't like that default behavior, don't
+              consent to us uploading a resume for you and choose which one
+              you want each time."
+
+              THE COPY IS THE FEATURE HERE AS MUCH AS THE BOX, because her
+              design is "explain the default, then let them opt out of it" --
+              a box whose default behaviour is not stated is the whole thing
+              failing. Both paragraphs describe what THIS USER'S OWN SETTING
+              does, never a build state, which is `fbf4c11`'s lesson: the
+              sentences that ticket retired were all true of the build that
+              shipped them and false one policy edit later. They are listed in
+              this page's test file and deliberately not requoted here -- a
+              JSX comment is NOT dropped by that test's source scan (it drops
+              `//`, `/*` and `*`-prefixed lines, and these lines start with
+              neither), so quoting a retired claim in this position fails the
+              tripwire. Found by doing it.
+
+              A SEPARATE SETTING FROM THE CONSENT ABOVE IT, and deliberately
+              placed under it: that one decides whether a resume is attached
+              at all, this one decides who picks which file. Nicole's
+              sentence runs the two together ("don't consent to us uploading
+              a resume for you AND choose which one you want each time"), so
+              they read as one resume block -- but they are independent
+              boxes, because unchecking the upload consent to get asked every
+              time would also stop ApplyBot attaching anything.
+
+              NO ORDERING, NO RANKING, NO PER-APPLICATION PREFERENCE. She
+              named that as the trap in the same breath as the design, and
+              excluded it.
+            */}
+            <div className="flex flex-col gap-1">
+              {checkbox(
+                "resumeChoiceConsent",
+                "Let ApplyBot pick which resume to send, instead of asking me each time.",
+              )}
+              <div
+                data-testid="resume-choice-consent-disclosure"
+                className="flex flex-col gap-2 pl-6 text-sm text-muted-foreground"
+              >
+                <p>
+                  <strong className="text-foreground">Leave this unticked and you choose.</strong>{" "}
+                  Whenever an application asks for a resume and there is more than one to send,
+                  ApplyBot stops and asks you which one -- every time, on every application. That is
+                  what happens today and what happens if you never touch this box.
+                </p>
+                <p>
+                  <strong className="text-foreground">
+                    Tick it and ApplyBot picks the resume itself -- the highest-scoring one it has
+                    for that job.
+                  </strong>{" "}
+                  Often that is the one tailored for that exact posting: a tailored resume is
+                  compared against your others on its score, and it is frequently the highest.
+                  Whether it then SENDS that file depends on the box above: with resume uploading
+                  unticked, nothing is attached whatever you choose here, and an application whose
+                  form requires a resume still stops for you. Two more things it will not do. If
+                  none of your resumes has a score for that job there is no highest-scoring one, so
+                  it asks you anyway. And if you have already told it which resume to send on a
+                  particular application, that answer stands -- ticking this never swaps out a file
+                  you picked yourself.
+                </p>
+              </div>
             </div>
           </Section>
 

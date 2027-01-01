@@ -1,4 +1,5 @@
 import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Pool } from "pg";
 
 // --------------------------------------------------------------------------
@@ -26,6 +27,17 @@ const MIGRATION_FILE_PATTERN = /^\d+_.+\.(ts|js)$/;
 
 /** Same default node-pg-migrate itself uses, and the one scripts/migrate.ts passes explicitly. */
 export const DEFAULT_MIGRATIONS_TABLE = "pgmigrations";
+
+/**
+ * The real apps/api/migrations/ directory, computed once here (relative to
+ * THIS file's own location: src/db/migrationDrift.ts -> ../../migrations)
+ * so every caller that needs "the migrations directory this running process
+ * ships with" -- src/server.ts's startup check and src/app.ts's GET /health
+ * check (ticket 9e93d4b) -- uses the identical path instead of each
+ * computing its own relative URL and risking the two silently diverging if
+ * this file or either caller ever moves.
+ */
+export const DEFAULT_MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations", import.meta.url));
 
 /** Postgres error code for "relation does not exist" (undefined_table). */
 const UNDEFINED_TABLE_ERROR_CODE = "42P01";
@@ -90,6 +102,16 @@ export async function getAppliedMigrationNames(
   }
 }
 
+/**
+ * Narrow on purpose: must match the SPECIFIC undefined_table SQLSTATE, not
+ * merely "has a code property" -- a real pg DatabaseError always carries a
+ * code (42501 insufficient_privilege, 53300 too_many_connections, 57P01
+ * admin_shutdown, 08006 connection_failure, ...), and any of those getting
+ * swallowed into the same bucket as "no table yet" would misreport a real
+ * outage as a brand-new, never-migrated database. See this file's own
+ * tests (migration-drift.test.ts) for a coded-but-not-42P01 error pinning
+ * this exact narrowness.
+ */
 function isUndefinedTableError(err: unknown): boolean {
   return (
     typeof err === "object" &&
@@ -182,5 +204,107 @@ export async function logMigrationDriftWarning(
       { err },
       "migration drift check failed to run (ignored -- this is a diagnostic, not a startup precondition)",
     );
+  }
+}
+
+/**
+ * Bound for the GET /health migration-drift probe below. Deliberately the
+ * same magnitude as src/health/db-check.ts's HEALTH_CHECK_TIMEOUT_MS --
+ * not imported from there, to avoid a health/ -> db/ dependency pointing
+ * the wrong way -- for the identical reason: a health route must answer
+ * fast, not sit behind a 30s query-timeout budget sized for real work.
+ */
+export const MIGRATION_DRIFT_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * Three-state result for GET /health (ticket 9e93d4b, "nothing tells you
+ * the dev database is behind"):
+ *
+ *   - `null`   -- COULD NOT DETERMINE. The pool was unreachable, the
+ *                 getter threw, the query failed for a reason other than
+ *                 "no migrations table yet", the migrations directory
+ *                 couldn't be read, or the probe did not finish within
+ *                 `timeoutMs`. Must never be read as "current" -- that is
+ *                 exactly the silent-false-negative this ticket exists to
+ *                 avoid, see this function's own tests.
+ *   - `[]`     -- CHECKED, and every migration file on disk has an applied
+ *                 row.
+ *   - `[...]`  -- CHECKED, and these migration file names have no applied
+ *                 row. Named, not just counted. This INCLUDES the case
+ *                 where the migrations table doesn't exist at all: that is
+ *                 every file on disk, named, not `[]`. A missing table with
+ *                 real migration files present is real, maximal drift --
+ *                 exactly the state a fresh clone or a dropped Postgres
+ *                 volume reaches with no PM in the loop, and exactly the
+ *                 state in which every feature this app has 500s with
+ *                 `relation ... does not exist` (this ticket's own
+ *                 incident). checkMigrationDrift collapses that case into
+ *                 the same "nothing to report" bucket it uses for a
+ *                 genuinely current database, which is the right call for
+ *                 logMigrationDriftWarning's startup log (silence there is
+ *                 cheap) but WRONG for this field, which README.md
+ *                 documents as the authoritative "is this database
+ *                 current" signal -- so this function calls
+ *                 getAppliedMigrationNames directly instead of reusing
+ *                 checkMigrationDrift, and never maps "no table" to `[]`.
+ *
+ * Never throws, and bounded the same way src/health/db-check.ts's
+ * checkDatabaseHealth is: raced against an explicit timer rather than
+ * trusted to the pool's own query_timeout, so a probe stuck on a stalled
+ * connection can't turn a liveness route into a second way to hang.
+ *
+ * Deliberately a SEPARATE probe from checkMigrationDrift's startup caller
+ * (logMigrationDriftWarning) rather than the same call reused: a /health
+ * request can arrive at any moment, including mid-deploy, and must get its
+ * own short-lived attempt every time -- it cannot reuse a value computed
+ * once at boot, which would silently go stale the next time a migration
+ * lands.
+ */
+export async function probeMigrationDrift(
+  getPool: () => Pool,
+  migrationsDir: string,
+  timeoutMs: number = MIGRATION_DRIFT_PROBE_TIMEOUT_MS,
+  options: MigrationDriftOptions = {},
+): Promise<string[] | null> {
+  let pool: Pool;
+  try {
+    pool = getPool();
+  } catch {
+    return null;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+
+  // Never rejects: any failure of the check itself (not "drift found",
+  // which is a normal result) resolves to `null` ("could not determine")
+  // instead of propagating into the Promise.race below.
+  //
+  // Calls getAppliedMigrationNames directly rather than checkMigrationDrift
+  // -- see this function's own doc comment above for why: checkMigrationDrift
+  // treats "no pgmigrations table" as nothing-to-report, which would
+  // silently collapse real, maximal drift into `[]`, the value README.md
+  // defines as "current".
+  const probed: Promise<string[] | null> = getAppliedMigrationNames(pool, options)
+    .then((applied) => {
+      const expected = listMigrationFileNames(migrationsDir);
+      if (applied === null) {
+        // No migrations table at all: nothing has ever been applied, so
+        // every file on disk is pending. Named explicitly, not `[]` --
+        // see the doc comment above.
+        return expected;
+      }
+      const appliedNames = new Set(applied);
+      return expected.filter((name) => !appliedNames.has(name));
+    })
+    .catch(() => null);
+
+  try {
+    const outcome = await Promise.race([probed, timedOut]);
+    return outcome === "timeout" ? null : outcome;
+  } finally {
+    clearTimeout(timer);
   }
 }

@@ -114,6 +114,7 @@ const NICOLE: ApplicationPreferences = {
   aiToolsUsed: ["Claude Code", "GitHub Copilot"],
   howDidYouHearAboutUs: "LinkedIn",
   resumeUploadConsent: true,
+  resumeChoiceConsent: true,
   submissionMode: "prep_only",
 };
 
@@ -156,6 +157,7 @@ const EVERYTHING_DIFFERENT: ApplicationPreferences = {
   aiToolsUsed: [],
   howDidYouHearAboutUs: null,
   resumeUploadConsent: false,
+  resumeChoiceConsent: false,
   submissionMode: "submit_on_behalf",
 };
 
@@ -486,6 +488,9 @@ describe("GET/PUT /application-preferences", () => {
       "opt_in_whatsapp",
       "background_check_consent",
       "resume_upload_consent",
+      // 17cb833. A consent, so the same shape as every other one here:
+      // NOT NULL, false until given, never null-as-unknown.
+      "resume_choice_consent",
     ]) {
       expect(byName[name], name).toMatchObject({ data_type: "boolean", is_nullable: "NO" });
     }
@@ -701,6 +706,19 @@ describe("PUT /application-preferences validation: rejected with 400, nothing wr
     ["a null opt-in", { ...NICOLE, optInSms: null }, "optInSms"],
     ["a string opt-in", { ...NICOLE, optInWhatsapp: "no" }, "optInWhatsapp"],
     ["a null consent", { ...NICOLE, resumeUploadConsent: null }, "resumeUploadConsent"],
+    // 17cb833: the same strictness on the second consent. A missing field
+    // is rejected too, not defaulted, which is what keeps a client from
+    // granting or withdrawing it by omission.
+    [
+      "a null resume-choice consent",
+      { ...NICOLE, resumeChoiceConsent: null },
+      "resumeChoiceConsent",
+    ],
+    [
+      "a string resume-choice consent",
+      { ...NICOLE, resumeChoiceConsent: "true" },
+      "resumeChoiceConsent",
+    ],
     ["a string yes/no answer", { ...NICOLE, usCitizen: "yes" }, "usCitizen"],
     ["a malformed email", { ...NICOLE, email: "not an email" }, "email"],
     [

@@ -304,6 +304,13 @@ function classifyKind(record: RawControlRecord, memberCount: number): ControlKin
   // signal: Greenhouse's and Ashby's are `<input type="text"
   // role="combobox">` with the options rendered only once opened.
   if (record.role === "combobox") return "combobox";
+  // ...and the one measured widget that is a combobox in behaviour while
+  // announcing nothing at all (ticket `20576dc`). It reaches here as a
+  // bare `<input type="text">` with no role and no aria-*, so the line
+  // above cannot see it; the adapter names it instead. Classified the
+  // same as a declared combobox deliberately -- what follows from it is
+  // identical, and `optionsAreFetched` carries the one difference.
+  if (record.fetchedOptions) return "combobox";
   return "text";
 }
 
@@ -406,6 +413,9 @@ export function buildInventory(
     if (primary.accept !== null) control.accept = primary.accept;
     if (group.members.some((member) => member.checked)) control.preChecked = true;
     if (options !== undefined) control.options = options;
+    // The PRIMARY member's reading, like every other field above it: a
+    // fetched-options widget is a single text box, never a group.
+    if (primary.fetchedOptions) control.optionsAreFetched = true;
     controls.push(control);
 
     handles.set(controlId, {

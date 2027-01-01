@@ -971,6 +971,47 @@ something will actually be submitted.**
 6. If the plan contains any `ask`, **pause** (§6.8) and do not fill. (Under
    `prep_only` this branch is unreachable because `fill` is never called;
    the asks are simply listed for the user.)
+
+   **AMENDED 2027-01-01 BY NICOLE (ticket `20576dc`): "nothing is typed
+   before you answer" is no longer universally true, and the exception is
+   named here rather than left to be discovered.** `plan` — not `fill` —
+   may now type into ONE class of control before the user has answered
+   anything: a box whose options do not exist in the page until it has
+   been typed into, declared by the vendor adapter
+   (`AtsDomRules.fetchedOptionControls` in
+   `src/applybot/ats/types.ts`, declared for Lever in
+   `ats/adapters/lever.ts`; §2.1's form survey predates this widget and
+   does not mention it). Lever's "Current location" is the only one
+   measured.
+
+   **Why there is no version of this that does not type.** The widget's
+   answer must be *chosen* from a list it fetches as you type; a typed
+   value is discarded — Lever's own `retrieveLocations.js` empties both the
+   visible box and the hidden `selectedLocation` input on blur unless an
+   option was selected. So the available options cannot be learned by
+   reading the DOM, only by asking the widget for them, and without them
+   the user can only be asked a question with no answers in it. Every
+   Lever posting has this field, so the alternative was that ApplyBot
+   could never complete a Lever application at all.
+
+   **What bounds it, and all four are load-bearing:**
+   - It is **gated on `fillPermission`**. A `prep_only` job types nothing,
+     which is what that user's preferences page promises in those words.
+   - What is typed is a **query**, never an answer: the user's stored value
+     (or, on a resume, the option she already chose) used as a search term.
+   - The widget's own clear-on-blur empties both of its fields afterwards,
+     so **the form is left as it was found** rather than half-filled. The
+     behaviour that broke filling is the behaviour that cleans up after the
+     lookup.
+   - **Nothing is chosen for her, at any arity.** A lookup returning
+     exactly one option is still a question. Her words: "pauses and asks
+     her to pick one."
+
+   Read-back is untouched by all of this: the value recorded in the plan is
+   the option *she* picked, which is exactly the text the box holds once it
+   is clicked, so step 8 compares like with like and is not softened by a
+   character. A value derived from the page after the fact would be the
+   forbidden move wearing a disguise, and is not made.
 7. Fill: set values by `controlId` handle; attach the resume from
    `resumes.file_bytes` as an in-memory Buffer via `setInputFiles` (no disk
    write, consistent with `f8c096b`; see §3's resume-exfiltration note).
@@ -1988,8 +2029,20 @@ Second: "fill everything fillable" overstates it too.
 `submission/fill.ts`'s step 6 pauses on ANY unanswered question before
 step 7's first write — *"ANY ask pauses, and pauses BEFORE anything is
 typed"* — so a posting with a required attestation gets **nothing** typed
-or attached: the employer's page sees exactly what `prep_only` would show
-it, not "does everything else, minus a click." **That is not the same as
+or attached by `fill`: the employer's page sees exactly what `prep_only` would show
+it, not "does everything else, minus a click."
+
+**AMENDED BY `20576dc` (2027-01-01), because this paragraph is exactly the
+shape of claim that outlives its behaviour.** On a form carrying a
+list-backed box — Lever's "Current location", and every Lever posting has
+one — `plan` will have typed a lookup QUERY into that single control
+before this pause is reached (§5.1 step 6). The widget empties both of its
+fields on blur, so what the employer's page *ends up holding* is still
+nothing; but "nothing was typed" is now a true statement about `fill` and
+a false one about the run as a whole. Said precisely: nothing of the
+user's is left in the page, and one search was performed in it.
+
+**That is not the same as
 the JOB being identical to a `prep_only` run** — worker.ts only marks a
 job `filling` on the path that calls `fill` at all, so a `submit_on_behalf`
 job that reaches this pause has already moved past `navigating` and ends

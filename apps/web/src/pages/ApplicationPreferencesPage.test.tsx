@@ -60,6 +60,7 @@ const DEFAULTS: ApplicationPreferences = {
   aiToolsUsed: [],
   howDidYouHearAboutUs: null,
   resumeUploadConsent: false,
+  resumeChoiceConsent: false,
   submissionMode: "prep_only",
 };
 
@@ -97,6 +98,7 @@ const FULL: ApplicationPreferences = {
   aiToolsUsed: ["Claude"],
   howDidYouHearAboutUs: "A friend",
   resumeUploadConsent: true,
+  resumeChoiceConsent: true,
   submissionMode: "submit_on_behalf",
 };
 
@@ -358,8 +360,25 @@ describe("ApplicationPreferencesPage", () => {
         // typed. The replacement says plainly that nothing gets typed or
         // attached on such a posting, and that the user finishes the WHOLE
         // thing themselves -- the same claim §7.4 makes about the code.
-        expect(text).toContain("before typing or attaching anything");
+        //
+        // REWORDED BY `20576dc`, and the old wording is now in
+        // RETIRED_CLAIMS. "Before typing or attaching anything" became
+        // false when `plan` was allowed to type a lookup query into a
+        // list-backed location box before any pause is reached. What is
+        // still exactly true is that the attestation stop happens before
+        // any ANSWER of hers is filled in, so that is what this asserts --
+        // narrowed to the surviving claim rather than deleted, which would
+        // have retired the pin along with the sentence.
+        expect(text).toContain("without filling in any of your answers");
         expect(text).toContain("you finish that whole application yourself, in your own browser");
+
+        // 3a-pre-ii. THE LOOKUP'S OWN DISCLOSURE (`20576dc`). The sentence
+        // above is only honest while this one stands next to it: ApplyBot
+        // does type into one box before she answers, and she is told so,
+        // told it never chooses for her, and told it does not happen at
+        // all under prep_only.
+        expect(text).toContain("types your saved location into it as a search");
+        expect(text).toContain("It never picks one for you, even when there is only one");
 
         // 3a. THE ONE EXCEPTION, AND ITS THREE CONDITIONS -- pinned because
         // the sentence above over-claimed until the `fable` review of
@@ -466,6 +485,13 @@ describe("ApplicationPreferencesPage", () => {
       // posting with a required attestation, where nothing is typed or
       // attached at all (see fill.ts step 6, and §7.4's correction).
       "hands you that last click",
+      // Added by ticket `20576dc`. This described the ATTESTATION stop as
+      // happening "before typing or attaching anything", which was true
+      // until `plan` was allowed to type a lookup query into a list-backed
+      // location box before any pause is reached. The stop itself is
+      // unchanged -- no ANSWER is filled in -- so the replacement sentence
+      // says that instead, and the lookup has a disclosure of its own.
+      "before typing or attaching anything",
       // Added by `a4fd1a7`'s `opus` review (F3): the needs-input card's
       // attestation notice used to hedge ("doesn't tick") because Nicole's
       // never-attest position was open. She settled it 2026-12-31 -- it
@@ -500,7 +526,7 @@ describe("ApplicationPreferencesPage", () => {
       // tripwire tests below repeat this same assertion against the same
       // array so that editing it out of ONE of them cannot disarm the
       // other.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
 
       // THE SELF-CHECK NEEDS ITS OWN GUARD, found by an `opus` re-review:
       // `expect(retired).toBe(pasteFold(retired))`, below, compares a
@@ -626,7 +652,7 @@ describe("ApplicationPreferencesPage", () => {
       // HAZARD A (see RETIRED_CLAIMS's own comment, above): repeated here
       // so that shrinking the shared array cannot disarm THIS test while
       // the self-check test above still passes against a stale copy.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
       for (const retired of RETIRED_CLAIMS) {
@@ -774,7 +800,7 @@ describe("ApplicationPreferencesPage", () => {
         // for the same reason as the source scan's copy of this assertion
         // -- shrinking the shared array must not be able to disarm this
         // test while leaving the other one (or the self-check above) green.
-        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
 
         for (const retired of RETIRED_CLAIMS) {
           expect(
@@ -827,6 +853,7 @@ describe("ApplicationPreferencesPage", () => {
       expect(screen.getByText("Claude")).toBeInTheDocument();
       expect(screen.getByTestId("howDidYouHearAboutUs-input")).toHaveValue("A friend");
       expect(screen.getByTestId("resumeUploadConsent-checkbox")).toBeChecked();
+      expect(screen.getByTestId("resumeChoiceConsent-checkbox")).toBeChecked();
       expect(screen.getByTestId("submissionMode-option-submit_on_behalf")).toBeChecked();
       expect(screen.getByTestId("gender-option-female")).toBeChecked();
       expect(screen.getByTestId("pronouns-option-decline_to_answer")).toBeChecked();
@@ -881,6 +908,7 @@ describe("ApplicationPreferencesPage", () => {
       // Misc
       setText("howDidYouHearAboutUs-input", "A friend");
       fireEvent.click(screen.getByTestId("resumeUploadConsent-checkbox"));
+      fireEvent.click(screen.getByTestId("resumeChoiceConsent-checkbox"));
       // Submission mode
       fireEvent.click(screen.getByTestId("submissionMode-option-submit_on_behalf"));
 
@@ -950,6 +978,107 @@ describe("ApplicationPreferencesPage", () => {
       await renderReady();
       expect(screen.getByTestId("resumeUploadConsent-checkbox")).not.toBeChecked();
       expect(screen.getByTestId("resume-consent-scope")).toHaveTextContent(/already uploaded/i);
+    });
+
+    // ======================================================================
+    // TICKET 17cb833 -- THE COPY IS THE FEATURE. Nicole's design is "explain
+    // the default, then let them opt out of it", so a disclosure that does
+    // not state the default is the whole design failing, not a wording nit.
+    //
+    // WHY THESE ARE PINNED RATHER THAN LEFT TO THE TRIPWIRES ABOVE: the
+    // RETIRED_CLAIMS scans are a DENYLIST -- they catch a sentence that came
+    // back, and cannot notice one that went away. Every claim below is one
+    // this page is required to MAKE, which needs its own positive
+    // assertion.
+    //
+    // AND NOTHING WAS ADDED TO RETIRED_CLAIMS BY THIS TICKET, deliberately:
+    // checked by grep over `apps/web/src` before writing this copy, no
+    // shipped sentence anywhere claimed that ApplyBot always asks which
+    // resume to send, or that it never picks one -- the only asking copy
+    // lives in the API's own pause summary, which still describes exactly
+    // what a non-consenting user gets. There was no sentence to retire. If
+    // a future ticket makes "it asks you which one -- every time" false for
+    // somebody who left the box unticked, THAT one goes in the array.
+    // ======================================================================
+    const consentCopy = (): string =>
+      (screen.getByTestId("resume-choice-consent-disclosure").textContent ?? "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    it("17cb833: defaults to ASK on screen, unticked, for a user who has never saved", async () => {
+      stubApi();
+      await renderReady();
+      expect(screen.getByTestId("resumeChoiceConsent-checkbox")).not.toBeChecked();
+    });
+
+    it("17cb833: states the unticked default -- that ApplyBot asks, every time", async () => {
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain("Leave this unticked and you choose.");
+      expect(consentCopy()).toContain("asks you which one -- every time, on every application");
+    });
+
+    it("17cb833: states what ticking it does, in her own terms -- the highest-scoring resume, tailored ones included", async () => {
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain(
+        "Tick it and ApplyBot picks the resume itself -- the highest-scoring one it has for that job.",
+      );
+      // Her sentence: "including tailored ones that are often the highest
+      // score." The copy has to say that, because the tailored file is the
+      // surprising half of the default.
+      expect(consentCopy()).toContain("tailored for that exact posting");
+      expect(consentCopy()).toMatch(/compared against your others on its score/);
+    });
+
+    it("17cb833: does not promise the file is SENT without saying the upload consent decides that", async () => {
+      // REQUIRED FIX from the `fable` review, 2027-01-01, and the reason it
+      // is a copy RULE here and not a nit. This paragraph used to open "Tick
+      // it and ApplyBot sends your highest-scoring resume for that job",
+      // which is false for a user with `resumeUploadConsent` unticked:
+      // `fields/plan.ts`'s `resumeFill` returns
+      // `unanswered("resume_consent_withheld", "resume_not_attached")`, a
+      // required file control becomes an `ask`, and the job pauses with
+      // nothing attached. A sentence true for most users and false for one
+      // configuration is exactly the shape `fbf4c11` retired.
+      //
+      // So the promise is now SPLIT: ticking this box decides who PICKS, and
+      // the box above decides whether the pick is ever sent. The assertion
+      // below is on the dependency being stated, not on any one wording of
+      // it.
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain("depends on the box above");
+      expect(consentCopy()).toContain(
+        "with resume uploading unticked, nothing is attached whatever you choose here",
+      );
+      // And the unconditional form must not come back.
+      expect(consentCopy()).not.toContain(
+        "ApplyBot sends your highest-scoring resume for that job",
+      );
+    });
+
+    it("17cb833: states BOTH limits -- the no-score fallback and an answer she already gave", async () => {
+      // These are the two places the behaviour is not "ApplyBot picks", so
+      // they are the two a user would otherwise discover by surprise.
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain(
+        "If none of your resumes has a score for that job there is no highest-scoring one, so it asks you anyway.",
+      );
+      expect(consentCopy()).toContain("ticking this never swaps out a file you picked yourself");
+    });
+
+    it("17cb833: claims nothing about ordering, ranking or priority -- the trap Nicole named and excluded", async () => {
+      // Her words: "they could consent or not, and then after they could
+      // consent or not, they could choose a lot of ordering." Copy that
+      // implies an order the user can set would promise a feature this
+      // ticket deliberately does not build.
+      stubApi();
+      await renderReady();
+      for (const absent of ["order", "rank", "priority", "preferred resume", "first choice"]) {
+        expect(consentCopy().toLowerCase(), absent).not.toContain(absent);
+      }
     });
 
     it("offers exactly the two submission modes, as radios", async () => {

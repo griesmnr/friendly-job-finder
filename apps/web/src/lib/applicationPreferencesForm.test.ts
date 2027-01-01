@@ -50,6 +50,7 @@ const FULL: ApplicationPreferences = {
   aiToolsUsed: ["Claude", "Copilot"],
   howDidYouHearAboutUs: "LinkedIn",
   resumeUploadConsent: true,
+  resumeChoiceConsent: true,
   submissionMode: "submit_on_behalf",
 };
 
@@ -86,6 +87,7 @@ const EMPTY: ApplicationPreferences = {
   aiToolsUsed: [],
   howDidYouHearAboutUs: null,
   resumeUploadConsent: false,
+  resumeChoiceConsent: false,
   submissionMode: "prep_only",
 };
 

@@ -12,6 +12,7 @@ import { registerApplicationRoutes } from "./applications/routes.js";
 import { registerApplyBotRoutes } from "./applybot/routes.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import { getPool } from "./db/client.js";
+import { DEFAULT_MIGRATIONS_DIR, probeMigrationDrift } from "./db/migrationDrift.js";
 import {
   type EmailApplicationClassifier,
   disabledEmailApplicationClassifier,
@@ -60,6 +61,20 @@ export interface HealthResponse {
   gitCommit: string;
   /** Result of the bounded `SELECT 1` reachability probe (ticket 1cf0a21). */
   database: DatabaseHealth;
+  /**
+   * Migration drift (ticket 9e93d4b): names of migration files on disk
+   * with no applied row, or `null` whenever the check itself could not
+   * complete -- several distinct causes can produce `null`; see
+   * probeMigrationDrift's own doc comment (src/db/migrationDrift.ts) for
+   * the full, current list rather than enumerating them here. `null`
+   * must NEVER be read as "current". Deliberately NOT folded into
+   * `status`/503 above: see this field's own probe
+   * (src/db/migrationDrift.ts's probeMigrationDrift) and the
+   * `DatabaseHealth` import's header comment for why reachability and
+   * drift are different conditions and conflating them would make a
+   * normal mid-deploy moment look like an outage.
+   */
+  migrationDrift: string[] | null;
 }
 
 export interface BuildAppOptions {
@@ -481,12 +496,24 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       reply.code(503);
     }
 
+    // Ticket 9e93d4b: only attempt the drift probe when the database is
+    // already known reachable. Skipping it otherwise isn't just an
+    // optimization -- probeMigrationDrift would independently resolve
+    // getPool() and attempt its own query against the same unreachable
+    // target and, correctly, report `null` ("could not determine") either
+    // way, so this short-circuit changes no OUTCOME, only avoids a second
+    // doomed connection attempt stacked on the one probeHealthDatabase just
+    // made.
+    const migrationDrift =
+      database === "ok" ? await probeMigrationDrift(getPool, DEFAULT_MIGRATIONS_DIR) : null;
+
     return {
       status: database === "ok" ? "ok" : "degraded",
       sampleStatus,
       startedAt: processStartedAt,
       gitCommit: processGitCommit,
       database,
+      migrationDrift,
     };
   });
 

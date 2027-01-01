@@ -90,6 +90,30 @@ so orphaned child processes don't accumulate as zombies forever). Nothing
 inside the container starts automatically; the next section is run by
 hand, every time.
 
+**Is the database itself up to date?** Bringing Postgres up does not mean
+its schema is current -- a migration can merge on `main` without anyone
+running `migrate:up` against the one database Nicole actually uses (ticket
+9e93d4b). Once the API is running (next section), `GET /health`'s
+`migrationDrift` field answers this without anyone having to remember to
+ask: `[]` means current (every migration file in `apps/api/migrations/`
+has an applied row), a non-empty array names exactly which migration files
+have no applied row -- including every file on disk when the database has
+never been migrated at all, which is real drift, never read as "current" --
+and `null` means the check itself could not complete, for any of several
+reasons (an unreachable database, an unconfigured/misconfigured connection,
+an unreadable `apps/api/migrations/` directory, a probe timeout, or a query
+failure), never "the database was unreachable"
+specifically and never "current". It never applies anything on its own; if
+it names a migration, the fix is still the `migrate:up` step in the next
+section.
+
+```bash
+# From the host (or any shell that can reach :3000 directly -- see the
+# note on ports below for why that's usually not needed): a one-line way
+# to check drift without a browser.
+curl -s http://localhost:3000/health | python3 -m json.tool
+```
+
 ## Starting the two dev servers
 
 From inside the container (the shell from step 3 above):
