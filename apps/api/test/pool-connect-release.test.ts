@@ -277,16 +277,17 @@ describe("a dark socket during pool.connect() (ticket 32b0e78)", () => {
       // pool's own bookkeeping, not inferred from timing alone.
       expect(testPool.idleCount).toBe(0);
 
-      // The second caller can only complete quickly if pg-pool opened a
-      // FRESH connection rather than handing back the frozen one -- on the
-      // frozen one this would need at least one more full query_timeout
-      // cycle (>=400ms) to even fail, let alone succeed.
-      const startedAt = Date.now();
+      // The second caller can only succeed at all if pg-pool opened a FRESH
+      // connection rather than handing back the frozen one -- on the frozen
+      // one it would hang/time out instead of resolving. The structural
+      // proof below (pairs.length === 2) is what actually establishes this;
+      // a wall-clock budget here would be redundant with it and fragile
+      // under an unrelated, contended machine (ticket b07880c -- a 300ms
+      // budget in this exact test failed once under cross-invocation load
+      // with idleCount and pairs.length both still correct).
       const result = await markApplicationNotInterested(user.id, randomUUID());
-      const elapsedMs = Date.now() - startedAt;
 
       expect(result).toEqual({ ok: false, reason: "not_found" });
-      expect(elapsedMs).toBeLessThan(300);
 
       // And it really did open a second, distinct connection (pairs[1],
       // never frozen) rather than reusing pairs[0].
@@ -343,12 +344,13 @@ describe("a dark socket during pool.connect() (ticket 32b0e78)", () => {
       // this client is sitting in the idle set with a dead connection.
       expect(testPool.idleCount).toBe(0);
 
-      // And the next caller gets a fresh connection, not the dead one.
-      const startedAt = Date.now();
+      // And the next caller gets a fresh connection, not the dead one --
+      // proven structurally by pairs.length below, not by a wall-clock
+      // budget (ticket b07880c: a 300ms assertion here is redundant with
+      // that structural proof and failed once under cross-invocation
+      // machine contention that never touched idleCount or pairs.length).
       const result = await deleteApplication(user.id, randomUUID());
-      const elapsedMs = Date.now() - startedAt;
       expect(result).toEqual({ ok: false, reason: "not_found" });
-      expect(elapsedMs).toBeLessThan(300);
       expect(proxy.pairs.length).toBe(2);
     } finally {
       vi.doUnmock("../src/db/client.js");

@@ -84,8 +84,39 @@ function restorePostgresEnv(): void {
  * (src/db/client.ts) -- this is a disposable-admin-connection-for-a-test
  * concern, not the application's real connection pool, and does not need
  * that constant's production-sized budget.
+ *
+ * Ticket b07880c: bounding `connect()` alone was incomplete. The admin
+ * `query()` calls (CREATE DATABASE / DROP DATABASE ... WITH FORCE) had no
+ * `query_timeout`, so a connect that succeeds and then blocks on a
+ * saturated cluster is a DIFFERENT hang than a connect that never
+ * completes -- and node-pg-migrate's `runner()` builds its OWN `Client`
+ * from the plain object handed to `databaseUrl` (see dist/bundle's
+ * `db()`: `new pg.Client(connection)`), so it was exactly as unbounded as
+ * the admin clients were before this ticket, on the single longest step
+ * in the file (51 migrations). `query_timeout` is a per-query bound, not
+ * a total-runtime one, so `MIGRATION_CLIENT_QUERY_TIMEOUT_MS` only needs
+ * to cover one migration statement at a time, not all 51 together.
  */
 const ADMIN_CLIENT_CONNECT_TIMEOUT_MS = 10_000;
+/** Bounds the admin `query()` calls themselves (CREATE/DROP DATABASE) --
+ * see the ticket b07880c note above: a connect can succeed and the query
+ * still hang on a saturated cluster, and `connectionTimeoutMillis` alone
+ * does not cover that. */
+const ADMIN_CLIENT_QUERY_TIMEOUT_MS = 10_000;
+/** Bounds `runner()`'s own internal `Client`'s `connect()` -- same
+ * reasoning and same value as `ADMIN_CLIENT_CONNECT_TIMEOUT_MS`, kept as a
+ * separate constant because the two clients serve different purposes and
+ * ticket b07880c's review asked for "the same" bound, not the same
+ * constant reused by coincidence. */
+const MIGRATION_CLIENT_CONNECT_TIMEOUT_MS = 10_000;
+/** Bounds each individual migration statement `runner()` issues. Wider
+ * than `ADMIN_CLIENT_QUERY_TIMEOUT_MS` because a migration can run a real
+ * DDL/backfill statement, not just CREATE/DROP DATABASE -- but this is
+ * still a PER-QUERY bound (pg's `query_timeout` resets on every query, it
+ * does not accumulate across the 51 migrations applied in one
+ * `singleTransaction` run), so it does not need to cover the whole phase
+ * at once the way the `beforeAll` hook timeout below does. */
+const MIGRATION_CLIENT_QUERY_TIMEOUT_MS = 20_000;
 
 describe("GET /health migrationDrift against the suite's own (fully current) database (ticket 9e93d4b)", () => {
   it("reports [] -- checked, nothing to name -- when the database is fully migrated", async () => {
@@ -128,22 +159,36 @@ describe("GET /health migrationDrift against a real database left one migration 
     // Connects to the already-configured per-run test database (an
     // existing, reachable database is required to issue CREATE DATABASE
     // at all) purely as an admin connection -- nothing is read or written
-    // in it. Bounded (see ADMIN_CLIENT_CONNECT_TIMEOUT_MS above) so a
-    // contended machine produces a fast pg error instead of hanging until
-    // vitest's own hook timeout fires.
+    // in it. Bounded on both connect AND query (see the constants' own
+    // doc comments above) so a contended machine produces a fast, named
+    // pg error instead of hanging until vitest's own hook timeout fires.
+    // `connect()` is inside the `try` (ticket b07880c review nit) so a
+    // connect failure still reaches `finally` -- `admin.end()` is safe to
+    // call on a client that never connected.
     const admin = new Client({
       ...readPostgresConfig(),
       connectionTimeoutMillis: ADMIN_CLIENT_CONNECT_TIMEOUT_MS,
+      query_timeout: ADMIN_CLIENT_QUERY_TIMEOUT_MS,
     });
-    await admin.connect();
     try {
+      await admin.connect();
       await admin.query(`CREATE DATABASE "${THROWAWAY_DB}"`);
     } finally {
       await admin.end();
     }
 
+    // node-pg-migrate builds its OWN Client from this object (ticket
+    // b07880c) -- bounded the same way as the admin client above, so an
+    // unroutable/saturated cluster fails this, the longest step in the
+    // file (51 migrations), with a named pg error well inside the 30s
+    // hook timeout rather than exhausting it silently.
     await runner({
-      databaseUrl: { ...readPostgresConfig(), database: THROWAWAY_DB },
+      databaseUrl: {
+        ...readPostgresConfig(),
+        database: THROWAWAY_DB,
+        connectionTimeoutMillis: MIGRATION_CLIENT_CONNECT_TIMEOUT_MS,
+        query_timeout: MIGRATION_CLIENT_QUERY_TIMEOUT_MS,
+      },
       dir: MIGRATIONS_DIR,
       migrationsTable: "pgmigrations",
       direction: "up",
@@ -178,9 +223,10 @@ describe("GET /health migrationDrift against a real database left one migration 
     const admin = new Client({
       ...readPostgresConfig(),
       connectionTimeoutMillis: ADMIN_CLIENT_CONNECT_TIMEOUT_MS,
+      query_timeout: ADMIN_CLIENT_QUERY_TIMEOUT_MS,
     });
-    await admin.connect();
     try {
+      await admin.connect();
       await admin.query(`DROP DATABASE IF EXISTS "${THROWAWAY_DB}" WITH (FORCE)`);
     } finally {
       await admin.end();
@@ -206,25 +252,39 @@ describe("GET /health migrationDrift against a real database left one migration 
     await app.close();
   });
 
-  it("falls silent -- [] -- once the same real database is brought fully current", async () => {
-    await runner({
-      databaseUrl: { ...readPostgresConfig(), database: THROWAWAY_DB },
-      dir: MIGRATIONS_DIR,
-      migrationsTable: "pgmigrations",
-      direction: "up",
-      singleTransaction: true,
-      verbose: false,
-    });
+  it(
+    "falls silent -- [] -- once the same real database is brought fully current",
+    async () => {
+      // Ticket b07880c: this runner() call previously ran under vitest's
+      // DEFAULT 5s test timeout, not the 30s hook timeout used above --
+      // `it`'s own 3rd-arg timeout is what actually applies here, unlike
+      // `vi.setConfig`, which `35b79cd`'s sibling measured to be a no-op
+      // once collection has already fixed a test's timeout.
+      await runner({
+        databaseUrl: {
+          ...readPostgresConfig(),
+          database: THROWAWAY_DB,
+          connectionTimeoutMillis: MIGRATION_CLIENT_CONNECT_TIMEOUT_MS,
+          query_timeout: MIGRATION_CLIENT_QUERY_TIMEOUT_MS,
+        },
+        dir: MIGRATIONS_DIR,
+        migrationsTable: "pgmigrations",
+        direction: "up",
+        singleTransaction: true,
+        verbose: false,
+      });
 
-    process.env.POSTGRES_DB = THROWAWAY_DB;
-    const app = buildApp({ logger: false });
+      process.env.POSTGRES_DB = THROWAWAY_DB;
+      const app = buildApp({ logger: false });
 
-    const response = await app.inject({ method: "GET", url: "/health" });
+      const response = await app.inject({ method: "GET", url: "/health" });
 
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ status: "ok", database: "ok", migrationDrift: [] });
-    await app.close();
-  });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ status: "ok", database: "ok", migrationDrift: [] });
+      await app.close();
+    },
+    30_000,
+  );
 });
 
 describe("GET /health migrationDrift when the database cannot be reached at all (ticket 9e93d4b)", () => {
