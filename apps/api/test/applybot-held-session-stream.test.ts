@@ -1119,22 +1119,35 @@ describe("streaming a held session to the dashboard, watch-only", () => {
     // The review's early-disconnect finding: the close listeners used to be
     // attached AFTER `await summarise()`, which reads `page.title()` off a
     // real employer page, so a viewer who left inside that window left
-    // `activeScreencasts()` reading 1 with nobody watching until the hold
-    // was released.
+    // `activeScreencasts()` reading 1 with nobody watching until the hold was
+    // released.
+    //
+    // A RAW SOCKET, AND A DESTROY RATHER THAN AN ABORT, because the first
+    // version of this test used `fetch` + `AbortController` and pinned
+    // NOTHING -- the mutant survived it, because aborting that early means
+    // the request is often never sent at all and the handler never runs.
+    // Writing the request bytes and destroying the socket immediately puts
+    // them in the kernel, so the worker parses a real request whose peer is
+    // already gone, which is exactly the window.
     const worker = startWorker(120_000);
     const { user } = await holdAJob(worker);
     const surface = await startControl(worker);
 
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      const abort = new AbortController();
-      const pending = fetch(`${apiOrigin}/applybot/held-session/stream`, {
-        headers: { cookie: user.cookie, accept: "text/event-stream" },
-        signal: abort.signal,
-      }).catch(() => undefined);
-      // Aborted while the request is still in flight -- somewhere in the
-      // window this test exists for.
-      abort.abort();
-      await pending;
+    const request =
+      `GET /held-session/screencast?userId=${encodeURIComponent(user.id)} HTTP/1.1\r\n` +
+      `Host: 127.0.0.1\r\n` +
+      `Authorization: Bearer ${CONTROL_TOKEN}\r\n` +
+      `Accept: text/event-stream\r\n\r\n`;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const socket = connect(surface.port, "127.0.0.1");
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("error", reject);
+      });
+      socket.write(request);
+      socket.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 120));
     }
 
     await waitFor(
@@ -1142,6 +1155,32 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       () => `${surface.activeScreencasts()} screencast(s) left with nobody watching`,
       10_000,
     );
+
+    // NON-VACUITY: the same request, read properly, really does produce a
+    // counted screencast. Without this, a surface that answered nothing at
+    // all would pass the assertion above.
+    const live = connect(surface.port, "127.0.0.1");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        live.once("connect", () => resolve());
+        live.once("error", reject);
+      });
+      const chunks: Buffer[] = [];
+      live.on("data", (chunk: Buffer) => chunks.push(chunk));
+      live.write(request);
+      await waitFor(
+        () => Buffer.concat(chunks).toString("utf8").includes("event: held"),
+        () => "the control surface never answered a properly-read request",
+      );
+      expect(surface.activeScreencasts()).toBe(1);
+    } finally {
+      live.destroy();
+      await waitFor(
+        () => surface.activeScreencasts() === 0,
+        () => "the screencast outlived the control viewer",
+        10_000,
+      );
+    }
   }, 120_000);
 
   it("abandons a worker that accepts the connection and never answers, when she looks away", async () => {
