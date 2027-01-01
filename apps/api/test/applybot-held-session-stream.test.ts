@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import type { Browser, Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
@@ -976,6 +977,67 @@ describe("streaming a held session to the dashboard, watch-only", () => {
     expect(finished?.error ?? "").toContain("Nothing was sent to the employer");
     expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
   }, 180_000);
+
+  it("abandons a worker that accepts the connection and never answers, when she looks away", async () => {
+    // THE ONE THING `request.raw.on("close")` COVERS THAT NOTHING ELSE DOES,
+    // and it took a surviving mutant to find out which one that was.
+    //
+    // Measured: removing BOTH of the route's abort paths changes nothing for
+    // an ordinary viewer, because `pipeline` destroys its SOURCE when its
+    // destination dies, which cancels the web stream, which closes the fetch
+    // to the worker. So the AbortController is redundant for every case the
+    // rest of this file exercises.
+    //
+    // It is not redundant HERE. If the worker accepts the request and never
+    // responds, the route is parked on `await openHeldSessionScreencast(...)`
+    // -- there is no pipeline yet to tear anything down, and the screencast
+    // fetch deliberately carries no timeout (an event stream has no natural
+    // length). Without the close handler, a viewer who gives up leaves that
+    // request open against the worker for as long as the process lives.
+    const connected: Array<{ closed: boolean }> = [];
+    const hanging = createServer((request) => {
+      const record = { closed: false };
+      connected.push(record);
+      request.on("close", () => {
+        record.closed = true;
+      });
+      // Deliberately no response, ever.
+    });
+    await new Promise<void>((resolve) => hanging.listen(0, "127.0.0.1", resolve));
+    const address = hanging.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("expected a TCP address");
+    }
+    vi.stubEnv("APPLYBOT_WORKER_CONTROL_TOKEN", CONTROL_TOKEN);
+    vi.stubEnv("APPLYBOT_WORKER_CONTROL_PORT", String(address.port));
+    const user = await makeUser();
+
+    try {
+      const abort = new AbortController();
+      const pending = fetch(`${apiOrigin}/applybot/held-session/stream`, {
+        headers: { cookie: user.cookie, accept: "text/event-stream" },
+        signal: abort.signal,
+      }).catch(() => undefined);
+      await waitFor(
+        () => connected.length >= 1,
+        () => "the API never reached the hanging worker",
+      );
+      expect(connected[0].closed).toBe(false);
+
+      // She gives up and closes the tab.
+      abort.abort();
+      await pending;
+
+      await waitFor(
+        () => connected[0].closed,
+        () => "the request to the hanging worker is still open",
+        10_000,
+      );
+    } finally {
+      hanging.closeAllConnections();
+      await new Promise<void>((resolve) => hanging.close(() => resolve()));
+    }
+  }, 60_000);
 
   it("says something true when there is nothing to show", async () => {
     // (a) The worker is up and holding nothing.
