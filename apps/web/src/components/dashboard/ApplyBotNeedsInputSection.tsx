@@ -1418,26 +1418,35 @@ function QuestionField({
     // fact. See APPLYBOT_BOOLEAN_ANSWER_YES's comment in packages/shared.
     const current = typeof value === "string" ? value : null;
     return (
-      <fieldset data-testid={`${testIdBase}-boolean`} className="text-sm">
-        <legend className="flex w-full items-start justify-between gap-3 text-foreground">
-          <span>{question.questionText}</span>
-          {saveForFutureCheckbox}
-        </legend>
-        <div className="mt-1 flex gap-2">
-          {[APPLYBOT_BOOLEAN_ANSWER_YES, APPLYBOT_BOOLEAN_ANSWER_NO].map((option) => (
-            <Button
-              key={option}
-              type="button"
-              size="sm"
-              variant={current === option ? "default" : "outline"}
-              data-testid={`${testIdBase}-boolean-${option.toLowerCase()}`}
-              onClick={() => onChange(option)}
-            >
-              {option}
-            </Button>
-          ))}
-        </div>
-      </fieldset>
+      // TICKET 0974a0b, review fix (opus, F1). The checkbox used to sit
+      // INSIDE the `<legend>`, which made it part of the fieldset's own
+      // accessible name -- a `<legend>` IS the group's name, and a group's
+      // name is announced with EVERY option inside it (measured: "Which
+      // tools have you used? Save this answer for future applications" on
+      // every radio). Hoisted out to a sibling flex row instead, the exact
+      // shape the text/date branch below already uses and for the same
+      // reason its own comment gives: nesting it inside the thing whose
+      // name gets read aloud is the defect, not merely a style choice.
+      <div className="flex items-start justify-between gap-3">
+        <fieldset data-testid={`${testIdBase}-boolean`} className="flex-1 text-sm">
+          <legend className="text-foreground">{question.questionText}</legend>
+          <div className="mt-1 flex gap-2">
+            {[APPLYBOT_BOOLEAN_ANSWER_YES, APPLYBOT_BOOLEAN_ANSWER_NO].map((option) => (
+              <Button
+                key={option}
+                type="button"
+                size="sm"
+                variant={current === option ? "default" : "outline"}
+                data-testid={`${testIdBase}-boolean-${option.toLowerCase()}`}
+                onClick={() => onChange(option)}
+              >
+                {option}
+              </Button>
+            ))}
+          </div>
+        </fieldset>
+        {saveForFutureCheckbox}
+      </div>
     );
   }
 
@@ -1446,36 +1455,43 @@ function QuestionField({
     const multi = question.controlKind === "multi_choice";
     const selected = Array.isArray(value) ? value : value !== undefined ? [value] : [];
     return (
-      <fieldset data-testid={`${testIdBase}-choice`} className="text-sm">
-        <legend className="flex w-full items-start justify-between gap-3 text-foreground">
-          <span>{question.questionText}</span>
-          {saveForFutureCheckbox}
-        </legend>
-        <div className="mt-1 flex flex-col gap-1">
-          {options.map((option) => (
-            <label key={option.value} className="flex items-center gap-2">
-              <input
-                type={multi ? "checkbox" : "radio"}
-                name={question.id}
-                checked={selected.includes(option.value)}
-                onChange={(event) => {
-                  if (!multi) {
-                    onChange(option.value);
-                    return;
-                  }
-                  onChange(
-                    event.target.checked
-                      ? [...selected, option.value]
-                      : selected.filter((v) => v !== option.value),
-                  );
-                }}
-                className="h-4 w-4"
-              />
-              <span>{option.label}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      // Same fix, same reason -- see the boolean branch's comment above.
+      // ALSO fixes a second measured defect specific to this branch: with
+      // the checkbox inside the fieldset it was the FIRST `role=checkbox`
+      // in DOM order, ahead of the real options, so a `multi_choice`
+      // question read as though it had an extra option at position zero.
+      // Outside the fieldset entirely, it is neither in the group's name
+      // nor in its option list.
+      <div className="flex items-start justify-between gap-3">
+        <fieldset data-testid={`${testIdBase}-choice`} className="flex-1 text-sm">
+          <legend className="text-foreground">{question.questionText}</legend>
+          <div className="mt-1 flex flex-col gap-1">
+            {options.map((option) => (
+              <label key={option.value} className="flex items-center gap-2">
+                <input
+                  type={multi ? "checkbox" : "radio"}
+                  name={question.id}
+                  checked={selected.includes(option.value)}
+                  onChange={(event) => {
+                    if (!multi) {
+                      onChange(option.value);
+                      return;
+                    }
+                    onChange(
+                      event.target.checked
+                        ? [...selected, option.value]
+                        : selected.filter((v) => v !== option.value),
+                    );
+                  }}
+                  className="h-4 w-4"
+                />
+                <span>{option.label}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        {saveForFutureCheckbox}
+      </div>
     );
   }
 

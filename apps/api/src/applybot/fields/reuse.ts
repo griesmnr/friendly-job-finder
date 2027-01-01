@@ -314,18 +314,34 @@ function firstMatchingPhrase(text: string, phrases: readonly string[]): string |
 /**
  * Classify one question for answer reuse across employers.
  *
- * Reads the control's `visibleLabel` and its `kind`, and nothing else.
+ * Reads the control's `visibleLabel` and its `kind`, and nothing else --
+ * and since ticket `0974a0b`'s review (`opus`, F3), that is now the
+ * PARAMETER TYPE, not only a sentence in this comment. The earlier
+ * signature took the whole `InventoryControl` and this comment used to
+ * justify that by saying "so a future layer which DOES need the options
+ * already has them, without widening a call chain to get them" -- a
+ * speculative allowance for layer 3 that was never exercised (layer 3 is
+ * still its own, undispatched ticket) and that let `0974a0b`'s first real
+ * caller silently hand this function a `required: false` it invented out
+ * of nothing, because the type said it had to supply one. Mutation
+ * against that caller found exactly that: flipping the synthetic
+ * `required` flag from `false` to `true` survived every test in the
+ * suite, because nothing here ever reads it. Narrowing the parameter to
+ * `Pick<InventoryControl, "visibleLabel" | "kind">` makes that a compile
+ * error instead of a silent lie -- a caller with only those two fields
+ * (exactly what a persisted `applybot_job_questions` row can honestly
+ * supply) needs no third field it does not have, and a future layer-3
+ * caller that genuinely needs `options` widens ITS OWN call, which is
+ * where that widening belongs.
  *
  * - NOT `accessibleName`: this whole directory matches the rendered text
  *   the human reads and uses the accessible name only as a cross-check
  *   (design §3.1 rule 1), and a reuse decision has no business being the
  *   first place that changes.
- * - NOT `options`, though the control carries them. An option's text is
- *   ANSWER text, not question text: "I heard about this role from a
- *   friend" is an answer to a perfectly reusable question, and scanning it
- *   would hand layer 2 the user's own words to classify. The whole control
- *   is taken as the parameter so that a future layer which DOES need the
- *   options already has them, without widening a call chain to get them.
+ * - NOT `options`, though a full `InventoryControl` carries them. An
+ *   option's text is ANSWER text, not question text: "I heard about this
+ *   role from a friend" is an answer to a perfectly reusable question,
+ *   and scanning it would hand layer 2 the user's own words to classify.
  *
  * `employerName` is the company on the application this question came
  * from. It is `string | null` because the row's own `company` can be null
@@ -333,7 +349,7 @@ function firstMatchingPhrase(text: string, phrases: readonly string[]): string |
  * an honest `undecided`, never a silent pass.
  */
 export function classifyQuestionReuse(
-  control: InventoryControl,
+  control: Pick<InventoryControl, "visibleLabel" | "kind">,
   employerName: string | null,
 ): QuestionReuseClassification {
   const questionText = control.visibleLabel;

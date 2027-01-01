@@ -2843,7 +2843,17 @@ describe("ApplyBotNeedsInputSection", () => {
       expect(row).toContainElement(field);
     });
 
-    it("renders to the right of a choice question's legend too, checked by default", async () => {
+    /**
+     * Review fix (opus, F1): the checkbox used to sit INSIDE the
+     * `<legend>`, which made "Save this answer for future applications"
+     * part of the fieldset's own accessible name -- announced on EVERY
+     * radio inside the group. Hoisted to a sibling of the fieldset, this
+     * now asserts the opposite of what an earlier version of this test
+     * asserted: the checkbox is NOT inside the fieldset, and the group's
+     * accessible name is the question text ALONE. `toHaveAccessibleName`
+     * would fail here if the checkbox's own label text had leaked back in.
+     */
+    it("renders to the right of a choice question's fieldset, checked by default, without joining the group's accessible name", async () => {
       mockList.mockResolvedValue({
         ok: true,
         data: {
@@ -2872,10 +2882,41 @@ describe("ApplyBotNeedsInputSection", () => {
         saveCheckboxTestId("q-choice"),
       )) as HTMLInputElement;
       expect(checkbox.checked).toBe(true);
-      // Inside the SAME fieldset as the question -- beside its legend --
-      // not floating somewhere unrelated on the card.
+      // NOT inside the fieldset -- a sibling of it, "to the right".
       const fieldset = screen.getByTestId("applybot-question-job-1-q-choice-choice");
-      expect(fieldset).toContainElement(checkbox);
+      expect(fieldset).not.toContainElement(checkbox);
+      // The fieldset's OWN accessible name (computed from its `<legend>`)
+      // is the question text alone -- never the checkbox's label text.
+      expect(screen.getByRole("group", { name: "Which tools have you used?" })).toBe(fieldset);
+    });
+
+    /** Same fix, same reason, for the boolean (yes/no) fieldset branch. */
+    it("renders to the right of a yes/no question's fieldset, without joining the group's accessible name", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "Are you willing to relocate?",
+                  controlKind: "choice",
+                  options: null,
+                  offerSaveForFutureApplications: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const checkbox = (await screen.findByTestId(saveCheckboxTestId("q-1"))) as HTMLInputElement;
+      expect(checkbox.checked).toBe(true);
+      const fieldset = screen.getByTestId("applybot-question-job-1-q-1-boolean");
+      expect(fieldset).not.toContainElement(checkbox);
+      expect(screen.getByRole("group", { name: "Are you willing to relocate?" })).toBe(fieldset);
     });
 
     /**
@@ -3141,6 +3182,65 @@ describe("ApplyBotNeedsInputSection", () => {
           { questionId: "q-1", answer: "five years", saveForFutureApplications: false },
         ]),
       );
+    });
+
+    /**
+     * Review fix (opus, F7): `0513370`'s own pattern, applied to this
+     * ticket's new per-job map. A job that leaves via a REFETCH (not a
+     * button -- `removeJob` already clears `saveForFuture`, so every path
+     * through a button leaves nothing for arrival clearing to do) and then
+     * returns must not inherit its own prior uncheck. Without the arrival
+     * clear (`setSaveForFutureDrafts((prev) => withoutJobIds(prev,
+     * arrived))`), the stale `false` entry survives keyed on the same
+     * jobId/questionId pair and the returning card opens pre-unchecked,
+     * silently, with no action of hers on the new pause at all.
+     */
+    it("does not inherit a stale UNCHECKED box when a job leaves via a refetch and returns", async () => {
+      mockList
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            jobs: [
+              makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] }),
+            ],
+          },
+        })
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [] } })
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            jobs: [
+              makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] }),
+            ],
+          },
+        });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const firstCheckbox = (await screen.findByTestId(
+        saveCheckboxTestId("q-1"),
+      )) as HTMLInputElement;
+      expect(firstCheckbox.checked).toBe(true);
+      fireEvent.click(firstCheckbox); // unchecked, with no Save/Resume pressed
+      expect(firstCheckbox.checked).toBe(false);
+
+      // The job leaves -- resumed from another tab, answered elsewhere,
+      // whatever -- and a later refetch brings it straight back.
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={2} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const returnedCheckbox = (await screen.findByTestId(
+        saveCheckboxTestId("q-1"),
+      )) as HTMLInputElement;
+      // Back to the default -- checked -- not the stale false it left with.
+      expect(returnedCheckbox.checked).toBe(true);
     });
   });
 });

@@ -136,20 +136,29 @@ function badRequest(reply: FastifyReply, error: string, message: string): Fastif
  * mistake `undecided` for offering the checkbox; see reuse.ts's own
  * comment on why `verdict !== "company_specific"` is the wrong test.
  *
- * THE SYNTHETIC `InventoryControl`. `classifyQuestionReuse` was designed
- * against the field-inventory shape fields/plan.ts builds while reading a
- * live form, but by the time a question reaches THIS route it has already
- * been flattened to an `applybot_job_questions` row (ticket b1f1a40) --
+ * THE SYNTHETIC CONTROL. `classifyQuestionReuse` was designed against the
+ * field-inventory shape fields/plan.ts builds while reading a live form,
+ * but by the time a question reaches THIS route it has already been
+ * flattened to an `applybot_job_questions` row (ticket b1f1a40) --
  * `questionText`/`controlKind`/`multiline`, no live DOM control in sight.
  * Reconstructing a control here rather than persisting a verdict column
  * keeps the classification a live read of the CURRENT employer name (a
  * company row's name can change after the question was asked) and needs no
- * migration: `classifyQuestionReuse` reads exactly two things off a
- * control, `visibleLabel` and `kind` -- and of every member of `ControlKind`
- * (fields/types.ts) it only ever treats `"textarea"` specially
+ * migration: of every member of `ControlKind` (fields/types.ts),
+ * `classifyQuestionReuse` only ever treats `"textarea"` specially
  * (fields/reuse.ts's `FREE_PROSE_CONTROL_KINDS`), which is exactly what
- * `multiline` already records. `required` is supplied only because the
- * type demands it; this function never reads it.
+ * `multiline` already records.
+ *
+ * ONLY `kind` AND `visibleLabel` ARE CONSTRUCTED -- review fix (`opus`, F3,
+ * ticket `0974a0b`). An earlier version of this function also invented a
+ * `controlId` and a hardcoded `required: false` because `classifyQuestionReuse`
+ * took the full `InventoryControl` and the type demanded them; nothing ever
+ * read either, which mutation confirmed by flipping `required` to `true`
+ * and watching the whole suite stay green. `classifyQuestionReuse`'s
+ * parameter is now narrowed to `Pick<InventoryControl, "visibleLabel" |
+ * "kind">` for exactly that reason, so this object can supply only what the
+ * persisted row actually has an honest answer for -- no field here is a
+ * fabricated placeholder the compiler merely tolerates.
  */
 function offerSaveForFutureApplications(
   question: ApplyJobQuestion,
@@ -167,9 +176,7 @@ function offerSaveForFutureApplications(
   if (question.controlKind === "file") return false;
   const classification = classifyQuestionReuse(
     {
-      controlId: question.id,
       kind: question.multiline ? "textarea" : "text",
-      required: false,
       visibleLabel: question.questionText,
     },
     employerName,
@@ -311,6 +318,25 @@ function parseAnswers(
       return {
         ok: false,
         message: "each answer's `answer` must be a non-empty string, or a non-empty array of them.",
+      };
+    }
+    // Review fix (opus, F4, ticket 0974a0b): `ApplyBotAnswerInput.
+    // saveForFutureApplications` is declared a required `boolean` on the
+    // wire and was validated NOWHERE -- a request omitting it, or sending
+    // `"maybe"`/`null`/`{}`, was accepted silently, because this function
+    // discards the field today (persisting it is `6aff263`'s job). Harmless
+    // while nothing reads it back; not harmless once `6aff263` starts
+    // reading it as the consent record authorising cross-employer reuse.
+    // So: reject a non-boolean here, while STILL discarding the value --
+    // this function's contract (`ApplyJobQuestionAnswerInput` has no such
+    // field) is unchanged, only the acceptance of malformed input is.
+    if (
+      typeof (entry as { saveForFutureApplications?: unknown }).saveForFutureApplications !==
+      "boolean"
+    ) {
+      return {
+        ok: false,
+        message: "each answer's `saveForFutureApplications` must be a boolean.",
       };
     }
     parsed.push({ questionId: (entry as { questionId: string }).questionId, answer });

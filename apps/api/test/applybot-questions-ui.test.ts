@@ -1229,7 +1229,9 @@ describe("GET /applybot/jobs/needs-input", () => {
         `/applybot/jobs/${fixture.jobId}/answers`,
         token,
         {
-          answers: [{ questionId: question.id, answer: "six years" }],
+          answers: [
+            { questionId: question.id, answer: "six years", saveForFutureApplications: true },
+          ],
         },
       );
       expect(response.statusCode).toBe(200);
@@ -1287,7 +1289,9 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     const token = await signInAs(fixture.userId);
 
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "about five years" }],
+      answers: [
+        { questionId: question.id, answer: "about five years", saveForFutureApplications: true },
+      ],
     });
 
     expect(response.statusCode).toBe(200);
@@ -1319,7 +1323,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     const paddedAnswer = "  five years  ";
 
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: paddedAnswer }],
+      answers: [{ questionId: question.id, answer: paddedAnswer, saveForFutureApplications: true }],
     });
 
     expect(response.statusCode).toBe(200);
@@ -1351,7 +1355,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     const token = await signInAs(fixture.userId);
 
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: ["a", "b"] }],
+      answers: [{ questionId: question.id, answer: ["a", "b"], saveForFutureApplications: true }],
     });
     expect(response.statusCode).toBe(200);
     const body = response.json() as { questions: Array<Record<string, unknown>> };
@@ -1369,7 +1373,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     const token = await signInAs(intruder.id);
 
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "nope" }],
+      answers: [{ questionId: question.id, answer: "nope", saveForFutureApplications: true }],
     });
     expect(response.statusCode).toBe(404);
 
@@ -1409,7 +1413,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
 
     const token = await signInAs(fixture.userId);
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "too late" }],
+      answers: [{ questionId: question.id, answer: "too late", saveForFutureApplications: true }],
     });
     expect(response.statusCode).toBe(404);
 
@@ -1441,7 +1445,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
 
     const token = await signInAs(fixture.userId);
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "too late" }],
+      answers: [{ questionId: question.id, answer: "too late", saveForFutureApplications: true }],
     });
     expect(response.statusCode).toBe(404);
 
@@ -1476,7 +1480,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
 
     const token = await signInAs(fixture.userId);
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "too late" }],
+      answers: [{ questionId: question.id, answer: "too late", saveForFutureApplications: true }],
     });
     expect(response.statusCode).toBe(404);
 
@@ -1502,7 +1506,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
 
     const token = await signInAs(fixture.userId);
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "too late" }],
+      answers: [{ questionId: question.id, answer: "too late", saveForFutureApplications: true }],
     });
     expect(response.statusCode).toBe(404);
 
@@ -1542,7 +1546,7 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
 
     const token = await signInAs(fixture.userId);
     const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-      answers: [{ questionId: question.id, answer: "too late" }],
+      answers: [{ questionId: question.id, answer: "too late", saveForFutureApplications: true }],
     });
     // `status` is still 'needs_human' here, so the phase clause is the ONLY
     // thing between this request and an answer stamped onto a job that may
@@ -1566,6 +1570,25 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     [
       "answer is a number",
       { answers: [{ questionId: "00000000-0000-4000-8000-000000000000", answer: 5 }] },
+    ],
+    // Review fix (opus, F4, ticket 0974a0b): `saveForFutureApplications` is
+    // a required boolean on the wire and was validated nowhere -- these two
+    // pin the new check.
+    [
+      "saveForFutureApplications missing",
+      { answers: [{ questionId: "00000000-0000-4000-8000-000000000000", answer: "x" }] },
+    ],
+    [
+      "saveForFutureApplications not a boolean",
+      {
+        answers: [
+          {
+            questionId: "00000000-0000-4000-8000-000000000000",
+            answer: "x",
+            saveForFutureApplications: "maybe",
+          },
+        ],
+      },
     ],
   ] as const)("400s on malformed input: %s", async (_label, payload) => {
     const app = buildApp({ logger: false });
