@@ -1,7 +1,6 @@
-import { fileURLToPath } from "node:url";
 import { buildApp } from "./app.js";
 import { closePool, getPool } from "./db/client.js";
-import { logMigrationDriftWarning } from "./db/migrationDrift.js";
+import { DEFAULT_MIGRATIONS_DIR, logMigrationDriftWarning } from "./db/migrationDrift.js";
 import { createAnthropicClientFromEnv } from "./integrations/anthropic/client.js";
 import { createDbUsageRecorder } from "./integrations/anthropic/usage.js";
 import {
@@ -112,8 +111,7 @@ app.log.info(
 // this entire ticket's decision. Handing in the getter instead means the
 // throw happens inside logMigrationDriftWarning's own try, where it's
 // caught and logged at warn like any other failure of this diagnostic.
-const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations", import.meta.url));
-void logMigrationDriftWarning(getPool, MIGRATIONS_DIR, app.log);
+void logMigrationDriftWarning(getPool, DEFAULT_MIGRATIONS_DIR, app.log);
 
 app
   .listen({ port, host: "0.0.0.0" })
