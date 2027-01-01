@@ -248,6 +248,19 @@ async function readOptions(
  * back an option value this module itself produced, so it either equals
  * one of today's options exactly or names one the widget no longer
  * offers. The second is a stop, never a near miss to be recovered.
+ *
+ * ONE SURVIVING MUTANT HERE, NAMED RATHER THAN LEFT TO BE REDISCOVERED:
+ * making `exactText` CASE-INSENSITIVE does not fail any test. The exact
+ * pin covers substring matching only -- a longer suggestion containing a
+ * shorter one is a real geocoder result, and there is a test for it --
+ * whereas two suggestions differing only by case is not a shape any
+ * geocoder produces, so a fixture for it would pin a situation that does
+ * not exist. Judged low risk and left: the string being matched is this
+ * module's own option text, captured from the same widget on an earlier
+ * run, so a case difference between it and today's rendering would mean
+ * the vendor had re-cased its own data between two runs of one job. If
+ * that is ever observed, the fix is a test with a re-cased fixture
+ * option, not a looser matcher.
  */
 export async function chooseFetchedOption(
   page: SubmissionPage,

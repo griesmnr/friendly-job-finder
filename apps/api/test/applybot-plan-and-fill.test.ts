@@ -7,7 +7,7 @@ import type {
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import { type Browser, type Page, chromium } from "playwright";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { genericAdapter } from "../src/applybot/ats/adapters/generic.js";
 import type { SubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
@@ -2532,34 +2532,42 @@ describe("551ddf0: an employer's own question, answered once, is filled on the n
 // every other test here would pass while testing nothing.
 // ==========================================================================
 
-describe("a list-backed location box (ticket 20576dc)", () => {
+/**
+ * HEADROOM OVER VITEST'S 5s DEFAULT, as a SUITE OPTION.
+ *
+ * Every test in this block drives the widget the way a person does -- a
+ * click, real keystrokes, the widget's own debounce, then a click on a
+ * rendered option. Measured: `fills by CHOOSING` runs 3.5-3.9s, and
+ * running this file alongside test/applybot-field-inventory.test.ts (two
+ * Chromium-heavy files on one machine) pushed it past 5s and failed it,
+ * while it passed in isolation and on the re-run. That is the
+ * contention-report-not-defect-report shape, and leaving it would hand a
+ * future gate a red that means nothing. 30s masks nothing real: the
+ * duration is accounted for by ~35 keystrokes at 40ms plus a 120ms
+ * debounce plus polling.
+ *
+ * WRITTEN AS A SUITE OPTION BECAUSE THE OBVIOUS FORM IS A NO-OP, and that
+ * was this ticket's own confirmation finding. `vi.setConfig({ testTimeout
+ * })` in `beforeAll` does NOTHING here: `@vitest/runner` fixes each test's
+ * timeout at COLLECTION (`options?.timeout ?? runner.config.testTimeout`)
+ * and `beforeAll` runs after collection, so the config arrives too late
+ * and `vi.resetConfig()` restores nothing. Demonstrated by setting it to
+ * 10ms and watching a 3,892ms test pass -- a timeout that cannot fail
+ * anything is not a timeout. A suite option, like a per-test option, is
+ * read at collection and does apply.
+ */
+describe("a list-backed location box (ticket 20576dc)", { timeout: 30_000 }, () => {
   let browser: Browser;
   let server: FixtureServer;
   let page: Page;
 
   beforeAll(async () => {
-    /**
-     * HEADROOM OVER VITEST'S 5s DEFAULT, and it is a real flake fix rather
-     * than padding. Every test in this block drives the widget the way a
-     * person does -- a click, real keystrokes, the widget's own debounce,
-     * then a click on a rendered option -- which is ~3.5s quiet. Measured:
-     * running this file alongside test/applybot-field-inventory.test.ts
-     * (two Chromium-heavy files on one machine) pushed "fills by CHOOSING"
-     * past 5s and failed it, while it passed in isolation and on the
-     * re-run. That is the contention-report-not-defect-report shape, and
-     * leaving it would hand a future gate a red that means nothing.
-     *
-     * Scoped to this describe and restored in afterAll, so no other
-     * block's timeout is loosened by it.
-     */
-    vi.setConfig({ testTimeout: 30_000 });
     browser = await chromium.launch({ headless: true });
     server = await startFixtureServer(routeFor);
     page = await browser.newPage();
   }, 60_000);
 
   afterAll(async () => {
-    vi.resetConfig();
     await browser?.close();
     await server?.close();
   });
