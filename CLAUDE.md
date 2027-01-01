@@ -465,6 +465,35 @@ default.
   Her decision is *"respect what the user selected"*, not "always submit",
   and she intends to test both: *"I am going to test both ways, like submit
   for me and then also the other way."*
+
+  **SUPERSEDED 2027-01-01, and the supersession is the same label failure this
+  file already documents, landing a second time.** She tested both ways that
+  night. `submit_on_behalf` dead-ended on an attestation; `prep_only` read the
+  form, typed nothing, and marked itself `succeeded` -- her words: *"it just
+  sorta disappeared."* Told what `prep_only` actually does, she said: **"my
+  understanding of prepare is what you're describing the third mode to be. So
+  that's a requirements and communication problem. I don't think the prepare is
+  going to get us anything, and I think we should abandon that mode and assume
+  that I want the third mode."**
+
+  **So "the other way" in her quote above never meant `prep_only`.** It meant
+  *fill everything, stop before submitting, I click submit myself* -- a mode
+  that does not exist. `prep_only` is retired; see `389767f`, which she funded
+  the same night.
+
+  **Two things to take from this rather than one.** First, she blamed herself
+  (*"I guess I have to maybe be more attentive"*) and she was not at fault: the
+  option text IS the decision, and it lied -- rule 1 below. Second, and this is
+  the part the file did not already carry: **the PM repeated the wrong
+  description for weeks while the correction sat in this very file.** The
+  2026-12-27 entry fixed the DOCUMENTATION of the label; nobody fixed the label.
+  A correction recorded beside a failure does not propagate to the product.
+
+  **And the fact that makes her third mode a different project than it sounds:**
+  `browser-job.ts:286` closes the browser when the job ends, so filling a form
+  and stopping leaves nothing for her to click. That is why she chose to keep
+  the session alive and click into it, and why fill-and-stop cannot be built as
+  a mode flag alone.
 - **`never` stays for USAJOBS** (login wall) and for anything unparseable or
   non-http(s). Never in question.
 - **The visible-CAPTCHA pause stays unconditional**, and so does the
