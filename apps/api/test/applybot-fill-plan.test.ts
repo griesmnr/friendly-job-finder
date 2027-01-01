@@ -3393,6 +3393,30 @@ describe("0550509: a long-answer box is filled with the EXACT text the user type
     expect(filled.value).toEqual({ kind: "text", text: typed });
   });
 
+  it("normalises CRLF to LF, the one normalisation beyond trimming (ticket 5911aec)", () => {
+    // The card's own textarea can never send `\r\n` -- only a direct API
+    // client bypassing it can -- but if one does, `fill`'s `applyValue`
+    // types this exact string and `readBack` then compares it, character
+    // for character, against Playwright's `inputValue()`, which reads a
+    // textarea's line breaks back as `\n` only. An un-normalised `\r\n`
+    // would type fine and fail the job on read-back over a line-ending
+    // difference the user never made (0550509's `fable` review). The
+    // interior paragraph break still survives -- this is ADDITIONAL to the
+    // verbatim-transcription test above, not a replacement for it.
+    const typed = "First invented paragraph.\r\nSecond invented paragraph.\r\nBare-CR line.\rEnd.";
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const filled = onlyFill(planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, typed)] }));
+    expect(filled.value).toEqual({
+      kind: "text",
+      text: "First invented paragraph.\nSecond invented paragraph.\nBare-CR line.\nEnd.",
+    });
+  });
+
   it("still ASKS when nothing is stored -- the refusal is intact where it does its job", () => {
     // ApplyBot does not author. With no answer there is nothing to transcribe
     // and the only honest outcome is the question, on every plan, forever.
@@ -4002,5 +4026,81 @@ describe("551ddf0: an answer is resolved against the control AS IT IS NOW", () =
       onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "  reply  ")] }))
         .value,
     ).toEqual({ kind: "text", text: "reply" });
+  });
+});
+
+// ==========================================================================
+// 5911aec: the pause card's `maxLength`/`multiline` signals, carried off the
+// EMPLOYER'S OWN CONTROL (never the label) so the needs-input card can size
+// the box and show the limit.
+// ==========================================================================
+
+describe("5911aec: buildQuestion's maxLength/multiline are structural, never from the label", () => {
+  it("a real <textarea> is multiline with no maxLength, even with a short label", () => {
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      // Deliberately a SHORT, ordinary label -- own-words' label-length
+      // limb would not flag this on its own, and multiline must not need
+      // it to: the control's own tag is enough.
+      visibleLabel: "Notes",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "essay")).toMatchObject({
+      action: "ask",
+      question: { maxLength: null, multiline: true },
+    });
+  });
+
+  it("a short text input (maxLength under the essay threshold) is single-line", () => {
+    const control = ctrl({
+      controlId: "phone",
+      kind: "text",
+      required: true,
+      maxLength: 50,
+      visibleLabel: "Phone number",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "phone")).toMatchObject({
+      action: "ask",
+      question: { maxLength: 50, multiline: false },
+    });
+  });
+
+  it("a plain <input> whose maxLength implies prose is multiline too, not just a <textarea>", () => {
+    // fields/vocabulary.ts's MAX_NON_ESSAY_TEXT_MAXLENGTH is 200; a vendor
+    // that renders a long answer as <input maxlength=300> rather than a
+    // <textarea> must still get the paragraph-sized box.
+    const control = ctrl({
+      controlId: "wide-input",
+      kind: "text",
+      required: true,
+      maxLength: 300,
+      visibleLabel: "Tell us about yourself",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "wide-input")).toMatchObject({
+      action: "ask",
+      question: { maxLength: 300, multiline: true },
+    });
+  });
+
+  it("a non-text question (choice) never carries either field, regardless of the control", () => {
+    const control = ctrl({
+      controlId: "sel",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "opt-a", label: "Invented A" },
+        { value: "opt-b", label: "Invented B" },
+      ],
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "sel")).toMatchObject({
+      action: "ask",
+      question: { maxLength: null, multiline: false },
+    });
   });
 });
