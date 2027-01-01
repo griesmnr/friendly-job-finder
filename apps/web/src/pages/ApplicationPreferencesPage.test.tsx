@@ -583,6 +583,229 @@ describe("ApplicationPreferencesPage", () => {
         .replace(/\s+/g, " ")
         .trim();
 
+    /**
+     * The text a user could read, approximately: `{/* ... *\/}` JSX comment
+     * blocks dropped, `//`/`/*`/`*`-prefixed LINES dropped, JSX whitespace
+     * tokens and curly quotes folded to their plain equivalents, then all
+     * whitespace collapsed. Shared by the source-text scan below and by
+     * this file's own fold-verification tests, so there is exactly one
+     * implementation of this text transform in the file, not a second copy
+     * a future edit can let drift from the first.
+     *
+     * EVERY STEP EARNS ITS PLACE. Step 1 is ticket `ad53cb9`; steps 3 and 4
+     * were added by the `fable` review of `fbf4c11`, which defeated the
+     * first version of this scanner with two mutants that a human would
+     * never notice; steps 2 and 5 predate both and are unchanged:
+     *
+     * 1. `{/* ... *\/}` JSX COMMENT BLOCKS DROPPED (ticket `ad53cb9`, see
+     *    below for why this is its own step and cannot just be folded into
+     *    step 2's line filter).
+     * 2. COMMENT LINES DROPPED. Comments are not user-facing, and this
+     *    file's own module comment QUOTES the retired claims in order to
+     *    explain them -- a raw scan would flag that and teach the next
+     *    author to stop writing the explanation.
+     * 3. `{" "}` FOLDED TO A SPACE (review mutant M7b). JSX's whitespace
+     *    token is how Biome preserves a space at a line break, so a
+     *    REFORMAT alone can turn `ApplyBot never submits` into
+     *    `ApplyBot never{" "}submits` and silently defeat the needle. No
+     *    author action required; the formatter does it.
+     * 4. CURLY QUOTES FOLDED (review mutant M8). A sentence pasted from
+     *    a document or a chat arrives with U+2019 instead of `'`, so
+     *    `doesn’t` never matches a needle written `doesn't`. This is the
+     *    likeliest of the two to happen by accident, because the copy
+     *    here is exactly the kind of text that gets drafted elsewhere
+     *    and pasted in.
+     * 5. WHITESPACE COLLAPSED. The old claim lived on one JSX line, and
+     *    a reformat that split it across two would defeat an
+     *    un-normalised search.
+     *
+     * Step 1 was inserted at the front of what used to be a 1-4 list (now
+     * 2-5) -- it has to run BEFORE the line filter in step 2, not after: a
+     * `{/* ... *\/}` block's body lines start with neither `//` nor `*`, so
+     * step 2 cannot see them as comment lines at all, and folding step 1
+     * into step 2 as "just another line pattern" would require recognising
+     * multi-line state across lines, which a per-line filter cannot do.
+     * Matching across the whole file and removing it as one unit before the
+     * file is ever split into lines sidesteps that entirely.
+     *
+     * STEP 1'S REGEX, AND WHAT IT ACTUALLY GUARANTEES -- corrected by an
+     * `opus` review of `56b3c138`, which measured the first version's claim
+     * false rather than reasoning about it. That version used a bare
+     * non-greedy body, `\{\s*\/\*[\s\S]*?\*\/\s*\}`, and its own comment
+     * here claimed that body "cannot swallow past its own `*\/}` into a
+     * second, unrelated block" -- measured, across the 35 files this scan
+     * walks, to swallow past TWENTY-EIGHT closes in one file alone
+     * (`EmailToolsSection.tsx`), 617 real source lines gone dark across
+     * three files. Non-greedy only means "try to stop as early as
+     * possible"; it does not mean "cannot match an ordinary `*\/` that
+     * isn't followed by `\s*\}`" -- and `[\s\S]*?` happily consumes an
+     * unrelated `*\/` and keeps going until it finds one that IS, however
+     * far away that is.
+     *
+     * The body below, `(?:[^*]|\*(?!\/))*`, is not non-greedy tuning; it is
+     * a different guarantee. Every character it consumes is either not a
+     * `*`, or a `*` not immediately followed by `/` -- so the body cannot
+     * contain the two-character sequence `*\/` ANYWHERE, full stop. The
+     * first real `*\/` in the text therefore always ends the body (there is
+     * no way to consume past it and no later `*\/` to fall back to), and if
+     * whatever follows isn't `\s*\}` the whole match fails at that start
+     * position rather than extending to hunt for a later close. That is
+     * what actually rules out the twenty-eight-block swallow, and it is a
+     * structural property of the body's character class, not of
+     * non-greediness.
+     *
+     * CORRECTED by an `opus` re-review of `56b3c138`'s fix, which brute-
+     * forced 329,554,456 candidate strings rather than reasoning about one
+     * more shape: the PREVIOUS version of this paragraph claimed
+     * `{ /* x *\/ y }` -- non-whitespace between the comment's close and the
+     * final `}` -- was "still theoretically matchable" and that this file's
+     * structural test (below) would catch it if it appeared. Both halves
+     * were false. The shape is structurally EXCLUDED, not merely unhit: the
+     * pattern requires `\s*\}` immediately after the terminating `*\/`, so
+     * non-whitespace content there (`y`) cannot match at all -- 0 of 329M
+     * brute-forced strings had non-whitespace in that position. And had
+     * such a match somehow existed, its body would carry no interior `*\/`
+     * (the thing after the real close isn't part of the body), so the
+     * structural test would have been SILENT on it, not catching it -- the
+     * opposite of what the previous paragraph claimed.
+     *
+     * THE MECHANISM THAT ACTUALLY RULES OUT THE INTERFACE+JSDOC SHAPE (the
+     * same review, measured rather than assumed): across this corpus there
+     * are 118 positions where `{` is followed by whitespace and then `/*`.
+     * This regex matches 111 of them -- every one a genuine `{/* ... *\/}`
+     * JSX comment -- and DECLINES the other 7: the engine attempts a match
+     * at each of those 7 positions and fails, because the body's `\s*\}`
+     * requirement fails there (real code, not just whitespace, follows the
+     * comment's close), so the whole match fails at that start position
+     * instead of extending to hunt for a later, unrelated close. Zero
+     * over-matches is a consequence of this, not a separate fact.
+     *
+     * CORRECTED (a THIRD review, of `3460f1a1`/`b4cfad05`, after the PM
+     * transcribed the previous round's own verdict comment into a dispatch
+     * near-verbatim and propagated its error): the 7 declined positions are
+     * NOT all "`export interface Foo {` + `/** ... *\/` JSDoc", and only
+     * some of them "defeated the untempered regex". Measured: of the 7, 3
+     * are `export interface X {`, 2 are `interface X {` with no `export`,
+     * one is `}: {` -- an inline object-type annotation in a destructured
+     * parameter list, not an interface at all -- and one is
+     * `onClose={() => {` followed by a plain `/* ... *\/` block comment in
+     * `DashboardPage.tsx`, neither an interface nor a JSDoc. So the declined
+     * class is broader than "interface plus JSDoc": it is ANY `{` block
+     * whose first non-whitespace content is a block comment with real code
+     * after that comment's close, whatever the `{` belongs to. And only
+     * the 3 `export interface` positions actually over-matched under the
+     * OLD, untempered regex -- exactly the 3 over-matches that regex
+     * produced. The other 4 were declined by the old regex too, because
+     * their files have no LATER `*\/}` for the body to swallow to; they
+     * defeated nothing. The mechanism clause two sentences up (the `\s*\}`
+     * requirement failing against real code) is measured true for all 7
+     * regardless of shape, and is unaffected by this correction.
+     *
+     * A NARROWER RESIDUAL OF THE SAME FAMILY DOES SURVIVE, noted here
+     * honestly rather than implying the structural test is total (same
+     * review, demonstrated on a fixture, not found in this corpus): an
+     * UNTERMINATED `{/*` sitting inside a template literal or a `//` line
+     * comment -- text this regex cannot tell from real source at all -- can
+     * let the body run on to the next GENUINE `*\/}`, swallowing real copy
+     * in between with ZERO interior `*\/`. The structural test below is
+     * blind to exactly this shape, by construction: there is nothing for it
+     * to find. It is not a regression (the untempered regex had this
+     * exposure too, plus the worse one this ticket fixed), and today's
+     * corpus has no `{/*` inside any string, template literal or line
+     * comment to trigger it -- but it is why this file's two real-file
+     * positive controls (`pressSentence()`'s return value and "AI tools
+     * you've used") exist beside the structural test rather than instead of
+     * it: either one would catch this shape IN THE FILE IT SITS IN,
+     * provided the swallowed span actually reaches that control string --
+     * not unconditionally, and not in a file with no control at all -- in
+     * exactly the place the structural test would not.
+     *
+     * THE BUG STEP 1 FIXES (ticket `ad53cb9`): a `{/* ... *\/}` JSX
+     * comment's body lines start with neither `//` nor `*`, so before this
+     * step they read as ordinary shipped copy -- the one place an author
+     * would naturally explain why a retired sentence is banned (a comment
+     * beside the copy it governs) was the one place the rule forbade
+     * writing it. Found by `17cb833`'s implementer hitting exactly that;
+     * see the inline note at `ApplicationPreferencesPage.tsx`'s
+     * `resumeChoiceConsent` comment, left because this ticket did not exist
+     * yet.
+     *
+     * All five steps are the same instrument trap `CLAUDE.md` documents
+     * under "Anchor a comparison on a string that occurs ONCE": a search
+     * that cannot tell "not there" from "the instrument could not see it".
+     * Every mutant named above was measured surviving before its fix and
+     * dying after it -- a hardening that was never shown killing something
+     * is not a hardening. See this file's own fold-verification tests,
+     * below, for step 1's mutation proof.
+     */
+    /**
+     * Step 1's pattern, named so the structural test below can inspect its
+     * own matches rather than carry a second copy of this regex that could
+     * drift from the one `foldCopyForScan` actually runs. `matchAll` clones
+     * the regex rather than mutating this one, so reusing this `/g` regex
+     * in multiple places (here and in the structural test) is safe -- but
+     * precisely because it CLONES, not because it ignores `lastIndex`:
+     * `matchAll` reads `lastIndex` to seed that clone's starting position
+     * (a non-zero `lastIndex` on this regex WOULD undercount a `matchAll`
+     * call), it just never WRITES `lastIndex` back onto this shared object.
+     * The actual safety here is `.replace()` resetting `lastIndex` to 0
+     * after each call and nothing in this file ever calling `.test()` or
+     * `.exec()` on this regex, which would advance it statefully.
+     *
+     * (Both `/` characters of the regex itself are escaped below
+     * (`\/`) so this docblock's own `*\/` sequences cannot be mistaken for
+     * the comment's close by a reader, or by a past draft of this exact
+     * comment that wrote `/** *\/` unescaped and would have ended the
+     * docblock two sentences early.)
+     */
+    // The body is captured in group 1 (parens added around the existing
+    // `(?:...)` below) so the structural test can inspect exactly the body
+    // text without reconstructing it by string surgery on `match[0]` --
+    // see that test's own comment for the bug that reconstruction had.
+    // A capturing group here does not change what `.replace(JSX_COMMENT_BLOCK, " ")`
+    // does in `foldCopyForScan`: `.replace()` with a plain string
+    // replacement ignores capture groups entirely.
+    const JSX_COMMENT_BLOCK = /\{\s*\/\*((?:[^*]|\*(?!\/))*)\*\/\s*\}/g;
+
+    const foldCopyForScan = (text: string): string =>
+      text
+        .replace(JSX_COMMENT_BLOCK, " ")
+        .split("\n")
+        .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+        .join(" ")
+        // Before the whitespace collapse, or `{" "}` still reads as a
+        // token with a quoted space inside it rather than as a space.
+        .replace(/\{\s*["']\s*["']\s*\}/g, " ")
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201c\u201d]/g, '"')
+        .replace(/\s+/g, " ");
+
+    /**
+     * The same file list the source scan below walks, hoisted so the
+     * fold-verification tests can run `foldCopyForScan` (or inspect
+     * `JSX_COMMENT_BLOCK`'s matches) over the REAL corpus rather than only
+     * over hand-built fixtures -- the gap an `opus` review of `56b3c138`
+     * found (ticket `ad53cb9`, F3): fixtures alone cannot produce the `{`
+     * immediately followed by a `/** *\/` JSDoc shape that F1's over-match
+     * needed to exist.
+     */
+    const listScannedFiles = (): string[] => {
+      const srcRoot = join(import.meta.dirname, "..");
+      const files: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+          } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+            files.push(full);
+          }
+        }
+      };
+      walk(srcRoot);
+      return files;
+    };
+
     it("RETIRED_CLAIMS stays non-trivial and every entry is already paste-safe (HAZARD A/B self-check)", () => {
       // HAZARD A: a shrunk or emptied array must not pass silently. Both
       // tripwire tests below repeat this same assertion against the same
@@ -646,66 +869,9 @@ describe("ApplicationPreferencesPage", () => {
     // neither one subsumes the other.
     // ======================================================================
     it("no shipped web source claims ApplyBot never types or never submits", () => {
-      const srcRoot = join(import.meta.dirname, "..");
-      const files: string[] = [];
-      const walk = (dir: string) => {
-        for (const entry of readdirSync(dir, { withFileTypes: true })) {
-          const full = join(dir, entry.name);
-          if (entry.isDirectory()) {
-            walk(full);
-          } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
-            files.push(full);
-          }
-        }
-      };
-      walk(srcRoot);
+      const files = listScannedFiles();
 
-      /**
-       * The text a user could read, approximately: comment lines dropped,
-       * JSX whitespace tokens and curly quotes folded to their plain
-       * equivalents, then all whitespace collapsed.
-       *
-       * EVERY STEP EARNS ITS PLACE, and two of the four were added by the
-       * `fable` review of `fbf4c11`, which defeated the first version of
-       * this scanner with two mutants that a human would never notice:
-       *
-       * 1. COMMENT LINES DROPPED. Comments are not user-facing, and this
-       *    file's own module comment QUOTES the retired claims in order to
-       *    explain them -- a raw scan would flag that and teach the next
-       *    author to stop writing the explanation.
-       * 2. `{" "}` FOLDED TO A SPACE (review mutant M7b). JSX's whitespace
-       *    token is how Biome preserves a space at a line break, so a
-       *    REFORMAT alone can turn `ApplyBot never submits` into
-       *    `ApplyBot never{" "}submits` and silently defeat the needle. No
-       *    author action required; the formatter does it.
-       * 3. CURLY QUOTES FOLDED (review mutant M8). A sentence pasted from
-       *    a document or a chat arrives with U+2019 instead of `'`, so
-       *    `doesn’t` never matches a needle written `doesn't`. This is the
-       *    likeliest of the two to happen by accident, because the copy
-       *    here is exactly the kind of text that gets drafted elsewhere
-       *    and pasted in.
-       * 4. WHITESPACE COLLAPSED. The old claim lived on one JSX line, and
-       *    a reformat that split it across two would defeat an
-       *    un-normalised search.
-       *
-       * All four are the same instrument trap `CLAUDE.md` documents under
-       * "Anchor a comparison on a string that occurs ONCE": a search that
-       * cannot tell "not there" from "the instrument could not see it".
-       * Both mutants were measured surviving before this normalisation and
-       * dying after it -- a hardening that was never shown killing
-       * something is not a hardening.
-       */
-      const readable = (file: string): string =>
-        readFileSync(file, "utf8")
-          .split("\n")
-          .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
-          .join(" ")
-          // Before the whitespace collapse, or `{" "}` still reads as a
-          // token with a quoted space inside it rather than as a space.
-          .replace(/\{\s*["']\s*["']\s*\}/g, " ")
-          .replace(/[\u2018\u2019]/g, "'")
-          .replace(/[\u201c\u201d]/g, '"')
-          .replace(/\s+/g, " ");
+      const readable = (file: string): string => foldCopyForScan(readFileSync(file, "utf8"));
 
       // Positive control, scoped to what is actually being scanned: the new
       // copy must be FOUND by this exact reader before a zero from it means
@@ -716,10 +882,195 @@ describe("ApplicationPreferencesPage", () => {
       // the self-check test above still passes against a stale copy.
       expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
+      // A SECOND positive control, specific to ticket `ad53cb9`'s fold:
+      // "AI tools you've used" is this page's real, shipped label, sitting
+      // immediately after a real `{/* Ticket 6a18ebe ... */}` JSX comment
+      // block in ApplicationPreferencesPage.tsx. If the new fold step over-
+      // stripped (e.g. ate past its own comment's close, or ate the
+      // following line too), this is the control that would catch it --
+      // proving the fold removes the COMMENT without collaterally removing
+      // the real copy beside it.
+      expect(files.map(readable).join(" ")).toContain("AI tools you've used");
 
       for (const retired of RETIRED_CLAIMS) {
         const offenders = files.filter((file) => readable(file).includes(retired));
         expect(offenders, `retired claim back on screen: ${JSON.stringify(retired)}`).toEqual([]);
+      }
+    });
+
+    // ======================================================================
+    // TICKET `ad53cb9`, FINDING F3 (an `opus` review of `56b3c138`): the
+    // fixture-based tests below this one cannot produce the shape that
+    // defeated the first version of step 1's regex -- a `{` whose next
+    // non-whitespace is a `/** ... */` JSDoc (the real case:
+    // `export interface ApplyBotHeldSessionViewProps {` followed by its own
+    // doc comment) -- because nobody would hand-write that into a one-line
+    // fixture. Both tests below run over the REAL corpus instead, which is
+    // what F1 needed to be caught by in the first place.
+    // ======================================================================
+    it("JSX_COMMENT_BLOCK's matches never contain an interior */ (structural guarantee, ad53cb9 review fix F1/F2)", () => {
+      // This is the property that actually rules out a cross-block
+      // swallow, stated as a property rather than a per-file line count:
+      // a per-file list rots the next time a file is added or reordered,
+      // while "no match body smuggles a second comment's close inside it"
+      // stays true regardless of which files exist. The PREVIOUS version of
+      // this regex (plain `[\s\S]*?`) failed this exact property -- its
+      // matches could, and on this corpus did, contain multiple `*/`
+      // occurrences, one of them 28 real comment-closes away from where
+      // the match started.
+      const files = listScannedFiles();
+      // Positive control: the corpus this property is checked against must
+      // not be empty, and must actually contain `{/* ... */}` blocks for
+      // the property to be checking anything.
+      expect(files.length).toBeGreaterThan(20);
+      let totalMatches = 0;
+      for (const file of files) {
+        const source = readFileSync(file, "utf8");
+        for (const match of source.matchAll(JSX_COMMENT_BLOCK)) {
+          totalMatches += 1;
+          // `match[1]` is JSX_COMMENT_BLOCK's own captured body -- the text
+          // between `{/*` and the terminating `*/}` -- taken directly from
+          // the regex rather than reconstructed by stripping the trailing
+          // `*/}` off `match[0]` with a second pattern.
+          //
+          // AN EARLIER VERSION OF THIS TEST DID THAT REIMPLEMENTATION
+          // (`match[0].replace(/\*\/\s*\}$/, "")`, fixed by an `opus`
+          // review, F2): it leaves the OPENING `{/*` in place, so a
+          // legally-formed comment written `{/*/ ... */}` (body starting
+          // with `/`) has its naive "body" still contain a `*/` formed from
+          // the opening delimiter's own `*` plus the very next `/` -- a
+          // false positive on a comment this regex matches correctly.
+          // Measured: 5,273 such strings in a 329M-string brute force, 0 in
+          // today's corpus, so this failed loud rather than permissively --
+          // but using the regex's own capture group removes the bug rather
+          // than documenting around it.
+          const body = match[1];
+          expect(
+            body.includes("*/"),
+            `JSX_COMMENT_BLOCK match in ${file} contains an interior */ : ${JSON.stringify(match[0].slice(0, 200))}`,
+          ).toBe(false);
+        }
+      }
+      // Positive control: this property is vacuously true over an empty
+      // set of matches, so a run that found ZERO matches would pass this
+      // test while proving nothing. The real corpus has 100+ genuine
+      // `{/* ... */}` blocks (ApplicationPreferencesPage.tsx alone has 2,
+      // PreferencesPage.tsx has many more), so require a real floor.
+      expect(totalMatches).toBeGreaterThan(20);
+    });
+
+    it("the {/* ... */} fold does not go dark across a real file's */ -heavy region (ApplyBotHeldSessionView.tsx, ad53cb9 review fix F1/F3)", () => {
+      // `ApplyBotHeldSessionView.tsx` is the file the review found 424
+      // lines of wrongly swallowed by the first version of this fold,
+      // starting right after `export interface
+      // ApplyBotHeldSessionViewProps {`'s JSDoc -- and `RETIRED_CLAIMS`'s
+      // own comment explains the whole-tree scan exists BECAUSE two of its
+      // needles came from this exact file. A fixture can't reproduce that
+      // shape; this test reads the real file.
+      const file = join(
+        import.meta.dirname,
+        "..",
+        "components",
+        "dashboard",
+        "ApplyBotHeldSessionView.tsx",
+      );
+      const source = readFileSync(file, "utf8");
+      const folded = foldCopyForScan(source);
+
+      // Positive control sitting INSIDE the span the old regex swallowed:
+      // `pressSentence()`'s real, shipped return value, a few lines after
+      // the `export interface ApplyBotHeldSessionViewProps {` + JSDoc shape
+      // that caused the over-match. If the fold ever regresses to eating
+      // past that brace again, this string -- genuine user-facing copy --
+      // disappears from `folded` exactly the way the review's planted
+      // needle did.
+      expect(folded).toContain("Submitted. The employer's system confirmed it.");
+
+      // HAZARD A, repeated for the same reason as every other loop over
+      // this array.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
+      // None of the 13 retired sentences are genuinely present in this
+      // file's shipped copy today (they are discussed, in comments, not
+      // displayed) -- confirmed here rather than assumed, because a retired
+      // sentence genuinely present in this file would make the assertion
+      // below meaningless.
+      for (const retired of RETIRED_CLAIMS) {
+        expect(
+          folded,
+          `retired claim present in ApplyBotHeldSessionView.tsx: ${retired}`,
+        ).not.toContain(retired);
+      }
+    });
+
+    // ======================================================================
+    // TICKET `ad53cb9` -- PROOF THE JSX-COMMENT FOLD DID NOT BLUNT THE
+    // INSTRUMENT. A scanner made MORE PERMISSIVE is exactly what this
+    // project distrusts (`CLAUDE.md`, "a test that cannot fail is not
+    // evidence"), so this is not a demonstration, it is the deliverable:
+    // every RETIRED_CLAIMS sentence is mutated into BOTH shapes below and
+    // the fold is asserted against `foldCopyForScan` directly -- the exact
+    // function the scan above calls, not a second copy of its logic that
+    // could drift from the real one.
+    //
+    // Fixture strings, not real source files, on purpose: proving this does
+    // not require (and must not require) ever shipping a retired sentence
+    // into committed production JSX, even transiently, even as a comment --
+    // that is the one thing `RETIRED_CLAIMS` exists to keep off this
+    // project's real surfaces.
+    // ======================================================================
+    it("a {/* ... */} JSX comment may quote any retired sentence without tripping the scan (ad53cb9)", () => {
+      // HAZARD A, repeated for the same reason as every other loop over
+      // this array: shrinking RETIRED_CLAIMS must not be able to disarm
+      // this test while the others stay green.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
+
+      for (const retired of RETIRED_CLAIMS) {
+        // Shaped exactly like the real comments in ApplicationPreferencesPage.tsx
+        // and ApplyBotHeldSessionView.tsx: `{/*` alone on its line, the quoted
+        // sentence on its own indented line, `*/}` alone on its line.
+        const fixture = [
+          '            <div className="flex flex-col gap-1">',
+          "              {/*",
+          `                Retired claim under discussion, not display: "${retired}"`,
+          "                is banned from shipped copy -- see RETIRED_CLAIMS.",
+          "              */}",
+          '              <p data-testid="real-copy">Real copy beside the comment, unaffected.</p>',
+          "            </div>",
+        ].join("\n");
+
+        const folded = foldCopyForScan(fixture);
+        expect(
+          folded,
+          `comment-quoted retired claim tripped the scan: ${JSON.stringify(retired)}`,
+        ).not.toContain(retired);
+        // Positive control, scoped to this exact fixture: the fold must not
+        // have eaten the real copy sitting right next to the comment it
+        // removed -- "found nothing" must mean "nothing to find", not "the
+        // fold ate too much".
+        expect(folded).toContain("Real copy beside the comment, unaffected.");
+      }
+    });
+
+    it("the same retired sentence in shipped JSX (no comment wrapper) still fails the scan (ad53cb9 regression proof)", () => {
+      // HAZARD A, repeated for the same reason as above.
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
+
+      for (const retired of RETIRED_CLAIMS) {
+        // The same sentence, this time as real shipped JSX text, with no
+        // `{/* ... */}` wrapper at all -- the regression this ticket must
+        // not introduce. If the fold above ever widens to swallow this
+        // shape too, this is the test that catches it.
+        const fixture = [
+          '            <div className="flex flex-col gap-1">',
+          `              <p data-testid="regressed-copy">${retired}</p>`,
+          "            </div>",
+        ].join("\n");
+
+        const folded = foldCopyForScan(fixture);
+        expect(
+          folded,
+          `retired claim shipped as plain JSX was NOT caught: ${JSON.stringify(retired)}`,
+        ).toContain(retired);
       }
     });
 
