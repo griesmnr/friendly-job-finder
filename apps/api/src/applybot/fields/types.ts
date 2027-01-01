@@ -84,6 +84,29 @@ export interface InventoryControl {
   accessibleName?: string | null;
   /** The control's own options, for anything that offers a choice. */
   options?: InventoryOption[];
+  /**
+   * This control's options DO NOT EXIST IN THE PAGE until the widget has
+   * been typed into and has fetched them (ticket `20576dc`). Declared by
+   * the vendor adapter, never guessed -- see `fetchedOptionControls` in
+   * ../ats/types.ts.
+   *
+   * TWO CONSEQUENCES, and they are the whole point of carrying this as a
+   * separate flag rather than folding it into `kind`:
+   *
+   *  1. PLANNING. The control is classified `combobox`, so it is not a
+   *     free-text control and a stored string can never simply be typed
+   *     into it -- `freeTextOnlyFill` asks instead, which is §4.1's
+   *     existing rule for a typeahead ("Ask for a typeahead/enum that
+   *     requires picking one of a fixed list that may not contain the
+   *     user's answer"), now reaching a widget that never announced
+   *     itself as one.
+   *  2. FILLING. `.fill()` is not merely ineffective on such a widget, it
+   *     is harmful: on the measured one it opens the flyout and the
+   *     following blur then wipes the field. So `submission/fill.ts`
+   *     routes these to a type-and-choose path instead, and every OTHER
+   *     combobox keeps the `.fill()` it has today.
+   */
+  optionsAreFetched?: boolean;
   /** `maxlength`, used by §6.7's free-text-essay detection. */
   maxLength?: number | null;
   /** A file input's `accept`, checked against the resume before upload (§6.6). */

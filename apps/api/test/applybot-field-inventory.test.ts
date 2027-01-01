@@ -408,6 +408,49 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
     }
   });
 
+  it("finds Lever's list-backed location box ON THE CAPTURED FORM, and flags nothing else", () => {
+    /**
+     * TICKET `20576dc`, AND THIS IS THE ASSERTION THAT MATTERS MOST TO IT.
+     *
+     * The defect it fixes was invisible to every existing test because the
+     * hand-written fixture that reproduces the widget's BEHAVIOUR is, by
+     * construction, something we wrote -- so a detection rule tuned to it
+     * would pass while failing on the real page. This runs against the
+     * CAPTURED Lever form: real markup, captured from a live posting, and
+     * the same markup Nicole's own application was filled against.
+     *
+     * It also pins the blast radius in the direction that costs users
+     * something. A false POSITIVE here turns an ordinary text box into a
+     * question the user has to answer by hand, on every application, so
+     * "and flags nothing else" is half the test rather than a flourish.
+     */
+    const lever = extracted.get("lever");
+    if (lever === undefined) throw new Error("the captured Lever form was not extracted");
+
+    const flagged = lever.inventory.controls.filter(
+      (control) => control.optionsAreFetched === true,
+    );
+    expect(flagged).toHaveLength(1);
+    expect(flagged[0].visibleLabel.trim().startsWith("Current location")).toBe(true);
+    // Classified as a CHOICE, which is what makes fields/plan.ts ask for it
+    // instead of typing a stored string into it.
+    expect(flagged[0].kind).toBe("combobox");
+    // And its options are genuinely absent at extraction time -- they do
+    // not exist in the page until the widget has been typed into.
+    expect(flagged[0].options).toBeUndefined();
+
+    // The other two captured vendors declare no such control, so nothing
+    // on them may be flagged.
+    for (const name of ["greenhouse", "ashby"] as const) {
+      const other = extracted.get(name);
+      if (other === undefined) continue;
+      expect(
+        other.inventory.controls.filter((control) => control.optionsAreFetched === true),
+        name,
+      ).toHaveLength(0);
+    }
+  });
+
   it("the inventory carries ONLY the fields design §3 lists -- no HTML, no scripts, no page prose", () => {
     const allowed = new Set([
       "controlId",
@@ -422,6 +465,11 @@ describe("ApplyBot inventory, read from the three captured vendor forms", () => 
       "domId",
       "domName",
       "autocomplete",
+      // Ticket `20576dc`. A boolean the VENDOR ADAPTER declares, not
+      // anything read off the element -- it says this control's options
+      // do not exist until it has been typed into. It carries no page
+      // text, which is what this allowlist is actually guarding.
+      "optionsAreFetched",
     ]);
     for (const [name, result] of extracted) {
       expect(Object.keys(result.inventory).sort(), name).toEqual(["controls", "vendor"]);

@@ -84,6 +84,14 @@ export interface RawControlRecord {
   selectOptions: { value: string; label: string }[] | null;
   /** `aria-label`, else `aria-labelledby`'s accessible text. Cross-check only. */
   accessibleName: string | null;
+  /**
+   * This element matched one of the adapter's `fetchedOptionControls`
+   * rules: its value must be CHOSEN from a list the widget fetches, and
+   * cannot be typed (ticket `20576dc`). Always present, never inferred
+   * from anything about the element itself -- see that field's comment in
+   * ../ats/types.ts for why there is no general signal to infer it from.
+   */
+  fetchedOptions: boolean;
 }
 
 export interface DomProbeResult {
@@ -239,6 +247,10 @@ export function buildEnumerateScript(
   }
 
   const excludeSelectors = ${jsonLiteral(rules.excludeSelectors ?? [])};
+  // Matched with Element.matches, exactly like excludeSelectors above.
+  const fetchedOptionSelectors = ${jsonLiteral(
+    (rules.fetchedOptionControls ?? []).map((rule) => rule.controlSelector),
+  )};
 
   // THE BOT-CHECK SWEEP RUNS OVER THE WHOLE DOCUMENT, not the form root,
   // and this is a measured correction rather than belt and braces:
@@ -304,6 +316,7 @@ export function buildEnumerateScript(
           })
         : null,
       accessibleName: el.getAttribute('aria-label') || labelledByText(el, false),
+      fetchedOptions: fetchedOptionSelectors.some(function (sel) { return el.matches(sel); }),
     });
   }
   return { matchedVendors: matchedVendors, rootMatched: rootMatched, applyLinkHref: applyLinkHref, records: records };
