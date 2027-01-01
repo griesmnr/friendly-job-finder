@@ -79,6 +79,29 @@ async function makeJob(): Promise<Fixture> {
   return { userId: user.id, applicationId: app.id, jobId: outcome.job.id };
 }
 
+/**
+ * `makeJob`'s twin, for the `0974a0b` suite below: callers there need a
+ * KNOWN, literal employer name to write a company-specific question
+ * against (`makeJob`'s auto-incrementing `Co ${counter}` works fine as an
+ * ordinary employer but is awkward to embed verbatim in a question's own
+ * text from inside a test body).
+ */
+async function makeJobWithCompany(company: string): Promise<Fixture> {
+  counter++;
+  const user = await createUser(`questions-ui-company-${counter}@example.com`);
+  const app = await createApplication({
+    userId: user.id,
+    company,
+    role: "Engineer",
+    jobUrl: `https://example.com/company-${counter}`,
+  });
+  const outcome = await enqueueApplyJob(user.id, app.id, "user");
+  if (outcome.kind !== "enqueued") {
+    throw new Error(`expected enqueued, got ${outcome.kind}`);
+  }
+  return { userId: user.id, applicationId: app.id, jobId: outcome.job.id };
+}
+
 /** Claims the fixture's own job (it is the only queued one). */
 async function claimFixture(fixture: Fixture): Promise<{ leaseId: string }> {
   const claimed = await claimNextApplyJob();
@@ -1024,6 +1047,195 @@ describe("GET /applybot/jobs/needs-input", () => {
     const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ jobs: [] });
+  });
+
+  /**
+   * `offerSaveForFutureApplications` (ticket `0974a0b`, child of Nicole's
+   * saved-answers decision `d27018f`) -- whether the "save this answer for
+   * future applications" checkbox is offered at all. This is THE PLUMBING
+   * that ticket's own note says was missing: `f4caf89`'s
+   * `classifyQuestionReuse` takes an employer name as a parameter
+   * precisely because it does not already have one, and this suite proves
+   * the employer name this route passes it is the REAL company on the
+   * application the question came from, read back through
+   * `findCompanyNameForApplication` -- not a guess, not a constant.
+   */
+  describe('"save this answer for future applications" (ticket 0974a0b)', () => {
+    it("offers the checkbox on an ordinary reusable question, with a real employer known", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJob(); // company: `Co ${counter}` -- unrelated to the question text below.
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, fieldQuestion()); // EMPLOYER_QUESTION_TEXT names no employer.
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(true);
+    });
+
+    /**
+     * HER OWN REAL CASE, reproduced: "Why are you interested in
+     * Wealthfront?" against an employer actually named Wealthfront. An
+     * invented employer name stands in for it, per `f4caf89`'s own
+     * instruction not to put her real employer in a test file.
+     */
+    it("withholds the checkbox on a question naming the employer -- company-specific, layer 1", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, fieldQuestion("Why are you interested in Acme Robotics?"));
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
+    });
+
+    /** The generically-phrased company question layer 1 cannot see -- layer 2's curated phrase list. */
+    it("withholds the checkbox on a generically-phrased company question -- layer 2", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, fieldQuestion("Why do you want to work here?"));
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
+    });
+
+    /**
+     * `undecided` -- f4caf89's real third verdict. Free prose with no
+     * company signal: neither layer fires, and a textarea is exactly what
+     * layer 3 (not yet built) would be needed to read. Must NOT be folded
+     * into `reusable` -- the asymmetry Nicole's decision turns on.
+     */
+    it("withholds the checkbox on free prose with no company signal -- undecided, not reusable", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, [
+        {
+          questionText: "What would your first ninety days look like?",
+          controlKind: "text",
+          kind: "field",
+          multiline: true,
+        },
+      ]);
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
+    });
+
+    /** Attestations are excluded entirely, on the row's own `kind` -- before the classifier ever runs. */
+    it("withholds the checkbox on an attestation, even though its own text names no employer", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, [
+        {
+          questionText: "I certify that the information provided is accurate and complete.",
+          controlKind: "choice",
+          kind: "attestation",
+        },
+      ]);
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
+    });
+
+    /** Same for a structural pause -- there is no question text of the form's own to classify at all. */
+    it("withholds the checkbox on a structural pause", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(
+        fixture,
+        leaseId,
+        structuralQuestion("This application has more than one page."),
+      );
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
+    });
+
+    /**
+     * A `file` question: beyond the ticket's own named suppressions, added
+     * while implementing it -- there is no typed-or-chosen answer on the
+     * card for a `file` question at all (the dashboard renders it as a
+     * plain notice), so there is nothing for "save this answer" to attach
+     * to, whatever the label text alone would classify as.
+     */
+    it("withholds the checkbox on a file question, even with no company signal in its label", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, [
+        { questionText: "Attach your portfolio.", controlKind: "file", kind: "field" },
+      ]);
+
+      const token = await signInAs(fixture.userId);
+      const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
+    });
+
+    /**
+     * BOTH READ PATHS SHARE ONE MAPPER -- proved, not assumed. The answers
+     * route's echo (`toQuestionResponse`, called a second time from a
+     * different handler with its own employer-name lookup) must agree
+     * with the list route on the same question.
+     */
+    it("the answers route's echo carries the same field, looked up the same way", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJobWithCompany("Acme Robotics");
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, fieldQuestion("How many years of experience do you have?"));
+      const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+      const token = await signInAs(fixture.userId);
+
+      const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+        answers: [{ questionId: question.id, answer: "six years" }],
+      });
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { questions: Array<Record<string, unknown>> };
+      expect(body.questions[0].offerSaveForFutureApplications).toBe(true);
+    });
+
+    /**
+     * THE FLAG REACHES THE SERVER AND NO FURTHER (the ticket's own OUT
+     * scope) -- sending `saveForFutureApplications` alongside the answer
+     * must not be rejected, and must not change what gets written to
+     * `applybot_job_questions.answer`. Persisting the flag itself is
+     * `6aff263`'s job.
+     */
+    it("accepts saveForFutureApplications in the request body without rejecting or storing it specially", async () => {
+      const app = buildApp({ logger: false });
+      const fixture = await makeJob();
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, fieldQuestion());
+      const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+      const token = await signInAs(fixture.userId);
+
+      const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
+        answers: [
+          { questionId: question.id, answer: "about five years", saveForFutureApplications: false },
+        ],
+      });
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { questions: Array<Record<string, unknown>> };
+      expect(body.questions[0].answer).toBe("about five years");
+
+      const [stored] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+      expect(stored.answer).toBe("about five years");
+    });
   });
 });
 

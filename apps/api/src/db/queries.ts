@@ -1373,6 +1373,31 @@ export async function findPostedSalaryRangeForApplication(
   return { minUsd: Number(row.salary_range_min), maxUsd: Number(row.salary_range_max) };
 }
 
+/**
+ * The employer name for ONE application -- ticket `0974a0b`, which exists
+ * because `f4caf89`'s own parent ticket claimed "the employer name reaches
+ * the planner already" and that was measured false: `FillPlanInput` has no
+ * employer field and nothing under `applybot/` received one before this.
+ *
+ * SAME SHAPE AS `findPostedSalaryRangeForApplication` ABOVE, deliberately --
+ * one application id in, one application-scoped value out, `null` when the
+ * application row itself is gone (it never should be, for a question that
+ * was asked about it, but a deleted row is more honest than asserting).
+ * `applications.company` is `NOT NULL` at the schema level, so the only
+ * `null` this returns is "no such application", which `classifyQuestionReuse`
+ * (fields/reuse.ts) already treats as an honest `undecided` rather than a
+ * silent pass -- see that function's own `employerName` comment.
+ */
+export async function findCompanyNameForApplication(
+  applicationId: string,
+): Promise<string | null> {
+  const result = await getPool().query<{ company: string }>(
+    `SELECT company FROM applications WHERE id = $1`,
+    [applicationId],
+  );
+  return result.rows.length > 0 ? result.rows[0].company : null;
+}
+
 export interface CreateApplicationFromSearchInput {
   userId: string;
   company: string;
