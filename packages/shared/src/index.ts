@@ -1151,6 +1151,33 @@ export interface SearchTriggerResponse {
  * "Prep the application but let me submit it myself" vs. "submit it on my
  * behalf". Stored as a dormant preference: nothing acts on either value
  * yet (epic c02e645).
+ *
+ * **`"submit_on_behalf"` NO LONGER DESCRIBES WHAT IT DOES, AS OF 2027-01-01
+ * (ticket 35b79cd, step 3 of epic 389767f), AND RENAMING IT IS STEP 4'S
+ * OBLIGATION. Read this before trusting the value on the wire or in the
+ * database.**
+ *
+ * What it does now: ApplyBot opens the posting, fills the form, attaches the
+ * resume and then HOLDS the live page open on the user's dashboard -- and
+ * submits only when the user presses Submit on it themselves
+ * (apps/api/src/applybot/submission/fill.ts's last line carries her decision
+ * and the measurement behind it). ApplyBot presses Submit for nobody.
+ *
+ * So the LABEL on the preferences page was changed to say that ("Fill the
+ * application in for me, and hold it open so I can press Submit") and the
+ * old one is in `RETIRED_CLAIMS`, but this VALUE was not: renaming it is a
+ * migration, and whether the mode should exist at all under any name is
+ * explicitly Nicole's open question (`389767f`: "Whether `submit_on_behalf`
+ * survives at all ... is NOT decided"), which step 4 settles alongside
+ * retiring `prep_only`. Flagged here, rather than only next to the UI,
+ * because this type is what a reader of `ApplicationPreferencesResponse`
+ * or of `application_preferences.submission_mode` meets first -- and a
+ * value whose name states an intention its behaviour does not have is this
+ * project's signature failure, in Nicole's own words: "The one that you
+ * thought was the third path, and I thought was the second path."
+ *
+ * Also still misnamed for the same reason and settled by the same step:
+ * `FillAndSubmitCapability` in apps/api/src/applybot/submission/types.ts.
  */
 export type SubmissionMode = "prep_only" | "submit_on_behalf";
 
