@@ -1562,18 +1562,53 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     ["not an object", "garbage"],
     ["answers missing", {}],
     ["answers empty", { answers: [] }],
-    ["questionId not a uuid", { answers: [{ questionId: "not-a-uuid", answer: "x" }] }],
+    // Review fix (opus re-review, ticket 0974a0b): each of these four
+    // payloads now needs `saveForFutureApplications: true`, or the NEW
+    // check below (added for F4) 400s them first -- for ITS OWN reason,
+    // before the guard each row is actually named for ever runs. Without
+    // this, all three production guards these rows exercise could be
+    // deleted from `routes.ts` and this table would stay green: measured by
+    // mutation, removing the `questionId` uuid check, the `isWellFormedAnswer`
+    // check, or the `jobId` `UUID_PATTERN` guard below all SURVIVED with zero
+    // failures until this fix. THE GENERAL RULE, because `af267d5` hit the
+    // same shape the same night with its own fail-closed default: adding a
+    // validation check that runs BEFORE the behaviour under test turns every
+    // OLDER payload into a test of the new check, not just the payloads this
+    // change's own author touches -- the question to ask is never "did I
+    // update the tests I changed", it is "which existing tests now reach my
+    // check first".
+    [
+      "questionId not a uuid",
+      {
+        answers: [{ questionId: "not-a-uuid", answer: "x", saveForFutureApplications: true }],
+      },
+    ],
     [
       "answer is blank",
-      { answers: [{ questionId: "00000000-0000-4000-8000-000000000000", answer: "   " }] },
+      {
+        answers: [
+          {
+            questionId: "00000000-0000-4000-8000-000000000000",
+            answer: "   ",
+            saveForFutureApplications: true,
+          },
+        ],
+      },
     ],
     [
       "answer is a number",
-      { answers: [{ questionId: "00000000-0000-4000-8000-000000000000", answer: 5 }] },
+      {
+        answers: [
+          {
+            questionId: "00000000-0000-4000-8000-000000000000",
+            answer: 5,
+            saveForFutureApplications: true,
+          },
+        ],
+      },
     ],
-    // Review fix (opus, F4, ticket 0974a0b): `saveForFutureApplications` is
-    // a required boolean on the wire and was validated nowhere -- these two
-    // pin the new check.
+    // F4's own check, below: `saveForFutureApplications` is a required
+    // boolean on the wire and was validated nowhere -- these two pin it.
     [
       "saveForFutureApplications missing",
       { answers: [{ questionId: "00000000-0000-4000-8000-000000000000", answer: "x" }] },
@@ -1608,8 +1643,19 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     const app = buildApp({ logger: false });
     const fixture = await makeJob();
     const token = await signInAs(fixture.userId);
+    // Review fix (opus re-review): `saveForFutureApplications: true` added
+    // so this 400 is pinned to the `jobId` `UUID_PATTERN` guard this test is
+    // named for -- without it, the new F4 check 400s the body first and the
+    // guard this test claims to cover could be deleted unnoticed. See the
+    // malformed-input table above for the measured mutation evidence.
     const response = await request(app, "POST", "/applybot/jobs/not-a-uuid/answers", token, {
-      answers: [{ questionId: "00000000-0000-4000-8000-000000000000", answer: "x" }],
+      answers: [
+        {
+          questionId: "00000000-0000-4000-8000-000000000000",
+          answer: "x",
+          saveForFutureApplications: true,
+        },
+      ],
     });
     expect(response.statusCode).toBe(400);
   });

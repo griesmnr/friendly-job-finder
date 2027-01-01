@@ -330,6 +330,20 @@ function parseAnswers(
     // So: reject a non-boolean here, while STILL discarding the value --
     // this function's contract (`ApplyJobQuestionAnswerInput` has no such
     // field) is unchanged, only the acceptance of malformed input is.
+    //
+    // THIS CHECK RUNS LAST, AND THAT ORDERING IS ITSELF A HAZARD -- caught
+    // by the opus re-review, which is why it is written down here and not
+    // only in a git-bug comment. Any check placed before the behaviour a
+    // test is actually exercising turns every OLDER payload that never
+    // supplied this field into a test of THIS check instead -- the
+    // questionId-uuid guard above, `isWellFormedAnswer`, and the `jobId`
+    // `UUID_PATTERN` guard earlier in this route were all silently
+    // UN-PINNED this way until `test/applybot-questions-ui.test.ts` was
+    // repaired to supply `saveForFutureApplications: true` on every
+    // payload those rows exercise. When adding a check here (or anywhere
+    // a request body is validated top-to-bottom), the question is not "did
+    // I update the tests I touched" -- it is "which EXISTING tests now
+    // reach my check first, for the wrong reason".
     if (
       typeof (entry as { saveForFutureApplications?: unknown }).saveForFutureApplications !==
       "boolean"
