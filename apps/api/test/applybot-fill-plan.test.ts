@@ -19,6 +19,7 @@ import {
   buildFillPlan,
   validateSemanticMappings,
 } from "../src/applybot/fields/plan.js";
+import { classifyQuestionReuse } from "../src/applybot/fields/reuse.js";
 import { claimStructural, claimStructuralAll } from "../src/applybot/fields/structural.js";
 import type {
   FieldInventory,
@@ -4489,20 +4490,36 @@ describe("6aff263: a SAVED answer crosses to another employer's form", () => {
     // Ticket 0550509 made `never_own_words` consumable for THIS job's own
     // answer, on the ground that repeating back the sentence the user typed
     // beside that very box is transcription rather than authorship. A saved
-    // answer is not that: carrying an essay written for one employer into a
-    // different employer's essay box is the first surprise Nicole named.
-    // So `consumeSavedAnswer` takes no exception to any never-answer reason.
-    const control = ctrl({
-      controlId: "essay",
-      kind: "textarea",
-      required: true,
-      visibleLabel: OWN_WORDS_LABEL,
-    });
+    // answer is not that: carrying prose written for one employer into a
+    // different employer's box is the first surprise Nicole named. So
+    // `consumeSavedAnswer` takes no exception to any never-answer reason.
+    //
+    // THE FIXTURE IS A SINGLE-LINE CONTROL WITH AN OWN-WORDS LABEL, AND
+    // THAT CHOICE IS THE WHOLE TEST -- found by mutation. Written first with
+    // a TEXTAREA, giving `consumeSavedAnswer` the `never_own_words`
+    // exception SURVIVED: a textarea is free prose, so the reuse classifier
+    // had already refused it, and the assertion was passing on a rule this
+    // test was not about. `vocabulary.ts`'s own comment names the case that
+    // separates them -- "A question can be own-words and still reusable
+    // ('Tell us about your highest degree')" -- and `isOwnWordsControl`
+    // matches it on the LABEL, via `OWN_WORDS_PHRASES`, whatever the
+    // control's shape. On a single-line box the classifier says `reusable`,
+    // so the only thing left refusing is the rule under test.
+    const label = "Tell us about your highest degree";
+    const control = ctrl({ controlId: "essay", kind: "text", required: true, visibleLabel: label });
     const typed = "An invented sentence the user wrote.";
+
+    // The classifier really does permit this one, which is what makes the
+    // refusal below attributable.
+    expect(classifyQuestionReuse(control, "Meridian Fabrication")).toMatchObject({
+      verdict: "reusable",
+      reusableAcrossEmployers: true,
+    });
+    expect(isOwnWordsControl(control)).toBe(true);
 
     const fromSaved = planFor([control], {
       employerName: "Meridian Fabrication",
-      savedAnswers: [saved(OWN_WORDS_LABEL, typed)],
+      savedAnswers: [saved(label, typed)],
     });
     expect(entry(fromSaved, "essay")).toMatchObject({
       action: "ask",
@@ -4515,9 +4532,24 @@ describe("6aff263: a SAVED answer crosses to another employer's form", () => {
     // fills -- 0550509's behaviour is untouched.
     const fromThisJob = planFor([control], {
       employerName: "Meridian Fabrication",
-      priorAnswers: [answered(OWN_WORDS_LABEL, typed)],
+      priorAnswers: [answered(label, typed)],
     });
     expect(onlyFill(fromThisJob).derivation).toBe("user_answer");
+
+    // AND THE TEXTAREA CASE TOO, which refuses twice over -- own-words AND
+    // free prose. Kept because it is the shape a real essay box has; it is
+    // just not the shape that can attribute the refusal.
+    const textarea = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const prose = planFor([textarea], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(OWN_WORDS_LABEL, typed)],
+    });
+    expect(entry(prose, "essay")).toMatchObject({ action: "ask", reason: "never_own_words" });
   });
 
   // -------------------------------------------------------------------
