@@ -4171,6 +4171,7 @@ const APPLICATION_PREFERENCES_COLUMNS = {
   aiToolsUsed: "ai_tools_used",
   howDidYouHearAboutUs: "how_did_you_hear_about_us",
   resumeUploadConsent: "resume_upload_consent",
+  resumeChoiceConsent: "resume_choice_consent",
   submissionMode: "submission_mode",
 } as const satisfies Record<keyof ApplicationPreferences, string>;
 

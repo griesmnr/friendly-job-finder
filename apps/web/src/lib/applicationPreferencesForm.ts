@@ -105,6 +105,7 @@ export const FIELD_LABELS: Record<keyof ApplicationPreferences, string> = {
   aiToolsUsed: "AI tools used",
   howDidYouHearAboutUs: "How did you hear about us?",
   resumeUploadConsent: "Resume upload consent",
+  resumeChoiceConsent: "Resume choice consent",
   submissionMode: "Submission mode",
 };
 
@@ -172,6 +173,7 @@ export function toForm(prefs: ApplicationPreferences): ApplicationPreferencesFor
     skills,
     aiToolsUsed: [...prefs.aiToolsUsed],
     resumeUploadConsent: prefs.resumeUploadConsent,
+    resumeChoiceConsent: prefs.resumeChoiceConsent,
     submissionMode: prefs.submissionMode,
   };
 }
@@ -362,6 +364,7 @@ export function fromForm(form: ApplicationPreferencesForm): FromFormResult {
       aiToolsUsed: form.aiToolsUsed.map(normalizeText).filter((tool) => tool !== ""),
       howDidYouHearAboutUs: text.howDidYouHearAboutUs,
       resumeUploadConsent: form.resumeUploadConsent,
+      resumeChoiceConsent: form.resumeChoiceConsent,
       submissionMode: form.submissionMode,
     },
   };
