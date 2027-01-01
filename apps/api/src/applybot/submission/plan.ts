@@ -215,16 +215,29 @@ export function createPlanStep(
     // RULE lives entirely in fields/plan.ts and this file knows only the
     // call.
     const priorAnswers = await deps.loadPriorAnswers(job);
+    // TICKET 6aff263: the answers this user asked to keep for FUTURE
+    // applications, and the name of the employer whose form this is.
+    //
+    // TWO CALLS, NOT ONE, AND THEY ANSWER DIFFERENT QUESTIONS. The saved
+    // answers are a user-scoped read whose rows exist only where consent
+    // was given; the employer name is an application-scoped read, in
+    // `postedSalaryRange`'s own shape, and it is the piece `f4caf89`'s
+    // parent ticket wrongly believed was already here. Like
+    // `chooseResume` and `loadPriorAnswers`, the RULE lives entirely in
+    // fields/plan.ts -- this file knows only the calls.
+    const savedAnswers = await deps.loadSavedAnswers(job.userId);
     const planInput = {
       inventory,
       preferences: answers.preferences,
       disclosures: answers.disclosures,
       postedSalaryRange: await deps.postedSalaryRange(job.applicationId),
+      employerName: await deps.employerName(job.applicationId),
       resume: resumeChoice.kind === "chosen" ? resumeChoice.resume : null,
       maxAnnualSalaryUsd: deps.maxAnnualSalaryUsd,
       structuralClaims,
       semantic,
       priorAnswers,
+      savedAnswers,
     };
     let fillPlan = buildFillPlan(planInput);
 

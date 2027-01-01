@@ -24,6 +24,7 @@ import type {
   InventoryControl,
   PostedSalaryRange,
   PriorQuestionAnswer,
+  SavedQuestionAnswer,
   StructuralClaim,
 } from "../src/applybot/fields/types.js";
 import {
@@ -61,6 +62,15 @@ import {
  * that): a deliberately different number, so a test that passes proves the
  * bound is read from this parameter and not from a constant. */
 const TEST_MAX_ANNUAL_SALARY_USD = 5_000_000;
+
+/**
+ * The employer every plan in this file is built against unless a test says
+ * otherwise (ticket 6aff263). Invented, and deliberately a name no question
+ * text in this file contains, so that layer 1 of `classifyQuestionReuse`
+ * has something real to look for and finds it only where a test means it
+ * to.
+ */
+const INVENTED_EMPLOYER = "Thornquist Robotics";
 
 function ctrl(
   partial: Partial<InventoryControl> & Pick<InventoryControl, "controlId">,
@@ -103,6 +113,19 @@ interface PlanOptions {
    * written before that ticket is describing.
    */
   priorAnswers?: PriorQuestionAnswer[];
+  /**
+   * Ticket 6aff263: answers the user asked to keep for FUTURE applications.
+   * Defaults to `[]` -- a user who has never ticked the box, which is what
+   * every test written before that ticket is describing.
+   */
+  savedAnswers?: SavedQuestionAnswer[];
+  /**
+   * Ticket 6aff263: the company whose form this is. Defaults to an invented
+   * employer rather than `null`, so that a test supplying `savedAnswers`
+   * exercises the real reuse path instead of the unknown-employer refusal;
+   * the refusal has its own tests, which pass `null` explicitly.
+   */
+  employerName?: string | null;
 }
 
 const prefs = (overrides: Partial<ApplicationPreferences> = {}): ApplicationPreferences => ({
@@ -158,6 +181,8 @@ function planFor(controls: InventoryControl[], options: PlanOptions = {}): Apply
     structuralClaims,
     semantic,
     priorAnswers: options.priorAnswers ?? [],
+    savedAnswers: options.savedAnswers ?? [],
+    employerName: options.employerName === undefined ? INVENTED_EMPLOYER : options.employerName,
   });
 }
 
@@ -1950,6 +1975,8 @@ describe("the preference-key list cannot silently drift from the schema", () => 
           mappings: [{ controlId: "c", action: "fill", preferenceKey: key, polarity: "direct" }],
         },
         priorAnswers: [],
+        savedAnswers: [],
+        employerName: INVENTED_EMPLOYER,
       });
       expect(plan.entries, key).toHaveLength(1);
       // Nothing is stored, so nothing can be filled -- but it must resolve.

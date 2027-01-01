@@ -744,7 +744,11 @@ async function pausedJob(options: {
   if (paused !== "paused") throw new Error(`fixture: pause returned ${paused}`);
   const rows = await listApplyJobQuestions(options.userId, claimed.id);
   const answers = rows
-    .map((row, index) => ({ questionId: row.id, answer: options.questions[index].answer }))
+    .map((row, index) => ({
+      questionId: row.id,
+      answer: options.questions[index].answer,
+      saveForFutureApplications: false,
+    }))
     .filter((entry) => entry.answer !== undefined);
   if (answers.length > 0) {
     const written = await answerApplyJobQuestions(options.userId, claimed.id, answers);
@@ -1083,7 +1087,11 @@ async function pauseAgain(
   const rows = await listApplyJobQuestions(job.userId, job.id);
   const answers = rows
     .slice(before)
-    .map((row, index) => ({ questionId: row.id, answer: questions[index].answer }))
+    .map((row, index) => ({
+      questionId: row.id,
+      answer: questions[index].answer,
+      saveForFutureApplications: false,
+    }))
     .filter((pending) => pending.answer !== undefined);
   if (answers.length > 0) {
     const written = await answerApplyJobQuestions(job.userId, job.id, answers);
@@ -1125,7 +1133,11 @@ describe("551ddf0: loadPriorAnswers -- which of a job's answers the next plan ma
     if (paused !== "paused") throw new Error(`fixture: pause returned ${paused}`);
     const rows = await listApplyJobQuestions(user.id, claimed.id);
     const answers = rows
-      .map((row, index) => ({ questionId: row.id, answer: questions[index].answer }))
+      .map((row, index) => ({
+        questionId: row.id,
+        answer: questions[index].answer,
+        saveForFutureApplications: false,
+      }))
       .filter((pending) => pending.answer !== undefined);
     if (answers.length > 0) {
       const written = await answerApplyJobQuestions(user.id, claimed.id, answers);

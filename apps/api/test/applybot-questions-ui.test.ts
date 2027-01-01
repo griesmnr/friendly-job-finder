@@ -168,7 +168,7 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
 
     const answerText = "  Five years, give or take (mostly Terraform).  ";
     const updated = await answerApplyJobQuestions(fixture.userId, fixture.jobId, [
-      { questionId: question.id, answer: answerText },
+      { questionId: question.id, answer: answerText, saveForFutureApplications: false },
     ]);
     expect(updated).toBe(1);
 
@@ -191,7 +191,7 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
 
     const intruder = await createUser(`intruder-${counter}@example.com`);
     const updated = await answerApplyJobQuestions(intruder.id, fixture.jobId, [
-      { questionId: question.id, answer: "nope" },
+      { questionId: question.id, answer: "nope", saveForFutureApplications: false },
     ]);
     expect(updated).toBe(0);
 
@@ -221,7 +221,7 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
     if (claimedB === null) throw new Error("expected a second claimable job");
 
     const updated = await answerApplyJobQuestions(fixtureA.userId, claimedB.id, [
-      { questionId: questionA.id, answer: "wrong job" },
+      { questionId: questionA.id, answer: "wrong job", saveForFutureApplications: false },
     ]);
     expect(updated).toBe(0);
 
@@ -239,7 +239,7 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
     expect(resumed.kind).toBe("resumed");
 
     const updated = await answerApplyJobQuestions(fixture.userId, fixture.jobId, [
-      { questionId: question.id, answer: "too late" },
+      { questionId: question.id, answer: "too late", saveForFutureApplications: false },
     ]);
     expect(updated).toBe(0);
   });
@@ -251,10 +251,10 @@ describe("answerApplyJobQuestions -- the write side of §4.3's faithful tuple", 
     const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
 
     await answerApplyJobQuestions(fixture.userId, fixture.jobId, [
-      { questionId: question.id, answer: "first try" },
+      { questionId: question.id, answer: "first try", saveForFutureApplications: false },
     ]);
     await answerApplyJobQuestions(fixture.userId, fixture.jobId, [
-      { questionId: question.id, answer: "corrected" },
+      { questionId: question.id, answer: "corrected", saveForFutureApplications: false },
     ]);
 
     const [after] = await listApplyJobQuestions(fixture.userId, fixture.jobId);

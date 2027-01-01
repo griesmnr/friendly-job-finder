@@ -17,7 +17,11 @@ import { readFieldInventory } from "../src/applybot/fields/inventory.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
 import { buildFillPlan } from "../src/applybot/fields/plan.js";
 import { claimStructuralAll } from "../src/applybot/fields/structural.js";
-import type { PostedSalaryRange, PriorQuestionAnswer } from "../src/applybot/fields/types.js";
+import type {
+  PostedSalaryRange,
+  PriorQuestionAnswer,
+  SavedQuestionAnswer,
+} from "../src/applybot/fields/types.js";
 import { isBooleanControl, yesNoOptionFor } from "../src/applybot/fields/vocabulary.js";
 import { type ClaimedApplyJob, isStructuralPauseQuestion } from "../src/applybot/jobs.js";
 import { createFillStep } from "../src/applybot/submission/fill.js";
@@ -451,6 +455,19 @@ interface DepsOverrides {
    */
   priorAnswers?: PriorQuestionAnswer[];
   salaryRangeAskedFor?: string[];
+  /**
+   * Ticket 6aff263: answers the user asked to keep for FUTURE applications,
+   * the employer whose form this is, and what `fill` recorded as having
+   * been USED. All default to nothing, which is a user who has never ticked
+   * the box -- what every test here but the 6aff263 block describes.
+   */
+  savedAnswers?: SavedQuestionAnswer[];
+  employerName?: string | null;
+  employerNameAskedFor?: string[];
+  savedAnswerUses?: {
+    context: { userId: string; applicationId: string };
+    questionTexts: string[];
+  }[];
 }
 
 function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
@@ -478,6 +495,20 @@ function testDeps(overrides: DepsOverrides = {}): SubmissionDependencies {
     },
     async loadPriorAnswers() {
       return overrides.priorAnswers ?? [];
+    },
+    // Ticket 6aff263: the cross-application trio. Empty/`null` by default,
+    // so a test that does not mention saved answers describes a user who
+    // has never ticked the box -- and `savedAnswerUses` collects what
+    // `fill` records, so a test can assert on it without a database.
+    async loadSavedAnswers() {
+      return overrides.savedAnswers ?? [];
+    },
+    async employerName(applicationId) {
+      overrides.employerNameAskedFor?.push(applicationId);
+      return overrides.employerName ?? null;
+    },
+    async recordSavedAnswerUses(context, questionTexts) {
+      overrides.savedAnswerUses?.push({ context, questionTexts: [...questionTexts] });
     },
     async loadResumeFile() {
       const bytes =
@@ -537,6 +568,10 @@ async function prepare(
     disclosures?: VoluntaryDisclosures;
     /** Ticket 551ddf0: answers the user typed into an earlier pause on this job. */
     priorAnswers?: readonly PriorQuestionAnswer[];
+    /** Ticket 6aff263: answers the user saved for FUTURE applications. */
+    savedAnswers?: readonly SavedQuestionAnswer[];
+    /** Ticket 6aff263: the company whose form this is. */
+    employerName?: string | null;
   } = {},
 ): Promise<PreparedApplication> {
   const context = await readAtsContext(page);
@@ -553,6 +588,8 @@ async function prepare(
     structuralClaims: claims,
     semantic: await agreeingMapper().map({ inventory }),
     priorAnswers: options.priorAnswers ?? [],
+    savedAnswers: options.savedAnswers ?? [],
+    employerName: options.employerName ?? null,
   });
   const submit = await locateSubmitControl(page, adapter);
   if (submit.kind !== "resolved") {
@@ -2031,6 +2068,8 @@ describe("ticket 0c6494c: a plan's option carries a label, not just the DOM valu
       structuralClaims: claims,
       semantic: await agreeingMapper().map({ inventory }),
       priorAnswers: [],
+      savedAnswers: [],
+      employerName: null,
     });
     const pronounEntry = plan.entries.find(
       (planEntry) => planEntry.controlId === pronounControl.controlId,

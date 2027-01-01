@@ -155,6 +155,10 @@ function planSalary(
     structuralClaims,
     semantic,
     priorAnswers: [],
+    // Ticket 6aff263: this file is about the posted pay range and nothing
+    // else, so no saved answer exists and no employer name is needed.
+    savedAnswers: [],
+    employerName: null,
   });
 }
 

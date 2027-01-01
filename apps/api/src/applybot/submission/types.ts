@@ -10,8 +10,14 @@ import type {
 import type { AtsAdapter, AtsVendor } from "../ats/types.js";
 import type { ControlHandle } from "../fields/inventory.js";
 import type { FieldMapper } from "../fields/mapper.js";
-import type { FieldInventory, PostedSalaryRange, PriorQuestionAnswer } from "../fields/types.js";
+import type {
+  FieldInventory,
+  PostedSalaryRange,
+  PriorQuestionAnswer,
+  SavedQuestionAnswer,
+} from "../fields/types.js";
 import type { ApplyJobQuestionDraft, ClaimedApplyJob } from "../jobs.js";
+import type { SavedAnswerUseContext } from "../saved-answers.js";
 
 /**
  * THE TWO HALVES OF THE RETRIABLE STEP (ticket af70329, child #5 of epic
@@ -356,6 +362,73 @@ export interface SubmissionDependencies {
    * by.
    */
   loadPriorAnswers(job: PriorAnswerContext): Promise<readonly PriorQuestionAnswer[]>;
+  /**
+   * THE ANSWERS THIS USER ASKED TO KEEP FOR FUTURE APPLICATIONS (ticket
+   * 6aff263, Nicole's decision `d27018f`).
+   *
+   * A THIRD DEPENDENCY, AND A THIRD SCOPE. `loadPriorAnswers` above
+   * predicted this one: "ticket `d27018f` is about to add a third thing (an
+   * answer the user chooses to SAVE for future applications) that belongs
+   * with the first and not with these." It is keyed by USER, like
+   * `loadAnswers`, and unlike it the answers are the employer's questions
+   * rather than this app's settings.
+   *
+   * **IT IS A SEPARATE CALL FROM `loadPriorAnswers` BECAUSE ONLY ONE OF
+   * THEM NEEDS CONSENT.** Ticket 6aff263 is explicit: `551ddf0` reuses an
+   * answer within one application because the user just typed it there;
+   * reusing it on a DIFFERENT employer's form is permitted only when the
+   * user said so. One query returning both would make that distinction a
+   * property of which element a reader happened to look at. Production's
+   * implementation is a query over a table whose rows EXIST only with that
+   * consent -- see `findSavedAnswersForUser`.
+   *
+   * TAKES THE USER, NOT THE JOB. There is nothing job-shaped about it: the
+   * whole point is that these outlive the application that produced them.
+   */
+  loadSavedAnswers(userId: string): Promise<readonly SavedQuestionAnswer[]>;
+  /**
+   * THE COMPANY ON THIS APPLICATION (ticket 6aff263) -- production passes
+   * `findCompanyNameForApplication`.
+   *
+   * THE PLUMBING `6aff263` EXISTS TO PAY, and it is deliberately shaped
+   * exactly like `postedSalaryRange` below: one application id in, one
+   * application-scoped value out, `null` when there is nothing to find.
+   * `f4caf89`'s parent ticket asserted the employer name "reaches the
+   * planner already"; it was measured false twice -- `FillPlanInput` had no
+   * employer field and nothing under `applybot/` received one, because
+   * `company` lives on the `applications` row and a job references it only
+   * by `application_id`.
+   *
+   * WHAT THE PLANNER DOES WITH IT is exactly one thing: re-classify a
+   * SAVED answer's question against the employer whose form is being filled
+   * now (`consumeSavedAnswer`). It is never a value, never typed, and no
+   * other rule consults it.
+   */
+  employerName(applicationId: string): Promise<string | null>;
+  /**
+   * RECORDS WHICH SAVED ANSWERS THIS APPLICATION ACTUALLY FILLED FROM
+   * (ticket 6aff263) -- `d27018f`'s "how many applications have used it".
+   *
+   * CALLED FROM `fill`, AFTER THE READ-BACK, AND THAT PLACEMENT IS THE
+   * CLAIM. Not from `plan`: a plan is built for every job, including ones
+   * that never type a character (a pause, a refused submit control, a user
+   * whose capability has no `fill`), and counting those would make the
+   * number the user reads mean "ApplyBot thought about using this" rather
+   * than "this went out". By the time `fill` calls it, every planned value
+   * has been written to the employer's page AND read back off it.
+   *
+   * IDEMPOTENT PER APPLICATION, which is the acceptance criterion: a job
+   * that re-plans or re-fills must count once. Production makes that
+   * structural (a primary key plus `ON CONFLICT DO NOTHING`, see
+   * `recordSavedAnswerUses`) rather than relying on this being called once.
+   *
+   * Takes the labels the plan filled from, which is the handle a saved
+   * answer is keyed by.
+   */
+  recordSavedAnswerUses(
+    context: SavedAnswerUseContext,
+    questionTexts: readonly string[],
+  ): Promise<void>;
   /**
    * The pay range stored for THIS posting (design §4.4), or null when none
    * was captured -- a tracker import and a hand-added application have no

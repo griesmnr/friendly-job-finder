@@ -714,6 +714,21 @@ function testDeps(recorded: Recorded, failObservationWrite = false): SubmissionD
     async loadPriorAnswers() {
       return [];
     },
+    // Ticket 6aff263. No user in this file has ticked "save this answer for
+    // future applications", so there is nothing to reuse and nothing to
+    // count -- a `recordSavedAnswerUses` CALL with a non-empty list would
+    // itself be a finding here, which the throw below states.
+    async loadSavedAnswers() {
+      return [];
+    },
+    async employerName() {
+      return null;
+    },
+    async recordSavedAnswerUses(_context, questionTexts) {
+      if (questionTexts.length > 0) {
+        throw new Error("no job in this file fills from a saved answer");
+      }
+    },
     async loadResumeFile() {
       return null;
     },
@@ -750,6 +765,8 @@ async function prepare(page: Page, adapter: AtsAdapter): Promise<PreparedApplica
     structuralClaims: claimStructuralAll(inventory.controls),
     semantic: await agreeingMapper().map({ inventory }),
     priorAnswers: [],
+    savedAnswers: [],
+    employerName: null,
   });
   const submit = await locateSubmitControl(page, adapter);
   if (submit.kind !== "resolved") {
@@ -1520,6 +1537,8 @@ describe("the rows that stop a submission before it starts (design §6.3, §6.7)
         maxAnnualSalaryUsd: 10_000_000,
         structuralClaims: claimStructuralAll(inventory.controls),
         semantic: await agreeingMapper().map({ inventory }),
+        savedAnswers: [],
+        employerName: null,
         priorAnswers: [],
       });
       const byLabel = (prefix: string) =>

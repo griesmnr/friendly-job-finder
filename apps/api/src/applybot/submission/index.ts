@@ -6,6 +6,7 @@ import {
 import { DEFAULT_APPLICATION_PREFERENCES } from "../../application-preferences/routes.js";
 import {
   findApplicationPreferences,
+  findCompanyNameForApplication,
   findCurrentTailoredResumeForUser,
   findPostedSalaryRangeForApplication,
   findResumeFileForUser,
@@ -21,6 +22,7 @@ import {
   RESUME_CHOICE_QUESTION_TEXT,
   listApplyJobQuestions,
 } from "../jobs.js";
+import { findSavedAnswersForUser, recordSavedAnswerUses } from "../saved-answers.js";
 import { createFillStep } from "./fill.js";
 import { type PlanStepOptions, createPlanStep } from "./plan.js";
 import { recordApplyJobPlan, recordApplyJobSubmitObservation } from "./store.js";
@@ -263,6 +265,27 @@ export function buildSubmissionDependencies(options: {
     // it owns the NULL-half, non-USD and `numeric`-as-string handling, so
     // nothing about a stored range is re-interpreted here.
     postedSalaryRange: findPostedSalaryRangeForApplication,
+    // TICKET 6aff263, and all three are the same ticket's plumbing.
+    //
+    // `loadSavedAnswers` is the cross-application READ -- the query whose
+    // rows exist only where the user ticked the box, which is what makes
+    // the consent rule structural rather than a clause somebody can drop.
+    //
+    // `employerName` is the DEBT THIS TICKET PAYS. `f4caf89`'s parent
+    // claimed the employer name already reached the planner; measured
+    // twice, it did not. One lookup per plan, handed straight to
+    // `buildFillPlan`, which uses it for exactly one thing: re-classifying
+    // a saved answer's question against the employer whose form is in
+    // front of it. It is `findCompanyNameForApplication` unchanged --
+    // `0974a0b` added that query for the dashboard's read path and said
+    // the worker could import it as it stands; it could.
+    //
+    // `recordSavedAnswerUses` is the count `d27018f` asks the preferences
+    // section to show. Called from `fill`, after the read-back: see its
+    // declaration in ./types.ts for why not from `plan`.
+    loadSavedAnswers: findSavedAnswersForUser,
+    employerName: findCompanyNameForApplication,
+    recordSavedAnswerUses,
     recordPlan: recordApplyJobPlan,
     recordSubmitObservation: recordApplyJobSubmitObservation,
     /**

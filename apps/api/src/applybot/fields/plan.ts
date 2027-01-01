@@ -20,6 +20,7 @@ import {
   isApplyBotPreferenceKey,
 } from "@friendly-job-finder/shared";
 import type { FieldMapperOutcome, FieldMapping } from "./mapper.js";
+import { classifyQuestionReuse } from "./reuse.js";
 import { BOOLEAN_PREFERENCE_KEYS } from "./structural.js";
 import type {
   FieldInventory,
@@ -27,6 +28,7 @@ import type {
   InventoryOption,
   PostedSalaryRange,
   PriorQuestionAnswer,
+  SavedQuestionAnswer,
   StructuralClaim,
 } from "./types.js";
 import {
@@ -128,6 +130,49 @@ export interface FillPlanInput {
    * `988c9c9` to now. TypeScript makes every caller say which it is.
    */
   priorAnswers: readonly PriorQuestionAnswer[];
+  /**
+   * THE ANSWERS THE USER ASKED TO BE SAVED FOR FUTURE APPLICATIONS (ticket
+   * 6aff263), as `submission/index.ts`'s `loadSavedAnswers` projected them.
+   * `[]` is the normal state: a user who has never ticked the box has
+   * none, and nothing here ever fills.
+   *
+   * A SEPARATE FIELD FROM `priorAnswers`, FED BY A SEPARATE QUERY, AND
+   * CONSUMED BY A SEPARATE FUNCTION. Ticket 6aff263 is explicit that the
+   * two must not be conflated: `priorAnswers` is this posting's own
+   * conversation and needs no consent to be repeated back to the form it
+   * was typed into; these have crossed an application boundary and exist
+   * only because the user said they may. Folding them into one list would
+   * make the consent rule a property of which element you happened to
+   * read.
+   *
+   * REQUIRED, for the reason `priorAnswers` and `maxAnnualSalaryUsd` are:
+   * an optional field defaulting to `[]` is indistinguishable from a
+   * caller that forgot it, and "forgot it" here means cross-application
+   * reuse silently stops working.
+   */
+  savedAnswers: readonly SavedQuestionAnswer[];
+  /**
+   * THE COMPANY ON THE APPLICATION THIS FORM BELONGS TO (ticket 6aff263),
+   * or `null` when there is no usable name -- which is an honest
+   * `undecided` and never a silent pass.
+   *
+   * THE DEBT THIS FIELD PAYS, named in `6aff263`'s own comment #1 and
+   * measured twice: `f4caf89`'s parent claimed the employer name already
+   * reached the planner. It did not -- nothing under `applybot/` received
+   * one, because `company` lives on the `applications` row and a job
+   * references it only by `application_id`. `0974a0b` classified at the
+   * API's dashboard READ path instead, so the worker's plan path still had
+   * no name at all.
+   *
+   * WHAT IT IS FOR, AND IT IS ONLY FOR THIS. `consumeSavedAnswer` re-runs
+   * `classifyQuestionReuse` against the employer whose form is being
+   * filled NOW, which is the one input that has changed since the answer
+   * was saved. Nothing else in this file reads it: it is not a fill value,
+   * it is never typed into a control, and no rule about what ApplyBot
+   * answers consults it. See `consumeSavedAnswer` for why a `null` here
+   * refuses every saved answer rather than waving them through.
+   */
+  employerName: string | null;
   /**
    * Layer 4's reply, exactly as the `FieldMapper` returned it -- or `null`
    * when there was no call (a caller that has no mapper at all).
@@ -324,6 +369,7 @@ export function buildFillPlan(input: FillPlanInput): ApplyBotFillPlan {
   const questions: ApplyBotQuestion[] = [];
   const rejectedMappings: ApplyBotRejectedMapping[] = [...(validated?.rejected ?? [])];
   const priorAnswers = priorAnswersByLabel(input);
+  const savedAnswers = savedAnswersByLabel(input);
 
   // THE WALK IS OVER THE CONTROLS THE FORM RENDERED (design §4.2). There
   // is no second loop over the preference model anywhere in this file.
@@ -353,14 +399,34 @@ export function buildFillPlan(input: FillPlanInput): ApplyBotFillPlan {
     // not authorship (see `consumePriorAnswer`). It cannot reach a control
     // the rules filled (there is nothing to ask, so nothing was ever
     // asked).
-    const outcome = consumePriorAnswer(control, decided, priorAnswers, {
+    const context: ControlDecisionContext = {
       claim,
       mapping,
       hasSemanticReading: semantic !== null,
       input,
-    });
+    };
+    const outcome = consumePriorAnswer(control, decided, priorAnswers, context);
+    // TICKET 6aff263: AND ONLY THEN THE CROSS-APPLICATION ANSWER.
+    //
+    // SECOND, AND THE ORDER IS A RULE RATHER THAN A PREFERENCE. An answer
+    // the user typed into THIS job's own pause card is their word on THIS
+    // employer's form, given minutes ago; a saved answer is their word on
+    // the same question asked by someone else, possibly months ago. When
+    // both exist for one label the nearer one wins, which is the same
+    // "most recent word" principle `priorAnswersByLabel` applies within a
+    // job, applied across the boundary.
+    //
+    // The `unanswered` test is what expresses that: `consumePriorAnswer`
+    // returns a `fill` only when it consumed something, so reaching here
+    // with an `unanswered` outcome means this job's own answers had
+    // nothing for this control -- and any other outcome (a rule's fill, a
+    // refusal) is left exactly as it was found, same as above.
+    const finalOutcome =
+      outcome.kind === "unanswered"
+        ? consumeSavedAnswer(control, outcome, savedAnswers, context)
+        : outcome;
 
-    const entry = toEntry(control, outcome);
+    const entry = toEntry(control, finalOutcome);
     entries.push(entry);
     if (entry.action === "ask") questions.push(entry.question);
   }
@@ -527,6 +593,181 @@ function consumePriorAnswer(
     // `"user_answer"` is the record of that.
     polarity: outcome.polarity ?? "direct",
   };
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 6aff263: consuming an answer the user saved for FUTURE
+// applications -- the half of Nicole's decision `d27018f` that crosses an
+// employer boundary.
+//
+// Her words: "save this answer for future applications. And then every
+// future application should answer with that." And the constraint she put
+// on it in the same breath: "That's my way of offering the intelligent
+// learning that I would want from a bot, letting them know that it's
+// happening, and then letting them control it and change it if they don't
+// like it anymore."
+//
+// THE DISTINCTION THAT DEFINES THIS WHOLE SECTION, and it is the reason
+// these are two functions and not one: `551ddf0` reuses an answer within
+// ONE application because the user just typed it there. Reusing it on a
+// DIFFERENT employer's form is permitted only because the user ticked a
+// box saying so. The tick is a consent record, not a UI nicety, and the
+// read path below refuses without it -- structurally, because an answer
+// saved without it is not in `input.savedAnswers` at all.
+// ---------------------------------------------------------------------------
+
+/**
+ * The saved answers that may be matched against THIS form, by label.
+ *
+ * EVERY RULE `priorAnswersByLabel` APPLIES, APPLIES HERE TOO, and for the
+ * same reasons -- exact equality on the trimmed visible label, an empty
+ * label dropped because it identifies nothing, and a label the CURRENT
+ * inventory renders more than once dropped entirely because it is not a
+ * handle. Read that function's comment for the argument; it is not
+ * repeated here. The rules are duplicated rather than shared because the
+ * two maps are built from different sources under different authority, and
+ * a shared helper would be one edit away from making the consent rule
+ * apply to both lists or to neither.
+ *
+ * WHAT IS NOT APPLIED HERE: "last answered wins". There is nothing to
+ * resolve -- a saved answer is unique per (user, question text) at the
+ * schema level (`applybot_saved_answers`'s own unique constraint), so two
+ * entries in this list can never carry the same label. If they somehow do,
+ * the later one wins by the same mechanism, which is the same answer to
+ * the same question either way.
+ */
+function savedAnswersByLabel(input: FillPlanInput): ReadonlyMap<string, unknown> {
+  const timesRendered = new Map<string, number>();
+  for (const control of input.inventory.controls) {
+    const label = control.visibleLabel.trim();
+    timesRendered.set(label, (timesRendered.get(label) ?? 0) + 1);
+  }
+  const byLabel = new Map<string, unknown>();
+  for (const saved of input.savedAnswers) {
+    const label = saved.questionText.trim();
+    if (label === "") continue;
+    if (timesRendered.get(label) !== 1) continue;
+    byLabel.set(label, saved.answer);
+  }
+  return byLabel;
+}
+
+/**
+ * The answer the user saved for future applications, or the outcome the
+ * rules reached, unchanged.
+ *
+ * FOUR GATES, EACH REFUSING, AND EACH FOR ITS OWN REASON. The asymmetry
+ * Nicole set for this whole feature decides every one of them: **wrong in
+ * one direction costs one extra click; wrong in the other sends one
+ * employer's answer to a different employer and cannot be taken back.**
+ *
+ * 1. NOTHING THE RULES REFUSED IS CONSUMABLE -- every `NEVER_ANSWER_REASONS`
+ *    reason, WITH NO EXCEPTION, which is deliberately stricter than
+ *    `consumePriorAnswer` immediately above. That function carries ticket
+ *    0550509's `never_own_words` exception, because transcribing the
+ *    sentence the user typed on THIS job's card back into the box they
+ *    were shown it next to is transcription rather than authorship. A
+ *    saved answer is not that: carrying an essay written for one employer
+ *    into a different employer's essay box is exactly the surprise
+ *    `d27018f` exists to prevent, and it is the one Nicole named first
+ *    ("that would save a Wealthfront-specific essay and send it to the
+ *    next employer"). So own-words controls refuse here, and an attestation
+ *    refuses here, and this is the SECOND independent guard on the
+ *    attestation case -- the write path never stores one
+ *    (`applybot_saved_answers` is written only for `kind = 'field'` rows),
+ *    and this refuses one even if a row somehow existed.
+ * 2. THE LABEL MUST MATCH (`savedAnswersByLabel` above).
+ * 3. THE QUESTION MUST STILL BE REUSABLE AGAINST **THIS** EMPLOYER.
+ *    `classifyQuestionReuse` is re-run here, on the current form's own
+ *    control and the company whose form is being filled now -- not the one
+ *    the answer was saved from. This is why `FillPlanInput.employerName`
+ *    exists at all.
+ *
+ *    WHY RE-CLASSIFY WHEN THE CHECKBOX WAS ALREADY GATED ON IT. Because
+ *    the verdict is a function of (label, employer) and only ONE of those
+ *    two was known when the checkbox was offered. `0974a0b`'s review
+ *    accepted classifying at ask time on exactly that understanding: "the
+ *    reuse decision for a FUTURE application needs that future employer's
+ *    name, so a verdict frozen at ask time would be the wrong verdict at
+ *    the point you consume it." This is the point where it is consumed.
+ *
+ *    AND WHAT IT ACTUALLY CATCHES, stated honestly rather than implied,
+ *    because the match is exact and that narrows it a lot: the labels
+ *    agree by construction, so the only input that differs is the employer
+ *    name -- i.e. this fires on a question that names the employer whose
+ *    form is being filled NOW. A `null` employer name refuses everything
+ *    (`employer_name_unknown` is `undecided`, and `undecided` does not
+ *    reuse), which is the gate doing its job in the one direction that
+ *    matters: a worker that fails to plumb the name stops reusing saved
+ *    answers rather than quietly reusing them unchecked.
+ * 4. THE VALUE MUST STILL PLACE ON THIS CONTROL, and for a choice control
+ *    it must place UNAMBIGUOUSLY -- see `savedOptionIsUnambiguous`.
+ *
+ * Only then does it fill, as `derivation: "saved_answer"`, which is the
+ * label the plan shows the user and the one `fill` counts usage from.
+ */
+function consumeSavedAnswer(
+  control: InventoryControl,
+  outcome: UnansweredOutcome,
+  savedAnswers: ReadonlyMap<string, unknown>,
+  context: ControlDecisionContext,
+): Outcome {
+  if (isNeverAnswerReason(outcome.askReason)) return outcome;
+  const label = control.visibleLabel.trim();
+  if (!savedAnswers.has(label)) return outcome;
+  if (!classifyQuestionReuse(control, context.input.employerName).reusableAcrossEmployers) {
+    return outcome;
+  }
+  const value = answeredFillValue(control, savedAnswers.get(label));
+  if (value === null) return outcome;
+  if (!savedOptionIsUnambiguous(control, value)) return outcome;
+  return {
+    kind: "fill",
+    preferenceKey: outcome.preferenceKey,
+    value,
+    derivation: "saved_answer",
+    polarity: outcome.polarity ?? "direct",
+  };
+}
+
+/**
+ * TICKET 678820d'S HAZARD, REFUSED RATHER THAN MOVED (ticket 6aff263).
+ *
+ * **THE MEASURED SHAPE.** `answeredOptionValueMatch` matches a stored
+ * answer against the control's option VALUES, and Ashby radios ship with no
+ * `value=` attribute at all -- 28 of 28 in the captured sample -- so every
+ * member of such a group carries the same placeholder value. Within one
+ * application that is already bad and is already caught: the answer is
+ * stored as that placeholder, the planner resolves it to the FIRST member
+ * carrying it, and `fill`'s `assertOptionsAreDistinguishable` then throws,
+ * which is a loud stop and the right failure direction.
+ *
+ * **ACROSS APPLICATIONS IT IS WORSE, WHICH IS WHY THIS GUARD IS HERE AND
+ * NOT THERE.** A saved placeholder matched against a DIFFERENT employer's
+ * indistinguishable group resolves to that form's first option -- whatever
+ * it happens to say -- and the only thing standing between that and a real
+ * employer is a guard two steps later, in `fill`. Relying on it would be
+ * moving the loop rather than closing it, which is precisely what `678820d`
+ * says a fix must not do. So a saved answer whose value does not identify
+ * exactly ONE option is refused here, in the plan, and the control asks
+ * again with its own wording.
+ *
+ * **WHY IT IS NOT IN `answeredFillValue` INSTEAD**, where it would cover
+ * `551ddf0`'s same-application path too: that path's behaviour is
+ * `678820d`'s subject and not this ticket's, it is already guarded by the
+ * throw in `fill`, and changing it here would change what ApplyBot does
+ * with an answer the user typed for the form in front of them -- a
+ * different decision, for a different ticket, with a different owner.
+ *
+ * Returns true for every value kind that names no option at all; there is
+ * nothing for this rule to say about text, numbers or booleans.
+ */
+function savedOptionIsUnambiguous(control: InventoryControl, value: ApplyBotFillValue): boolean {
+  const chosen =
+    value.kind === "option" ? [value.option] : value.kind === "options" ? value.options : [];
+  if (chosen.length === 0) return true;
+  const options = control.options ?? [];
+  return chosen.every((picked) => options.filter((option) => option.value === picked).length === 1);
 }
 
 /**

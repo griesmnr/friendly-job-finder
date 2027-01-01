@@ -285,13 +285,18 @@ function isWellFormedAnswer(value: unknown): value is string | string[] {
 
 /**
  * Ticket 0974a0b: returns `ApplyJobQuestionAnswerInput[]` -- jobs.ts's
- * narrower write-side type (`questionId`/`answer` only) -- rather than the
- * wire type `ApplyBotAnswerInput`. The wire type now also carries
- * `saveForFutureApplications`, which this route does not read: persisting
- * that flag is `6aff263`'s scope, this ticket's sibling under `d27018f`.
- * Reaching for the narrower type here, which is all `answerApplyJobQuestions`
- * below ever needed, means this function does not have to invent a value
- * for a field it has nothing to do with.
+ * write-side type -- rather than the wire type `ApplyBotAnswerInput`, so
+ * that what crosses into the database layer is the shape that layer
+ * declares rather than whatever the wire happens to carry.
+ *
+ * TICKET 6aff263 READS `saveForFutureApplications` NOW. `0974a0b` parsed
+ * it only to reject a non-boolean and then discarded the value, because
+ * nothing persisted it; this ticket is the persistence, so the parsed
+ * boolean is carried through to `answerApplyJobQuestions` and becomes the
+ * consent record authorising that answer to reach a different employer's
+ * form. The validation below is unchanged and is what makes this safe to
+ * read: a payload that omitted the field, or sent `"maybe"`, is a 400
+ * rather than a consent record that is not a boolean.
  */
 function parseAnswers(
   body: unknown,
@@ -327,9 +332,10 @@ function parseAnswers(
     // discards the field today (persisting it is `6aff263`'s job). Harmless
     // while nothing reads it back; not harmless once `6aff263` starts
     // reading it as the consent record authorising cross-employer reuse.
-    // So: reject a non-boolean here, while STILL discarding the value --
-    // this function's contract (`ApplyJobQuestionAnswerInput` has no such
-    // field) is unchanged, only the acceptance of malformed input is.
+    // So: reject a non-boolean here. `0974a0b` also DISCARDED the value
+    // after checking it, because nothing persisted it yet; ticket 6aff263
+    // carries it through to `answerApplyJobQuestions` instead, and this
+    // check is what that persistence stands on.
     //
     // THIS CHECK RUNS LAST, AND THAT ORDERING IS ITSELF A HAZARD -- caught
     // by the opus re-review, which is why it is written down here and not
@@ -364,7 +370,14 @@ function parseAnswers(
         message: "each answer's `saveForFutureApplications` must be a boolean.",
       };
     }
-    parsed.push({ questionId: (entry as { questionId: string }).questionId, answer });
+    parsed.push({
+      questionId: (entry as { questionId: string }).questionId,
+      answer,
+      // Read, not invented: the check immediately above has established
+      // this is a boolean, which is the whole reason that check exists.
+      saveForFutureApplications: (entry as { saveForFutureApplications: boolean })
+        .saveForFutureApplications,
+    });
   }
   return { ok: true, value: parsed };
 }
