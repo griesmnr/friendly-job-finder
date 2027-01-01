@@ -681,6 +681,58 @@ describe("her press reaches the held page, and an application is actually sent",
     await ownerSink.stop();
   }, 300_000);
 
+  it("refuses the press -- and says nothing was sent -- when the worker no longer owns the job", async () => {
+    // THE ONE SENTENCE IN THIS FEATURE THAT IS ALLOWED TO SAY "Nothing was
+    // sent to the employer", and therefore the one that has to be pinned.
+    // Design §5.4 is explicit that there is no "definitely not submitted"
+    // once the control has been pressed -- an edge can answer 502 over an
+    // origin that stored the application perfectly -- so that sentence is
+    // licensed by ONE thing only: `beginApplyJobSubmit` refusing BEFORE the
+    // click. If the refusal ever moved to the other side of the press, the
+    // copy would become a confident lie about a real employer, and only
+    // this test would notice.
+    //
+    // The lease is taken away in SQL, which is exactly what
+    // `recoverAbandonedApplyJobs` does to a worker it has declared
+    // abandoned -- the real way this happens.
+    const sentBefore = submitsSoFar();
+    const worker = startWorker();
+    const user = await makeUser();
+    const { jobId } = await holdAFilledPage(worker, user);
+    await startControl(worker);
+
+    await pool.query("UPDATE applybot_jobs SET lease_id = gen_random_uuid() WHERE id = $1", [
+      jobId,
+    ]);
+
+    const pressed = await pressSubmit(user.cookie);
+    expect(pressed.status).toBe(200);
+    const body = (await pressed.json()) as { outcome: string; reason: string | null };
+    expect(body.outcome).toBe("refused");
+    expect(body.reason).toMatch(/Nothing was sent to the employer/);
+
+    // AND IT IS TRUE, measured off the wire rather than read off the
+    // sentence that claims it.
+    expect(submitsSoFar() - sentBefore).toBe(0);
+    // The boundary column was never written: the refusal really is on the
+    // safe side of it, which is the whole licence for the sentence above.
+    //
+    // READ OFF THE ROW DIRECTLY, not after waiting for the job to finish.
+    // A job whose lease has been taken away cannot write to its own row at
+    // all -- `recordApplyJobError` is scoped by `lease_id` like every other
+    // write -- so it stays `running` until the recovery sweep reaches it,
+    // which is that sweep's business and is covered by
+    // test/applybot-crash-retry.test.ts. What this test is about is the
+    // single claim the copy makes, and that is true or false the instant
+    // the press returns.
+    const afterPress = await findApplyJob(jobId);
+    expect(afterPress?.submitAttemptedAt).toBeNull();
+    expect(afterPress?.phase).toBe("filling");
+    // And the session really is gone, so the refusal was not "nothing was
+    // held in the first place" wearing a different sentence.
+    expect(worker.heldSessions.get(jobId)).toBeUndefined();
+  }, 300_000);
+
   it("a second dashboard tab does not leave the first one frozen and counted", async () => {
     // FOLDED IN FROM STEP 2'S REVIEW (ticket 35b79cd's notes). A second
     // viewer REPLACES the first's screencast by design -- refusing it would
