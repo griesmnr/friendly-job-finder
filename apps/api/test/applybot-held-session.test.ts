@@ -203,7 +203,7 @@ async function waitForExactlyOneDeclined(
 // THE REGISTRY ON ITS OWN -- no Chromium, no database, no worker.
 //
 // Added by this ticket's review, which mutated two things the end-to-end
-// tests above could not see:
+// tests in the next describe block could not see:
 //
 //   M4  fire the TTL timer at `ttlMs * 10`. All four tests stayed green: the
 //       row still finished, `expiresAt` still reported the honest instant,
@@ -223,8 +223,8 @@ async function waitForExactlyOneDeclined(
 /**
  * The four methods `HeldPageReader` reaches for, and nothing else. A cast
  * rather than a real `Page` because the registry's contract with the page is
- * exactly these four calls -- the end-to-end tests above are what prove the
- * contract holds against a real Chromium.
+ * exactly these four calls -- the end-to-end tests in the next describe block
+ * are what prove the contract holds against a real Chromium.
  */
 function fakePage(): Page {
   return {
@@ -327,8 +327,46 @@ describe("the held-session registry's own lifecycle", () => {
       /is already holding a browser session/,
     );
 
+    // The FIRST hold must still be the one the registry is holding. Without
+    // the refusal above, the second `sessions.set` overwrites the first
+    // entry, `close` releases only the survivor, and the first hold's promise
+    // -- the one a real job is awaiting inside `onPageReady` -- is orphaned
+    // forever. Raced rather than awaited so that reads as an assertion
+    // instead of a five-second test timeout, the same reason the closed-
+    // registry test above is raced.
+    expect(registry.size()).toBe(1);
     registry.close("shutdown");
-    await held;
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      held,
+      new Promise<"orphaned">((resolve) => {
+        deadlineTimer = setTimeout(() => resolve("orphaned"), 1_000);
+      }),
+    ]);
+    clearTimeout(deadlineTimer);
+    expect(outcome).not.toBe("orphaned");
+    expect((outcome as HeldSessionRelease).cause).toBe("shutdown");
+  });
+
+  it("refuses a maxHeldSessions that would decline every job, or silently remove the cap", () => {
+    // `createApplyBotWorker` launches nothing; the throw is in construction.
+    //
+    // WHY THIS GUARD EXISTS AT ALL, since the default can never be invalid:
+    // `0` makes `size() >= maxHeldSessions` true before anything is held, so
+    // every filled job is declined with a sentence claiming another
+    // application is already open -- CLAUDE.md's copy rule broken through a
+    // setting rather than a sentence. `NaN` makes the same comparison
+    // permanently false, removing the cap with nothing logged. Both were
+    // reachable until this ticket's review measured them.
+    const base = { logger: { info: () => {}, error: () => {} } };
+    expect(() => createApplyBotWorker({ ...base, maxHeldSessions: 0 })).toThrow(
+      /at least 1.*decline every filled job/s,
+    );
+    expect(() => createApplyBotWorker({ ...base, maxHeldSessions: -1 })).toThrow(/at least 1/);
+    expect(() => createApplyBotWorker({ ...base, maxHeldSessions: 1.5 })).toThrow(/whole number/);
+    expect(() => createApplyBotWorker({ ...base, maxHeldSessions: Number.NaN })).toThrow(
+      /remove the cap entirely/,
+    );
   });
 
   it("refuses a TTL that is not a positive number of milliseconds", () => {
@@ -419,7 +457,15 @@ describe("a filled page is held open past the fill step, and released three ways
       // at all once some future ticket widened the interface. The whole
       // point of this object is that nothing reachable through it can act on
       // the page, so it is pinned here.
-      expect(Object.keys(session).sort()).toEqual([
+      // `Reflect.ownKeys` and NOT `Object.keys`, because this ticket's review
+      // walked straight past the obvious spelling: `Object.defineProperty
+      // (session, "browser", { value: input.page, enumerable: false })` passes
+      // `Object.keys`, passes `"page" in session`, and passes the reader's key
+      // list -- one test, green. A Symbol key slips through the same way.
+      // `Reflect.ownKeys` enumerates non-enumerable and Symbol keys too, and
+      // the prototype check closes the last door: a getter installed on a
+      // prototype is not an own key of anything.
+      expect(Reflect.ownKeys(session).map(String).sort()).toEqual([
         "applicationId",
         "expiresAt",
         "heldAt",
@@ -428,13 +474,14 @@ describe("a filled page is held open past the fill step, and released three ways
         "release",
         "userId",
       ]);
-      expect("page" in session).toBe(false);
-      expect(Object.keys(session.read).sort()).toEqual([
+      expect(Object.getPrototypeOf(session)).toBe(Object.prototype);
+      expect(Reflect.ownKeys(session.read).map(String).sort()).toEqual([
         "inputValue",
         "textContent",
         "title",
         "url",
       ]);
+      expect(Object.getPrototypeOf(session.read)).toBe(Object.prototype);
 
       // ---- WHAT THE ROW SAYS WHILE IT IS HELD. No new status, no new
       // phase, no migration: the job has not finished, and the row says
@@ -600,7 +647,7 @@ describe("a filled page is held open past the fill step, and released three ways
     }
   }, 180_000);
 
-  it("never holds the worker's last slot: a second session is declined, with a sentence that says which", async () => {
+  it("declines a second concurrent hold, with a sentence that does not blame the reader for it", async () => {
     // TWO USERS, because `claimNextApplyJob` refuses a second `running` job
     // for one user -- so a single user cannot have two sessions held at once
     // whatever this worker is configured with, and proving the cap needs a

@@ -308,7 +308,17 @@ export interface ApplyBotWorkerOptions<P = unknown> {
    * most one `running` per user), so a second concurrent hold of hers is not
    * reachable anyway. A job that wants to hold while the limit is reached is
    * not held at all -- it ends `failed` with `heldSessionEndReason
-   * ("declined", ...)`, which tells her which one to finish first.
+   * ("declined", ...)`, which tells the user that ApplyBot is holding another
+   * application open and to try again shortly. Deliberately NOT "finish that
+   * one first": the cap is reachable only across two users, so the session in
+   * the way belongs to somebody else and the reader cannot finish it. See
+   * that function for the full argument.
+   *
+   * Must be a whole number of at least 1. `0` is refused rather than honoured:
+   * `size() >= 0` is true before anything is held, so a worker configured that
+   * way would tell every user it was "already holding another application
+   * open" while holding none -- the same false-copy defect, arrived at through
+   * a setting instead of a sentence.
    */
   maxHeldSessions?: number;
   /**
@@ -376,6 +386,18 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     ttlMs: options.heldSessionTtlMs ?? DEFAULT_HELD_SESSION_TTL_MS,
   });
   const maxHeldSessions = options.maxHeldSessions ?? Math.max(1, concurrency - 1);
+  // Mirrors the TTL's guard in ./held-sessions.ts, and for a sharper reason
+  // than symmetry: `0` makes `size() >= maxHeldSessions` true before anything
+  // is held, so every filled job would be declined with a sentence claiming
+  // another application is already open; `NaN` (or anything non-numeric from
+  // an env var) makes the same comparison permanently FALSE, silently removing
+  // the cap altogether. Both are worse than a startup error, and neither is
+  // visible in any log.
+  if (!Number.isInteger(maxHeldSessions) || maxHeldSessions < 1) {
+    throw new Error(
+      `applybot worker misconfigured: maxHeldSessions must be a whole number of at least 1; got ${String(maxHeldSessions)}. 0 would decline every filled job with a sentence saying another application is already held, and a non-number would remove the cap entirely.`,
+    );
+  }
 
   if (abandonedAfterMs < heartbeatIntervalMs * MIN_HEARTBEATS_PER_WINDOW) {
     throw new Error(
@@ -613,11 +635,14 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
    * claiming a persistence the session does not have. That is the failure
    * that started this epic, in a new costume.
    *
-   * CAPACITY. `maxHeldSessions` keeps a hold from consuming the worker's last
-   * slot; a job that cannot be held is not held, and ends with the
-   * `"declined"` sentence telling the user which application to finish first.
-   * Checked before the hold, never after: a job that has already parked
-   * cannot be un-parked to make room.
+   * CAPACITY. `maxHeldSessions` keeps holds from consuming every slot (at
+   * `concurrency: 1` it is the only slot, by design -- see the option's own
+   * doc comment). A job that cannot be held is not held, and ends with the
+   * `"declined"` sentence, which says another application is being held and
+   * to try again shortly -- not that the reader should go and finish it,
+   * because the session in the way is another user's. Checked before the
+   * hold, never after: a job that has already parked cannot be un-parked to
+   * make room.
    */
   async function holdFilledSession(page: Page, job: ClaimedApplyJob): Promise<SubmissionEnd> {
     if (heldSessions.size() >= maxHeldSessions) {
