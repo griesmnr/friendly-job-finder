@@ -252,39 +252,35 @@ describe("GET /health migrationDrift against a real database left one migration 
     await app.close();
   });
 
-  it(
-    "falls silent -- [] -- once the same real database is brought fully current",
-    async () => {
-      // Ticket b07880c: this runner() call previously ran under vitest's
-      // DEFAULT 5s test timeout, not the 30s hook timeout used above --
-      // `it`'s own 3rd-arg timeout is what actually applies here, unlike
-      // `vi.setConfig`, which `35b79cd`'s sibling measured to be a no-op
-      // once collection has already fixed a test's timeout.
-      await runner({
-        databaseUrl: {
-          ...readPostgresConfig(),
-          database: THROWAWAY_DB,
-          connectionTimeoutMillis: MIGRATION_CLIENT_CONNECT_TIMEOUT_MS,
-          query_timeout: MIGRATION_CLIENT_QUERY_TIMEOUT_MS,
-        },
-        dir: MIGRATIONS_DIR,
-        migrationsTable: "pgmigrations",
-        direction: "up",
-        singleTransaction: true,
-        verbose: false,
-      });
+  it("falls silent -- [] -- once the same real database is brought fully current", async () => {
+    // Ticket b07880c: this runner() call previously ran under vitest's
+    // DEFAULT 5s test timeout, not the 30s hook timeout used above --
+    // `it`'s own 3rd-arg timeout is what actually applies here, unlike
+    // `vi.setConfig`, which `35b79cd`'s sibling measured to be a no-op
+    // once collection has already fixed a test's timeout.
+    await runner({
+      databaseUrl: {
+        ...readPostgresConfig(),
+        database: THROWAWAY_DB,
+        connectionTimeoutMillis: MIGRATION_CLIENT_CONNECT_TIMEOUT_MS,
+        query_timeout: MIGRATION_CLIENT_QUERY_TIMEOUT_MS,
+      },
+      dir: MIGRATIONS_DIR,
+      migrationsTable: "pgmigrations",
+      direction: "up",
+      singleTransaction: true,
+      verbose: false,
+    });
 
-      process.env.POSTGRES_DB = THROWAWAY_DB;
-      const app = buildApp({ logger: false });
+    process.env.POSTGRES_DB = THROWAWAY_DB;
+    const app = buildApp({ logger: false });
 
-      const response = await app.inject({ method: "GET", url: "/health" });
+    const response = await app.inject({ method: "GET", url: "/health" });
 
-      expect(response.statusCode).toBe(200);
-      expect(response.json()).toMatchObject({ status: "ok", database: "ok", migrationDrift: [] });
-      await app.close();
-    },
-    30_000,
-  );
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ status: "ok", database: "ok", migrationDrift: [] });
+    await app.close();
+  }, 30_000);
 });
 
 describe("GET /health migrationDrift when the database cannot be reached at all (ticket 9e93d4b)", () => {
