@@ -1067,10 +1067,7 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       const countFrames = (): number =>
         Buffer.concat(chunks).toString("utf8").split("event: frame").length - 1;
       socket.write(
-        `GET /held-session/screencast?userId=${encodeURIComponent(user.id)} HTTP/1.1\r\n` +
-          `Host: 127.0.0.1\r\n` +
-          `Authorization: Bearer ${CONTROL_TOKEN}\r\n` +
-          `Accept: text/event-stream\r\n\r\n`,
+        `GET /held-session/screencast?userId=${encodeURIComponent(user.id)} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${CONTROL_TOKEN}\r\nAccept: text/event-stream\r\n\r\n`,
       );
       await waitFor(
         () => countFrames() >= 1,
@@ -1133,11 +1130,7 @@ describe("streaming a held session to the dashboard, watch-only", () => {
     const { user } = await holdAJob(worker);
     const surface = await startControl(worker);
 
-    const request =
-      `GET /held-session/screencast?userId=${encodeURIComponent(user.id)} HTTP/1.1\r\n` +
-      `Host: 127.0.0.1\r\n` +
-      `Authorization: Bearer ${CONTROL_TOKEN}\r\n` +
-      `Accept: text/event-stream\r\n\r\n`;
+    const request = `GET /held-session/screencast?userId=${encodeURIComponent(user.id)} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${CONTROL_TOKEN}\r\nAccept: text/event-stream\r\n\r\n`;
 
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const socket = connect(surface.port, "127.0.0.1");
