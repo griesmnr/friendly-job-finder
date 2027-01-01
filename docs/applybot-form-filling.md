@@ -978,8 +978,11 @@ something will actually be submitted.**
    may now type into ONE class of control before the user has answered
    anything: a box whose options do not exist in the page until it has
    been typed into, declared by the vendor adapter
-   (`fetchedOptionControls`, §2.1). Lever's "Current location" is the only
-   one measured.
+   (`AtsDomRules.fetchedOptionControls` in
+   `src/applybot/ats/types.ts`, declared for Lever in
+   `ats/adapters/lever.ts`; §2.1's form survey predates this widget and
+   does not mention it). Lever's "Current location" is the only one
+   measured.
 
    **Why there is no version of this that does not type.** The widget's
    answer must be *chosen* from a list it fetches as you type; a typed

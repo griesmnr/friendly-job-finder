@@ -72,7 +72,10 @@ export const leverAdapter: AtsAdapter = {
         // "No location found. Try entering a different location" -- shown
         // when the fetch succeeded and returned an empty list.
         noResultsSelector: ".dropdown-no-results",
-        loadingSelector: ".dropdown-loading-results",
+        // (The widget also renders `.dropdown-loading-results` while its
+        // fetch is in flight. Not declared: nothing reads it, and the wait
+        // loop already distinguishes the three outcomes it needs from the
+        // options and the no-results marker alone.)
       },
     ],
   },

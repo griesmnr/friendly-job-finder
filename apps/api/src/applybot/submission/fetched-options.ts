@@ -65,10 +65,19 @@ export function fetchedOptionRuleFor(
 ): FetchedOptionControlRule | null {
   const rules = adapter.domRules.fetchedOptionControls ?? [];
   if (rules.length === 0 || handle === undefined) return null;
-  // One rule per vendor today; where a vendor declares several, the
-  // control's own element decides which, never the order they were
-  // written in.
-  return rules.length === 1 ? rules[0] : (rules[0] ?? null);
+  // THE FIRST RULE, AND THAT IS A STUB RATHER THAN A RESOLUTION -- said
+  // plainly because an earlier version of this comment claimed "the
+  // control's own element decides which", which the code never did
+  // (minor 1 of this ticket's `fable` review).
+  //
+  // It is correct today only because no adapter declares more than one
+  // rule, and because a FORM carrying more than one list-backed control is
+  // refused outright by `assertAtMostOneFetchedOptionControl` below. A
+  // vendor that declares a second rule must make this choose by element:
+  // ../ats/dom-probe.ts knows which selector matched at extraction time
+  // and would have to record the index, since nothing here can re-ask the
+  // page without touching it.
+  return rules[0] ?? null;
 }
 
 /**
@@ -96,10 +105,18 @@ export function assertAtMostOneFetchedOptionControl(controls: readonly Inventory
   );
 }
 
-/** What a lookup found. `no_results` is an ANSWER, not a failure. */
+/**
+ * What a lookup found.
+ *
+ * `no_results` is an ANSWER -- the widget fetched a list and it was empty,
+ * so there is no such place and the user is asked. `timed_out` is NOT an
+ * answer: nothing was learned, and reporting it as an empty list would put
+ * a false sentence in front of the user (see `waitForList`).
+ */
 export type FetchedOptionsOutcome =
   | { kind: "options"; options: InventoryOption[] }
-  | { kind: "no_results" };
+  | { kind: "no_results" }
+  | { kind: "timed_out" };
 
 /**
  * Type `query` into the widget and report what it offers.
@@ -143,6 +160,22 @@ export async function fetchOptionsFor(
 }
 
 /**
+ * The refusal for "this widget never answered", shared by both callers so
+ * that the sentence the user reads cannot drift between them.
+ *
+ * It names the BOX rather than the answer, because that is all that is
+ * known: the widget was asked and said nothing, which is a fact about the
+ * page and not about anything the user stored.
+ */
+export function unreadableWidget(control: InventoryControl): ControlNotOperableError {
+  return new ControlNotOperableError(
+    control.controlId,
+    control.visibleLabel,
+    "this box did not offer any suggestions in time, so ApplyBot could not find out what it accepts",
+  );
+}
+
+/**
  * Wait until the widget has either rendered options or said it has none.
  *
  * THE "NO RESULTS" MARKER IS WHY THIS CAN TERMINATE HONESTLY. Without it,
@@ -163,10 +196,15 @@ async function waitForList(
       if (empty) return { kind: "no_results" };
     }
     if (Date.now() >= deadline) {
-      // A TIMEOUT IS NOT "no results". Reported as the widget being
-      // unusable, which stops the job, rather than as an empty list,
-      // which would put a pointless question to the user.
-      return { kind: "no_results" };
+      // A TIMEOUT IS NOT "no results", and this used to return that it
+      // was -- F2 of this ticket's `fable` review, where the code
+      // contradicted this very comment. The consequence was a lie told in
+      // the user's own words: a geocoder slower than the deadline became
+      // "ApplyBot could not look this up" on a first run and, on a resume,
+      // "the answer you chose is no longer one of this box's suggestions"
+      // -- a false statement about HER data, for a network that was merely
+      // slow. Nothing was learned here, so nothing is claimed.
+      return { kind: "timed_out" };
     }
     await page.waitForTimeout(SETTLE_POLL_MS);
   }
@@ -219,6 +257,12 @@ export async function chooseFetchedOption(
   option: string,
 ): Promise<void> {
   const outcome = await typeAndKeepList(page, rule, control, locator, option);
+  if (outcome.kind === "timed_out") {
+    // DISTINGUISHED FROM "no longer offered", which is the whole of F2: a
+    // slow geocoder is not evidence about her answer.
+    await blurAway(page, locator);
+    throw unreadableWidget(control);
+  }
   if (outcome.kind === "no_results") {
     throw new ControlNotOperableError(
       control.controlId,

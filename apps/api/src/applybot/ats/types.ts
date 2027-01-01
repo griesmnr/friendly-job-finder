@@ -58,7 +58,17 @@ export interface AtsDomRules {
    * `<input type="text" class="location-input" maxlength="100"
    * name="location">` with no `role`, no `aria-autocomplete`, no
    * `aria-expanded`, no `aria-owns`/`aria-controls`, no `list` and no
-   * `autocomplete` (measured on the live page, 2026-12-31). So
+   * `autocomplete` (measured on the live page, 2026-12-31).
+   *
+   * `required` IS POSTING-SPECIFIC and the absence of it above must not be
+   * read as part of that list: the posting measured carried none, while
+   * the committed capture
+   * (`test/fixtures/applybot-forms/forms/lever.html`) carries
+   * `required=""` on the same input. So whether step 9's validity sweep
+   * would catch an empty location depends on the posting, and the
+   * read-back in step 8 is the only guard that holds either way. (Minor 3
+   * of this ticket's `fable` review, which caught the earlier comment
+   * stating this as a property of the widget.) So
    * `classifyKind`'s one general signal, `role="combobox"`, cannot fire,
    * and there is nothing else general to fire on. A heuristic over
    * "a text box with a dropdown-ish sibling" would be a guess whose false
@@ -90,8 +100,16 @@ export interface FetchedOptionControlRule {
    * observation, and the second must be an ask rather than a wait.
    */
   noResultsSelector?: string;
-  /** Rendered while the widget's own fetch is still in flight. */
-  loadingSelector?: string;
+  /**
+   * Rendered while the widget's own fetch is still in flight.
+   *
+   * REMOVED 2027-01-01 (minor 1 of this ticket's `fable` review): it was
+   * declared and never read, which is the "adding a field is not a free
+   * convenience" problem this file's own §3 commentary warns about -- a
+   * reader would reasonably assume the wait loop consults it, and it did
+   * not. The loading element is still documented in prose at the adapter,
+   * where it describes the widget without pretending to be wired up.
+   */
 }
 
 /**

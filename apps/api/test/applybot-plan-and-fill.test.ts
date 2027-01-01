@@ -7,7 +7,7 @@ import type {
   VoluntaryDisclosures,
 } from "@friendly-job-finder/shared";
 import { type Browser, type Page, chromium } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { genericAdapter } from "../src/applybot/ats/adapters/generic.js";
 import type { SubmitProbeResult } from "../src/applybot/ats/dom-probe.js";
@@ -268,10 +268,68 @@ const TWO_LOCATION_BOXES_FORM = `<!doctype html><html><head><title>Two</title>
 <button id="btn-submit" type="button" data-qa="btn-submit">Submit application</button>
 </form></body></html>`;
 
+/**
+ * Ticket `20576dc`, F1 of the `fable` review: the behavioural location
+ * fixture with a VISIBLE hCaptcha added to it.
+ *
+ * Built by injection rather than as a fourth committed fixture so that the
+ * widget's behaviour has exactly one definition -- a hand-copied second
+ * copy is the thing most likely to drift out of agreement with the first,
+ * and this page's whole job is to prove that the widget is NOT typed into.
+ */
+const LOCATION_WITH_VISIBLE_CAPTCHA_FORM = LOCATION_AUTOCOMPLETE_FORM.replace(
+  "</form>",
+  `<div class="h-captcha" data-sitekey="not-a-real-sitekey" style="width:304px;height:78px;display:block">
+     <div role="presentation" aria-label="I'm not a robot verification widget"
+          style="width:300px;height:74px;border:1px solid #ccc"></div>
+   </div></form>`,
+);
+
+/**
+ * Ticket `20576dc`, F2 of the `fable` review: a list-backed box that opens
+ * its flyout and then NEVER ANSWERS -- no options, and no "no results"
+ * marker either (the element is absent entirely). That is the shape of a
+ * geocoder slower than the deadline, and it is the one case that must not
+ * be reported as "there is no such place".
+ */
+const SILENT_LOCATION_WIDGET_FORM = `<!doctype html><html><head><title>Silent</title>
+<style>.dropdown-container{display:none}.hidden{display:none}</style></head><body>
+<form id="application-form" method="POST">
+<ul>
+<li class="application-question"><label><div class="application-label">Full name *</div>
+<div class="application-field"><input type="text" name="name" required></div></label></li>
+<li class="application-question"><label><div class="application-label">Current location *</div>
+<div class="application-field"><input class="location-input" id="location-input" type="text" name="location">
+<div class="dropdown-container"><div class="dropdown-results"></div></div></div></label></li>
+<li class="application-question"><label><div class="application-label">Phone</div>
+<div class="application-field"><input type="text" name="phone"></div></label></li>
+</ul>
+<button id="hcaptchaSubmitBtn" type="submit" class="hidden">Submit</button>
+<button id="btn-submit" type="button" data-qa="btn-submit">Submit application</button>
+</form>
+<script>
+var silentInput = document.querySelector("input.location-input");
+silentInput.addEventListener("input", function () {
+  document.querySelector(".dropdown-container").style.display = "flex";
+});
+// The vendor's clear-on-blur, kept so this page differs from the
+// behavioural fixture in ONE respect only -- that its list never arrives.
+// Without it the leftover-query assertion below would be measuring this
+// fixture's omission rather than the code's cleanup.
+silentInput.addEventListener("blur", function () {
+  if (document.querySelector(".dropdown-container").style.display !== "none") {
+    document.querySelector(".dropdown-container").style.display = "none";
+    silentInput.value = "";
+  }
+});
+</script></body></html>`;
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
   "/location-autocomplete": LOCATION_AUTOCOMPLETE_FORM,
   "/two-location-boxes": TWO_LOCATION_BOXES_FORM,
+  "/location-with-visible-captcha": LOCATION_WITH_VISIBLE_CAPTCHA_FORM,
+  "/silent-location-widget": SILENT_LOCATION_WIDGET_FORM,
   "/valueless-checkbox-group": VALUELESS_CHECKBOX_GROUP_FORM,
   "/multi-choice": MULTI_CHOICE_FORM,
   "/hostile": HOSTILE_FORM,
@@ -1074,7 +1132,14 @@ describe("plan, against a real page", () => {
     // The gate itself must exist and be unique, for the same reason the
     // anchor above must be: a `indexOf` onto the wrong copy would measure
     // a window that proves nothing.
-    const GATE = "if (fillPermission.permitted) {";
+    // The anchor is the GATE'S OWN DECLARATION, not the `if` -- and it
+    // moved here from `if (fillPermission.permitted) {` when the review's
+    // F1 added the challenge conjunct. A declaration with `const` and `=`
+    // in it cannot be written in prose by accident, which is the property
+    // this anchor needs: the assertion below measures a WINDOW, and an
+    // anchor that a comment could match would silently measure the wrong
+    // one.
+    const GATE = "const mayLookUp =";
     expect(source.split(GATE)).toHaveLength(2);
     const gate = source.indexOf(GATE);
     expect(gate).toBeGreaterThan(loadsAnswers);
@@ -2473,12 +2538,28 @@ describe("a list-backed location box (ticket 20576dc)", () => {
   let page: Page;
 
   beforeAll(async () => {
+    /**
+     * HEADROOM OVER VITEST'S 5s DEFAULT, and it is a real flake fix rather
+     * than padding. Every test in this block drives the widget the way a
+     * person does -- a click, real keystrokes, the widget's own debounce,
+     * then a click on a rendered option -- which is ~3.5s quiet. Measured:
+     * running this file alongside test/applybot-field-inventory.test.ts
+     * (two Chromium-heavy files on one machine) pushed "fills by CHOOSING"
+     * past 5s and failed it, while it passed in isolation and on the
+     * re-run. That is the contention-report-not-defect-report shape, and
+     * leaving it would hand a future gate a red that means nothing.
+     *
+     * Scoped to this describe and restored in afterAll, so no other
+     * block's timeout is loosened by it.
+     */
+    vi.setConfig({ testTimeout: 30_000 });
     browser = await chromium.launch({ headless: true });
     server = await startFixtureServer(routeFor);
     page = await browser.newPage();
   }, 60_000);
 
   afterAll(async () => {
+    vi.resetConfig();
     await browser?.close();
     await server?.close();
   });
@@ -2864,6 +2945,76 @@ describe("a list-backed location box (ticket 20576dc)", () => {
     expect(await page.locator("#location-input").inputValue()).toBe("");
     expect(await page.locator("#office-input").inputValue()).toBe("");
   });
+
+  it("TYPES NOTHING when a bot check is already on screen, so the pause's own sentence stays true", async () => {
+    /**
+     * F1 OF THIS TICKET'S `fable` REVIEW, and it is the copy rule's exact
+     * shape rather than a missing guard in the abstract.
+     *
+     * `plan` reads the challenge first but pauses on it LAST -- after the
+     * plan is recorded, because §6.8 wants the plan recorded alongside
+     * every pause. The lookup sat between those two points and
+     * `permissionFor` knows nothing about challenges, so on a Lever form
+     * with a visible hCaptcha ApplyBot typed a location query and then
+     * told the user, in the job's own `error` column, that it "stopped
+     * without typing anything into it".
+     *
+     * The assertion is therefore in two halves and BOTH are the point: the
+     * page was not typed into, AND the sentence the user reads is true of
+     * what happened.
+     */
+    await page.goto(`${server.origin}/location-with-visible-captcha`);
+    const outcome = await planStep({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+    })(page, fakeJob({ jobUrl: `${server.origin}/location-with-visible-captcha` }));
+
+    expect(outcome.kind).toBe("pause");
+    if (outcome.kind !== "pause") throw new Error("unreachable");
+    expect(outcome.summary).toContain("stopped without typing anything into it");
+
+    // The widget sets an INLINE display the first time it sees an `input`
+    // event and nothing else on the page ever writes one, so an empty
+    // inline style is positive proof that not one character was typed --
+    // which a computed style could not distinguish from "typed, then
+    // closed again by the blur". This is the exact reading that caught the
+    // defect.
+    expect(await page.evaluate("document.querySelector('.dropdown-container').style.display")).toBe(
+      "",
+    );
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("stops the job when the widget never answers, rather than calling it 'no such place'", async () => {
+    /**
+     * F2 OF THIS TICKET'S `fable` REVIEW. `waitForList` used to return
+     * `no_results` on timeout while its own comment said a timeout stops
+     * the job -- so a geocoder slower than the deadline became, on a
+     * first run, a question with no answers in it and, on a resume, "the
+     * answer you chose is no longer one of this box's suggestions": a
+     * false statement about HER data, caused by a slow network.
+     *
+     * Slow by construction: this page's widget opens its flyout and
+     * never populates it, and renders no "no results" marker either, so
+     * the wait can only end at the deadline. That is why this test pays
+     * the full FETCHED_OPTIONS_TIMEOUT_MS and needs its own timeout --
+     * the alternative is a seam that exists only for the test.
+     */
+    await page.goto(`${server.origin}/silent-location-widget`);
+    const error = await planStep({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+    })(page, fakeJob({ jobUrl: `${server.origin}/silent-location-widget` })).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("did not offer any suggestions in time");
+    // AND IT SAYS NOTHING ABOUT HER ANSWER, which is the whole point:
+    // nothing was learned about the place she stored.
+    expect((error as Error).message).not.toContain("no longer one of this box's suggestions");
+    // The query is still not left sitting in the employer's form.
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+  }, 40_000);
 
   it("READ-BACK IS UNCHANGED: typing into this widget still fails the job, exactly as it did for Nicole", async () => {
     // THE ORIGINAL DEFECT, REPRODUCED THROUGH THE REAL CODE PATH. The

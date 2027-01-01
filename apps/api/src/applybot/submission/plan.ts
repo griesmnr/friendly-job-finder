@@ -26,6 +26,7 @@ import {
   assertAtMostOneFetchedOptionControl,
   fetchOptionsFor,
   fetchedOptionRuleFor,
+  unreadableWidget,
 } from "./fetched-options.js";
 import { locateSubmitControl } from "./submit-control.js";
 import {
@@ -259,7 +260,28 @@ export function createPlanStep(
     // capability has no `fill` at all, and this step declines here for
     // the same reason -- so "it reads the form and types nothing into the
     // page" stays true word for word for them.
-    if (fillPermission.permitted) {
+    // AND ON THE CHALLENGE, which `permissionFor` does not read (F1 of this
+    // ticket's `fable` review). Without this conjunct the order of
+    // operations types a lookup query into a page that is ALREADY showing a
+    // bot check, and the pause below then writes "...so ApplyBot stopped
+    // without typing anything into it" into the job's own `error` column --
+    // a sentence the user reads, made false by the line that typed. The
+    // `98c9697` review caught the identical shape mid-fill; this is the
+    // same mistake one step earlier.
+    //
+    // WIDENED HERE RATHER THAN MOVED AFTER THE PAUSE, deliberately. The
+    // challenge pause is taken AFTER the plan is recorded, because §6.8
+    // wants the plan recorded alongside every pause -- and the plan is
+    // what the lookup contributes to. Running the lookup after the pause
+    // would mean recording a plan whose options are missing and then
+    // recording it again, so the artifact the user reviews would no longer
+    // show the choices they were asked about. A second conjunct on the
+    // gate costs one line and changes no ordering.
+    //
+    // NOT a third reading of the page: `challenge` was read at the top of
+    // this function, before anything of the user's was in scope.
+    const mayLookUp = fillPermission.permitted && challenge.kind !== "rendered";
+    if (mayLookUp) {
       const fetched = await fetchListBackedOptions(
         page,
         adapter,
@@ -385,11 +407,24 @@ export function createPlanStep(
  * Lever today.
  *
  * WHAT IT TYPES, and the order is the point. A resumed job types the
- * answer the USER ALREADY CHOSE, so the list she picked from is the list
- * that comes back and her choice is in it. A first run types her stored
- * preference, purely as a search term. Neither is an answer to the form:
- * both are queries, and whatever comes back is put to her rather than
- * acted on.
+ * answer the USER ALREADY CHOSE; a first run types her stored preference,
+ * purely as a search term. Neither is an answer to the form: both are
+ * queries, and whatever comes back is put to her rather than acted on.
+ *
+ * WHY HER CHOSEN ANSWER RATHER THAN HER STORED CITY ON A RESUME -- stated
+ * as the ASSUMPTION it is, not as a measurement. The intent is that
+ * querying the canonical string returns the option it names, so her choice
+ * is in the list that comes back and `answeredFillValue` can match it.
+ * Whether Lever's geocoder actually re-queries its own canonical names to
+ * themselves is NOT measured -- the committed fixture's geocoder is
+ * invented, and a mutant that types the stored city here survives because
+ * a prefix matcher cannot tell the two apart (noted by this ticket's
+ * `fable` review).
+ *
+ * It is safe to be wrong about: if the canonical string comes back with no
+ * match, `answeredOptionValueMatch` finds nothing, the control keeps its
+ * `ask`, and the user is asked again. The failure is a re-ask, never a
+ * wrong city -- which is the asymmetry this whole ticket turns on.
  *
  * A CONTROL THAT IS NOT BEING ASKED ABOUT IS LEFT ALONE. The only entries
  * considered are `ask`s -- if `buildFillPlan` already refused this control
@@ -430,10 +465,16 @@ async function fetchListBackedOptions(
       page.locator(handle.members[0].selector),
       query,
     );
+    // A TIMEOUT STOPS THE JOB (F2 of this ticket's `fable` review). It is
+    // not `no_results`: the widget was asked and never answered, so
+    // nothing is known about the place the user stored, and treating it
+    // as an empty list would become "ApplyBot could not look this up" --
+    // a claim about her data made from a slow network.
+    if (outcome.kind === "timed_out") throw unreadableWidget(control);
     // `no_results` deliberately records NOTHING: with no options the
     // control keeps the `ask` it already has, and the user is asked with
-    // the honest shape -- a box ApplyBot could not look up for her --
-    // rather than an empty list pretending to be a choice.
+    // the honest shape -- a box whose suggestions did not include her
+    // place -- rather than an empty list pretending to be a choice.
     if (outcome.kind === "options") found.set(control.controlId, outcome.options);
   }
   return found;
