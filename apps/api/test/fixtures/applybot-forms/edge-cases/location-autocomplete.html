@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Edge case: a location box whose value must be chosen, not typed</title>
+    <style>
+      .dropdown-container { display: none; }
+      .dropdown-no-results, .dropdown-loading-results { display: none; }
+      /* As the real vendor renders it: the `hidden` class is what makes
+         #hcaptchaSubmitBtn invisible, which is why the visible
+         "Submit application" decoy is the one a user sees. Without this
+         rule the form carries TWO visible submit-looking controls and
+         locateSubmitControl correctly refuses it as ambiguous. */
+      .hidden { display: none; }
+    </style>
+  </head>
+  <body>
+    <!--
+      TICKET 20576dc. A hand-written reproduction of Lever's "Current
+      location" widget, carrying its BEHAVIOUR and not only its markup.
+
+      THE COMMITTED CAPTURE (forms/lever.html) HAS THIS WIDGET'S MARKUP AND
+      NONE OF ITS BEHAVIOUR: the sanitizer strips every <script>, so on that
+      fixture `.fill()` sticks and read-back passes. That is precisely why
+      no test caught the defect this fixture exists for, and why the
+      behaviour has to be hand-written here rather than captured.
+
+      The script below is a faithful restatement of the three handlers in
+      https://jobs.lever.co/js/retrieveLocations.js (read 2026-12-31):
+
+        'input'   -> show the dropdown container
+        'keydown' -> debounce, then fetch and render the options
+        'blur'    -> if the container is open and the blur did not land on
+                     an option, EMPTY both the visible box and the hidden
+                     input that actually carries the answer
+
+      The consequence that matters: Playwright's `.fill()` dispatches
+      `input` but not `keydown`, so it opens the container, never fetches
+      anything, and the next blur wipes the field. A value typed into this
+      box is discarded unless it was CHOSEN from the list.
+
+      The place names are invented. No real person's data appears here.
+    -->
+    <form id="application-form" method="POST">
+      <ul>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Full name <span class="required">✱</span></div>
+            <div class="application-field"><input type="text" name="name" required /></div>
+          </label>
+        </li>
+        <li class="application-question" data-qa="structured-contact-location-question">
+          <label>
+            <div class="application-label">
+              Current location <span class="required" data-qa="SCL-question-required-asterisk">✱</span>
+            </div>
+            <div class="application-field">
+              <input
+                class="location-input"
+                data-qa="location-input"
+                id="location-input"
+                type="text"
+                maxlength="100"
+                name="location"
+              />
+              <input id="selected-location" type="hidden" name="selectedLocation" />
+              <div class="dropdown-container">
+                <div class="dropdown-results"></div>
+                <div class="dropdown-no-results">
+                  No location found. Try entering a different location
+                </div>
+                <div class="dropdown-loading-results">loading</div>
+              </div>
+            </div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Phone</div>
+            <div class="application-field"><input type="text" name="phone" /></div>
+          </label>
+        </li>
+      </ul>
+      <button id="hcaptchaSubmitBtn" type="submit" class="hidden">Submit</button>
+      <button id="btn-submit" type="button" class="postings-btn" data-qa="btn-submit">
+        Submit application
+      </button>
+    </form>
+
+    <script>
+      (function () {
+        // The invented geocoder. `Fernbrook` returns two options on
+        // purpose -- one query yielding several places is the case that
+        // makes "pick the first one" a guess rather than an answer.
+        var PLACES = [
+          "Fernbrook, North Province, Atlantis",
+          "Fernbrook Heights, North Province, Atlantis",
+          "Calder Bay, South Province, Atlantis",
+        ];
+        var SEARCH_DELAY = 120;
+        var searched;
+        var timer;
+
+        function $(sel) { return document.querySelector(sel); }
+        function show(sel, on) { $(sel).style.display = on ? "flex" : "none"; }
+
+        function emptyDropdown() {
+          $(".dropdown-results").innerHTML = "";
+          show(".dropdown-no-results", false);
+          show(".dropdown-loading-results", false);
+          searched = undefined;
+        }
+
+        function runSearch() {
+          emptyDropdown();
+          var value = $("input.location-input").value;
+          if (!value) return;
+          searched = PLACES.filter(function (place) {
+            return place.toLowerCase().indexOf(value.toLowerCase()) === 0;
+          });
+          searched.forEach(function (place, index) {
+            var option = document.createElement("div");
+            option.className = "dropdown-location";
+            option.id = "location-" + index;
+            option.textContent = place;
+            $(".dropdown-results").appendChild(option);
+          });
+          if (!searched.length) show(".dropdown-no-results", true);
+        }
+
+        var input = $("input.location-input");
+
+        // Opens the flyout. THIS is what `.fill()` triggers, and it is what
+        // arms the clear below.
+        input.addEventListener("input", function () {
+          show(".dropdown-container", true);
+        });
+
+        // Fetches the list. `.fill()` never sends this.
+        input.addEventListener("keydown", function () {
+          clearTimeout(timer);
+          timer = setTimeout(runSearch, SEARCH_DELAY);
+        });
+
+        input.addEventListener("blur", function (event) {
+          var toOption =
+            event.relatedTarget &&
+            event.relatedTarget.classList &&
+            event.relatedTarget.classList.contains("dropdown-location");
+          if (!toOption && $(".dropdown-container").style.display !== "none") {
+            show(".dropdown-container", false);
+            emptyDropdown();
+            input.value = "";
+            $("#selected-location").value = "";
+          }
+        });
+
+        // The only path that ever sets the hidden input, exactly as the
+        // vendor's own `mousedown` handler does.
+        document.addEventListener("mousedown", function (event) {
+          var target = event.target;
+          if (!target.classList || !target.classList.contains("dropdown-location")) return;
+          show(".dropdown-container", false);
+          input.value = target.textContent.trim();
+          var index = Number(target.id.split("-")[1]);
+          $("#selected-location").value = JSON.stringify({ name: searched[index] });
+          emptyDropdown();
+        });
+      })();
+    </script>
+  </body>
+</html>

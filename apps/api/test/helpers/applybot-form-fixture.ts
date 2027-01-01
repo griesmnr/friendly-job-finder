@@ -66,6 +66,13 @@ export const EDGE_CASE_FORMS = {
   submitTimeout: "/edge-cases/submit-timeout.html",
   promptInjection: "/edge-cases/prompt-injection.html",
   /**
+   * Ticket `20576dc`: a location box whose value is DISCARDED unless it
+   * was chosen from the list the widget fetches as you type. The only
+   * fixture in this directory that carries behaviour rather than markup
+   * alone -- see the page's own comment for why it has to.
+   */
+  locationAutocomplete: "/edge-cases/location-autocomplete.html",
+  /**
    * Added by ticket 4a812f0 (child #4), after child #1's fifteen: the
    * extractor's `controlId` uniqueness rule (design §3 layer 2) needs a
    * page where the page's own ids are NOT unique, and no captured vendor
