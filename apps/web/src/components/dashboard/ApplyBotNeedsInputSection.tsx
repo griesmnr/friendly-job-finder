@@ -1324,19 +1324,82 @@ function QuestionField({
 
   // "text" and "date".
   const textValue = typeof value === "string" ? value : "";
+  // TICKET 5911aec. `question.multiline`/`question.maxLength` are
+  // structural signals off the employer's OWN control (fields/plan.ts's
+  // buildQuestion, never guessed from `questionText`) and are only ever
+  // set for a `text` question -- the `&&` guard is belt-and-braces against
+  // a `date` control, which the wire contract never gives either field to
+  // but whose rendering must not change regardless.
+  const isMultiline = question.controlKind === "text" && question.multiline;
+  const maxLength = question.controlKind === "text" ? question.maxLength : null;
+  const sharedProps = {
+    id: testIdBase,
+    "data-testid": testIdBase,
+    value: textValue,
+    // NO native `maxLength` HERE (review fix, ticket 5911aec FINDING 2).
+    // The comment this replaced said the box "refuses the keystroke" --
+    // true for typing, false for paste, and an essay arrives by paste.
+    // Every browser TRUNCATES pasted content to fit a native `maxLength`,
+    // silently, and the counter below would then read a reassuring
+    // "2000 / 2000 characters" over an answer that already lost its
+    // ending. That is exactly what 0550509 refused in the comment three
+    // lines above the code it edited in `fields/plan.ts`: "A BOX THAT
+    // CANNOT HOLD THE WHOLE ANSWER DOES NOT GET PART OF IT ... the user
+    // is then told the real question on the card and can shorten it
+    // themselves -- which is the only party allowed to decide which of
+    // their sentences to drop." A native attribute hands that decision to
+    // the browser instead, which drops the end -- and makes the
+    // server-side refusal unreachable from this card. So: no native cap.
+    // The counter and the over-limit state below are what is left to
+    // carry the limit, and under this fix they become the ONLY signal she
+    // gets before the server refuses to fill an over-length answer.
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+      onChange(event.target.value),
+  };
   return (
     <div className="text-sm">
       <label className="flex flex-col gap-1" htmlFor={testIdBase}>
         <span className="text-foreground">{question.questionText}</span>
-        <input
-          id={testIdBase}
-          data-testid={testIdBase}
-          type={question.controlKind === "date" ? "date" : "text"}
-          value={textValue}
-          onChange={(event) => onChange(event.target.value)}
-          className={INPUT_CLASS}
-        />
+        {isMultiline ? (
+          // Sized for a paragraph (design note, ticket 5911aec): six rows
+          // is visible without scrolling for most answers, `resize-y` lets
+          // the user grow it for a longer one, and a textarea scrolls
+          // rather than clipping once content outgrows even that --
+          // native behaviour, not anything this adds. Plain text only: no
+          // rich-text control reaches this box, because the employer's own
+          // control does not take one either (out of scope, ticket
+          // 5911aec).
+          <textarea {...sharedProps} rows={6} className={`${INPUT_CLASS} resize-y`} />
+        ) : (
+          <input
+            {...sharedProps}
+            type={question.controlKind === "date" ? "date" : "text"}
+            className={INPUT_CLASS}
+          />
+        )}
       </label>
+      {maxLength !== null ? (
+        // THE ONE THING 0550509's REFUSAL MADE SILENT FROM HER SIDE: an
+        // answer longer than this is not filled and the question comes
+        // back, with nothing on screen before now to explain why.
+        //
+        // OUTSIDE THE `<label>` (review fix, ticket 5911aec): a `<span>`
+        // inside a `<label>` becomes part of the control's accessible
+        // name, so this counter used to make the name read
+        // "<question text> 0 / 300 characters" and mutate it on every
+        // keystroke. Moved below the label so the accessible name is just
+        // the question.
+        <span
+          data-testid={`${testIdBase}-char-count`}
+          className={
+            textValue.length > maxLength
+              ? "text-xs text-destructive"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {textValue.length} / {maxLength} characters
+        </span>
+      ) : null}
     </div>
   );
 }

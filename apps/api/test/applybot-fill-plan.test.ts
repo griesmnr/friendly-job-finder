@@ -26,7 +26,10 @@ import type {
   PriorQuestionAnswer,
   StructuralClaim,
 } from "../src/applybot/fields/types.js";
-import { isOwnWordsControl } from "../src/applybot/fields/vocabulary.js";
+import {
+  MAX_NON_ESSAY_TEXT_MAXLENGTH,
+  isOwnWordsControl,
+} from "../src/applybot/fields/vocabulary.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot's fill plan (ticket 1a7b0e8, child 2 of
@@ -1298,6 +1301,9 @@ describe("§4.2 scoping: walk the inventory, never the preference model", () => 
         required: true,
         reason: "no_stored_answer",
         preferenceKey: null,
+        // Ticket 5911aec -- a `choice`-shaped question never carries either.
+        maxLength: null,
+        multiline: false,
       },
     ]);
   });
@@ -3393,6 +3399,32 @@ describe("0550509: a long-answer box is filled with the EXACT text the user type
     expect(filled.value).toEqual({ kind: "text", text: typed });
   });
 
+  it("normalises CRLF to LF, the one normalisation beyond trimming (ticket 5911aec)", () => {
+    // The card's own textarea can never send `\r\n` -- only a direct API
+    // client bypassing it can -- but if one does, `fill`'s `applyValue`
+    // types this exact string and `readBack` then compares it, character
+    // for character, against Playwright's `inputValue()`, which reads a
+    // textarea's line breaks back as `\n` only. An un-normalised `\r\n`
+    // would type fine and fail the job on read-back over a line-ending
+    // difference the user never made (0550509's `fable` review). The
+    // interior paragraph break still survives -- this is ADDITIONAL to the
+    // verbatim-transcription test above, not a replacement for it.
+    const typed = "First invented paragraph.\r\nSecond invented paragraph.\r\nBare-CR line.\rEnd.";
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, typed)] }),
+    );
+    expect(filled.value).toEqual({
+      kind: "text",
+      text: "First invented paragraph.\nSecond invented paragraph.\nBare-CR line.\nEnd.",
+    });
+  });
+
   it("still ASKS when nothing is stored -- the refusal is intact where it does its job", () => {
     // ApplyBot does not author. With no answer there is nothing to transcribe
     // and the only honest outcome is the question, on every plan, forever.
@@ -4002,5 +4034,213 @@ describe("551ddf0: an answer is resolved against the control AS IT IS NOW", () =
       onlyFill(planFor([control], { priorAnswers: [answered(INVENTED_QUESTION, "  reply  ")] }))
         .value,
     ).toEqual({ kind: "text", text: "reply" });
+  });
+});
+
+// ==========================================================================
+// 5911aec: the pause card's `maxLength`/`multiline` signals, carried off the
+// EMPLOYER'S OWN CONTROL (never the label) so the needs-input card can size
+// the box and show the limit.
+// ==========================================================================
+
+describe("5911aec: buildQuestion's maxLength/multiline are structural, never from the label", () => {
+  it("a real <textarea> is multiline with no maxLength, even with a short label", () => {
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      // Deliberately a SHORT, ordinary label -- own-words' label-length
+      // limb would not flag this on its own, and multiline must not need
+      // it to: the control's own tag is enough.
+      visibleLabel: "Notes",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "essay")).toMatchObject({
+      action: "ask",
+      question: { maxLength: null, multiline: true },
+    });
+  });
+
+  it("a short text input (maxLength under the essay threshold) is single-line", () => {
+    const control = ctrl({
+      controlId: "phone",
+      kind: "text",
+      required: true,
+      maxLength: 50,
+      visibleLabel: "Phone number",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "phone")).toMatchObject({
+      action: "ask",
+      question: { maxLength: 50, multiline: false },
+    });
+  });
+
+  it("a plain <input> whose maxLength implies prose is STILL single-line, not a <textarea> (review fix, FINDING 1)", () => {
+    // fields/vocabulary.ts's MAX_NON_ESSAY_TEXT_MAXLENGTH is 200 and this
+    // control's maxLength is well past it -- but a single-line <input>
+    // cannot hold a paragraph break no matter how large its maxlength is
+    // (measured in jsdom: the DOM strips interior newlines from an
+    // <input>'s value, not from a <textarea>'s). Drawing a textarea over
+    // this control would be a lie about what the employer's page can
+    // actually submit -- the failure this review fix exists to close. This
+    // inverts the test that used to celebrate the opposite behaviour.
+    const control = ctrl({
+      controlId: "wide-input",
+      kind: "text",
+      required: true,
+      maxLength: 300,
+      visibleLabel: "Tell us about yourself",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "wide-input")).toMatchObject({
+      action: "ask",
+      // `maxLength` is still carried (the limit is real and still shown on
+      // the card) -- only `multiline` is false, because the control's own
+      // tag, not its maxlength, is the only signal this function uses now.
+      question: { maxLength: 300, multiline: false },
+    });
+  });
+
+  it("a non-text question (choice) never carries either field, regardless of the control", () => {
+    const control = ctrl({
+      controlId: "sel",
+      kind: "select",
+      required: true,
+      visibleLabel: INVENTED_QUESTION,
+      options: [
+        { value: "opt-a", label: "Invented A" },
+        { value: "opt-b", label: "Invented B" },
+      ],
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "sel")).toMatchObject({
+      action: "ask",
+      question: { maxLength: null, multiline: false },
+    });
+  });
+
+  it("a number control's own maxlength never reaches the wire -- buildQuestion's isFreeTextControl guard (review fix, pinning a surviving mutant)", () => {
+    // Without `isFreeTextControl(control) ? (control.maxLength ?? null) :
+    // null` in buildQuestion, a `<input type="number" maxlength="5">`
+    // would carry a 5-character native cap onto a salary box the card
+    // renders as plain text -- she types 120000, the box keeps 12000, and
+    // that reaches the employer. `shape` for a number control is
+    // "number", never "text", so this also pins that the `maxLength`
+    // guard is keyed off the CONTROL's kind, not off the question's own
+    // shape (which would be an easy, wrong place to re-derive it from).
+    const control = ctrl({
+      controlId: "salary",
+      kind: "number",
+      required: true,
+      maxLength: 5,
+      visibleLabel: "Desired salary",
+    });
+    const plan = planFor([control]);
+    expect(entry(plan, "salary")).toMatchObject({
+      action: "ask",
+      question: { maxLength: null, multiline: false },
+    });
+  });
+});
+
+describe("5911aec: the shared 200-character own-words boundary is pinned exactly (review fix)", () => {
+  // `isOwnWordsControl`'s `maxLength` limb reads `(control.maxLength ?? 0)
+  // > MAX_NON_ESSAY_TEXT_MAXLENGTH`. Nothing before this test asserted the
+  // boundary value itself, so `>` silently becoming `>=` -- or the reverse
+  // -- would have survived the suite. A short, ordinary label keeps the
+  // other three own-words limbs (textarea shape, label length,
+  // OWN_WORDS_PHRASES) out of the result, so only the maxLength limb can
+  // be the one deciding it.
+  const label = "Notes";
+
+  it(`AT the boundary (maxLength === ${MAX_NON_ESSAY_TEXT_MAXLENGTH}) is NOT own-words`, () => {
+    const control = ctrl({
+      controlId: "at-boundary",
+      kind: "text",
+      required: true,
+      maxLength: MAX_NON_ESSAY_TEXT_MAXLENGTH,
+      visibleLabel: label,
+    });
+    expect(isOwnWordsControl(control)).toBe(false);
+  });
+
+  it(`ONE PAST the boundary (maxLength === ${MAX_NON_ESSAY_TEXT_MAXLENGTH + 1}) IS own-words`, () => {
+    const control = ctrl({
+      controlId: "past-boundary",
+      kind: "text",
+      required: true,
+      maxLength: MAX_NON_ESSAY_TEXT_MAXLENGTH + 1,
+      visibleLabel: label,
+    });
+    expect(isOwnWordsControl(control)).toBe(true);
+  });
+});
+
+describe("5911aec FINDING 1b (review fix): a multi-line stored answer is refused by a non-textarea control", () => {
+  // A single-line control cannot hold a paragraph break -- the DOM strips
+  // interior newlines from an <input>'s value, never from a <textarea>'s
+  // -- so a stored answer containing "\n" reaching a non-textarea control
+  // must ask again rather than fill and silently lose the break (and then
+  // fail readBack's character-for-character comparison).
+  it("a two-paragraph answer against a plain <input> asks again, even though it fits maxLength", () => {
+    const control = ctrl({
+      controlId: "wide-input",
+      kind: "text",
+      required: true,
+      maxLength: 300,
+      visibleLabel: "Tell us about yourself",
+    });
+    const typed = "Para one.\n\nPara two.";
+    const plan = planFor([control], { priorAnswers: [answered(control.visibleLabel, typed)] });
+    expect(entry(plan, "wide-input").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("the SAME two-paragraph answer against a real <textarea> still fills", () => {
+    // Control, not incidental: the textarea path for the identical string
+    // must keep working exactly as the "carries the text VERBATIM" test
+    // above already establishes -- this just anchors it next to the
+    // refusal above so the two are read together.
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: "Tell us about yourself",
+    });
+    const typed = "Para one.\n\nPara two.";
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(control.visibleLabel, typed)] }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: typed });
+  });
+
+  it("a single-line CRLF answer is refused too -- CRLF normalises to LF, then the same newline check fires", () => {
+    const control = ctrl({
+      controlId: "wide-input",
+      kind: "text",
+      required: true,
+      visibleLabel: "Tell us about yourself",
+    });
+    const typed = "Para one.\r\nPara two.";
+    const plan = planFor([control], { priorAnswers: [answered(control.visibleLabel, typed)] });
+    expect(entry(plan, "wide-input").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("a single-LINE answer (no newline at all) still fills a plain <input> normally", () => {
+    // The new guard must not over-refuse: only an actual newline in the
+    // text trips it.
+    const control = ctrl({
+      controlId: "wide-input",
+      kind: "text",
+      required: true,
+      visibleLabel: "Tell us about yourself",
+    });
+    const typed = "A single unbroken line.";
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(control.visibleLabel, typed)] }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: typed });
   });
 });

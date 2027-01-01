@@ -992,6 +992,19 @@ export interface ApplyJobQuestionDraft {
    * of the two it is building.
    */
   kind: ApplyJobQuestionKind;
+  /**
+   * The employer's own `maxlength`, where the control is `text` and has
+   * one (ticket 5911aec). Absent for anything else -- same posture as
+   * `options` above.
+   */
+  maxLength?: number | null;
+  /**
+   * True when the employer's box is a `<textarea>`, or a `maxLength` large
+   * enough to be prose (ticket 5911aec, fields/vocabulary.ts's
+   * `isMultilineTextControl`). Absent means false; never present for a
+   * non-`text` control.
+   */
+  multiline?: boolean;
 }
 
 export interface ApplyJobQuestion extends ApplyJobQuestionDraft {
@@ -1001,6 +1014,8 @@ export interface ApplyJobQuestion extends ApplyJobQuestionDraft {
   askedAt: Date;
   ordinal: number;
   options: readonly ApplyJobQuestionOption[] | null;
+  maxLength: number | null;
+  multiline: boolean;
   answer: unknown;
   answeredAt: Date | null;
 }
@@ -1015,12 +1030,14 @@ interface ApplyJobQuestionRow {
   control_kind: ApplyJobQuestionControlKind;
   options: ApplyJobQuestionOption[] | null;
   kind: ApplyJobQuestionKind;
+  max_length: number | null;
+  multiline: boolean;
   answer: unknown;
   answered_at: Date | null;
 }
 
 const QUESTION_COLUMNS = `id, job_id, user_id, asked_at, ordinal, question_text,
-   control_kind, options, kind, answer, answered_at`;
+   control_kind, options, kind, max_length, multiline, answer, answered_at`;
 
 function mapQuestionRow(row: ApplyJobQuestionRow): ApplyJobQuestion {
   return {
@@ -1033,6 +1050,8 @@ function mapQuestionRow(row: ApplyJobQuestionRow): ApplyJobQuestion {
     controlKind: row.control_kind,
     options: row.options,
     kind: row.kind,
+    maxLength: row.max_length,
+    multiline: row.multiline,
     answer: row.answer,
     answeredAt: row.answered_at,
   };
@@ -1269,13 +1288,16 @@ export async function pauseApplyJobForQuestions(
     // there is no interleaving that could hand out the same ordinal twice.
     await client.query(
       `INSERT INTO applybot_job_questions
-         (job_id, user_id, ordinal, question_text, control_kind, options, kind)
+         (job_id, user_id, ordinal, question_text, control_kind, options, kind,
+          max_length, multiline)
        SELECT $1, $2,
               (SELECT coalesce(max(ordinal), 0) FROM applybot_job_questions WHERE job_id = $1)
                 + q.ordinal,
-              q.question_text, q.control_kind, q.options, q.kind
+              q.question_text, q.control_kind, q.options, q.kind,
+              q.max_length, q.multiline
        FROM jsonb_to_recordset($3::jsonb)
-         AS q(ordinal integer, question_text text, control_kind text, options jsonb, kind text)`,
+         AS q(ordinal integer, question_text text, control_kind text, options jsonb, kind text,
+              max_length integer, multiline boolean)`,
       [
         jobId,
         userId,
@@ -1286,6 +1308,8 @@ export async function pauseApplyJobForQuestions(
             control_kind: question.controlKind,
             options: question.options ?? null,
             kind: question.kind,
+            max_length: question.maxLength ?? null,
+            multiline: question.multiline ?? false,
           })),
         ),
       ],

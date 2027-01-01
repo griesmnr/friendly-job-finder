@@ -550,5 +550,26 @@ export function questionDraftFor(question: ApplyBotQuestion): ApplyJobQuestionDr
       label: option.label,
     }));
   }
+  // TICKET 5911aec: only a `text` question has a box the card sizes by
+  // these. `fields/plan.ts`'s `buildQuestion` already produces
+  // `null`/`false` for every other shape TODAY, but that is a fact about
+  // its one caller, not something the type of `ApplyBotQuestion` enforces
+  // -- `maxLength`/`multiline` are plain `number | null` / `boolean`
+  // fields with no correlation to `shape` at the type level.
+  //
+  // CORRECTED BY REVIEW (`opus`, ticket 5911aec): this guard is
+  // LOAD-BEARING, not belt-and-braces. `applybot_job_questions` has a CHECK
+  // constraint requiring `max_length IS NULL OR control_kind = 'text'` (and
+  // the same shape for `multiline`, migration `1799800000000`) -- without
+  // this `if`, a future caller of `questionDraftFor` that ever attached a
+  // `maxLength`/`multiline` to a non-text question would have it written
+  // straight through to `draft`, and `pauseApplyJobForQuestions`'s insert
+  // would then fail with a CHECK violation the caller never saw coming.
+  // This `if` is what stops a non-`text` control before the database CHECK
+  // ever gets a chance to.
+  if (controlKind === "text") {
+    if (question.maxLength !== null) draft.maxLength = question.maxLength;
+    if (question.multiline) draft.multiline = true;
+  }
   return draft;
 }
