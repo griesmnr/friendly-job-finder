@@ -284,6 +284,9 @@ describe("layer 2: the generically-phrased company question layer 1 cannot see",
     ["Have you ever interviewed here?", "interviewed here", "radio_group"],
     ["Are you a current employee?", "current employee", "radio_group"],
     ["Are you a former employee?", "former employee", "radio_group"],
+    // Employment-status synonyms, measured `reusable` before being added.
+    ["Are you a present employee?", "present employee", "radio_group"],
+    ["Are you an existing employee?", "existing employee", "radio_group"],
 
     // THE ADJECTIVE-PAIR FAMILY: "current employee" / "former employee"
     // above anchor on the noun, and these are the same pre-screen question

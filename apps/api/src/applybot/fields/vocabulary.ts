@@ -418,6 +418,13 @@ export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
   // for only one of them catches only half the family.
   "current employee",
   "former employee",
+  // Synonyms for employment status, measured `reusable` on the pre-screen
+  // questionnaire before being added. These match questions like "Are you a
+  // present employee?" and "Are you an existing employee?" on a radio group,
+  // offering a default-checked save-answer box for an employer-specific
+  // response.
+  "present employee",
+  "existing employee",
   // THE ONE NEW FALSE POSITIVE THESE ELEVEN ENTRIES CREATE, measured across a
   // 44-question pre-screen bank and recorded rather than left to be found:
   // "Were you a current employee of any company listed above?" matches
