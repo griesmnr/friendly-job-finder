@@ -1966,6 +1966,15 @@ export async function answerApplyJobQuestions(
  * ordinal is the same "last answered wins" rule the planner applies within
  * a job.
  *
+ * EXPORTED SO THE TIE-BREAK CAN BE TESTED AS A RULE, the same move
+ * `isSaveableAnswerRow` makes and for a sharper reason: the order
+ * `RETURNING` hands rows back in is the UPDATE's scan order, which Postgres
+ * does not promise. A test driving this through the database therefore
+ * cannot tell "the highest ordinal won" from "the rows happened to arrive
+ * in that order" -- found by mutation, which inverted the comparison below
+ * and survived a round trip. Called with a deliberately scrambled list, the
+ * rule has something to fail.
+ *
  * **AND THE SAVED ANSWER IT PRODUCES WILL NEVER MATCH THAT FORM AGAIN**,
  * which is deliberate rather than a gap: `savedAnswersByLabel` drops any
  * label the current inventory renders more than once, so a duplicated
@@ -1973,7 +1982,7 @@ export async function answerApplyJobQuestions(
  * DIFFERENT employer's form that renders the label once, which is a
  * question the user answered and asked to keep.
  */
-function saveableAnswersFrom(
+export function saveableAnswersFrom(
   rows: readonly {
     question_text: string;
     kind: ApplyJobQuestionKind;

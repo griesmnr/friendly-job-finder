@@ -11,6 +11,7 @@ import {
   isSaveableAnswerRow,
   listApplyJobQuestions,
   pauseApplyJobForQuestions,
+  saveableAnswersFrom,
 } from "../src/applybot/jobs.js";
 import {
   MAX_SAVED_ANSWER_LABEL_BYTES,
@@ -383,6 +384,31 @@ describe("6aff263: four classes of question never produce a saved answer", () =>
     expect(written).toBe(4);
     const saved = await savedRows(user.id);
     expect(saved.map((row) => row.question_text)).toEqual([REUSABLE_QUESTION]);
+  });
+
+  it("picks the HIGHEST ORDINAL when one request answers two identically-labelled questions", () => {
+    // Driven directly rather than through the database, because `RETURNING`
+    // hands rows back in the UPDATE's scan order and Postgres does not
+    // promise what that is -- so a round trip cannot distinguish "the
+    // highest ordinal won" from "they arrived in that order". Found by
+    // mutation: inverting the comparison survived the round-trip test.
+    const row = (ordinal: number, answer: string) => ({
+      question_text: REUSABLE_QUESTION,
+      kind: "field" as const,
+      control_kind: "text" as const,
+      answer,
+      ordinal,
+      save_for_future_applications: true,
+    });
+    // Deliberately scrambled: the highest ordinal is FIRST in the list.
+    expect(saveableAnswersFrom([row(2, "The second box"), row(1, "The first box")])).toEqual([
+      { questionText: REUSABLE_QUESTION, answer: "The second box" },
+    ]);
+    // ...and the same rule with the list the other way round, so neither
+    // "first wins" nor "last wins" passes by accident.
+    expect(saveableAnswersFrom([row(1, "The first box"), row(2, "The second box")])).toEqual([
+      { questionText: REUSABLE_QUESTION, answer: "The second box" },
+    ]);
   });
 
   it("states the rule directly, so each clause has something to fail on its own", () => {

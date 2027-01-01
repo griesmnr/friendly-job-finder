@@ -1280,6 +1280,61 @@ describe("GET /applybot/jobs/needs-input", () => {
 });
 
 describe("POST /applybot/jobs/:jobId/answers", () => {
+  /**
+   * TICKET 6aff263: THE ROUTE CARRIES THE USER'S OWN FLAG, AND DOES NOT
+   * INVENT ONE.
+   *
+   * FOUND BY MUTATION, not by design: replacing `parseAnswers`'s
+   * `saveForFutureApplications` with a hardcoded `true` survived the whole
+   * saved-answers suite, because every test there calls
+   * `answerApplyJobQuestions` directly. Nothing stood between the checkbox
+   * the user unticked and a consent record stored anyway -- which is this
+   * feature's one unrecoverable mistake, sitting on the one code path the
+   * web actually uses.
+   */
+  it("6aff263: the UNTICKED box stores no consent record, and the ticked one does", async () => {
+    const app = buildApp({ logger: false });
+    const label = "What was your major field of study?";
+
+    const answerWith = async (save: boolean): Promise<string> => {
+      const fixture = await makeJob();
+      const { leaseId } = await claimFixture(fixture);
+      await pauseFixture(fixture, leaseId, fieldQuestion(label));
+      const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
+      const token = await signInAs(fixture.userId);
+      const response = await request(
+        app,
+        "POST",
+        `/applybot/jobs/${fixture.jobId}/answers`,
+        token,
+        {
+          answers: [
+            {
+              questionId: question.id,
+              answer: "An invented field of study",
+              saveForFutureApplications: save,
+            },
+          ],
+        },
+      );
+      expect(response.statusCode).toBe(200);
+      return fixture.userId;
+    };
+
+    const untickedUser = await answerWith(false);
+    const unticked = await pool.query("SELECT 1 FROM applybot_saved_answers WHERE user_id = $1", [
+      untickedUser,
+    ]);
+    expect(unticked.rowCount).toBe(0);
+
+    const tickedUser = await answerWith(true);
+    const ticked = await pool.query<{ question_text: string; answer: unknown }>(
+      "SELECT question_text, answer FROM applybot_saved_answers WHERE user_id = $1",
+      [tickedUser],
+    );
+    expect(ticked.rows).toEqual([{ question_text: label, answer: "An invented field of study" }]);
+  });
+
   it("writes the answer and returns the job's updated questions", async () => {
     const app = buildApp({ logger: false });
     const fixture = await makeJob();
