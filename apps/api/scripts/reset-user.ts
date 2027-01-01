@@ -303,9 +303,14 @@ export interface UserDataCounts {
   /**
    * Answers the user asked to keep for future applications (ticket
    * 6aff263) -- one row per question they ticked "save this answer for
-   * future applications" beside. The only rows in this list that outlive
-   * every application: they are keyed by user and question text, and are
+   * future applications" beside. Keyed by user and question text, and
    * reused on whatever the user applies to next.
+   *
+   * (An earlier wording called these "the only rows in this list that
+   * outlive every application", which the `fable` review of 6aff263
+   * correctly refuted: several of the counts above outlive applications
+   * too. What is true of these and of nothing else here is that no other
+   * table in the list cascades into them.)
    */
   applybotSavedAnswers: number;
   /**
@@ -475,11 +480,19 @@ const USER_DATA_TABLES = [
   "applybot_job_plans",
   "applybot_job_questions",
   // Ticket 6aff263's saved answers and their per-application usage rows.
-  // Listed parent-first, like the applybot_jobs group above. These are
-  // user data in the strongest sense this script handles: the answer text
-  // is the user's own words, kept deliberately OUTSIDE any one
-  // application so that a future one can reuse it -- so nothing else in
-  // this list would take them with it.
+  // Listed parent-first, like the applybot_jobs group above. The answer
+  // text is the user's own words, kept deliberately OUTSIDE any one
+  // application so that a future one can reuse it.
+  //
+  // WHY THEY HAVE TO BE LISTED, stated precisely -- corrected by the
+  // `fable` review of 6aff263, which said so of an earlier wording: these
+  // are NOT "the only rows here that outlive every application"
+  // (`application_preferences`, `voluntary_disclosures`, `resumes`,
+  // `search_preferences`, `sessions` and `google_oauth_tokens` all do, and
+  // the first two are reused on every application). The true reason is
+  // narrower: NOTHING ELSE IN THIS LIST CASCADES INTO THEM. Their only
+  // inbound path is `users`, so an unlisted pair would simply never be
+  // counted or locked.
   "applybot_saved_answers",
   "applybot_saved_answer_uses",
   // Ticket d558d48's email-import scans, and the per-message verdicts that

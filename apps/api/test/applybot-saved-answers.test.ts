@@ -583,10 +583,20 @@ describe("6aff263: the label ceiling -- a question too long to be a key", () => 
     expect((await savedRows(user.id)).map((row) => row.question_text)).toEqual([atBound]);
   });
 
-  it("MEASURES the btree ceiling the bound protects, and that the bound is inside it", async () => {
-    // The positive control for the constant: the limit is real, it is where
-    // the probe said it is, and 2,000 bytes is comfortably under it even for
-    // text that cannot be compressed at all.
+  it("pins the bound at the CHECK: 2,000 bytes accepted, 2,001 refused by NAME", async () => {
+    // RETITLED by the `fable` review of 6aff263. The old title said this
+    // "MEASURES the btree ceiling", which it does not: both inserts below
+    // are settled by the CHECK and the index limit is never reached. The
+    // btree figures live in this describe block's header, from a standalone
+    // probe -- and that reviewer re-measured all three independently and
+    // confirmed them (2,677 bytes gives `index row size 2712 exceeds btree
+    // version 4 maximum 2704`; ~6,030 bytes of prose is accepted).
+    //
+    // What THIS test asserts is the narrower, still-useful thing: the
+    // constant and the CHECK agree on the same bound, and an over-long
+    // label is refused by a NAMED constraint rather than by an index-size
+    // error -- which is exactly what the CHECK buys a future writer that
+    // skips `isStorableSavedAnswerLabel`.
     const user = await createUser("invented-btree@example.invalid");
     const incompressible = (bytes: number): string =>
       Array.from(

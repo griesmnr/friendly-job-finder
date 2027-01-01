@@ -2011,10 +2011,18 @@ export type ApplyBotDerivation =
    * employer's form, on this job, minutes ago -- no consent is needed to
    * repeat it back to the form they typed it into. This one crosses from
    * one employer to another, which happens ONLY because the user ticked a
-   * box saying it may. So the audit trail the plan shows the user has to
-   * say which of the two happened: "you typed this here" and "this came
-   * from an answer you saved" are different sentences, and a single label
-   * would make the second unsayable.
+   * box saying it may. So the record the plan CARRIES has to say which of
+   * the two happened: "you typed this here" and "this came from an answer
+   * you saved" are different sentences, and a single label would make the
+   * second unsayable.
+   *
+   * CARRIED FOR THAT PURPOSE, NOT CURRENTLY SHOWN -- precision from the
+   * `fable` review of 6aff263, which checked: plan entries do reach the
+   * web, but nothing in `apps/web/src` renders `derivation` outside tests
+   * today. What reads it in production is `fill`, which counts a saved
+   * answer's usage from exactly this label (`recordSavedAnswerUses`). So
+   * the audit trail is recorded and available; saying it is "shown to the
+   * user" would be a claim about a rendering that does not exist.
    */
   | "saved_answer";
 

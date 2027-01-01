@@ -89,10 +89,16 @@ const TABLES = [
   "applybot_job_questions",
   // Ticket 6aff263's saved answers and their per-application usage rows.
   // Listed for the reason the comment below gives: a cascade into a table
-  // this snapshot does not name is exactly as untested as it is unlisted --
-  // and these two are the only rows in the whole list that are deliberately
-  // scoped ACROSS applications, so nothing else here would take them with
-  // it.
+  // this snapshot does not name is exactly as untested as it is unlisted.
+  //
+  // CORRECTED by the `fable` review of 6aff263: this said they were "the
+  // only rows in the whole list deliberately scoped ACROSS applications",
+  // which is false -- `application_preferences`, `voluntary_disclosures`,
+  // `resumes`, `search_preferences`, `sessions` and `google_oauth_tokens`
+  // all outlive applications too, and the first two are reused on every
+  // one. The true claim, and the one that makes listing these necessary, is
+  // narrower: NOTHING ELSE IN THIS LIST CASCADES INTO THEM, so no other
+  // table's deletion would take them with it.
   "applybot_saved_answers",
   "applybot_saved_answer_uses",
   // Ticket d558d48's email-import tables. Listed here so the "nothing of
@@ -603,6 +609,17 @@ describe("reset-user CLI against a disposable database", () => {
       // One fill plan and one outstanding question per job (ticket a7c7578).
       expect(stdout).toMatch(/applybot_job_plans\s+3\n/);
       expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
+      // Ticket 6aff263: one saved answer, and one application that used it
+      // (seedUser writes both). THESE TWO ASSERTIONS ARE THE ONLY THING
+      // PINNING THEIR COUNT SQL -- found by the `fable` review of this
+      // ticket, which mutated both counts to `0` and watched all 46 tests
+      // pass. The seeded rows are load-bearing for the cascade snapshot, so
+      // deleting them fails loudly; the COUNT of them was pinned nowhere,
+      // and the uses count in particular is a join-through-the-saved-answer
+      // whose shape is argued for at length in `countUserData`'s own
+      // comment and was asserted by nothing at all.
+      expect(stdout).toMatch(/applybot_saved_answers\s+1\n/);
+      expect(stdout).toMatch(/applybot_saved_answer_uses\s+1\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
       // One click per application (ticket 2533436); TARGET is seeded
@@ -648,6 +665,11 @@ describe("reset-user CLI against a disposable database", () => {
       // One fill plan and one outstanding question per job (ticket a7c7578).
       expect(stdout).toMatch(/applybot_job_plans\s+3\n/);
       expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
+      // Ticket 6aff263, same pair as the dry-run test above and for the
+      // same reason -- both counts were mutable to `0` with the whole file
+      // green until the `fable` review found it.
+      expect(stdout).toMatch(/applybot_saved_answers\s+1\n/);
+      expect(stdout).toMatch(/applybot_saved_answer_uses\s+1\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1/);
       expect(stdout).toMatch(/application_posting_clicks\s+3\n/);

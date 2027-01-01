@@ -1791,10 +1791,23 @@ export interface ApplyJobQuestionAnswerInput {
  * FOR REUSE on a future application (ticket 6aff263)?
  *
  * FOUR REFUSALS, EACH STRUCTURAL, AND THIS IS THE FIRST OF TWO INDEPENDENT
- * GUARDS. The second is in the planner (`consumeSavedAnswer` in
- * fields/plan.ts), which refuses the same classes again from the live
- * control. Neither is the only one, which is the point: the UI is a third,
- * and the UI is the one a direct API client bypasses.
+ * GUARDS ON THESE FOUR CLASSES. The second is in the planner
+ * (`consumeSavedAnswer` in fields/plan.ts), which refuses the same classes
+ * again from the live control -- so a row that somehow existed still could
+ * not fill anything.
+ *
+ * WHAT THIS FUNCTION DOES *NOT* GUARD, stated because an earlier version of
+ * this comment implied otherwise and the `fable` review of 6aff263 caught
+ * it: a COMPANY-SPECIFIC question. Nothing here re-runs
+ * `classifyQuestionReuse` -- the ticket put write-time classification out of
+ * scope -- so on the write side the UI withholding the checkbox
+ * (`offerSaveForFutureApplications`, routes.ts) is the ONLY guard, not one
+ * of three, and a direct API client bypasses it. What catches such a row
+ * afterwards is narrower than a full re-classification: `consumeSavedAnswer`
+ * refuses it only where the question names the employer whose form is being
+ * filled NOW, or trips a layer-2 phrase. A question that is about one
+ * employer without saying so -- "Who referred you?" -- is caught by neither,
+ * which `fields/reuse.ts` already records as layer 3's unclosed job.
  *
  *  - NOT `field` KIND. A `structural` row is a notice about the form with
  *    no control behind it, and an `attestation` is a question this product
