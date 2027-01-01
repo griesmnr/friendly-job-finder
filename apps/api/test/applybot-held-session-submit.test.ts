@@ -681,6 +681,78 @@ describe("her press reaches the held page, and an application is actually sent",
     await ownerSink.stop();
   }, 300_000);
 
+  it("never tells a row that nothing was submitted when the BOUNDARY ITSELF threw", async () => {
+    // THE REVIEW'S FIX 2, AS A REGRESSION TEST. `crossBoundaryAndSubmit`
+    // catches a throw from `step.submit`, but not one from the two database
+    // calls around it. When `markApplyJobSubmitted` threw, the worker could
+    // not tell a press from no press: the hold resolved with cause
+    // `"submitted"`, nothing had been recorded, and `execute` fell through
+    // to the RELEASE sentence -- "You pressed Submit on this application's
+    // filled page, so ApplyBot let the page go. The application's own row
+    // says what happened next." -- written ONTO THE ROW IT POINTS AT, for
+    // an application that had already reached the employer, and logged as
+    // "filled an application that was never submitted".
+    //
+    // THE FAULT IS INJECTED IN SQL, NOT IN PRODUCTION CODE. A trigger on
+    // this run's own database raises on the `-> submitted` phase step, which
+    // is exactly the shape of the real failure (a database exception out of
+    // `stepPhase`) and needs no seam in `src/` that production would then
+    // ship. It is dropped in a `finally`, and the per-run database is this
+    // run's alone (test/setup/per-run-database.ts).
+    const sentBefore = submitsSoFar();
+    const worker = startWorker();
+    const user = await makeUser();
+    const { jobId } = await holdAFilledPage(worker, user);
+    await startControl(worker);
+
+    await pool.query(`
+      CREATE FUNCTION applybot_test_fail_on_submitted() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'injected failure recording a completed submission';
+      END $$;
+    `);
+    await pool.query(`
+      CREATE TRIGGER applybot_test_fail_on_submitted
+      BEFORE UPDATE ON applybot_jobs
+      FOR EACH ROW WHEN (NEW.phase = 'submitted')
+      EXECUTE FUNCTION applybot_test_fail_on_submitted();
+    `);
+    try {
+      const pressed = await pressSubmit(user.cookie);
+      expect(pressed.status).toBe(200);
+      const body = (await pressed.json()) as { outcome: string; reason: string | null };
+
+      // ---- THE APPLICATION REALLY WAS SENT. Everything below is about a
+      // row describing THIS, measured off the employer's side of the wire.
+      expect(submitsSoFar() - sentBefore).toBe(1);
+
+      // ---- WHAT SHE IS TOLD: unresolved, never "nothing was sent".
+      expect(body.outcome).toBe("unresolved");
+      expect(body.reason).not.toMatch(/nothing was sent/i);
+
+      // ---- AND WHAT THE ROW SAYS. `needs_human` at phase `submitting`,
+      // decided in SQL from the phase, carrying §5.4's "I do not know"
+      // question -- NOT the hold's release sentence, which would be a row
+      // claiming the page was let go unsubmitted and referring the reader
+      // to itself for the details.
+      const finished = await waitForFinished(jobId);
+      expect(finished.status).toBe("needs_human");
+      expect(finished.phase).toBe("submitting");
+      expect(finished.submitAttemptedAt).not.toBeNull();
+      expect(finished.error).toMatch(/injected failure recording a completed submission/);
+      expect(finished.error).toMatch(/does not know whether it went through/);
+      // The three sentences that must never appear on a row for an
+      // application that was sent.
+      expect(finished.error).not.toMatch(/let the page go/);
+      expect(finished.error).not.toMatch(/own row says what happened next/);
+      expect(finished.error).not.toMatch(/Nothing was sent to the employer/);
+    } finally {
+      await pool.query("DROP TRIGGER IF EXISTS applybot_test_fail_on_submitted ON applybot_jobs");
+      await pool.query("DROP FUNCTION IF EXISTS applybot_test_fail_on_submitted()");
+    }
+  }, 300_000);
+
   it("refuses the press -- and says nothing was sent -- when the worker no longer owns the job", async () => {
     // THE ONE SENTENCE IN THIS FEATURE THAT IS ALLOWED TO SAY "Nothing was
     // sent to the employer", and therefore the one that has to be pinned.

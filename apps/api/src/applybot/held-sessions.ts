@@ -218,14 +218,25 @@ export function heldSessionEndReason(cause: HeldSessionEndCause, ttlMs: number):
     case "shutdown":
       return "ApplyBot was restarted while it was holding this filled application open for you. Nothing was sent to the employer, and the filled page is gone. Run it again when you are ready to press submit.";
     case "submitted":
-      // NOT A SENTENCE ANY ROW CARRIES TODAY, and it is here because the
-      // switch is total rather than because something needs it: a press
-      // that reached the employer is recorded by the submit path itself
-      // (../applybot/worker.ts's `crossBoundaryAndSubmit` -> phase
-      // 'submitted'/'succeeded', or §5.4's own question), never by this
-      // table. It says nothing about whether the application went through,
-      // because this module never learns that -- saying it did would be the
-      // exact false-certainty §5.4 spends a page forbidding.
+      // **THIS SENTENCE MUST NEVER REACH A ROW, AND SAYING SO IS NOT THE
+      // SAME AS IT BEING TRUE -- corrected by this ticket's review, which
+      // found a path that put it on a row for an application that HAD been
+      // sent.** What stood here said it was unreachable "because the switch
+      // is total rather than because something needs it". It was reachable:
+      // a database exception out of the boundary left
+      // ../applybot/worker.ts unable to tell a press from no press, and
+      // this sentence -- which points the reader at the row it is written
+      // on -- was recorded as that job's whole explanation.
+      //
+      // It is now unreachable for a reason rather than by assumption: the
+      // worker records an outcome for the press on every path including a
+      // throw, and refuses outright to fall through to a release sentence
+      // after a `"submitted"` cause. Both halves are in
+      // `holdFilledSession`. Keep this case total, keep it saying nothing
+      // about whether the application went through -- this module never
+      // learns that, and claiming it would be the exact false certainty
+      // §5.4 spends a page forbidding -- and if a row is ever seen carrying
+      // it, the defect is in the worker, not here.
       return "You pressed Submit on this application's filled page, so ApplyBot let the page go. The application's own row says what happened next.";
     case "declined":
       // THE "for you" AND THE INSTRUCTION CAME OUT (review of this ticket),

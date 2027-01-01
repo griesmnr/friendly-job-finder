@@ -354,6 +354,27 @@ describe("ApplicationPreferencesPage", () => {
         // option named.
         expect(text).toContain("That is the trade you are making");
 
+        // 2a. THE SUBMIT-TIME CHECK, AND ITS HEDGE, PINNED TOGETHER (ticket
+        // 35b79cd, and the hedge is a REVIEW FIX). The first version of
+        // this sentence claimed that her pressing Submit was "the only way
+        // past" those checks and that "nothing reached the employer at all"
+        // when ApplyBot pressed. Both were arguments for the feature rather
+        // than things anyone has measured: §5.4 forbids inferring
+        // non-delivery from an absent confirmation in terms ("nothing may
+        // be inferred from the absence of evidence in either direction"),
+        // and whether a human press in THIS browser clears a bot check is
+        // the one thing this ticket's own code comments record as unknown.
+        //
+        // So what is pinned is the measurement and the hedge, and the hedge
+        // is the half that erodes: a later copy-edit that tidies away "not
+        // something we know yet" turns a careful sentence back into a
+        // promise about somebody else's anti-fraud system.
+        expect(text).toContain("on three applications to three different employers");
+        expect(text).toContain("no confirmation ever came back");
+        expect(text).toContain("is not something we know yet");
+        expect(text).not.toContain("nothing reached the employer");
+        expect(text).not.toContain("the only way past");
+
         // 3. THE LIMITS THAT ARE STILL TRUE AND STILL MATTER (§7.4's
         // attestation, §6.3's visible CAPTCHA, §6.4's USAJOBS login wall,
         // and the write-once submit boundary from migration

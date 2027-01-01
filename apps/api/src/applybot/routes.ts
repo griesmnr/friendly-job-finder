@@ -474,6 +474,20 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
     "/applybot/held-session/submit",
     { preHandler: [requireSession] },
     async (request, reply) => {
+      // CSRF, DEFENCE IN DEPTH -- the same three lines
+      // `POST /auth/google/disconnect` already carries, on the one route in
+      // this product that cannot be undone. The session cookie is
+      // `SameSite=Lax` (../auth/config.ts), so a browser will not attach it
+      // to a cross-site POST at all and that is already the defence; this
+      // costs one header comparison against that reasoning being wrong
+      // somewhere, and leaves clients that send no such header alone.
+      // Added on this ticket's review, which noted that the irreversible
+      // route had less of this than the reversible one did.
+      if (request.headers["sec-fetch-site"] === "cross-site") {
+        return reply
+          .code(403)
+          .send({ error: "cross_site_blocked", message: "This action must start from this site." });
+      }
       const user = request.authUser as NonNullable<typeof request.authUser>;
       const result = await submitHeldSession(user.id);
       if (!result.reachable) {

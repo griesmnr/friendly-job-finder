@@ -791,7 +791,33 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
        * person who just pressed a button and is watching the page.
        */
       async submitOnUserRequest(): Promise<HeldPageSubmitOutcome> {
-        const attempt = await crossBoundaryAndSubmit(page, job, step, prepared);
+        let attempt: SubmitAttempt;
+        try {
+          attempt = await crossBoundaryAndSubmit(page, job, step, prepared);
+        } catch (err) {
+          // A THROW FROM THE BOUNDARY ITSELF -- a database exception out of
+          // `beginApplyJobSubmit` or `markApplyJobSubmitted`, not out of
+          // `step.submit`, which `crossBoundaryAndSubmit` already catches.
+          //
+          // **THIS CATCH IS A REVIEW FIX AND IT WAS NOT DECORATION.**
+          // Without it `press.outcome` stayed null, so `holdFilledSession`
+          // below could not tell a press from no press at all: it returned
+          // `held-released` with cause `"submitted"`, and `execute` then
+          // wrote that cause's sentence -- "You pressed Submit ... the
+          // application's own row says what happened next" -- ONTO THE ROW
+          // THAT SENTENCE POINTS AT, and logged "applybot filled an
+          // application that was never submitted" for one that HAD been
+          // sent. Demonstrated by fault injection with the employer's POST
+          // on the wire, so the row was lying about a real application.
+          //
+          // UNRESOLVED AND NEVER "nothing was sent": the throw may have
+          // landed on either side of the click, which is §5.4's whole
+          // point. The error travels out unchanged so
+          // `recordApplyJobError` gets the real message and the phase
+          // decides the status in SQL, exactly as for any other
+          // post-boundary stop.
+          attempt = { kind: "unresolved", error: err };
+        }
         press.outcome = attempt;
         if (attempt.kind === "submitted") {
           return { kind: "submitted" };
@@ -821,6 +847,32 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       { jobId: job.id, userId: job.userId, ...released },
       "applybot released a held application",
     );
+    if (released.cause === "submitted" && press.outcome === null) {
+      // UNREACHABLE BY CONSTRUCTION, AND GUARDED ANYWAY (review fix).
+      //
+      // MEASURED, NOT ASSUMED, and the measurement says this branch is
+      // belt-and-braces: deleting JUST this `if` leaves
+      // test/applybot-held-session-submit.test.ts green (7/7), while
+      // deleting the `catch` above it kills the boundary-threw test. So the
+      // `catch` is what does the work and this is the second lock. Same
+      // posture -- and the same honesty about it -- as the deliberately
+      // redundant `abort.abort()` in ./routes.ts's stream `finally`.
+      // It stays because a `held-released` sentence written after a press
+      // is the worst lie this feature can tell, and because the next person
+      // to add an `await` inside the callback above has no other tripwire.
+      // `"submitted"` is released by exactly one thing -- a press settling
+      // -- and the callback above now records an outcome on every path
+      // including a throw. So reaching here would mean the registry
+      // released with that cause without the press having run, and the one
+      // thing that must NOT then happen is falling through to the
+      // `held-released` sentence below, which says the page was let go
+      // unsubmitted. A press happened; what it did is unknown; that is
+      // §5.4's default and the sentence for it already exists.
+      throw new ApplySubmitBoundaryError(
+        `applybot job ${job.id}: Submit was pressed on its held page and this worker did not record what the press did`,
+        UNKNOWN_SUBMIT_REASON,
+      );
+    }
     if (press.outcome !== null) {
       // SHE PRESSED IT, so this job's ending is the submit's and not the
       // hold's: `held-released` means "filled and never submitted", and

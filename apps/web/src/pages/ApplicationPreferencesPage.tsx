@@ -580,10 +580,11 @@ export default function ApplicationPreferencesPage() {
                 to know in advance whether a given visit will get flagged. If one is flagged, a real
                 employer may treat that application differently from everyone else's. That is the
                 trade you are making when you ask ApplyBot to fill a form for you; prepping avoids
-                it, because nothing is ever typed into the page. Pressing Submit yourself is also
-                the only way past the checks some sites run at the exact moment an application is
-                sent -- we have measured three, on three different employers, where nothing reached
-                the employer at all when ApplyBot pressed it.
+                it, because nothing is ever typed into the page. Some sites only run that check at
+                the moment an application is sent: on three applications to three different
+                employers, a bot check ran the instant ApplyBot pressed Submit and no confirmation
+                ever came back. Whether a person pressing Submit in this browser gets past that
+                check is not something we know yet.
               </p>
               <p>
                 <strong className="text-foreground">
