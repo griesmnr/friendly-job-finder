@@ -96,13 +96,46 @@ function restorePostgresEnv(): void {
  * in the file (51 migrations). `query_timeout` is a per-query bound, not
  * a total-runtime one, so `MIGRATION_CLIENT_QUERY_TIMEOUT_MS` only needs
  * to cover one migration statement at a time, not all 51 together.
+ *
+ * On the error shape: a QUERY that hits `query_timeout` rejects with a
+ * plain `Error` ("Query read timeout") whose stack names this file's own
+ * calling line -- diagnosable, but not a pg `DatabaseError` and carries no
+ * SQLSTATE. A CONNECT that hits `connectionTimeoutMillis` rejects with no
+ * userland stack frame at all, only `pg/lib/client.js` and timer
+ * internals -- diagnosable by its message and by which bound fired, not by
+ * a line in this file. Measured by `opus`'s review of this ticket's first
+ * pass, which also found the review-fix's own comments overclaiming "a
+ * named pg error" for both paths; corrected here.
+ *
+ * On the SIZE of the query bound: `opus`'s review measured 96 samples
+ * under 12-way concurrent create+migrate+drop churn against
+ * `postgres-test`. `CREATE DATABASE` worst 517ms; `runner()`'s entire
+ * 51-migration run worst 2,252ms; **`DROP DATABASE ... WITH (FORCE)` worst
+ * 6,641ms** -- driven by checkpoint/fsync pressure from the suite's own
+ * write churn, NOT lock waiting (ruled out directly: FORCE-drop against an
+ * idle held connection took 114ms, a busy one 145ms, none 15ms). A 10s
+ * bound on that DROP was only a 1.5x margin and reddened a real full-suite
+ * gate twice, reproducibly, with every one of the suite's 4,023 tests
+ * passing -- the exact "hook timed out, nothing failed" shape this ticket
+ * exists to remove, just moved to a tighter trigger. `ADMIN_CLIENT_DROP_
+ * QUERY_TIMEOUT_MS` below is deliberately separate from the CREATE bound
+ * (whose own measured worst, 517ms, needed no change) so raising it does
+ * not also loosen `beforeAll`'s worst-case sum (see that hook's own
+ * comment for the arithmetic).
  */
 const ADMIN_CLIENT_CONNECT_TIMEOUT_MS = 10_000;
-/** Bounds the admin `query()` calls themselves (CREATE/DROP DATABASE) --
- * see the ticket b07880c note above: a connect can succeed and the query
- * still hang on a saturated cluster, and `connectionTimeoutMillis` alone
- * does not cover that. */
-const ADMIN_CLIENT_QUERY_TIMEOUT_MS = 10_000;
+/** Bounds the `CREATE DATABASE` query in `beforeAll`. Measured worst case
+ * under 12-way DDL churn: 517ms (19x margin at this bound) -- kept tight
+ * deliberately, see `beforeAll`'s own comment for why its worst-case SUM
+ * needs every constituent bound to stay small. */
+const ADMIN_CLIENT_CREATE_QUERY_TIMEOUT_MS = 10_000;
+/** Bounds the `DROP DATABASE ... WITH (FORCE)` query in `afterAll`.
+ * Raised from 10_000 to 25_000 by `opus`'s review of this ticket (see the
+ * doc comment above): measured worst case under 12-way DDL churn was
+ * 6,641ms, a 1.5x margin at 10s that reddened a real gate twice. 25_000 is
+ * ~3.8x that worst case and sits inside `afterAll`'s own (also widened)
+ * hook timeout -- see that hook's comment for the sum. */
+const ADMIN_CLIENT_DROP_QUERY_TIMEOUT_MS = 25_000;
 /** Bounds `runner()`'s own internal `Client`'s `connect()` -- same
  * reasoning and same value as `ADMIN_CLIENT_CONNECT_TIMEOUT_MS`, kept as a
  * separate constant because the two clients serve different purposes and
@@ -110,12 +143,15 @@ const ADMIN_CLIENT_QUERY_TIMEOUT_MS = 10_000;
  * constant reused by coincidence. */
 const MIGRATION_CLIENT_CONNECT_TIMEOUT_MS = 10_000;
 /** Bounds each individual migration statement `runner()` issues. Wider
- * than `ADMIN_CLIENT_QUERY_TIMEOUT_MS` because a migration can run a real
+ * than the admin query bounds because a migration can run a real
  * DDL/backfill statement, not just CREATE/DROP DATABASE -- but this is
  * still a PER-QUERY bound (pg's `query_timeout` resets on every query, it
  * does not accumulate across the 51 migrations applied in one
- * `singleTransaction` run), so it does not need to cover the whole phase
- * at once the way the `beforeAll` hook timeout below does. */
+ * `singleTransaction` run): a single hanging query rejects the whole
+ * `runner()` call at this bound, it does not wait for this bound 51 times
+ * over. Measured worst case for the ENTIRE 51-migration run under 12-way
+ * churn: 2,252ms, so even the full run finishing legitimately slowly
+ * leaves this bound more than 9x of margin. */
 const MIGRATION_CLIENT_QUERY_TIMEOUT_MS = 20_000;
 
 describe("GET /health migrationDrift against the suite's own (fully current) database (ticket 9e93d4b)", () => {
@@ -153,6 +189,19 @@ describe("GET /health migrationDrift against a real database left one migration 
   const appliedCount = allNames.length - 1;
   const expectedMissing = allNames[allNames.length - 1];
 
+  // Hook timeout, widened from 30_000 by `opus`'s review of this ticket.
+  // WORST-CASE SUM if every bounded step below independently hung to its
+  // own limit before finally resolving (the failure-mode arithmetic the
+  // review asked for, not the happy-path runtime): admin connect
+  // (ADMIN_CLIENT_CONNECT_TIMEOUT_MS, 10s) + admin CREATE query
+  // (ADMIN_CLIENT_CREATE_QUERY_TIMEOUT_MS, 10s) + runner connect
+  // (MIGRATION_CLIENT_CONNECT_TIMEOUT_MS, 10s) + one hanging migration
+  // query (MIGRATION_CLIENT_QUERY_TIMEOUT_MS, 20s) = 50s. At the OLD
+  // 30_000 hook timeout that sum exceeds the hook itself, so a genuine
+  // worst-case hang could still surface as a bare "Hook timed out in
+  // 30000ms" with no named error underneath it -- the exact failure mode
+  // this ticket exists to remove, reintroduced by an unchecked sum. 60_000
+  // sits 10s above the 50s worst case.
   beforeAll(async () => {
     expect(appliedCount).toBeGreaterThan(0);
 
@@ -160,15 +209,17 @@ describe("GET /health migrationDrift against a real database left one migration 
     // existing, reachable database is required to issue CREATE DATABASE
     // at all) purely as an admin connection -- nothing is read or written
     // in it. Bounded on both connect AND query (see the constants' own
-    // doc comments above) so a contended machine produces a fast, named
-    // pg error instead of hanging until vitest's own hook timeout fires.
-    // `connect()` is inside the `try` (ticket b07880c review nit) so a
-    // connect failure still reaches `finally` -- `admin.end()` is safe to
-    // call on a client that never connected.
+    // doc comments above): a query timeout is a plain Error whose stack
+    // names this file's calling line; a connect timeout has no userland
+    // frame at all. Either way it surfaces well before vitest's own hook
+    // timeout, instead of hanging silently. `connect()` is inside the
+    // `try` (ticket b07880c review nit) so a connect failure still reaches
+    // `finally` -- `admin.end()` is safe to call on a client that never
+    // connected.
     const admin = new Client({
       ...readPostgresConfig(),
       connectionTimeoutMillis: ADMIN_CLIENT_CONNECT_TIMEOUT_MS,
-      query_timeout: ADMIN_CLIENT_QUERY_TIMEOUT_MS,
+      query_timeout: ADMIN_CLIENT_CREATE_QUERY_TIMEOUT_MS,
     });
     try {
       await admin.connect();
@@ -180,8 +231,9 @@ describe("GET /health migrationDrift against a real database left one migration 
     // node-pg-migrate builds its OWN Client from this object (ticket
     // b07880c) -- bounded the same way as the admin client above, so an
     // unroutable/saturated cluster fails this, the longest step in the
-    // file (51 migrations), with a named pg error well inside the 30s
-    // hook timeout rather than exhausting it silently.
+    // file (51 migrations), with a fast, named error (query path names
+    // the line; connect path does not) well inside the hook timeout
+    // rather than exhausting it silently.
     await runner({
       databaseUrl: {
         ...readPostgresConfig(),
@@ -196,7 +248,7 @@ describe("GET /health migrationDrift against a real database left one migration 
       singleTransaction: true,
       verbose: false,
     });
-  }, 30_000);
+  }, 60_000);
 
   beforeEach(async () => {
     // getPool() (src/db/client.ts) caches its Pool process-wide, built
@@ -219,11 +271,18 @@ describe("GET /health migrationDrift against a real database left one migration 
     restorePostgresEnv();
   });
 
+  // Hook timeout, widened from 30_000 by `opus`'s review of this ticket.
+  // WORST-CASE SUM: admin connect (ADMIN_CLIENT_CONNECT_TIMEOUT_MS, 10s) +
+  // the DROP query (ADMIN_CLIENT_DROP_QUERY_TIMEOUT_MS, 25s) = 35s. At the
+  // OLD 30_000 hook timeout that sum exceeds the hook itself -- raising
+  // the query bound alone (per the review's own measurement of real DROP
+  // latency under churn) would have made this hook's own nesting
+  // incorrect. 40_000 sits 5s above the 35s worst case.
   afterAll(async () => {
     const admin = new Client({
       ...readPostgresConfig(),
       connectionTimeoutMillis: ADMIN_CLIENT_CONNECT_TIMEOUT_MS,
-      query_timeout: ADMIN_CLIENT_QUERY_TIMEOUT_MS,
+      query_timeout: ADMIN_CLIENT_DROP_QUERY_TIMEOUT_MS,
     });
     try {
       await admin.connect();
@@ -231,7 +290,7 @@ describe("GET /health migrationDrift against a real database left one migration 
     } finally {
       await admin.end();
     }
-  }, 30_000);
+  }, 40_000);
 
   it("names the one migration this real database is missing", async () => {
     process.env.POSTGRES_DB = THROWAWAY_DB;
@@ -258,6 +317,12 @@ describe("GET /health migrationDrift against a real database left one migration 
     // `it`'s own 3rd-arg timeout is what actually applies here, unlike
     // `vi.setConfig`, which `35b79cd`'s sibling measured to be a no-op
     // once collection has already fixed a test's timeout.
+    //
+    // WORST-CASE SUM for the 3rd-arg timeout below (`opus`'s review):
+    // runner connect (MIGRATION_CLIENT_CONNECT_TIMEOUT_MS, 10s) + one
+    // hanging migration query (MIGRATION_CLIENT_QUERY_TIMEOUT_MS, 20s) =
+    // 30s, consumed before `buildApp`/`app.inject` even run. The original
+    // 30_000 left zero room for them in the worst case; 40_000 leaves 10s.
     await runner({
       databaseUrl: {
         ...readPostgresConfig(),
@@ -280,7 +345,7 @@ describe("GET /health migrationDrift against a real database left one migration 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ status: "ok", database: "ok", migrationDrift: [] });
     await app.close();
-  }, 30_000);
+  }, 40_000);
 });
 
 describe("GET /health migrationDrift when the database cannot be reached at all (ticket 9e93d4b)", () => {
