@@ -8,8 +8,11 @@ import {
   enqueueApplyJob,
   findActiveApplyBotJobsForApplications,
   findApplyJob,
+  findLastApplyBotOutcomesForApplications,
   listApplyJobsNeedingInputForUser,
   markApplyJobFilling,
+  markApplyJobSubmitted,
+  markApplyJobSucceeded,
   pauseApplyJobForQuestions,
   recordApplyJobError,
 } from "../src/applybot/jobs.js";
@@ -2572,6 +2575,358 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     for (const status of ["succeeded", "failed", "cancelled"]) {
       expect(indexdef).not.toMatch(quoted(status));
     }
+  });
+});
+
+/**
+ * GET /applications' `lastApplyBotOutcome` (ticket 843d8d9).
+ *
+ * THE DEFECT THIS PINS. A `failed` job's `error` was rendered nowhere in the
+ * app, because it is in none of the three populations anything read:
+ * `/applybot/jobs/needs-input` filters to paused PRE_SUBMIT_PHASES jobs,
+ * `/applybot/jobs/queue` counts only `queued`/`running`, and
+ * `activeApplyBotJob` (the describe above) is scoped to ACTIVE_STATUSES.
+ * `applybot_jobs_error_explains_status` guarantees every `failed` row HAS a
+ * sentence, and the sentence had no reader. Nicole lost two evenings to it.
+ *
+ * SAME FIXTURE DISCIPLINE AS THE DESCRIBE ABOVE, and for the same reason:
+ * every job here is driven through the REAL transitions (enqueue -> claim ->
+ * fill -> submit -> succeed/error), never by writing an `applybot_jobs` row
+ * by hand. That matters more here than anywhere, because the distinction
+ * this field draws is `submit_attempted_at IS NULL` -- a write-once column
+ * CHECK-tied to the phase. A hand-written row could hold a combination the
+ * schema forbids, and this file would then be pinning a state production
+ * cannot reach.
+ *
+ * Company/role strings and error sentences are invented. Nicole's own rows
+ * carry real employers and are never touched by a test.
+ */
+describe("GET /applications -- lastApplyBotOutcome (ticket 843d8d9)", () => {
+  type WireOutcome = {
+    kind: string;
+    error: string | null;
+    finishedAt: string | null;
+  } | null;
+
+  async function readOutcome(
+    app: ReturnType<typeof buildApp>,
+    token: string,
+    applicationId: string,
+  ): Promise<{ lastApplyBotOutcome: WireOutcome; activeApplyBotJob: unknown }> {
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{
+        id: string;
+        lastApplyBotOutcome: WireOutcome;
+        activeApplyBotJob: unknown;
+      }>;
+    };
+    const found = body.applications.find((a) => a.id === applicationId);
+    if (found === undefined) throw new Error("expected the fixture's application in the response");
+    return found;
+  }
+
+  /** enqueue -> claim -> `running`, returning the worker's lease. */
+  async function runFor(
+    userId: string,
+    applicationId: string,
+  ): Promise<{ id: string; leaseId: string }> {
+    const enqueued = await enqueueApplyJob(userId, applicationId, "user");
+    if (enqueued.kind !== "enqueued") throw new Error(`expected enqueued, got ${enqueued.kind}`);
+    const claimed = await claimNextApplyJob();
+    if (claimed === null || claimed.id !== enqueued.job.id) {
+      throw new Error("expected to claim the fixture's own job");
+    }
+    return { id: enqueued.job.id, leaseId: claimed.leaseId };
+  }
+
+  const NAVIGATED = { finalUrl: "https://example.test/apply", pageTitle: "Apply", httpStatus: 200 };
+
+  /**
+   * THE SENTENCE THE WHOLE TICKET IS ABOUT, in the shape ApplyBot really
+   * writes one: a read-back mismatch that names the field and says it
+   * stopped short of submitting. Invented, and deliberately long enough
+   * that a truncating or summarising response would fail the equality
+   * assertion rather than a substring one.
+   */
+  const FAILED_SENTENCE =
+    "ApplyBot checked what it typed and found something different in Preferred pronouns: " +
+    "the box holds 4 character(s) and ApplyBot typed 11. It stopped before submitting.";
+
+  it("FAILED: the row carries the job's own sentence, byte for byte", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-failed@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Northwind Logistics",
+      role: "Platform Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    // Pre-submit, so recordApplyJobError's own CASE writes `failed` rather
+    // than `needs_human` -- which is also why a `failed` row provably never
+    // crossed the submit boundary.
+    await recordApplyJobError(job.id, job.leaseId, FAILED_SENTENCE);
+
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome?.kind).toBe("failed");
+    // EQUALITY, not containment: the acceptance criterion is that the
+    // sentence arrives intact, and a response that truncated, summarised or
+    // replaced it would pass a substring check.
+    expect(row.lastApplyBotOutcome?.error).toBe(FAILED_SENTENCE);
+    expect(row.lastApplyBotOutcome?.finishedAt).toEqual(expect.any(String));
+
+    // And the row is still re-enqueueable: `failed` is outside
+    // applybot_jobs_one_active_per_application, so nothing here resurrects
+    // the row as blocked. The notice is information, not a job state.
+    expect(row.activeApplyBotJob).toBeNull();
+  });
+
+  it("SUCCEEDED WITHOUT SUBMITTING: reported as its own kind, with no error", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-prepared@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Cascade Analytics",
+      role: "Data Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    // The `prep_only` shape: the job runs to completion having never
+    // reached beginApplyJobSubmit, so `submit_attempted_at` stays NULL and
+    // the phase stays pre-submit. This is the one Nicole hit most recently
+    // -- a form read, nothing typed, reported as success.
+    if (!(await markApplyJobSucceeded(job.id, job.leaseId, NAVIGATED))) {
+      throw new Error("expected to mark the fixture's job succeeded");
+    }
+
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome?.kind).toBe("succeeded-without-submitting");
+    expect(row.lastApplyBotOutcome?.error).toBeNull();
+
+    // THE SIGNAL, asserted at the source rather than inferred from the wire:
+    // the row really does carry a NULL submit_attempted_at, which is what
+    // makes "nothing was sent to the employer" a database fact rather than
+    // a guess about what the worker did.
+    const stored = await findApplyJob(job.id);
+    expect(stored?.submitAttemptedAt).toBeNull();
+  });
+
+  it("SUCCEEDED HAVING SUBMITTED: reports nothing, because there is nothing to correct", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-submitted@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Ridgeline Robotics",
+      role: "Controls Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    if (!(await markApplyJobFilling(job.id, job.leaseId))) {
+      throw new Error("expected to mark filling");
+    }
+    if (!(await beginApplyJobSubmit(job.id, job.leaseId))) {
+      throw new Error("expected to cross the submit boundary");
+    }
+    if (!(await markApplyJobSubmitted(job.id, job.leaseId))) {
+      throw new Error("expected to mark submitted");
+    }
+    if (!(await markApplyJobSucceeded(job.id, job.leaseId, NAVIGATED))) {
+      throw new Error("expected to mark succeeded");
+    }
+
+    // THE DISCRIMINATOR. Same status as the test above -- `succeeded` --
+    // and the opposite answer, because this one crossed the boundary. If
+    // this and the previous test ever agree, the field has stopped telling
+    // a submitted application apart from one that was never sent, which is
+    // the entire second half of the confusion.
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome).toBeNull();
+    const stored = await findApplyJob(job.id);
+    expect(stored?.submitAttemptedAt).toEqual(expect.any(Date));
+  });
+
+  it("STOPPED AT THE SUBMIT BOUNDARY: reports nothing -- 8d6db9b's state is untouched", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-boundary@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Harbor Point Systems",
+      role: "Reliability Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    if (!(await markApplyJobFilling(job.id, job.leaseId))) {
+      throw new Error("expected to mark filling");
+    }
+    if (!(await beginApplyJobSubmit(job.id, job.leaseId))) {
+      throw new Error("expected to cross the submit boundary");
+    }
+    await recordApplyJobError(job.id, job.leaseId, "chromium crashed mid-submit");
+
+    // Past the boundary, recordApplyJobError writes `needs_human`, NOT
+    // `failed` -- so this field excludes it by its status filter alone.
+    // That exclusion is Nicole's decision, not an oversight: she left a
+    // post-submit-boundary row offering nothing, because "nobody may decide
+    // on the user's behalf whether a job that may have submitted becomes
+    // requeueable", and the one thing this surface says -- that nothing was
+    // sent -- is precisely what that state cannot honestly claim.
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome).toBeNull();
+    // And the row still reports the state it already reported, so this
+    // ticket has neither hidden nor duplicated 8d6db9b's subject.
+    expect(row.activeApplyBotJob).toEqual({ status: "needs_human", pastSubmitBoundary: true });
+  });
+
+  it("PAUSED PRE-SUBMIT: reports nothing -- that job has a card of its own", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-paused@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Meridian Foods",
+      role: "Supply Analyst",
+    });
+    const job = await runFor(user.id, application.id);
+    const paused = await pauseApplyJobForQuestions(job.id, job.leaseId, "stuck", [
+      { questionText: "What is your desired salary?", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+
+    // A pause is answerable and already has its own card in "Needs your
+    // input". Reporting it here too would be a second, actionless copy of
+    // something the user can actually resolve.
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome).toBeNull();
+  });
+
+  it("QUEUED and RUNNING: report nothing, because the run has not finished", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-active@example.com");
+    const token = await signInAs(user.id);
+    const queued = await createApplication({
+      userId: user.id,
+      company: "Atlas Freight",
+      role: "Backend Engineer",
+    });
+    const running = await createApplication({
+      userId: user.id,
+      company: "Beacon Health",
+      role: "Integrations Engineer",
+    });
+    // Claim first, so the remaining enqueue is the one left `queued`.
+    await runFor(user.id, running.id);
+    const stillQueued = await enqueueApplyJob(user.id, queued.id, "user");
+    if (stillQueued.kind !== "enqueued") throw new Error("expected enqueued");
+
+    expect((await readOutcome(app, token, queued.id)).lastApplyBotOutcome).toBeNull();
+    expect((await readOutcome(app, token, running.id)).lastApplyBotOutcome).toBeNull();
+  });
+
+  it("CANCELLED: reports nothing -- the user stopped it themselves", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-cancelled@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Solstice Media",
+      role: "Frontend Engineer",
+    });
+    const job = await runFor(user.id, application.id);
+    const paused = await pauseApplyJobForQuestions(job.id, job.leaseId, "stuck", [
+      { questionText: "Q", controlKind: "text", kind: "field" },
+    ]);
+    if (paused !== "paused") throw new Error(`expected to pause, got ${paused}`);
+    const abandoned = await abandonApplyJob(user.id, job.id);
+    if (abandoned.kind !== "abandoned") {
+      throw new Error(`expected abandoned, got ${abandoned.kind}`);
+    }
+
+    // The user's own decision to stop needs no explanation read back to
+    // them. `cancelled` is also not required to carry an `error` at all
+    // (migration 1799200000000 left applybot_jobs_error_explains_status
+    // alone on purpose), so there may be no sentence to show.
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome).toBeNull();
+  });
+
+  it("THE LATEST RUN ONLY: a new attempt clears the previous failure", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-latest@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Lakeside Instruments",
+      role: "Firmware Engineer",
+    });
+    const failed = await runFor(user.id, application.id);
+    await recordApplyJobError(failed.id, failed.leaseId, FAILED_SENTENCE);
+
+    // Proven to be reported first, so the clearing below is a real
+    // transition and not a test that never saw the sentence at all.
+    expect((await readOutcome(app, token, application.id)).lastApplyBotOutcome?.error).toBe(
+      FAILED_SENTENCE,
+    );
+
+    // `failed` is terminal and outside the one-active-per-application
+    // index, so the user can press the button again -- and the moment they
+    // do, the stale explanation is no longer this application's news. This
+    // self-clearing is why the notice needs no dismiss control.
+    const again = await enqueueApplyJob(user.id, application.id, "user");
+    if (again.kind !== "enqueued") throw new Error(`expected enqueued, got ${again.kind}`);
+
+    const row = await readOutcome(app, token, application.id);
+    expect(row.lastApplyBotOutcome).toBeNull();
+    expect(row.activeApplyBotJob).toEqual({ status: "queued", pastSubmitBoundary: false });
+  });
+
+  it("NO JOB AT ALL: reports nothing", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-none@example.com");
+    const token = await signInAs(user.id);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Periwinkle Press",
+      role: "Editor",
+    });
+
+    expect((await readOutcome(app, token, application.id)).lastApplyBotOutcome).toBeNull();
+  });
+
+  it("is scoped to the owner: a stranger cannot read another user's failure sentence", async () => {
+    const mine = await createUser("last-outcome-mine@example.com");
+    const theirs = await createUser("last-outcome-theirs@example.com");
+    const theirApplication = await createApplication({
+      userId: theirs.id,
+      company: "Someone Else Co",
+      role: "Engineer",
+    });
+    const job = await runFor(theirs.id, theirApplication.id);
+    await recordApplyJobError(job.id, job.leaseId, FAILED_SENTENCE);
+
+    // Same defence-in-depth posture the sibling read is pinned for: the
+    // error sentence can name a form field and an employer, so reading it
+    // for someone else's application must come back empty rather than
+    // merely be filtered out one layer up.
+    const asOwner = await findLastApplyBotOutcomesForApplications(theirs.id, [theirApplication.id]);
+    expect(asOwner.get(theirApplication.id)?.error).toBe(FAILED_SENTENCE);
+
+    const asStranger = await findLastApplyBotOutcomesForApplications(mine.id, [
+      theirApplication.id,
+    ]);
+    expect(asStranger.size).toBe(0);
+  });
+
+  it("asks for nothing when given no applications", async () => {
+    // The early return that keeps a page with zero rows from issuing a
+    // query with an empty array -- same shape as the sibling read's.
+    const user = await createUser("last-outcome-empty@example.com");
+    expect((await findLastApplyBotOutcomesForApplications(user.id, [])).size).toBe(0);
   });
 });
 
