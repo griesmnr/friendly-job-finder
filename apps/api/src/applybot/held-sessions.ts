@@ -246,15 +246,37 @@ export interface HeldPageReader {
    * the same protocol that carries these frames carries
    * `Input.dispatchMouseEvent`.
    *
+   * FRAMES FOLLOW REPAINTS, NOT A CLOCK, which is the property Nicole's
+   * "it should look continuous, not like a slideshow" rests on. Measured
+   * here before any of this was written, and re-measured independently by
+   * this ticket's review: **3 seconds of an idle page produced 0 frames**;
+   * one text change produced 1; filling an input produced 4; a 2-second
+   * animation at 16ms produced ~106 (≈53fps); `Page.stopScreencast`
+   * produced 0 more.
+   *
+   * AND `Page.startScreencast` EMITS EXACTLY ONE FRAME WITH NO REPAINT AT
+   * ALL. That single frame is why the panel is not blank on a filled form
+   * waiting for a human: such a page repaints never, so without the initial
+   * frame there would be nothing to show until something happened to change,
+   * which on that page is possibly never.
+   *
    * BACK-PRESSURE IS THE REASON `onFrame` MAY RETURN A PROMISE, and it is
-   * not decoration. Chromium will not send the next screencast frame until
-   * the previous one is acknowledged, and this method acknowledges a frame
-   * only AFTER `onFrame` has resolved -- measured, not assumed: with the ack
-   * withheld, a page repainting 60 times a second produced **3 frames and
-   * then stopped**, and resumed only once acks flowed again. So a viewer on
-   * a slow connection slows the camera rather than filling this process's
-   * memory with frames nobody has read. A dense 1280x800 form measured
-   * ~62KB of base64 per frame, which is what makes that property matter.
+   * not decoration -- it is the whole reason the push transport was rejected
+   * (see ../applybot/worker-control.ts). Chromium will not send the next
+   * screencast frame until the previous one is acknowledged, and this method
+   * acknowledges a frame only AFTER `onFrame` has resolved -- measured, not
+   * assumed: with the ack withheld, a page repainting 60 times a second
+   * produced **3 frames and then stopped**, and delivered ~90 once acks
+   * flowed again. So a viewer on a slow connection slows the camera rather
+   * than filling this process's memory with frames nobody has read.
+   *
+   * WHAT THAT IS WORTH, measured by the review against a raw-socket viewer
+   * paused for 6 seconds while the page repainted ~375 times: **62 frames
+   * delivered, one ack pending, Chromium held** -- against **347 frames and
+   * 16MB of worker heap** with the ack moved ahead of the write. A dense
+   * 1280x800 form is ~58KB of base64 per frame, which is where the 16MB came
+   * from. `test/applybot-held-session-stream.test.ts` pins this with a
+   * paused socket and a delivered-frame ceiling.
    *
    * AT MOST ONE SCREENCAST PER SESSION, and a second call REPLACES the
    * first rather than being refused. A refusal reads as the safer choice and

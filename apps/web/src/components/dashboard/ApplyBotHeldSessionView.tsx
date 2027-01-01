@@ -167,6 +167,24 @@ export function ApplyBotHeldSessionView({
         // a hiccup. Same posture as the queue strip's failed-read branch.
         return;
       }
+      if (result.data.held === null && !result.data.workerReachable) {
+        // NEITHER IS A WORKER THAT DID NOT ANSWER, and this branch is a
+        // review fix for a real bug rather than a precaution. A 200 carrying
+        // `workerReachable: false` used to fall through to `setHeld(null)`,
+        // which unmounted the panel and closed her EventSource mid-watch --
+        // measured: one unreachable answer killed an open stream. The answer
+        // is easy to provoke, not exotic: `lookupHeldSession` times out after
+        // two seconds, and the worker's reply awaits `page.title()` against a
+        // real employer page while Chromium is encoding frames at ~50fps.
+        //
+        // So an unreachable worker holds whatever is on screen, exactly as
+        // the comment above promises. If the stream itself is really gone,
+        // its own error path says so ("lost"), which is a truer sentence than
+        // a panel that vanishes; and a hold that has genuinely ended still
+        // clears, either on the next reachable answer or when the queue says
+        // nothing is running (see `hasRunningJob`).
+        return;
+      }
       setHeld(result.data.held);
     }
     void poll();

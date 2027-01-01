@@ -349,9 +349,18 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
   // is the only user id that reaches the worker. There is deliberately no
   // `:jobId` in either URL: a job id in the path would be a thing to tamper
   // with, and there is nothing it could buy, since at most one session can
-  // be held for a user at a time. The worker then re-checks the id against
-  // its own registry (../applybot/worker-control.ts), so a scoping mistake
-  // here does not leak frames on its own.
+  // be held for a user at a time.
+  //
+  // AND THERE IS NO SECOND OPINION ON IDENTITY ANYWHERE, so these two lines
+  // are load-bearing on their own -- corrected by this ticket's review,
+  // which found the claim that stood here ("the worker then re-checks the id
+  // against its own registry, so a scoping mistake here does not leak frames
+  // on its own") to be FALSE. The worker checks that the id it is given OWNS
+  // a held session; it cannot check that the id IS the caller, because it
+  // has no session table. So passing a client-supplied id from here would
+  // leak another user's frames and nothing downstream would catch it -- which
+  // is precisely what mutants M2 and M3 do, and why they are in the
+  // acceptance criteria.
   //
   // WHAT THE FRAMES ARE: her name, her address and her typed answers,
   // rendered on a real employer's page. That is why the scoping is asserted

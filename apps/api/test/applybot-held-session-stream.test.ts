@@ -1,4 +1,6 @@
 import { createServer } from "node:http";
+import { connect } from "node:net";
+import { networkInterfaces } from "node:os";
 import type { Browser, Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
@@ -531,7 +533,7 @@ describe("HeldPageReader.screencast, against a real page nobody closes", () => {
 const STREAMED_FORM = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Apply -- Streamed Open</title>
 <style>html,body{margin:0;background:#ffffff;font:16px sans-serif}
-#band{height:600px;background:#ffffff}</style></head>
+#band{height:600px;background:#ffffff;overflow:hidden;font:9px monospace;word-break:break-all}</style></head>
 <body><div id="band" data-state="light"></div>
 <h1 id="heading">Application for Staff Engineer</h1>
 <form id="application-form" method="POST" action="/apply">
@@ -540,19 +542,38 @@ const STREAMED_FORM = `<!doctype html><html lang="en"><head><meta charset="utf-8
   <button type="submit">Submit application</button>
 </form>
 <script>
+var flicker = null;
 setInterval(async () => {
   const response = await fetch("/paint");
   const next = await response.text();
   const band = document.getElementById("band");
-  if (band.dataset.state !== next) {
-    band.dataset.state = next;
-    band.style.background = next === "dark" ? "#000000" : "#ffffff";
+  if (band.dataset.state === next) return;
+  band.dataset.state = next;
+  if (flicker !== null) { clearInterval(flicker); flicker = null; }
+  if (next === "flicker") {
+    // Repaint as fast as the compositor will go, AND make each frame
+    // expensive to compress: a flat colour block is a ~10KB JPEG, so a flat
+    // flicker fits hundreds of frames into the socket buffers and measures
+    // nothing. Dense changing text is what a real form's frame looks like to
+    // the encoder (~58KB measured), and it is what makes a stalled socket
+    // actually stall.
+    let n = 0;
+    flicker = setInterval(() => {
+      let noise = "";
+      for (let i = 0; i < 2400; i++) {
+        noise += String.fromCharCode(33 + ((i * 7 + n * 13) % 90));
+      }
+      band.textContent = noise;
+      band.style.background = n++ % 2 === 0 ? "#102030" : "#e0d0c0";
+    }, 16);
+    return;
   }
+  band.style.background = next === "dark" ? "#000000" : "#ffffff";
 }, 120);
 </script></body></html>`;
 
 /** Flipped by the test; read by the held page's own poll. */
-let paintState: "light" | "dark" = "light";
+let paintState: "light" | "dark" | "flicker" = "light";
 
 function route(method: string, path: string): FixtureRoute {
   if (method === "GET" && path === "/posting") {
@@ -977,6 +998,151 @@ describe("streaming a held session to the dashboard, watch-only", () => {
     expect(finished?.error ?? "").toContain("Nothing was sent to the employer");
     expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
   }, 180_000);
+
+  it("listens on loopback only, by default, and cannot be reached over this container's own network interface", async () => {
+    // R3 FROM THE REVIEW. The loopback binding is one of the three things
+    // worker-control.ts's header offers as the security story, and changing
+    // the default to `0.0.0.0` left the entire suite green -- one silent edit
+    // from serving a filled application form's pixels on a network
+    // interface. Pinned two ways, neither of which is an echo of the
+    // constant: the address is read back off the LISTENING SOCKET, and a
+    // request over this container's real interface must be refused.
+    //
+    // `APPLYBOT_WORKER_CONTROL_HOST` can still widen it deliberately; that is
+    // configuration, documented in .env.example. The DEFAULT is what this
+    // pins.
+    const worker = startWorker(120_000);
+    const { user } = await holdAJob(worker);
+    const surface = await startControl(worker);
+
+    expect(surface.boundAddress).toBe("127.0.0.1");
+
+    const external = Object.values(networkInterfaces())
+      .flatMap((entries) => entries ?? [])
+      .find((entry) => entry.family === "IPv4" && !entry.internal);
+    if (external === undefined) {
+      throw new Error("this container has no non-loopback IPv4 interface to test against");
+    }
+    // Control first: the same request over loopback works, so a refusal
+    // below is the binding and not a broken request.
+    const loopback = await fetch(
+      `http://127.0.0.1:${surface.port}/held-session?userId=${encodeURIComponent(user.id)}`,
+      { headers: { authorization: `Bearer ${CONTROL_TOKEN}` } },
+    );
+    expect(loopback.status).toBe(200);
+
+    await expect(
+      fetch(`http://${external.address}:${surface.port}/held-session?userId=x`, {
+        headers: { authorization: `Bearer ${CONTROL_TOKEN}` },
+        signal: AbortSignal.timeout(5000),
+      }),
+    ).rejects.toThrow();
+  }, 120_000);
+
+  it("stops asking Chromium for frames while the viewer's socket is not being read", async () => {
+    // R4 FROM THE REVIEW, and the property that justifies rejecting the push
+    // transport outright (worker-control.ts's header). Acknowledging a frame
+    // BEFORE it has reached the viewer left the whole suite green, so the
+    // best architectural argument in this ticket rested on nothing.
+    //
+    // A RAW SOCKET, because no fetch-based client can simulate the thing that
+    // matters: a viewer that has stopped reading. `socket.pause()` stops
+    // draining the kernel buffer, the TCP window closes, and the worker's
+    // `write()` stops draining -- which, with the ack behind the write, stops
+    // Chromium. With the ack ahead of it, the worker keeps encoding and
+    // buffering frames in its own heap (the review measured 347 frames and
+    // 16MB against 62 frames and one pending ack).
+    const worker = startWorker(120_000);
+    const { user } = await holdAJob(worker);
+    const surface = await startControl(worker);
+
+    const socket = connect(surface.port, "127.0.0.1");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("error", reject);
+      });
+      const chunks: Buffer[] = [];
+      socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+      const countFrames = (): number =>
+        Buffer.concat(chunks).toString("utf8").split("event: frame").length - 1;
+      socket.write(
+        `GET /held-session/screencast?userId=${encodeURIComponent(user.id)} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1\r\n` +
+          `Authorization: Bearer ${CONTROL_TOKEN}\r\n` +
+          `Accept: text/event-stream\r\n\r\n`,
+      );
+      await waitFor(
+        () => countFrames() >= 1,
+        () => "the raw viewer never got a frame, so this test measures nothing",
+      );
+      expect(surface.activeScreencasts()).toBe(1);
+
+      // SHE STOPS READING, and the page keeps repainting as fast as the
+      // compositor will go.
+      socket.pause();
+      paintState = "flicker";
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+
+      // Everything the worker managed to push lands once reading resumes.
+      socket.resume();
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const delivered = countFrames();
+
+      // THE CEILING, chosen from both measurements rather than from one.
+      // Same command, same machine, same 4-second window, measured while
+      // writing this test: **94 frames with the ack behind the write, 270
+      // with `await onFrame(...)` changed to `void onFrame(...)`** -- 270
+      // being essentially the unthrottled rate (~4s of 16ms repainting).
+      // 180 sits clear of both.
+      //
+      // The first attempt at this test used a FLAT colour flicker and
+      // measured 190 with the real code, which would have pinned nothing:
+      // a flat 1280x800 JPEG is tiny, so hundreds of frames fit in the
+      // socket buffers before anything stalls. The dense changing text the
+      // fixture now paints is what makes a stalled socket stall, and it is
+      // also what a real form's frame costs the encoder.
+      expect(delivered).toBeGreaterThanOrEqual(1);
+      expect(delivered).toBeLessThan(180);
+    } finally {
+      paintState = "light";
+      socket.destroy();
+      await waitFor(
+        () => surface.activeScreencasts() === 0,
+        () => "the screencast outlived the raw viewer",
+        10_000,
+      );
+    }
+  }, 180_000);
+
+  it("counts no screencast for a viewer who leaves before the stream begins", async () => {
+    // The review's early-disconnect finding: the close listeners used to be
+    // attached AFTER `await summarise()`, which reads `page.title()` off a
+    // real employer page, so a viewer who left inside that window left
+    // `activeScreencasts()` reading 1 with nobody watching until the hold
+    // was released.
+    const worker = startWorker(120_000);
+    const { user } = await holdAJob(worker);
+    const surface = await startControl(worker);
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const abort = new AbortController();
+      const pending = fetch(`${apiOrigin}/applybot/held-session/stream`, {
+        headers: { cookie: user.cookie, accept: "text/event-stream" },
+        signal: abort.signal,
+      }).catch(() => undefined);
+      // Aborted while the request is still in flight -- somewhere in the
+      // window this test exists for.
+      abort.abort();
+      await pending;
+    }
+
+    await waitFor(
+      () => surface.activeScreencasts() === 0,
+      () => `${surface.activeScreencasts()} screencast(s) left with nobody watching`,
+      10_000,
+    );
+  }, 120_000);
 
   it("abandons a worker that accepts the connection and never answers, when she looks away", async () => {
     // THE ONE THING `request.raw.on("close")` COVERS THAT NOTHING ELSE DOES,

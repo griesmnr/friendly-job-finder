@@ -58,17 +58,35 @@ import type { HeldSession, HeldSessionRegistry } from "./held-sessions.js";
 // unauthenticated port on the worker is not authorisation, and it is right,
 // so this is explicit about what each layer does:
 //
-//   * The API's `requireSession` + the per-user scoping below is the
-//     authorisation. It is what decides whether a human may see these
-//     frames.
-//   * Binding 127.0.0.1 keeps the surface off the network.
+//   * **`requireSession` + `user.id` in the API is the SINGLE authorisation
+//     for IDENTITY.** It is the only thing that decides whether a given
+//     human may see a given page, and there is no second opinion on that
+//     question anywhere.
+//   * Binding 127.0.0.1 keeps the surface off the network. The DEFAULT is
+//     pinned by a test that reads the address back off the listening socket
+//     (`boundAddress`) and by one that cannot reach it over this container's
+//     own eth0 -- `APPLYBOT_WORKER_CONTROL_HOST` can still widen it on
+//     purpose, which is configuration, not a silent edit.
 //   * The bearer token stops any OTHER process on the same host from reading
 //     frames without going through the route that checks the session -- and
 //     stops the API's own outbound-fetch machinery from being talked into it
-//     by an SSRF-shaped bug, since a URL alone is not enough.
-//   * The worker then re-checks the user id against its own registry, so a
-//     scoping bug in the API does not leak frames on its own. Two
-//     independent checks have to fail.
+//     by an SSRF-shaped bug, since a URL alone is not enough. It also means
+//     a same-host BROWSER cannot be used as a confused deputy: an
+//     `Authorization` header makes any cross-origin request non-simple, so
+//     it is preceded by an OPTIONS preflight, which this surface answers
+//     405 with no CORS headers at all.
+//
+// **WHAT THIS IS NOT, corrected by this ticket's review: it is NOT two
+// independent checks on identity.** `heldSessionFor` checks that the
+// presented user id OWNS a held session -- never that the presented id IS
+// the caller, which this process has no way to know. So a route that passed
+// a client-supplied id instead of `request.authUser.id` would leak frames
+// and nothing here would stop it, which is exactly what mutants M2 and M3
+// demonstrated: single-fault leaks, killed by tests in the API, not by a
+// second check down here. The honest summary is the three bullets above --
+// one authorisation for identity, two restrictions on who may ASK -- and
+// saying otherwise invites the next reader to trust a layer that is not
+// there.
 //
 // NO CONFIGURATION MEANS NO PORT. `createHeldSessionControlServer` is only
 // called when a token is configured (see scripts/applybot-worker.ts), so a
@@ -118,6 +136,18 @@ export interface HeldSessionControlServerOptions {
 export interface HeldSessionControlServer {
   /** The port actually bound (resolved, so `port: 0` is usable in tests). */
   readonly port: number;
+  /**
+   * The interface this surface is ACTUALLY listening on, read back from
+   * `server.address()` rather than from the option that was passed in.
+   *
+   * IT IS HERE TO BE ASSERTED. Binding loopback is one of the three things
+   * this file's header offers as the security story, and a review found it
+   * was one silent edit from gone: changing the default to `0.0.0.0` left
+   * the whole suite green. Reading it back off the listening socket is the
+   * difference between a test that pins the binding and one that echoes the
+   * constant next to it.
+   */
+  readonly boundAddress: string;
   /**
    * How many screencasts this surface is currently streaming.
    *
@@ -274,6 +304,33 @@ export function createHeldSessionControlServer(
     response: ServerResponse,
     userId: string,
   ): Promise<void> {
+    let started = false;
+    let screencast: { stop(): Promise<void> } | null = null;
+
+    // SHE LOOKED AWAY. Closing the tab, closing the dialog, navigating, or
+    // losing the network all land here, and all of them must stop the
+    // camera: frames streaming to nobody run inside her only worker slot.
+    //
+    // ATTACHED BEFORE THE FIRST `await`, which is the review's
+    // early-disconnect finding. `summarise` awaits `page.title()` against a
+    // real employer page, and a viewer who left during that window used to
+    // leave `activeScreencasts()` reading 1 with nobody watching until the
+    // hold was released. `finish` is a no-op until the stream has actually
+    // begun (see `started`), so an arrival that never becomes a stream still
+    // decrements nothing.
+    //
+    // Both events, because the two fire in different circumstances and
+    // `finish` is idempotent: `request` close covers an aborted request,
+    // `response` close covers a connection torn down after the headers went
+    // out -- which is what a closed dialog actually looks like from here.
+    let viewerGone = false;
+    function onViewerGone(): void {
+      viewerGone = true;
+      void finish("closed");
+    }
+    request.on("close", onViewerGone);
+    response.on("close", onViewerGone);
+
     const session = heldSessionFor(registry, userId);
     if (session === undefined) {
       sendJson(response, 404, { error: "no-held-session" });
@@ -282,6 +339,10 @@ export function createHeldSessionControlServer(
     const maybeSummary = await summarise(session);
     if (maybeSummary === null) {
       sendJson(response, 404, { error: "no-held-session" });
+      return;
+    }
+    if (viewerGone || response.destroyed) {
+      // Left while the page's title was being read. Start nothing at all.
       return;
     }
     // A const, so the narrowing survives into the closures below.
@@ -305,13 +366,16 @@ export function createHeldSessionControlServer(
     // `finish` -- which is the only way out, whichever end closes first.
     openScreencasts += 1;
 
+    // The stream has begun, so `finish` now has something to undo. Set in
+    // the same synchronous run as the increment above: nothing can observe a
+    // counted stream that `finish` would decline to decrement.
+    started = true;
+
     let lastWriteAt = Date.now();
     let finished = false;
 
-    let screencast: Awaited<ReturnType<typeof session.read.screencast>> | null = null;
-
     async function finish(reason: "released" | "closed"): Promise<void> {
-      if (finished) {
+      if (!started || finished) {
         return;
       }
       finished = true;
@@ -342,20 +406,6 @@ export function createHeldSessionControlServer(
       }
     }, SCREENCAST_POLL_INTERVAL_MS);
     poll.unref?.();
-
-    // SHE LOOKED AWAY. Closing the tab, closing the dialog, navigating, or
-    // losing the network all land here, and all of them must stop the
-    // camera: frames streaming to nobody run inside her only worker slot.
-    request.on("close", () => {
-      void finish("closed");
-    });
-    // Both, because the two fire in different circumstances and `finish` is
-    // idempotent: `request` close covers an aborted request, `response`
-    // close covers a connection torn down after the headers went out --
-    // which is what a closed dialog actually looks like from here.
-    response.on("close", () => {
-      void finish("closed");
-    });
 
     try {
       screencast = await session.read.screencast(async (frame) => {
@@ -441,6 +491,7 @@ export function createHeldSessionControlServer(
       );
       resolve({
         port: address.port,
+        boundAddress: address.address,
         activeScreencasts: () => openScreencasts,
         close() {
           return new Promise<void>((done) => {
