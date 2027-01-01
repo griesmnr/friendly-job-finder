@@ -230,3 +230,162 @@ export function challengePauseQuestion(): ApplyJobQuestionDraft {
     kind: "structural",
   };
 }
+
+// ==========================================================================
+// THE OTHER KIND OF BOT CHECK: THE ONE INVOKED WHEN SUBMIT IS PRESSED
+// (ticket af267d5).
+//
+// Everything above this line reads the PAGE, at two fixed moments, looking
+// for a widget a human can see. That is §6.3's rule and it is not wrong --
+// it is just blind to a vendor that renders no widget at all and runs its
+// check in response to the press. This section recognises that shape from
+// the REQUEST RECORD instead, which is the only place it leaves a trace.
+//
+// WHAT WAS ACTUALLY OBSERVED, AND IT IS NARROW. On 2027-01-01 Nicole ran
+// three real applications under `submit_on_behalf`, three different
+// employers, all Lever postings. All three pressed Submit; all three
+// produced the identical record: 11 non-GET requests, every one to
+// `api.hcaptcha.com` or `www.linkedin.com`, the hCaptcha POST FIRST --
+// before any of the ten tracking posts -- NONE matching Lever's own submit
+// endpoint, and no confirmation email for any of the three. The job's
+// stored plan recorded no challenge (`plan->challenge` absent), so §6.3's
+// two reads saw nothing to see.
+//
+// THAT IS THREE RUNS, ON ONE VENDOR, ON ONE NIGHT, AND IT IS THE WHOLE OF
+// THE EVIDENCE. Greenhouse, Ashby and the generic adapter have never been
+// measured for this. So nothing below is a claim about Lever, or about any
+// vendor: it is a claim about a REQUEST PATTERN, and the only thing it
+// asserts is what it saw. A future reader who finds this wrong should
+// expect to find it wrong because the pattern generalised badly, not
+// because a vendor name was hard-coded -- there is none here.
+//
+// WHY THE SENTENCE MATTERS MORE THAN IT LOOKS. Until this ticket the user
+// read "Submit was pressed on this application and ApplyBot could not
+// establish that it went through: no request matched this application
+// system's submit endpoint (11 non-GET request(s) were seen)". True, and
+// it tells her nothing -- a dead network, an expired session, a moved
+// endpoint and a submit-time bot check all produce exactly that. And the
+// cost of the wrong sentence is not symmetric: `submit_attempted_at` is
+// write-once and the row is unrecoverable past the submit boundary by her
+// own decision (`8d6db9b`), so each of these is one application she cannot
+// get back. A verdict she will believe had better be one she can.
+//
+// **WHICH IS ALSO WHY THE SIGNATURE IS DELIBERATELY NARROWER THAN "a bot
+// check host appears somewhere in the record".** Naming a bot check on a
+// run whose real cause was something else is WORSE than the vague sentence
+// it replaces, because she will act on it. All three conditions below are
+// load-bearing, and `test/applybot-submit.test.ts` pins the refusal of
+// each one.
+//
+// WHAT THIS DOES *NOT* DO, and it is Nicole's call and not made yet:
+// REFUSE TO PRESS on a vendor measured to gate submit. The ticket floats
+// it; refusing is also refusing the thing she is most looking forward to
+// ("it will be exciting to submit my first app through my app somehow some
+// way any way frankly"). The hook would be `permissionFor`'s destination
+// policy in ../ats/policy.ts, which is where a vendor-level judgement
+// already lives -- a `declared` adapter could carry a "gates submit"
+// fact and the policy could answer on it. Nothing here reads that, and
+// nothing here should until she decides.
+// ==========================================================================
+
+/**
+ * Hosts whose NON-GET traffic is a challenge vendor's API being called.
+ *
+ * DELIBERATELY NOT ../ats/dom-probe.ts's `CHALLENGE_FRAME_HOST_SUFFIXES`,
+ * even though it is nearly the same list. That one answers "is this iframe
+ * a challenge widget", where the evidence is the element; this one answers
+ * "was a challenge vendor called", where the evidence is a request. The
+ * `google.com` entry is why they cannot simply be shared: as a bare
+ * request-host suffix it would match analytics, fonts and every other
+ * Google property a page touches, so it carries the same `/recaptcha`
+ * path guard dom-probe puts on it -- and the two files' guards are about
+ * different things (a frame's src versus a request's URL) even where they
+ * spell the same rule.
+ *
+ * Suffix-matched on the registrable name, so `api.hcaptcha.com` and
+ * `newassets.hcaptcha.com` match and `hcaptcha.com.evil.test` does not.
+ */
+const SUBMIT_TIME_BOT_CHECK_HOST_SUFFIXES: readonly string[] = [
+  "hcaptcha.com",
+  "recaptcha.net",
+  "google.com",
+  "challenges.cloudflare.com",
+];
+
+/** The host a URL belongs to, if it is a challenge vendor's. */
+function botCheckHostOf(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  for (const suffix of SUBMIT_TIME_BOT_CHECK_HOST_SUFFIXES) {
+    if (host !== suffix && !host.endsWith(`.${suffix}`)) continue;
+    // See the list's own comment: `google.com` is only a challenge host on
+    // reCAPTCHA's path. Without this, a page that merely POSTs to any
+    // Google property during a failed submit reads as a bot check.
+    if (suffix === "google.com" && !parsed.pathname.startsWith("/recaptcha")) continue;
+    return host;
+  }
+  return null;
+}
+
+/** The signature, when the record carries it. */
+export interface SubmitTimeBotCheck {
+  /** The host the first post-press request went to. Never page content. */
+  host: string;
+  /** How many non-GET requests the press produced, in total. */
+  requestCount: number;
+}
+
+/**
+ * CONDITION: the FIRST non-GET request the press produced went to a
+ * challenge vendor.
+ *
+ * `postPress` must be exactly the requests the press caused -- NOT every
+ * request the observer ever saw. Those differ now, and the difference is
+ * the whole reason this takes a slice rather than reading `observed[0]`:
+ * since ticket 35b79cd the observer is installed at the end of `fill` and
+ * the page is then HELD OPEN for up to the session TTL (five minutes) with
+ * its scripts live, so a beacon, a heartbeat or a tracking post fired
+ * while she was looking at the form lands in the record ahead of anything
+ * the press did. Reading index 0 of the whole record would then mean a
+ * hold-time hCaptcha heartbeat plus a press that failed for some
+ * completely unrelated reason reads as "a bot check was invoked by the
+ * press" -- a confident wrong sentence about a burned application, which
+ * is the one outcome worse than the vague one. ./submit.ts takes the count
+ * on the safe side of the boundary and passes it as `postClickFrom`.
+ *
+ * The ORDERING is part of the signature and not decoration: what was
+ * measured is a challenge invoked INSTEAD OF a submit, and on all three
+ * runs the challenge call came before every other request. A challenge
+ * host appearing later in a record is something else -- a widget loading
+ * after a page transition, say -- and is deliberately not claimed here.
+ */
+export function detectSubmitTimeBotCheck(
+  postPress: readonly { url: string }[],
+): SubmitTimeBotCheck | null {
+  const first = postPress[0];
+  if (first === undefined) return null;
+  const host = botCheckHostOf(first.url);
+  if (host === null) return null;
+  return { host, requestCount: postPress.length };
+}
+
+/**
+ * The verdict sentence. STRICTLY OBSERVATIONAL, for a reason design §5.4
+ * is emphatic about: there is no "definitely not submitted" at or past the
+ * boundary, so this may name what it saw and must not conclude from it.
+ * "A bot check ran instead of the submit" would be that conclusion; "the
+ * first request went to this host and none matched the submit endpoint" is
+ * the evidence for it, and lets her draw it herself.
+ *
+ * Three facts, which are exactly the three conditions its caller tested:
+ * which host, which position in the sequence, and that nothing matched the
+ * application system's own submit endpoint.
+ */
+export function submitTimeBotCheckDetail(check: SubmitTimeBotCheck): string {
+  return `a bot check was invoked when Submit was pressed -- the first of the ${check.requestCount} non-GET request(s) the press produced went to ${check.host} -- and none of them matched this application system's submit endpoint`;
+}
