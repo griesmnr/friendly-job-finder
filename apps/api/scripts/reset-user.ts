@@ -923,6 +923,16 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        -- delete will remove. (No backticks in here: this comment sits
        -- inside a template literal, and one would end it -- which it did,
        -- once, and vitest then reported the whole file as 0 tests.)
+       --
+       -- WHAT IS PINNED AND WHAT IS NOT, measured: mutating this count to
+       -- 0 now fails two tests (ticket 6aff263's review fix, F1), but
+       -- swapping the join to go through `applications` instead SURVIVES,
+       -- because a seeded user's usage row still has its application so
+       -- both joins return the same number. The two differ only for a
+       -- usage row whose application was deleted -- which cannot exist,
+       -- since that FK cascades. So the join choice is a correctness
+       -- argument about a state the schema forbids, not a behaviour a test
+       -- can distinguish; it is written this way to match the lock below.
        (SELECT count(*) FROM applybot_saved_answer_uses u
           JOIN applybot_saved_answers sa ON sa.id = u.saved_answer_id
           WHERE sa.user_id = $1)::int AS applybot_saved_answer_uses,
