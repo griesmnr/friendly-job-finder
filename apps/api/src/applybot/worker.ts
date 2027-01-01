@@ -288,10 +288,19 @@ export interface ApplyBotWorkerOptions<P = unknown> {
    * How many sessions this worker may hold at once. Default
    * `max(1, concurrency - 1)`, i.e. ONE at the production default of 2.
    *
-   * THE POINT IS THAT A HOLD NEVER CONSUMES THE LAST SLOT. A held session is
+   * THE POINT IS TO KEEP A HOLD FROM CONSUMING EVERY SLOT. A held session is
    * waiting on a human, so a worker whose every slot is held is a worker
-   * doing nothing while its queue backs up behind it. Leaving one slot free
-   * means another user's queued job still runs.
+   * doing nothing while its queue backs up behind it; at the production
+   * default of 2, leaving one slot free means another user's queued job still
+   * runs.
+   *
+   * **AT `concurrency: 1` THE HOLD DOES TAKE THE ONLY SLOT, and that is
+   * deliberate** -- corrected after this ticket's review caught the sentence
+   * above claiming otherwise. `max(1, c - 1)` floors at 1 rather than 0
+   * because a worker that may hold ZERO sessions cannot do the one thing this
+   * ticket exists for, so a single-slot worker holds its slot and claims
+   * nothing else until the session is released. The test file below runs in
+   * exactly that configuration on purpose.
    *
    * For Nicole specifically the default of 1 is also the honest product
    * answer rather than a mere safety margin: she can only look at one filled

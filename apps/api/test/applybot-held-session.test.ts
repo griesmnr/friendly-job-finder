@@ -1,6 +1,10 @@
+import type { Page } from "playwright";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
-import { HeldSessionReleasedError } from "../src/applybot/held-sessions.js";
+import {
+  HeldSessionReleasedError,
+  createHeldSessionRegistry,
+} from "../src/applybot/held-sessions.js";
 import {
   type ApplyJob,
   type ClaimedApplyJob,
@@ -86,6 +90,9 @@ function route(method: string, path: string): FixtureRoute {
 }
 
 type Prepared = { readonly marker: "held-session-test" };
+
+/** One of the worker's structured log lines, as the tests read them back. */
+type LoggedLine = { msg: string; obj: Record<string, unknown> };
 
 /**
  * plan -> fill -> HOLD. `submit` exists (so the capability really is the
@@ -191,6 +198,136 @@ async function waitForExactlyOneDeclined(
   }
 }
 
+// --------------------------------------------------------------------------
+// THE REGISTRY ON ITS OWN -- no Chromium, no database, no worker.
+//
+// Added by this ticket's review, which mutated two things the end-to-end
+// tests above could not see:
+//
+//   M4  fire the TTL timer at `ttlMs * 10`. All four tests stayed green: the
+//       row still finished, `expiresAt` still reported the honest instant,
+//       and the sentence still said the configured seconds. Nothing asserted
+//       WHEN the release happened.
+//   M5  delete `hold()`'s early return for a CLOSED registry. Nothing
+//       failed -- the comments claimed to close that race twice and no test
+//       covered it. With the guard gone, a job that finishes filling during a
+//       shutdown parks on a hold nobody is left to release, `stop()` waits the
+//       full TTL, and the row gets the `ttl` sentence instead of the
+//       "ApplyBot was restarted" one.
+//
+// Both are properties of the registry, so they are pinned here, in
+// milliseconds rather than minutes.
+// --------------------------------------------------------------------------
+
+/**
+ * The four methods `HeldPageReader` reaches for, and nothing else. A cast
+ * rather than a real `Page` because the registry's contract with the page is
+ * exactly these four calls -- the end-to-end tests above are what prove the
+ * contract holds against a real Chromium.
+ */
+function fakePage(): Page {
+  return {
+    url: () => "https://example.invalid/posting",
+    title: async () => "Fake",
+    textContent: async () => "fake text",
+    inputValue: async () => "fake value",
+  } as unknown as Page;
+}
+
+function holdInput(jobId: string) {
+  return {
+    jobId,
+    userId: "00000000-0000-4000-8000-000000000001",
+    applicationId: "00000000-0000-4000-8000-000000000002",
+    page: fakePage(),
+  };
+}
+
+describe("the held-session registry's own lifecycle", () => {
+  it("releases a hold WHEN the TTL says, not merely eventually", async () => {
+    const registry = createHeldSessionRegistry({ ttlMs: 200 });
+    const startedAt = Date.now();
+    const release = await registry.hold(holdInput("job-ttl"));
+    const elapsed = Date.now() - startedAt;
+
+    expect(release.cause).toBe("ttl");
+    expect(release.heldForMs).toBeGreaterThanOrEqual(200);
+    expect(elapsed).toBeGreaterThanOrEqual(200);
+    // A timer that fires at ten times the TTL -- the surviving mutant -- lands
+    // at 2,000ms and fails here; scheduling jitter does not.
+    expect(elapsed).toBeLessThan(700);
+    expect(registry.size()).toBe(0);
+  });
+
+  it("resolves a hold immediately once the registry is CLOSED, instead of parking forever", async () => {
+    // THE SHUTDOWN RACE, which is the whole reason `close()` latches rather
+    // than merely releasing what it finds: `worker.stop()` closes the registry
+    // and only then waits for in-flight jobs, so a job that finishes filling
+    // in between must not park on a hold nobody is left to release. Without
+    // this, `stop()` waits out the TTL -- minutes in production.
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    registry.close("shutdown");
+
+    const startedAt = Date.now();
+    const release = await registry.hold(holdInput("job-after-close"));
+
+    expect(release.cause).toBe("shutdown");
+    expect(release.heldForMs).toBe(0);
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    // It was never registered, so nothing holds a page that is about to close.
+    expect(registry.get("job-after-close")).toBeUndefined();
+    expect(registry.size()).toBe(0);
+    expect(release.reason).toMatch(/ApplyBot was restarted while it was holding/);
+  });
+
+  it("releases what it is already holding when it closes, with the closing cause", async () => {
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    const held = registry.hold(holdInput("job-open"));
+    expect(registry.size()).toBe(1);
+
+    registry.close("shutdown");
+    const release = await held;
+
+    expect(release.cause).toBe("shutdown");
+    expect(registry.size()).toBe(0);
+  });
+
+  it("holds again after `open()`, so a restarted worker is not permanently closed", async () => {
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    registry.close("shutdown");
+    registry.open();
+
+    const held = registry.hold(holdInput("job-reopened"));
+    const session = registry.get("job-reopened");
+    expect(session).toBeDefined();
+    expect(await session?.read.title()).toBe("Fake");
+
+    session?.release("requested");
+    expect((await held).cause).toBe("requested");
+  });
+
+  it("refuses a second hold for the same job: one job, one page, one release", async () => {
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    const held = registry.hold(holdInput("job-twice"));
+
+    await expect(registry.hold(holdInput("job-twice"))).rejects.toThrow(
+      /is already holding a browser session/,
+    );
+
+    registry.close("shutdown");
+    await held;
+  });
+
+  it("refuses a TTL that is not a positive number of milliseconds", () => {
+    expect(() => createHeldSessionRegistry({ ttlMs: 0 })).toThrow(
+      /positive number of milliseconds/,
+    );
+    expect(() => createHeldSessionRegistry({ ttlMs: -1 })).toThrow(
+      /positive number of milliseconds/,
+    );
+  });
+});
+
 describe("a filled page is held open past the fill step, and released three ways", () => {
   let server: FixtureServer;
 
@@ -213,7 +350,16 @@ describe("a filled page is held open past the fill step, and released three ways
     ]);
   });
 
-  function worker(options: { ttlMs?: number; concurrency?: number; maxHeld?: number } = {}) {
+  function worker(
+    options: {
+      ttlMs?: number;
+      concurrency?: number;
+      maxHeld?: number;
+      /** Collects the worker's own `info` lines, for the release's heldForMs. */
+      logs?: LoggedLine[];
+    } = {},
+  ) {
+    const logs = options.logs;
     return createApplyBotWorker<Prepared>({
       concurrency: options.concurrency ?? 1,
       maxHeldSessions: options.maxHeld ?? 1,
@@ -227,7 +373,12 @@ describe("a filled page is held open past the fill step, and released three ways
       egress: { unsafeAllowedAddresses: [new URL(server.origin).host] },
       rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
       submissionFor: holdingSubmission(),
-      logger: { info: () => {}, error: () => {} },
+      logger: {
+        info: (obj, msg) => {
+          logs?.push({ msg, obj: obj as Record<string, unknown> });
+        },
+        error: () => {},
+      },
     });
   }
 
@@ -246,6 +397,31 @@ describe("a filled page is held open past the fill step, and released three ways
       expect(await session.read.textContent("#heading")).toBe("Application for Staff Engineer");
       expect(await session.read.inputValue("#first_name")).toBe("Avery");
       expect(await session.read.inputValue("#last_name")).toBe("Quinn");
+
+      // ---- AND THE PAGE ITSELF IS NOT ON THE OBJECT. Until this assertion
+      // existed, the no-write-surface guarantee was held by TypeScript and a
+      // reviewer's eye alone: vitest strips types, so adding `page:
+      // input.page` to the session left the whole suite green and only
+      // `pnpm build` would have objected -- and nothing would have objected
+      // at all once some future ticket widened the interface. The whole
+      // point of this object is that nothing reachable through it can act on
+      // the page, so it is pinned here.
+      expect(Object.keys(session).sort()).toEqual([
+        "applicationId",
+        "expiresAt",
+        "heldAt",
+        "jobId",
+        "read",
+        "release",
+        "userId",
+      ]);
+      expect("page" in session).toBe(false);
+      expect(Object.keys(session.read).sort()).toEqual([
+        "inputValue",
+        "textContent",
+        "title",
+        "url",
+      ]);
 
       // ---- WHAT THE ROW SAYS WHILE IT IS HELD. No new status, no new
       // phase, no migration: the job has not finished, and the row says
@@ -308,7 +484,8 @@ describe("a filled page is held open past the fill step, and released three ways
   it("releases the session when its TTL runs out, and tells the user nothing was sent", async () => {
     const { userId, jobId } = await makeJob(`${server.origin}/posting`);
     // Two seconds, so the TTL is the thing under test rather than the clock.
-    const running = worker({ ttlMs: 2_000 });
+    const logs: LoggedLine[] = [];
+    const running = worker({ ttlMs: 2_000, logs });
     running.start();
     try {
       const session = await waitForHeld(running, jobId);
@@ -326,6 +503,20 @@ describe("a filled page is held open past the fill step, and released three ways
       expect(finished.error).toMatch(/Nothing was sent to the employer/);
       expect(finished.error).toMatch(/Run it again when you are ready to press submit/);
       expect(running.heldSessions.get(jobId)).toBeUndefined();
+
+      // ---- AND IT WAS RELEASED WHEN THE TTL SAID, not merely eventually.
+      // Review fix: a timer firing at ten times the TTL left every assertion
+      // above green -- the row still finished, the sentence still said "2
+      // seconds", and `expiresAt` still reported the honest instant. The
+      // release's own measured duration is the only thing that pins WHEN.
+      const release = logs.find((line) => line.msg === "applybot released a held application");
+      expect(release?.obj.cause).toBe("ttl");
+      const heldForMs = release?.obj.heldForMs as number;
+      expect(heldForMs).toBeGreaterThanOrEqual(2_000);
+      // Generous on the upper side, because the gap between the timer firing
+      // and `now()` being read is scheduling, not behaviour -- but ten times
+      // the TTL is nowhere near inside it.
+      expect(heldForMs).toBeLessThan(2_000 + 5_000);
 
       // ---- AND THE READER REFUSES AFTERWARDS, rather than serving whatever
       // a half-closed page answers. Step 2 is going to show what this returns
@@ -417,8 +608,16 @@ describe("a filled page is held open past the fill step, and released three ways
       expect(declined.phase).toBe("filling");
       expect(declined.submitAttemptedAt).toBeNull();
       expect(declined.error).toMatch(/could not hold the page open/);
-      expect(declined.error).toMatch(/already holding another one open for you/);
-      expect(declined.error).toMatch(/Finish that one, then run this again/);
+      expect(declined.error).toMatch(/already holding another application open/);
+      expect(declined.error).toMatch(/Try again in a few minutes/);
+      // THE SENTENCE MUST NOT CLAIM THE OTHER SESSION IS THIS USER'S (review
+      // fix): the cap is reachable only across two users, because
+      // `claimNextApplyJob` refuses a second `running` job for one user -- so
+      // "holding another one open FOR YOU" named a page the reader could
+      // neither see nor finish. These two jobs belong to two different users,
+      // which is exactly the case the copy has to be true in.
+      expect(declined.error).not.toMatch(/for you/);
+      expect(declined.error).not.toMatch(/Finish that one/);
 
       expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
     } finally {

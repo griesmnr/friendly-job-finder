@@ -164,7 +164,17 @@ export function heldSessionEndReason(cause: HeldSessionEndCause, ttlMs: number):
     case "shutdown":
       return "ApplyBot was restarted while it was holding this filled application open for you. Nothing was sent to the employer, and the filled page is gone. Run it again when you are ready to press submit.";
     case "declined":
-      return "ApplyBot filled this application but could not hold the page open, because it is already holding another one open for you. Nothing was sent to the employer. Finish that one, then run this again.";
+      // THE "for you" AND THE INSTRUCTION CAME OUT (review of this ticket),
+      // because both were false in the ONLY case this sentence can reach a
+      // user. `claimNextApplyJob` refuses a second `running` job per user, so
+      // one person can never have two sessions held at once -- the cap is hit
+      // only when ANOTHER user's session holds the slot. Telling B that
+      // ApplyBot is "already holding another one open for you" and that B
+      // should "finish that one" names a page B cannot see and cannot finish.
+      // CLAUDE.md's copy rule, exactly: a user-facing claim must describe what
+      // is true for the user reading it, never a build-state or someone
+      // else's.
+      return "ApplyBot filled this application but could not hold the page open, because it is already holding another application open. Nothing was sent to the employer. Try again in a few minutes.";
   }
 }
 
