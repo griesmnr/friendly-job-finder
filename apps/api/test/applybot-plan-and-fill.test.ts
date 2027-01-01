@@ -227,8 +227,109 @@ const EMPLOYER_QUESTION_FORM = `<!doctype html><html lang="en">
   <button type="submit">Submit application</button>
 </form></body></html>`;
 
+/**
+ * Ticket `20576dc`: the committed edge-case fixture that carries the
+ * location widget's BEHAVIOUR, served from disk rather than inlined here
+ * so that exactly one copy of it exists (it is also reachable through
+ * test/helpers/applybot-form-fixture.ts's own server).
+ */
+const LOCATION_AUTOCOMPLETE_FORM = readFileSync(
+  path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/applybot-forms/edge-cases/location-autocomplete.html",
+  ),
+  "utf8",
+);
+
+/**
+ * Ticket `20576dc`: a form carrying TWO list-backed boxes. The adapter's
+ * option selector is document-wide (that is how the vendor's own script
+ * addresses it), so with two widgets the options of one would read as the
+ * options of the other -- and the user would be choosing a city for the
+ * wrong question. Inline rather than a committed fixture because nothing
+ * here needs the widget's BEHAVIOUR: the refusal happens before anything
+ * is typed, which is the property under test.
+ */
+const TWO_LOCATION_BOXES_FORM = `<!doctype html><html><head><title>Two</title>
+<style>.dropdown-container{display:none}.hidden{display:none}</style></head><body>
+<form id="application-form" method="POST">
+<ul>
+<li class="application-question"><label><div class="application-label">Full name *</div>
+<div class="application-field"><input type="text" name="name" required></div></label></li>
+<li class="application-question"><label><div class="application-label">Current location *</div>
+<div class="application-field"><input class="location-input" id="location-input" type="text" name="location">
+<div class="dropdown-container"><div class="dropdown-results"></div>
+<div class="dropdown-no-results">No location found</div></div></div></label></li>
+<li class="application-question"><label><div class="application-label">Preferred office *</div>
+<div class="application-field"><input class="location-input" id="office-input" type="text" name="office">
+</div></label></li>
+</ul>
+<button id="hcaptchaSubmitBtn" type="submit" class="hidden">Submit</button>
+<button id="btn-submit" type="button" data-qa="btn-submit">Submit application</button>
+</form></body></html>`;
+
+/**
+ * Ticket `20576dc`, F1 of the `fable` review: the behavioural location
+ * fixture with a VISIBLE hCaptcha added to it.
+ *
+ * Built by injection rather than as a fourth committed fixture so that the
+ * widget's behaviour has exactly one definition -- a hand-copied second
+ * copy is the thing most likely to drift out of agreement with the first,
+ * and this page's whole job is to prove that the widget is NOT typed into.
+ */
+const LOCATION_WITH_VISIBLE_CAPTCHA_FORM = LOCATION_AUTOCOMPLETE_FORM.replace(
+  "</form>",
+  `<div class="h-captcha" data-sitekey="not-a-real-sitekey" style="width:304px;height:78px;display:block">
+     <div role="presentation" aria-label="I'm not a robot verification widget"
+          style="width:300px;height:74px;border:1px solid #ccc"></div>
+   </div></form>`,
+);
+
+/**
+ * Ticket `20576dc`, F2 of the `fable` review: a list-backed box that opens
+ * its flyout and then NEVER ANSWERS -- no options, and no "no results"
+ * marker either (the element is absent entirely). That is the shape of a
+ * geocoder slower than the deadline, and it is the one case that must not
+ * be reported as "there is no such place".
+ */
+const SILENT_LOCATION_WIDGET_FORM = `<!doctype html><html><head><title>Silent</title>
+<style>.dropdown-container{display:none}.hidden{display:none}</style></head><body>
+<form id="application-form" method="POST">
+<ul>
+<li class="application-question"><label><div class="application-label">Full name *</div>
+<div class="application-field"><input type="text" name="name" required></div></label></li>
+<li class="application-question"><label><div class="application-label">Current location *</div>
+<div class="application-field"><input class="location-input" id="location-input" type="text" name="location">
+<div class="dropdown-container"><div class="dropdown-results"></div></div></div></label></li>
+<li class="application-question"><label><div class="application-label">Phone</div>
+<div class="application-field"><input type="text" name="phone"></div></label></li>
+</ul>
+<button id="hcaptchaSubmitBtn" type="submit" class="hidden">Submit</button>
+<button id="btn-submit" type="button" data-qa="btn-submit">Submit application</button>
+</form>
+<script>
+var silentInput = document.querySelector("input.location-input");
+silentInput.addEventListener("input", function () {
+  document.querySelector(".dropdown-container").style.display = "flex";
+});
+// The vendor's clear-on-blur, kept so this page differs from the
+// behavioural fixture in ONE respect only -- that its list never arrives.
+// Without it the leftover-query assertion below would be measuring this
+// fixture's omission rather than the code's cleanup.
+silentInput.addEventListener("blur", function () {
+  if (document.querySelector(".dropdown-container").style.display !== "none") {
+    document.querySelector(".dropdown-container").style.display = "none";
+    silentInput.value = "";
+  }
+});
+</script></body></html>`;
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
+  "/location-autocomplete": LOCATION_AUTOCOMPLETE_FORM,
+  "/two-location-boxes": TWO_LOCATION_BOXES_FORM,
+  "/location-with-visible-captcha": LOCATION_WITH_VISIBLE_CAPTCHA_FORM,
+  "/silent-location-widget": SILENT_LOCATION_WIDGET_FORM,
   "/valueless-checkbox-group": VALUELESS_CHECKBOX_GROUP_FORM,
   "/multi-choice": MULTI_CHOICE_FORM,
   "/hostile": HOSTILE_FORM,
@@ -969,7 +1070,18 @@ describe("plan, against a real page", () => {
     expect(record.plan.questions).toEqual([]);
   });
 
-  it("touches the page for the LAST time before it reads any user data at all", () => {
+  /**
+   * Source with its comments removed, so a source-order assertion reads
+   * CODE rather than the prose written about it. Deliberately crude --
+   * it does not understand strings containing "//" -- which is safe for
+   * the one module it is pointed at and would be a liability anywhere it
+   * had to be believed about arbitrary input.
+   */
+  function withoutComments(source: string): string {
+    return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  }
+
+  it("touches the page for the LAST time before it reads any user data at all, EXCEPT the gated lookup", () => {
     /**
      * A STRUCTURAL VERSION OF THE TEST BELOW, and strictly stronger than
      * it. The sentinel scan proves no stored value is in the DOM or in a
@@ -984,6 +1096,19 @@ describe("plan, against a real page", () => {
      * than merely true. Source order is a crude instrument, but it is the
      * right one here: it fails if a later edit moves the answers load up,
      * which is exactly the change that would quietly reopen the question.
+     *
+     * NARROWED BY TICKET `20576dc`, AND THE NARROWING IS THE DECISION.
+     * This used to end with a blanket sweep -- nothing in the module may
+     * reach for `page` after the answers are loaded. Nicole authorised
+     * exactly one exception on 2027-01-01: a list-backed box (Lever's
+     * "Current location") can only be asked what it offers by TYPING into
+     * it, so its options are fetched after her stored value is in hand.
+     * Deleting the assertion would have retired the property; what it
+     * asserts now is the property that actually survived, which is that
+     * the one exception is GATED -- between loading her data and the
+     * `fillPermission` gate, the page is still not touched at all. A
+     * `prep_only` job therefore still types nothing, which is the promise
+     * her preferences page makes in those words.
      */
     const source = readFileSync(path.join(API_DIR, "src/applybot/submission/plan.ts"), "utf8");
     const loadsAnswers = source.indexOf("await deps.loadAnswers(job.userId)");
@@ -1003,14 +1128,42 @@ describe("plan, against a real page", () => {
       // occurrence that has to precede the load.
       expect(source.lastIndexOf(interaction), interaction).toBeLessThan(loadsAnswers);
     }
-    // And nothing else in the module reaches for the page after that point.
-    // `[(,]\s*page\b` as well as `page.` -- fixed after review, which
-    // measured the gap: the member-access sweep alone was GREEN when a
-    // helper `probeAgain(page)` was added after the load and touched the
-    // page inside itself. "Extract a helper" is the most natural refactor
-    // shape there is, so the sweep has to see `page` in call position too,
-    // not just dotted access.
-    expect(source.slice(loadsAnswers)).not.toMatch(/[(,]\s*page\b|\bpage\./);
+
+    // The gate itself must exist and be unique, for the same reason the
+    // anchor above must be: a `indexOf` onto the wrong copy would measure
+    // a window that proves nothing.
+    // The anchor is the GATE'S OWN DECLARATION, not the `if` -- and it
+    // moved here from `if (fillPermission.permitted) {` when the review's
+    // F1 added the challenge conjunct. A declaration with `const` and `=`
+    // in it cannot be written in prose by accident, which is the property
+    // this anchor needs: the assertion below measures a WINDOW, and an
+    // anchor that a comment could match would silently measure the wrong
+    // one.
+    const GATE = "const mayLookUp =";
+    expect(source.split(GATE)).toHaveLength(2);
+    const gate = source.indexOf(GATE);
+    expect(gate).toBeGreaterThan(loadsAnswers);
+
+    // THE WINDOW THAT MATTERS: her data is loaded, and the page is not
+    // touched again until the permission has been decided. Same two
+    // shapes as before -- member access AND call position -- because
+    // "extract a helper" is the refactor that would otherwise slip a page
+    // interaction in unseen.
+    //
+    // COMMENTS ARE STRIPPED FIRST, and that is a correctness fix rather
+    // than tidiness: this window is full of prose ABOUT the page, and a
+    // sentence ending "...the employer's page." matches `\bpage\.` exactly
+    // as a real member access would. Before the strip, this assertion
+    // could be failed by writing a comment and passed by deleting one,
+    // which makes it an instrument that reports on its own documentation.
+    expect(withoutComments(source.slice(loadsAnswers, gate))).not.toMatch(/[(,]\s*page\b|\bpage\./);
+
+    // And the lookup is reached from nowhere else: one call site, inside
+    // the gate. (The helper's own body touches the page, which is the
+    // whole point of it, so the sweep above deliberately stops at the
+    // gate rather than running to the end of the file.)
+    expect(source.split("await fetchListBackedOptions(")).toHaveLength(2);
+    expect(source.indexOf("await fetchListBackedOptions(")).toBeGreaterThan(gate);
   });
 
   it("PUTS NO USER DATA INTO THE PAGE -- not in the markup, not in a value, not in a request", async () => {
@@ -2359,5 +2512,586 @@ describe("551ddf0: an employer's own question, answered once, is filled on the n
     expect(outcome.kind).toBe("pause");
     // Nothing was typed anywhere: the pause comes before the writes.
     expect(await page.locator("#q1").inputValue()).toBe("");
+  });
+});
+
+// ==========================================================================
+// TICKET 20576dc: the box whose value must be CHOSEN, never typed.
+//
+// Nicole's first complete application reached the submit boundary and
+// stopped there, because "Current location" held 0 characters after
+// ApplyBot typed 7 into it. The cause is not that the widget ignored the
+// write -- it is that `.fill()` dispatches `input`, which OPENS the
+// widget's flyout, while never dispatching `keydown`, which is what would
+// fetch its list; the vendor's blur handler then empties both the visible
+// box and the hidden input that actually carries the answer.
+//
+// So these tests are worth only as much as the fixture's BEHAVIOUR. The
+// first one exists to prove the fixture really reproduces the defect --
+// against the committed capture (forms/lever.html, every script stripped)
+// every other test here would pass while testing nothing.
+// ==========================================================================
+
+/**
+ * HEADROOM OVER VITEST'S 5s DEFAULT, as a SUITE OPTION.
+ *
+ * Every test in this block drives the widget the way a person does -- a
+ * click, real keystrokes, the widget's own debounce, then a click on a
+ * rendered option. Measured: `fills by CHOOSING` runs 3.5-3.9s, and
+ * running this file alongside test/applybot-field-inventory.test.ts (two
+ * Chromium-heavy files on one machine) pushed it past 5s and failed it,
+ * while it passed in isolation and on the re-run. That is the
+ * contention-report-not-defect-report shape, and leaving it would hand a
+ * future gate a red that means nothing. 30s masks nothing real: the
+ * duration is accounted for by ~35 keystrokes at 40ms plus a 120ms
+ * debounce plus polling.
+ *
+ * WRITTEN AS A SUITE OPTION BECAUSE THE OBVIOUS FORM IS A NO-OP, and that
+ * was this ticket's own confirmation finding. `vi.setConfig({ testTimeout
+ * })` in `beforeAll` does NOTHING here: `@vitest/runner` fixes each test's
+ * timeout at COLLECTION (`options?.timeout ?? runner.config.testTimeout`)
+ * and `beforeAll` runs after collection, so the config arrives too late
+ * and `vi.resetConfig()` restores nothing. Demonstrated by setting it to
+ * 10ms and watching a 3,892ms test pass -- a timeout that cannot fail
+ * anything is not a timeout. A suite option, like a per-test option, is
+ * read at collection and does apply.
+ */
+describe("a list-backed location box (ticket 20576dc)", { timeout: 30_000 }, () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer(routeFor);
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  const PAGE = "/location-autocomplete";
+  /** One of the fixture geocoder's own invented place names. */
+  const CHOSEN = "Fernbrook, North Province, Atlantis";
+  /** A query the fixture's geocoder answers with TWO places. */
+  const AMBIGUOUS_QUERY = "Fernbrook";
+  /** A query it answers with none. */
+  const UNKNOWN_QUERY = "Nowhereville";
+  /** A name the fixture's geocoder returns TWICE, identically. */
+  const DUPLICATED = "Twinned Cityville, Atlantis";
+  /** A name that is a strict prefix of another the same query returns. */
+  const PREFIX_OF_ANOTHER = "Harlow Point, Atlantis";
+
+  function preferencesWithLocation(location: string): ApplicationPreferences {
+    return { ...sentinelPreferences(), currentLocation: location };
+  }
+
+  async function open(): Promise<void> {
+    await page.goto(`${server.origin}${PAGE}`);
+  }
+
+  function planStep(overrides: DepsOverrides) {
+    return createPlanStep({
+      deps: testDeps(overrides),
+      submissionMode: "submit_on_behalf",
+      fillCapability: "present",
+      userPresence: "present",
+    });
+  }
+
+  async function planOutcome(overrides: DepsOverrides) {
+    await open();
+    return await planStep(overrides)(page, fakeJob({ jobUrl: `${server.origin}${PAGE}` }));
+  }
+
+  function locationControlOf(prepared: PreparedApplication) {
+    const control = prepared.inventory.controls.find((candidate) =>
+      candidate.visibleLabel.trim().startsWith("Current location"),
+    );
+    if (control === undefined) throw new Error("the fixture has no Current location control");
+    return control;
+  }
+
+  // ---- The fixture itself -------------------------------------------------
+
+  it("FIXTURE GUARD: .fill() then blur leaves the box and its hidden input EMPTY", async () => {
+    await open();
+    await page.locator("#location-input").fill("Fernbrook");
+    // Still there before the blur -- so the clear below is the BLUR's doing
+    // and not the write silently failing.
+    expect(await page.locator("#location-input").inputValue()).toBe("Fernbrook");
+
+    await page.locator('input[name="phone"]').fill("555");
+
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("FIXTURE GUARD: a value CHOSEN from the list survives the same blur", async () => {
+    await open();
+    await page.locator("#location-input").pressSequentially(AMBIGUOUS_QUERY, { delay: 20 });
+    await page.locator(".dropdown-location").first().click();
+    await page.locator('input[name="phone"]').fill("555");
+
+    expect(await page.locator("#location-input").inputValue()).toBe(CHOSEN);
+    expect(await page.locator("#selected-location").inputValue()).toContain("Fernbrook");
+  });
+
+  // ---- Extraction ---------------------------------------------------------
+
+  it("classifies the widget as a combobox whose options are fetched, and leaves plain inputs alone", async () => {
+    await open();
+    const context = await readAtsContext(page);
+    const { inventory } = await readFieldInventory(page, context.resolution.adapter);
+
+    const location = inventory.controls.find((control) =>
+      control.visibleLabel.trim().startsWith("Current location"),
+    );
+    expect(location?.kind).toBe("combobox");
+    expect(location?.optionsAreFetched).toBe(true);
+
+    // THE REGRESSION SURFACE, asserted rather than assumed: the two plain
+    // text boxes on the same form, under the same adapter, are untouched.
+    const name = inventory.controls.find((control) =>
+      control.visibleLabel.trim().startsWith("Full name"),
+    );
+    expect(name?.kind).toBe("text");
+    expect(name?.optionsAreFetched).toBeUndefined();
+  });
+
+  // ---- Planning -----------------------------------------------------------
+
+  it("asks, with the widget's own options, instead of typing the stored city", async () => {
+    const outcome = await planOutcome({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+    });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    expect(entry?.action).toBe("ask");
+    if (entry?.action !== "ask") throw new Error("unreachable");
+    expect(entry.question.options.map((option) => option.value)).toEqual([
+      CHOSEN,
+      "Fernbrook Heights, North Province, Atlantis",
+    ]);
+
+    // AND THE PAGE IS LEFT AS IT WAS FOUND -- the whole basis on which
+    // Nicole accepted a lookup happening before she answers.
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("STILL ASKS when the lookup returns exactly one option", async () => {
+    // Nicole, 2027-01-01: "pauses and asks her to pick one". There is no
+    // arity at which choosing becomes automatic, and a single result is
+    // the case most tempting to auto-accept.
+    const outcome = await planOutcome({
+      preferences: preferencesWithLocation("Calder"),
+    });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    expect(entry?.action).toBe("ask");
+    if (entry?.action !== "ask") throw new Error("unreachable");
+    expect(entry.question.options).toHaveLength(1);
+    expect(entry.question.options[0].value).toBe("Calder Bay, South Province, Atlantis");
+  });
+
+  it("asks with NO options when the widget knows no such place", async () => {
+    const outcome = await planOutcome({
+      preferences: preferencesWithLocation(UNKNOWN_QUERY),
+    });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    expect(entry?.action).toBe("ask");
+    if (entry?.action !== "ask") throw new Error("unreachable");
+    // An empty list is not a choice, so none is offered. The user is asked
+    // about a box ApplyBot could not look up, which is the honest shape.
+    expect(entry.question.options).toHaveLength(0);
+  });
+
+  it("a prep_only job TYPES NOTHING into the widget", async () => {
+    await open();
+    const outcome = await createPlanStep({
+      deps: testDeps({ preferences: preferencesWithLocation(AMBIGUOUS_QUERY) }),
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+      userPresence: "present",
+    })(page, fakeJob({ jobUrl: `${server.origin}${PAGE}` }));
+
+    expect(outcome.kind).toBe("prepared-only");
+    // The widget writes an INLINE `display` the first time it sees an
+    // `input` event, and nothing else on the page ever writes one -- the
+    // closed state comes from the stylesheet. So an inline style that is
+    // still empty is positive proof that not one character was typed,
+    // which a computed style could not distinguish from "typed, then
+    // closed again".
+    expect(await page.evaluate("document.querySelector('.dropdown-container').style.display")).toBe(
+      "",
+    );
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+  });
+
+  // ---- Resuming with her answer -------------------------------------------
+
+  it("turns the option SHE chose into a fill, resolved against this run's own options", async () => {
+    const outcome = await planOutcome({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+      priorAnswers: [{ questionText: "Current location ✱", answer: CHOSEN }],
+    });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    expect(entry?.action).toBe("fill");
+    if (entry?.action !== "fill") throw new Error("unreachable");
+    // THE RECORDED VALUE IS THE CANONICAL OPTION TEXT, not her stored city
+    // -- which is exactly what the box holds once the option is clicked,
+    // and therefore what read-back can compare against unchanged.
+    expect(entry.value).toEqual({ kind: "option", option: CHOSEN, optionLabel: CHOSEN });
+    expect(entry.derivation).toBe("user_answer");
+  });
+
+  it("re-asks rather than guessing when her answer is no longer offered", async () => {
+    const outcome = await planOutcome({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+      priorAnswers: [
+        { questionText: "Current location ✱", answer: "Someplace That Closed, Atlantis" },
+      ],
+    });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    expect(entry?.action).toBe("ask");
+  });
+
+  // ---- Filling ------------------------------------------------------------
+
+  it("fills by CHOOSING the option, sets the hidden input, and reads back green", async () => {
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+      priorAnswers: [{ questionText: "Current location ✱", answer: CHOSEN }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    const outcome = await createFillStep({ deps: testDeps() })(
+      page,
+      planned.prepared.job,
+      planned.prepared,
+    );
+
+    expect(outcome).toEqual({ kind: "filled" });
+    expect(await page.locator("#location-input").inputValue()).toBe(CHOSEN);
+    // The hidden input is what the employer actually receives, and nothing
+    // but a real selection ever sets it.
+    expect(await page.locator("#selected-location").inputValue()).toContain("Fernbrook");
+  });
+
+  it("stops rather than submitting behind a box it could not choose for", async () => {
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+      priorAnswers: [{ questionText: "Current location ✱", answer: CHOSEN }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    // The option is replaced under ApplyBot's feet, exactly as an employer
+    // editing their own form would do between the pause and the resume.
+    const prepared: PreparedApplication = {
+      ...planned.prepared,
+      plan: {
+        ...planned.prepared.plan,
+        entries: planned.prepared.plan.entries.map((entry) =>
+          entry.action === "fill" && entry.value.kind === "option"
+            ? {
+                ...entry,
+                value: {
+                  kind: "option" as const,
+                  option: "Atlantis City, Atlantis",
+                  optionLabel: "Atlantis City, Atlantis",
+                },
+              }
+            : entry,
+        ),
+      },
+    };
+
+    const error = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("no longer one of this box's suggestions");
+    // AND NOTHING WAS LEFT IN THE EMPLOYER'S PAGE.
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("refuses a TYPED value on this widget instead of wiping it", async () => {
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+      priorAnswers: [{ questionText: "Current location ✱", answer: CHOSEN }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    // The shape `fields/plan.ts` can no longer produce for this control --
+    // asserted here so that the refusal lives where the damage would be.
+    const prepared: PreparedApplication = {
+      ...planned.prepared,
+      plan: {
+        ...planned.prepared.plan,
+        entries: planned.prepared.plan.entries.map((entry) =>
+          entry.action === "fill" && entry.value.kind === "option"
+            ? { ...entry, value: { kind: "text" as const, text: "Fernbrook" } }
+            : entry,
+        ),
+      },
+    };
+
+    const error = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("only accepts one of its own suggestions");
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+  });
+
+  // ---- Never guessing, in the three shapes a mutation battery found ------
+  //
+  // Each of these three was a SURVIVING MUTANT before it was written: the
+  // suite passed with the guard removed. They are all in the same place --
+  // the decision about which option, which is the one decision Nicole
+  // reserved entirely to herself -- so a silent hole there is the most
+  // expensive kind this ticket could leave behind.
+
+  it("refuses two IDENTICAL suggestions rather than clicking whichever came first", async () => {
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation("Twinned"),
+      priorAnswers: [{ questionText: "Current location ✱", answer: DUPLICATED }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    const error = await createFillStep({ deps: testDeps() })(
+      page,
+      planned.prepared.job,
+      planned.prepared,
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("more than once");
+    // AND NOTHING WAS PUT IN THE PAGE. A wrong city reaching a real
+    // employer under her name is the one outcome worse than failing.
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("offers a duplicated suggestion only ONCE on the card", async () => {
+    // The other half of the same problem: the user must not be shown the
+    // same choice twice and left to wonder which is which.
+    const outcome = await planOutcome({ preferences: preferencesWithLocation("Twinned") });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    if (entry?.action !== "ask") throw new Error("expected an ask");
+    expect(entry.question.options.map((option) => option.value)).toEqual([DUPLICATED]);
+  });
+
+  it("matches a suggestion EXACTLY, so a longer one that contains it is not a rival", async () => {
+    // "Harlow Point, Atlantis" is a strict prefix of "Harlow Point,
+    // Atlantis (Metro)". Under substring matching both match and the
+    // choice becomes ambiguous; under exact matching hers wins outright.
+    // This test therefore fails in BOTH directions: loosen the match and
+    // it throws, break the click and it never fills.
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation("Harlow"),
+      priorAnswers: [{ questionText: "Current location ✱", answer: PREFIX_OF_ANOTHER }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    const outcome = await createFillStep({ deps: testDeps() })(
+      page,
+      planned.prepared.job,
+      planned.prepared,
+    );
+
+    expect(outcome).toEqual({ kind: "filled" });
+    expect(await page.locator("#location-input").inputValue()).toBe(PREFIX_OF_ANOTHER);
+  });
+
+  it("refuses a form with TWO list-backed boxes instead of offering one's options as the other's", async () => {
+    await page.goto(`${server.origin}/two-location-boxes`);
+    const error = await createPlanStep({
+      deps: testDeps({ preferences: preferencesWithLocation(AMBIGUOUS_QUERY) }),
+      submissionMode: "submit_on_behalf",
+      fillCapability: "present",
+      userPresence: "present",
+    })(page, fakeJob({ jobUrl: `${server.origin}/two-location-boxes` })).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("cannot tell their options apart");
+    // Refused BEFORE typing: neither box was touched.
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+    expect(await page.locator("#office-input").inputValue()).toBe("");
+  });
+
+  it("TYPES NOTHING when a bot check is already on screen, so the pause's own sentence stays true", async () => {
+    /**
+     * F1 OF THIS TICKET'S `fable` REVIEW, and it is the copy rule's exact
+     * shape rather than a missing guard in the abstract.
+     *
+     * `plan` reads the challenge first but pauses on it LAST -- after the
+     * plan is recorded, because §6.8 wants the plan recorded alongside
+     * every pause. The lookup sat between those two points and
+     * `permissionFor` knows nothing about challenges, so on a Lever form
+     * with a visible hCaptcha ApplyBot typed a location query and then
+     * told the user, in the job's own `error` column, that it "stopped
+     * without typing anything into it".
+     *
+     * The assertion is therefore in two halves and BOTH are the point: the
+     * page was not typed into, AND the sentence the user reads is true of
+     * what happened.
+     */
+    await page.goto(`${server.origin}/location-with-visible-captcha`);
+    const outcome = await planStep({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+    })(page, fakeJob({ jobUrl: `${server.origin}/location-with-visible-captcha` }));
+
+    expect(outcome.kind).toBe("pause");
+    if (outcome.kind !== "pause") throw new Error("unreachable");
+    expect(outcome.summary).toContain("stopped without typing anything into it");
+
+    // The widget sets an INLINE display the first time it sees an `input`
+    // event and nothing else on the page ever writes one, so an empty
+    // inline style is positive proof that not one character was typed --
+    // which a computed style could not distinguish from "typed, then
+    // closed again by the blur". This is the exact reading that caught the
+    // defect.
+    expect(await page.evaluate("document.querySelector('.dropdown-container').style.display")).toBe(
+      "",
+    );
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("stops the job when the widget never answers, rather than calling it 'no such place'", async () => {
+    /**
+     * F2 OF THIS TICKET'S `fable` REVIEW. `waitForList` used to return
+     * `no_results` on timeout while its own comment said a timeout stops
+     * the job -- so a geocoder slower than the deadline became, on a
+     * first run, a question with no answers in it and, on a resume, "the
+     * answer you chose is no longer one of this box's suggestions": a
+     * false statement about HER data, caused by a slow network.
+     *
+     * Slow by construction: this page's widget opens its flyout and
+     * never populates it, and renders no "no results" marker either, so
+     * the wait can only end at the deadline. That is why this test pays
+     * the full FETCHED_OPTIONS_TIMEOUT_MS and needs its own timeout --
+     * the alternative is a seam that exists only for the test.
+     */
+    await page.goto(`${server.origin}/silent-location-widget`);
+    const error = await planStep({
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+    })(page, fakeJob({ jobUrl: `${server.origin}/silent-location-widget` })).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("did not offer any suggestions in time");
+    // AND IT SAYS NOTHING ABOUT HER ANSWER, which is the whole point:
+    // nothing was learned about the place she stored.
+    expect((error as Error).message).not.toContain("no longer one of this box's suggestions");
+    // The query is still not left sitting in the employer's form.
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+  }, 40_000);
+
+  it("READ-BACK IS UNCHANGED: typing into this widget still fails the job, exactly as it did for Nicole", async () => {
+    // THE ORIGINAL DEFECT, REPRODUCED THROUGH THE REAL CODE PATH. The
+    // control is stripped of `optionsAreFetched`, which is precisely the
+    // state of the world before this ticket: the widget looks like an
+    // ordinary text box, `applyValue` types into it with `.fill()`, the
+    // next control's write blurs it, and the vendor empties it.
+    //
+    // This is the guarantee that stopped a wrong application from going
+    // out, so it is asserted rather than assumed -- and asserted on the
+    // SAME widget, not on a convenient stand-in.
+    await open();
+    const prepared = await prepare(page, {
+      preferences: preferencesWithLocation(AMBIGUOUS_QUERY),
+    });
+    const location = locationControlOf(prepared);
+    const phone = prepared.inventory.controls.find((control) =>
+      control.visibleLabel.trim().startsWith("Phone"),
+    );
+    if (phone === undefined) throw new Error("the fixture has no Phone control");
+
+    const asPlainTextBox: PreparedApplication = {
+      ...prepared,
+      inventory: {
+        ...prepared.inventory,
+        controls: prepared.inventory.controls.map((control) =>
+          control.controlId === location.controlId
+            ? { ...control, optionsAreFetched: undefined }
+            : control,
+        ),
+      },
+      plan: {
+        ...prepared.plan,
+        questions: [],
+        entries: [
+          {
+            action: "fill",
+            controlId: location.controlId,
+            preferenceKey: "currentLocation",
+            value: { kind: "text", text: AMBIGUOUS_QUERY },
+            derivation: "stored",
+            polarity: "direct",
+            label: location.visibleLabel,
+          },
+          // The write that blurs the location box, which is what makes
+          // the vendor clear it. Nicole's job had twenty-five of these.
+          {
+            action: "fill",
+            controlId: phone.controlId,
+            preferenceKey: "phone",
+            value: { kind: "text", text: "555-0100" },
+            derivation: "stored",
+            polarity: "direct",
+            label: phone.visibleLabel,
+          },
+        ],
+      },
+    };
+
+    const error = await createFillStep({ deps: testDeps() })(
+      page,
+      asPlainTextBox.job,
+      asPlainTextBox,
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ReadBackMismatchError);
+    // Her job's own sentence, character for character in shape.
+    expect((error as Error).message).toContain(
+      `the box holds 0 character(s) and ApplyBot typed ${AMBIGUOUS_QUERY.length}`,
+    );
   });
 });

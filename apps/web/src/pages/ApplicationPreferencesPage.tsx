@@ -534,6 +534,17 @@ export default function ApplicationPreferencesPage() {
               </p>
               <p>
                 <strong className="text-foreground">
+                  One box works differently, and only when ApplyBot is submitting for you.
+                </strong>{" "}
+                Some applications have a location box that only accepts one of its own suggestions
+                -- typing into it does nothing. To find out what it offers, ApplyBot types your
+                saved location into it as a search, then stops and asks you which of the suggestions
+                is right. It never picks one for you, even when there is only one, and the box
+                empties itself afterwards, so the employer's form is left as it was found. If you
+                picked "Prep the application", this doesn't happen at all.
+              </p>
+              <p>
+                <strong className="text-foreground">
                   The risk, so you can weigh it rather than find it out afterwards.
                 </strong>{" "}
                 ApplyBot drives a real browser, from an address shared by everyone using ApplyBot.
@@ -548,8 +559,8 @@ export default function ApplicationPreferencesPage() {
                   What it will not do, whichever you pick.
                 </strong>{" "}
                 It will never tick "I have read and agree", or any other box where you confirm
-                something -- you haven't read it, so it stops there, before typing or attaching
-                anything, and you finish that whole application yourself, in your own browser. There
+                something -- you haven't read it, so it stops there, without filling in any of your
+                answers, and you finish that whole application yourself, in your own browser. There
                 is exactly one exception: a box that asks only whether you consent to a background
                 check, and only when you have already ticked "I consent to background checks"
                 further down this page. If that box bundles anything else into the same sentence --

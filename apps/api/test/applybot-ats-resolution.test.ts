@@ -62,6 +62,7 @@ function record(overrides: Partial<RawControlRecord> = {}): RawControlRecord {
     formSelector: "html > body:nth-child(2) > form:nth-child(1)",
     selectOptions: null,
     accessibleName: null,
+    fetchedOptions: false,
     ...overrides,
   };
 }
