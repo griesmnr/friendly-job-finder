@@ -360,6 +360,10 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
       egress: { unsafeAllowedAddresses: [hostOf()] },
       rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
       submissionFor: submission,
+      // SEE `pressSubmit` BELOW: since ticket 35b79cd a real fill HOLDS
+      // the page, and the worker will not hold one nothing can show. This
+      // test is the viewer -- it presses through `worker.heldSessions`.
+      heldSessionsViewable: () => true,
       logger: { info: () => {}, error: () => {} },
     });
   }

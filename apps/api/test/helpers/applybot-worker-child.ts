@@ -227,6 +227,11 @@ const worker = createApplyBotWorker({
   // out in production. It is not what this file is testing, so it is off
   // here rather than making a crash test wait out the real default too.
   rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
+  // A `realSubmission` child HOLDS its filled page (ticket 35b79cd) and the
+  // worker refuses to hold one nothing can show. The presser below is this
+  // child's viewer, so the answer is true exactly when there is one -- and
+  // false for a stub child, which never holds anyway.
+  heldSessionsViewable: () => realSubmissionFor !== undefined,
   // `undefined` when the config names no submission -- a worker that only
   // navigates and records, which is exactly what production ran before
   // ticket af70329 and what several of these tests still want.

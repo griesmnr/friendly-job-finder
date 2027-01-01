@@ -368,8 +368,20 @@ describe("her press reaches the held page, and an application is actually sent",
     };
   }
 
-  function startWorker(ttlMs = 180_000): ApplyBotWorker {
+  /**
+   * `viewable` IS THE PRODUCTION PREDICATE'S SHAPE, not a boolean flag
+   * (ticket 35b79cd's merge gate). The worker refuses to hold a page nothing
+   * can show, and production answers that off the control surface's
+   * listening socket -- so tests that bring the surface up pass `() => true`
+   * (they are the viewer, and they read the session in-process), while the
+   * surface-off test passes the real expression and never starts one.
+   */
+  function startWorker(
+    ttlMs = 180_000,
+    viewable: (() => boolean) | "unset" = () => true,
+  ): ApplyBotWorker {
     const worker = createApplyBotWorker({
+      ...(viewable === "unset" ? {} : { heldSessionsViewable: viewable }),
       concurrency: 1,
       maxHeldSessions: 1,
       heldSessionTtlMs: ttlMs,
@@ -679,6 +691,144 @@ describe("her press reaches the held page, and an application is actually sent",
     expect(finished.submitAttemptedAt).not.toBeNull();
 
     await ownerSink.stop();
+  }, 300_000);
+
+  it("will not hold a page nothing can show: declines fast, stalls nothing, submits nothing", async () => {
+    // **FOUND AT THIS TICKET'S MERGE GATE, AGAINST HER ACTUAL ENVIRONMENT.**
+    // `APPLYBOT_WORKER_CONTROL_TOKEN` is not set on Nicole's worker -- by
+    // deliberate choice, because the frames carry her name, her address and
+    // her answers -- and her worker logs exactly that on boot. Until this
+    // guard existed, the next job she queued would have filled the form,
+    // HELD THE PAGE FOR FIVE MINUTES, stalled her entire ApplyBot queue
+    // (`claimNextApplyJob` allows one running job per user), shown her
+    // nothing, and then ended `failed` on the TTL. Strictly worse than every
+    // option it replaced, and the first thing she would have hit.
+    //
+    // THREE LEGS, AND THE THIRD IS THE ONE THAT PINS THE DEFAULT:
+    //   (a) with the production predicate and NO surface, the job declines;
+    //   (b) with a surface listening, the very same worker holds -- so (a)
+    //       is a result about viewability and not a broken instrument;
+    //   (c) a worker constructed with NO `heldSessionsViewable` AT ALL also
+    //       declines, which is what stops a future call site that forgets
+    //       the option from quietly reproducing the defect.
+    const sentBefore = submitsSoFar();
+    // The real expression production uses. `control` is null throughout leg
+    // (a) because `startControl` has not been called.
+    const worker = startWorker(180_000, () => control?.listening === true);
+    const user = await makeUser();
+    const application = await createApplication({
+      userId: user.id,
+      company: "Unviewable Co",
+      role: "Staff Engineer",
+      jobUrl: `${server.origin}/posting`,
+    });
+    const queued = await enqueueApplyJob(user.id, application.id, "user");
+    if (queued.kind !== "enqueued") throw new Error(`expected enqueued, got ${queued.kind}`);
+
+    // ---- (a) IT DECLINES, AND FAST. `waitForFinished` would also pass on a
+    // five-minute TTL expiry, so the elapsed time is asserted: the whole
+    // defect was that this took the TTL.
+    const startedAt = Date.now();
+    const declined = await waitForFinished(queued.job.id, 120_000);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(declined.status).toBe("failed");
+    expect(declined.phase).toBe("filling");
+    // NOTHING APPROACHED THE BOUNDARY, and nothing reached the employer.
+    expect(declined.submitAttemptedAt).toBeNull();
+    expect(submitsSoFar() - sentBefore).toBe(0);
+    // It never held at all -- not "held and released".
+    expect(worker.heldSessions.size()).toBe(0);
+    // Well under the 180s TTL this worker was built with. A hold that
+    // expired would land at ~180s; the real figure here is a couple of
+    // seconds of Chromium.
+    expect(elapsedMs).toBeLessThan(90_000);
+
+    // ---- AND THE SENTENCE SAYS WHY, which is the difference between this
+    // and the silence it replaced. No environment variable in it: she is the
+    // operator today and a friend will not be.
+    expect(declined.error).toMatch(/could not show you the page/);
+    expect(declined.error).toMatch(/live view is not switched on/);
+    expect(declined.error).toMatch(/Nothing was sent to the employer/);
+    expect(declined.error).not.toMatch(/APPLYBOT_WORKER_CONTROL_TOKEN/);
+
+    // ---- HER QUEUE IS FREE. The application is enqueueable again straight
+    // away, which is the whole point of declining rather than parking.
+    const again = await enqueueApplyJob(user.id, application.id, "user");
+    expect(again.kind).toBe("enqueued");
+    if (again.kind !== "enqueued") throw new Error("expected enqueued");
+
+    // ---- (b) THE CONTROL. Bring the surface up; the SAME worker now holds
+    // the re-queued job, because the predicate is read at every hold rather
+    // than cached at startup.
+    await startControl(worker);
+    const deadline = Date.now() + 120_000;
+    for (;;) {
+      if (worker.heldSessions.get(again.job.id) !== undefined) break;
+      if (Date.now() > deadline) {
+        const row = await findApplyJob(again.job.id);
+        throw new Error(
+          `with the surface listening the job still did not hold (${row?.status}/${row?.phase}, ${JSON.stringify(row?.error)}) -- leg (a) proved nothing`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(worker.heldSessions.size()).toBe(1);
+    worker.heldSessions.get(again.job.id)?.release("requested");
+    await waitForFinished(again.job.id, 120_000);
+
+    // ---- (d) A SURFACE THAT EXISTS AND IS NO LONGER LISTENING COUNTS AS
+    // NONE, which is the only thing that makes `listening` more than
+    // decoration -- and it is a REAL state, not a contrived one: the worker
+    // script closes the control surface FIRST on shutdown and only then
+    // waits for in-flight jobs, so a job reaching the fill step during a
+    // shutdown meets exactly this. Reading the configuration, or merely the
+    // existence of the handle, would answer "yes" here and park a page
+    // nobody can open on a process that is going away.
+    const surface = control;
+    if (surface === null) throw new Error("expected a control surface");
+    await surface.close();
+    expect(surface.listening).toBe(false);
+
+    const third = await enqueueApplyJob(user.id, application.id, "user");
+    if (third.kind !== "enqueued") throw new Error(`expected enqueued, got ${third.kind}`);
+    const afterClose = await waitForFinished(third.job.id, 120_000);
+    expect(afterClose.status).toBe("failed");
+    expect(afterClose.error).toMatch(/live view is not switched on/);
+    expect(afterClose.submitAttemptedAt).toBeNull();
+    expect(worker.heldSessions.size()).toBe(0);
+
+    // Still nothing sent, through all four legs: this test presses nothing.
+    expect(submitsSoFar() - sentBefore).toBe(0);
+  }, 300_000);
+
+  it("declines the hold for a worker built with no viewability answer at all", async () => {
+    // LEG (c), as its own test because it is about the DEFAULT rather than
+    // about a predicate: a call site that never passes
+    // `heldSessionsViewable` must not hold. Mutating the default from
+    // `false` to `true` is invisible to every test that passes the option
+    // explicitly -- this is the one that catches it, and the reason the
+    // default is fail-closed at all.
+    const sentBefore = submitsSoFar();
+    const worker = startWorker(180_000, "unset");
+    const user = await makeUser();
+    const application = await createApplication({
+      userId: user.id,
+      company: "No Answer Co",
+      role: "Staff Engineer",
+      jobUrl: `${server.origin}/posting`,
+    });
+    const queued = await enqueueApplyJob(user.id, application.id, "user");
+    if (queued.kind !== "enqueued") throw new Error(`expected enqueued, got ${queued.kind}`);
+
+    const startedAt = Date.now();
+    const declined = await waitForFinished(queued.job.id, 120_000);
+    expect(Date.now() - startedAt).toBeLessThan(90_000);
+    expect(declined.status).toBe("failed");
+    expect(declined.submitAttemptedAt).toBeNull();
+    expect(declined.error).toMatch(/live view is not switched on/);
+    expect(worker.heldSessions.size()).toBe(0);
+    expect(submitsSoFar() - sentBefore).toBe(0);
   }, 300_000);
 
   it("never tells a row that nothing was submitted when the BOUNDARY ITSELF threw", async () => {

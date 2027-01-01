@@ -179,12 +179,13 @@ export type HeldSessionReleaseCause =
 
 /**
  * Every way a job's hold can END, including the one that never began.
- * `"declined"` is NOT a release and this module never produces it: the
- * worker refuses to hold when it is already holding its limit, and says so
- * with this cause so that the sentence the user reads lives in the one table
- * below with the other three.
+ * `"declined"` and `"unviewable"` are NOT releases and this module never
+ * produces either: the worker refuses to hold when it is already holding its
+ * limit, and refuses again when nothing could show the page, and says so with
+ * these causes so that the sentences the user reads live in the one table
+ * below with the release ones.
  */
-export type HeldSessionEndCause = HeldSessionReleaseCause | "declined";
+export type HeldSessionEndCause = HeldSessionReleaseCause | "declined" | "unviewable";
 
 /**
  * WHAT THE USER IS TOLD, which ticket 26e06fe makes part of this step rather
@@ -250,6 +251,30 @@ export function heldSessionEndReason(cause: HeldSessionEndCause, ttlMs: number):
       // is true for the user reading it, never a build-state or someone
       // else's.
       return "ApplyBot filled this application but could not hold the page open, because it is already holding another application open. Nothing was sent to the employer. Try again in a few minutes.";
+    case "unviewable":
+      // **THE REFUSAL THIS FEATURE WOULD BE WORSE WITHOUT, found at the
+      // merge gate of ticket 35b79cd.**
+      //
+      // Holding a page is only worth anything if somebody can look at it and
+      // press Submit in it. The live view is off unless the worker's control
+      // surface is actually listening (../applybot/worker-control.ts; it
+      // opens no port at all without `APPLYBOT_WORKER_CONTROL_TOKEN`, which
+      // is how the feature is OFF by default -- frames carry her name, her
+      // address and her answers). With it off, holding would park her ENTIRE
+      // queue for the whole TTL -- at most one running job per user --
+      // showing her nothing, and then end `failed` anyway. That is strictly
+      // worse than every option it replaced, which is the test a new
+      // behaviour has to pass.
+      //
+      // So the job declines the hold instead, immediately, and says why.
+      // What it must NOT do is fall through to ApplyBot pressing Submit
+      // itself: that is the behaviour three burned applications argue
+      // against (ticket af267d5) and it is Nicole's to restore, not ours.
+      //
+      // NO ENVIRONMENT VARIABLE IN THE SENTENCE. She is the operator today
+      // and a friend will not be; the variable's name belongs in the
+      // worker's own log line, which is where an operator is looking.
+      return "ApplyBot filled this application but could not show you the page, because its live view is not switched on -- so there would have been nothing for you to press Submit in. Nothing was sent to the employer. Run it again once the live view is on, or apply from what ApplyBot found.";
   }
 }
 

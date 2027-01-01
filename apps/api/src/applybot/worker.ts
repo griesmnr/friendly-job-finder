@@ -349,6 +349,39 @@ export interface ApplyBotWorkerOptions<P = unknown> {
    */
   maxHeldSessions?: number;
   /**
+   * CAN ANYTHING ACTUALLY SHOW A HELD PAGE RIGHT NOW? Asked afresh at every
+   * hold, never cached (ticket 35b79cd, found at its merge gate).
+   *
+   * **DEFAULTS TO `false`, AND THE DIRECTION OF THAT DEFAULT IS THE WHOLE
+   * POINT.** Holding a filled page is worth something only if somebody can
+   * look at it and press Submit in it. The dashboard can do that only while
+   * the worker's control surface is listening, and that surface opens no
+   * port at all unless `APPLYBOT_WORKER_CONTROL_TOKEN` is configured
+   * (./worker-control.ts -- "fail closed, by absence", because the frames
+   * carry the user's name, address and answers). This worker cannot see that
+   * from here: the surface is created by scripts/applybot-worker.ts, around
+   * the registry this worker hands out.
+   *
+   * With no answer at all, the honest assumption is that NOBODY can see it.
+   * A hold nobody can see parks the user's entire queue for the whole TTL
+   * (`claimNextApplyJob` allows one running job per user), shows them
+   * nothing, and ends `failed` anyway -- strictly worse than every option it
+   * replaced. Defaulting the other way would have meant a forgotten option
+   * quietly reproducing exactly that, which is how this was nearly shipped.
+   *
+   * **IT MUST REPORT ON REALITY, NOT ON CONFIGURATION.** Production passes
+   * `() => control?.listening === true`, read off the listening socket, so
+   * a surface that failed to bind or has been closed is treated the same as
+   * one that was never configured. A predicate that tested for a token
+   * string would be the instrument trap this project keeps finding: an
+   * answer about what was asked for rather than about what is.
+   *
+   * A test that holds a session and reads it off `worker.heldSessions` IS a
+   * viewer -- an in-process one -- so such tests pass `() => true` and say
+   * so. That is a true claim about those tests, not a bypass.
+   */
+  heldSessionsViewable?: () => boolean;
+  /**
    * Spaces this worker's own navigations to the same host apart (design
    * §7.3, ./ats/rate-limit.ts). Default a real `DomainRateLimiter` with
    * its own default interval. Typed as the narrower `RateLimiter`
@@ -413,6 +446,8 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     ttlMs: options.heldSessionTtlMs ?? DEFAULT_HELD_SESSION_TTL_MS,
   });
   const maxHeldSessions = options.maxHeldSessions ?? Math.max(1, concurrency - 1);
+  // Fail closed: no answer means nobody can see a held page. See the option.
+  const heldSessionsViewable = options.heldSessionsViewable ?? (() => false);
   // Mirrors the TTL's guard in ./held-sessions.ts, and for a sharper reason
   // than symmetry: `0` makes `size() >= maxHeldSessions` true before anything
   // is held, so every filled job would be declined with a sentence claiming
@@ -745,6 +780,35 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     step: ApplyBotPlanFillSubmit<P>,
     prepared: P,
   ): Promise<SubmissionEnd> {
+    // ---- CAN ANYBODY SEE IT? Asked FIRST, before capacity, because
+    // "nothing can show this page" is true regardless of how many pages are
+    // held -- and because it is the cheaper and more fundamental refusal.
+    //
+    // FOUND AT THIS TICKET'S MERGE GATE, against her actual environment:
+    // `APPLYBOT_WORKER_CONTROL_TOKEN` is not set on Nicole's worker (by
+    // deliberate choice -- see ./worker-control.ts), and her worker logs
+    // that on boot. Without this check the next job she queued would have
+    // filled the form, held the page for five minutes, stalled her entire
+    // queue, shown her nothing, and ended `failed`. Declining immediately
+    // with a sentence that says why is the honest version of the same
+    // outcome, and it costs her a few seconds instead of five minutes.
+    //
+    // NOTE WHAT THIS BRANCH DELIBERATELY DOES NOT DO: fall through to
+    // `crossBoundaryAndSubmit`. ApplyBot pressing Submit itself is the
+    // behaviour three burned applications argue against (ticket af267d5),
+    // and restoring it is Nicole's decision, not a fallback.
+    if (!heldSessionsViewable()) {
+      logger.info(
+        { jobId: job.id, userId: job.userId },
+        "applybot filled an application but no held-session control surface is listening, so there is nothing that could show the page; not holding it (set APPLYBOT_WORKER_CONTROL_TOKEN to turn the live view on)",
+      );
+      return {
+        kind: "held-released",
+        cause: "unviewable",
+        reason: heldSessionEndReason("unviewable", heldSessions.ttlMs),
+        heldForMs: 0,
+      };
+    }
     if (heldSessions.size() >= maxHeldSessions) {
       logger.info(
         { jobId: job.id, userId: job.userId, held: heldSessions.size(), maxHeldSessions },

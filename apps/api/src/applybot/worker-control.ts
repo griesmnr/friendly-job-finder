@@ -198,6 +198,18 @@ export interface HeldSessionControlServer {
    * why it is a method on it rather than a test-only export.
    */
   activeScreencasts(): number;
+  /**
+   * Is this surface ACTUALLY listening right now?
+   *
+   * READ OFF THE SOCKET (`server.listening`), never off the configuration
+   * that asked for it -- which is the whole point of its existing (ticket
+   * 35b79cd's merge gate). The worker must not hold a page open unless
+   * something can show it, and "a token is set in the environment" is an
+   * instrument that reports on configuration: it is true for a surface that
+   * failed to bind, for one that has been closed, and for a process that
+   * never created one. This is true only while a real listener is up.
+   */
+  readonly listening: boolean;
   close(): Promise<void>;
 }
 
@@ -617,6 +629,9 @@ export function createHeldSessionControlServer(
         port: address.port,
         boundAddress: address.address,
         activeScreencasts: () => openScreencasts,
+        get listening() {
+          return server.listening;
+        },
         close() {
           return new Promise<void>((done) => {
             // `closeAllConnections` and not a bare `close()`: an open event

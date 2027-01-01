@@ -471,6 +471,10 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
       // apart, which is politeness rather than this file's subject
       // (test/applybot-rate-limit.test.ts owns that rule).
       rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
+      // SEE `pressSubmit` BELOW: since ticket 35b79cd a real fill HOLDS
+      // the page, and the worker will not hold one nothing can show. This
+      // test is the viewer -- it presses through `worker.heldSessions`.
+      heldSessionsViewable: () => true,
       async submissionFor(job) {
         const capability = await build(job);
         if (!("fill" in capability)) return capability;

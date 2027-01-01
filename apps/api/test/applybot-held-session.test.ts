@@ -601,6 +601,13 @@ describe("a filled page is held open past the fill step, and released three ways
       concurrency: options.concurrency ?? 1,
       maxHeldSessions: options.maxHeld ?? 1,
       heldSessionTtlMs: options.ttlMs ?? 120_000,
+      // THIS TEST IS THE VIEWER (ticket 35b79cd's merge gate). The worker
+      // refuses to hold a page nothing can show, and the default is `false`
+      // -- so a test that reads a held session off `worker.heldSessions`
+      // has to say that it can, which it truthfully can: an in-process
+      // reader is a viewer. Production answers this off the control
+      // surface's listening socket instead.
+      heldSessionsViewable: () => true,
       pollIntervalMs: 50,
       heartbeatIntervalMs: 200,
       abandonedAfterMs: 60_000,
