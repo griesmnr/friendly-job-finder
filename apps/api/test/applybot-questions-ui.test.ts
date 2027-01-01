@@ -1070,7 +1070,9 @@ describe("GET /applybot/jobs/needs-input", () => {
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
       expect(response.statusCode).toBe(200);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(true);
     });
 
@@ -1084,11 +1086,17 @@ describe("GET /applybot/jobs/needs-input", () => {
       const app = buildApp({ logger: false });
       const fixture = await makeJobWithCompany("Acme Robotics");
       const { leaseId } = await claimFixture(fixture);
-      await pauseFixture(fixture, leaseId, fieldQuestion("Why are you interested in Acme Robotics?"));
+      await pauseFixture(
+        fixture,
+        leaseId,
+        fieldQuestion("Why are you interested in Acme Robotics?"),
+      );
 
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
     });
 
@@ -1101,7 +1109,9 @@ describe("GET /applybot/jobs/needs-input", () => {
 
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
     });
 
@@ -1126,7 +1136,9 @@ describe("GET /applybot/jobs/needs-input", () => {
 
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
     });
 
@@ -1145,7 +1157,9 @@ describe("GET /applybot/jobs/needs-input", () => {
 
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
     });
 
@@ -1162,7 +1176,9 @@ describe("GET /applybot/jobs/needs-input", () => {
 
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
     });
 
@@ -1183,7 +1199,9 @@ describe("GET /applybot/jobs/needs-input", () => {
 
       const token = await signInAs(fixture.userId);
       const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
-      const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+      const body = response.json() as {
+        jobs: Array<{ questions: Array<Record<string, unknown>> }>;
+      };
       expect(body.jobs[0].questions[0].offerSaveForFutureApplications).toBe(false);
     });
 
@@ -1197,13 +1215,23 @@ describe("GET /applybot/jobs/needs-input", () => {
       const app = buildApp({ logger: false });
       const fixture = await makeJobWithCompany("Acme Robotics");
       const { leaseId } = await claimFixture(fixture);
-      await pauseFixture(fixture, leaseId, fieldQuestion("How many years of experience do you have?"));
+      await pauseFixture(
+        fixture,
+        leaseId,
+        fieldQuestion("How many years of experience do you have?"),
+      );
       const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
       const token = await signInAs(fixture.userId);
 
-      const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-        answers: [{ questionId: question.id, answer: "six years" }],
-      });
+      const response = await request(
+        app,
+        "POST",
+        `/applybot/jobs/${fixture.jobId}/answers`,
+        token,
+        {
+          answers: [{ questionId: question.id, answer: "six years" }],
+        },
+      );
       expect(response.statusCode).toBe(200);
       const body = response.json() as { questions: Array<Record<string, unknown>> };
       expect(body.questions[0].offerSaveForFutureApplications).toBe(true);
@@ -1224,11 +1252,21 @@ describe("GET /applybot/jobs/needs-input", () => {
       const [question] = await listApplyJobQuestions(fixture.userId, fixture.jobId);
       const token = await signInAs(fixture.userId);
 
-      const response = await request(app, "POST", `/applybot/jobs/${fixture.jobId}/answers`, token, {
-        answers: [
-          { questionId: question.id, answer: "about five years", saveForFutureApplications: false },
-        ],
-      });
+      const response = await request(
+        app,
+        "POST",
+        `/applybot/jobs/${fixture.jobId}/answers`,
+        token,
+        {
+          answers: [
+            {
+              questionId: question.id,
+              answer: "about five years",
+              saveForFutureApplications: false,
+            },
+          ],
+        },
+      );
       expect(response.statusCode).toBe(200);
       const body = response.json() as { questions: Array<Record<string, unknown>> };
       expect(body.questions[0].answer).toBe("about five years");

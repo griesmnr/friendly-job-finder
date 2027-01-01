@@ -2823,9 +2823,7 @@ describe("ApplyBotNeedsInputSection", () => {
       render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
       fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
 
-      const checkbox = (await screen.findByTestId(
-        saveCheckboxTestId("q-1"),
-      )) as HTMLInputElement;
+      const checkbox = (await screen.findByTestId(saveCheckboxTestId("q-1"))) as HTMLInputElement;
       expect(checkbox).toBeInTheDocument();
       expect(checkbox.type).toBe("checkbox");
       // Checked WITHOUT having been touched -- "defaulted to already
@@ -2840,9 +2838,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // 5911aec lesson this ticket's code comment names). The question's
       // field and the checkbox sit in the same flex row.
       const field = screen.getByTestId("applybot-question-job-1-q-1");
-      expect(field).toHaveAccessibleName(
-        "How many years of Kubernetes experience do you have?",
-      );
+      expect(field).toHaveAccessibleName("How many years of Kubernetes experience do you have?");
       const row = checkbox.closest("div");
       expect(row).toContainElement(field);
     });
@@ -2909,7 +2905,9 @@ describe("ApplyBotNeedsInputSection", () => {
 
       await screen.findByTestId("applybot-question-job-1-q-1");
       expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
-      expect(screen.queryByText("Save this answer for future applications")).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Save this answer for future applications"),
+      ).not.toBeInTheDocument();
     });
 
     /**

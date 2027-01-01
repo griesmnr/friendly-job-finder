@@ -398,7 +398,8 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
       // `undecided` path -- rather than throwing on an echo of a write that
       // already succeeded.
       const job = await findApplyJob(jobId);
-      const employerName = job === null ? null : await findCompanyNameForApplication(job.applicationId);
+      const employerName =
+        job === null ? null : await findCompanyNameForApplication(job.applicationId);
       const questions = await listApplyJobQuestions(user.id, jobId);
       const response: ApplyBotAnswerQuestionsResponse = {
         questions: questions.map((question) => toQuestionResponse(question, employerName)),

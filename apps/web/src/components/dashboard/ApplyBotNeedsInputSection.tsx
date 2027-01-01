@@ -363,7 +363,10 @@ type SaveForFutureDrafts = Record<string, boolean>;
  * `checked` prop, and `persistAnswers`' submit-time read) goes through
  * this function rather than each re-deriving "missing means true".
  */
-function isSaveForFutureChecked(drafts: SaveForFutureDrafts | undefined, questionId: string): boolean {
+function isSaveForFutureChecked(
+  drafts: SaveForFutureDrafts | undefined,
+  questionId: string,
+): boolean {
   return drafts?.[questionId] ?? true;
 }
 
@@ -558,9 +561,7 @@ export function ApplyBotNeedsInputSection({
   const [drafts, setDrafts] = useState<Record<string, AnswerDrafts>>({});
   // Ticket 0974a0b: the save-for-future checkbox's own per-question state,
   // kept apart from `drafts` -- see `SaveForFutureDrafts`'s own comment.
-  const [saveForFuture, setSaveForFutureDrafts] = useState<Record<string, SaveForFutureDrafts>>(
-    {},
-  );
+  const [saveForFuture, setSaveForFutureDrafts] = useState<Record<string, SaveForFutureDrafts>>({});
   const [saving, setSaving] = useState<Record<string, boolean>>({});
   const [resuming, setResuming] = useState<Record<string, boolean>>({});
   const [abandoning, setAbandoning] = useState<Record<string, boolean>>({});

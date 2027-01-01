@@ -1388,11 +1388,9 @@ export async function findPostedSalaryRangeForApplication(
  * (fields/reuse.ts) already treats as an honest `undecided` rather than a
  * silent pass -- see that function's own `employerName` comment.
  */
-export async function findCompanyNameForApplication(
-  applicationId: string,
-): Promise<string | null> {
+export async function findCompanyNameForApplication(applicationId: string): Promise<string | null> {
   const result = await getPool().query<{ company: string }>(
-    `SELECT company FROM applications WHERE id = $1`,
+    "SELECT company FROM applications WHERE id = $1",
     [applicationId],
   );
   return result.rows.length > 0 ? result.rows[0].company : null;
