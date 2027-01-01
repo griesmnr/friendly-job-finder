@@ -29,8 +29,8 @@ import {
   createApplyBotSubmissionFor,
   createSubmitStep,
 } from "../src/applybot/submission/index.js";
-import { createHeldSessionControlServer } from "../src/applybot/worker-control.js";
 import { heldSessionControlListenConfig } from "../src/applybot/worker-client.js";
+import { createHeldSessionControlServer } from "../src/applybot/worker-control.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
 import { findApplicationPreferences } from "../src/db/queries.js";

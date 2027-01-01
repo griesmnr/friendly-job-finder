@@ -1,3 +1,6 @@
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import type {
   ApplyBotAbandonResponse,
   ApplyBotAnswerInput,
@@ -10,9 +13,6 @@ import type {
   ApplyBotResumeResponse,
   ListApplyBotPausedJobsResponse,
 } from "@friendly-job-finder/shared";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
@@ -404,44 +404,51 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
    * which closes the worker's response, which stops the screencast. There is
    * no "stop" message and nothing to remember to send.
    */
-  app.get("/applybot/held-session/stream", { preHandler: [requireSession] }, async (request, reply) => {
-    const user = request.authUser as NonNullable<typeof request.authUser>;
-    const abort = new AbortController();
-    // `request.raw` and not `reply`: this has to fire when the SOCKET goes,
-    // which is what a closed tab or a closed dialog looks like from here.
-    request.raw.on("close", () => abort.abort());
+  app.get(
+    "/applybot/held-session/stream",
+    { preHandler: [requireSession] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const abort = new AbortController();
+      // `request.raw` and not `reply`: this has to fire when the SOCKET goes,
+      // which is what a closed tab or a closed dialog looks like from here.
+      request.raw.on("close", () => abort.abort());
 
-    const upstream = await openHeldSessionScreencast(user.id, abort.signal);
-    if (!upstream.ok) {
-      abort.abort();
-      return upstream.status === 404
-        ? reply.code(404).send({ error: "no_held_session" })
-        : reply
-            .code(503)
-            .send({ error: "worker_unreachable", message: "ApplyBot is not running right now." });
-    }
-
-    reply.raw.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache, no-transform",
-      connection: "keep-alive",
-      "x-accel-buffering": "no",
-    });
-    // Fastify must not also try to send a response: from here the socket is
-    // ours until the stream ends.
-    reply.hijack();
-
-    try {
-      await pipeline(Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream<Uint8Array>), reply.raw);
-    } catch {
-      // The viewer went away mid-stream, or the worker did. Both are normal
-      // endings for an event stream, and both have already stopped the
-      // screencast by closing their end of it.
-    } finally {
-      abort.abort();
-      if (!reply.raw.writableEnded) {
-        reply.raw.end();
+      const upstream = await openHeldSessionScreencast(user.id, abort.signal);
+      if (!upstream.ok) {
+        abort.abort();
+        return upstream.status === 404
+          ? reply.code(404).send({ error: "no_held_session" })
+          : reply
+              .code(503)
+              .send({ error: "worker_unreachable", message: "ApplyBot is not running right now." });
       }
-    }
-  });
+
+      reply.raw.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      // Fastify must not also try to send a response: from here the socket is
+      // ours until the stream ends.
+      reply.hijack();
+
+      try {
+        await pipeline(
+          Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream<Uint8Array>),
+          reply.raw,
+        );
+      } catch {
+        // The viewer went away mid-stream, or the worker did. Both are normal
+        // endings for an event stream, and both have already stopped the
+        // screencast by closing their end of it.
+      } finally {
+        abort.abort();
+        if (!reply.raw.writableEnded) {
+          reply.raw.end();
+        }
+      }
+    },
+  );
 }

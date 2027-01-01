@@ -1,6 +1,6 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { createHash, timingSafeEqual } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { HeldSession, HeldSessionRegistry } from "./held-sessions.js";
 
@@ -242,10 +242,7 @@ export function createHeldSessionControlServer(
     }
   }
 
-  async function handlePresence(
-    response: ServerResponse,
-    userId: string,
-  ): Promise<void> {
+  async function handlePresence(response: ServerResponse, userId: string): Promise<void> {
     const session = heldSessionFor(registry, userId);
     if (session === undefined) {
       sendJson(response, 200, { held: null });
