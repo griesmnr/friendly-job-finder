@@ -29,6 +29,8 @@ import {
   createApplyBotSubmissionFor,
   createSubmitStep,
 } from "../src/applybot/submission/index.js";
+import { heldSessionControlListenConfig } from "../src/applybot/worker-client.js";
+import { createHeldSessionControlServer } from "../src/applybot/worker-control.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
 import { findApplicationPreferences } from "../src/db/queries.js";
@@ -152,6 +154,39 @@ async function main(): Promise<void> {
     "applybot worker started",
   );
 
+  // ----------------------------------------------------------------
+  // THE WAY OUT OF THIS PROCESS (ticket f2c6c46, step 2 of the four Nicole
+  // approved on 2027-01-01). A held session (step 1) lives in this worker's
+  // memory, and the API server -- which is where her session cookie is
+  // checked -- is a different process. Without this, there is no path from
+  // "Nicole opens her dashboard" to "frames from the page ApplyBot is
+  // holding open for her". See src/applybot/worker-control.ts for the whole
+  // argument, including the two alternatives that were rejected.
+  //
+  // ABSENT BY DEFAULT. No APPLYBOT_WORKER_CONTROL_TOKEN means no listener at
+  // all: the frames carry her name, her address and her answers on a real
+  // employer's page, so a port that opens itself with no credential
+  // configured is not something this script will do on anyone's behalf. With
+  // no token the dashboard reports, truthfully, that it cannot see the page.
+  // ----------------------------------------------------------------
+  const controlConfig = heldSessionControlListenConfig();
+  const control =
+    controlConfig === null
+      ? null
+      : await createHeldSessionControlServer({
+          registry: worker.heldSessions,
+          token: controlConfig.token,
+          host: controlConfig.host,
+          port: controlConfig.port,
+          logger: { info: log("info"), error: log("error") },
+        });
+  if (control === null) {
+    log("info")(
+      {},
+      "APPLYBOT_WORKER_CONTROL_TOKEN is not set, so no held-session control surface is listening; the dashboard cannot show a held page",
+    );
+  }
+
   let stopping = false;
   async function shutdown(signal: NodeJS.Signals): Promise<void> {
     if (stopping) {
@@ -159,6 +194,11 @@ async function main(): Promise<void> {
     }
     stopping = true;
     log("info")({ signal }, "applybot worker stopping; waiting for in-flight jobs");
+    // The control surface goes FIRST, and for the same reason `worker.stop()`
+    // releases held sessions before waiting for in-flight jobs: an open event
+    // stream has no natural end, so a server still holding one would keep
+    // this process alive past the shutdown it was asked to perform.
+    await control?.close();
     await worker.stop();
     await closePool();
     process.exit(0);

@@ -2474,6 +2474,54 @@ export interface ApplyBotQueueStatusResponse {
 }
 
 // --------------------------------------------------------------------------
+// WATCHING A HELD SESSION (ticket f2c6c46, step 2 of the four Nicole approved
+// on 2027-01-01, epic 389767f). ApplyBot fills the form, holds the live page
+// open, and streams it to her dashboard; she presses submit herself.
+//
+// Mirrors GET /applybot/held-session in apps/api/src/applybot/routes.ts. The
+// FRAMES themselves are not typed here and never will be: they arrive over
+// GET /applybot/held-session/stream as Server-Sent Events, not as a JSON
+// response body, so there is nothing for a `fetch` caller to decode into.
+// --------------------------------------------------------------------------
+
+/**
+ * The page ApplyBot is holding open for the signed-in user right now, if any.
+ *
+ * AT MOST ONE, and that is a property of the queue rather than a simplifying
+ * assumption: `claimNextApplyJob` refuses a second `running` job for a user,
+ * so one person cannot have two sessions held at once.
+ */
+export interface ApplyBotHeldSessionSummaryResponse {
+  jobId: string;
+  applicationId: string;
+  /** ISO-8601, like every other timestamp on this wire. */
+  heldAt: string;
+  /** When the hold's TTL closes the page if nothing else does first. */
+  expiresAt: string;
+  /** The employer's page, as the held browser has it open. */
+  url: string;
+  title: string;
+}
+
+/**
+ * `held: null` with `workerReachable: true` is the ordinary, quiet case:
+ * ApplyBot is running and is not holding anything. The dashboard renders
+ * NOTHING for it, on purpose -- Nicole's stated dislike of clutter ("whenever
+ * a plybot queue is empty, let's hide the whole red panel") applies exactly
+ * here, and "ApplyBot is not holding a page open" is not news.
+ *
+ * `workerReachable: false` means the worker is not running, not configured for
+ * this, or did not answer in time -- deliberately collapsed into one flag,
+ * because the three are one sentence to the person reading the dashboard.
+ * It is NOT rendered as an error on its own either: a worker that is down
+ * while nothing is held is the normal state of a machine with no jobs on it.
+ */
+export interface ApplyBotHeldSessionResponse {
+  held: ApplyBotHeldSessionSummaryResponse | null;
+  workerReachable: boolean;
+}
+
+// --------------------------------------------------------------------------
 // Email import (epic c7015f7; endpoints built on ticket d558d48, which
 // deliberately left the wire contract for ticket 0022243 -- apps/web's
 // first real consumer -- to pick. These mirror
