@@ -30,7 +30,10 @@ import {
   createSubmitStep,
 } from "../src/applybot/submission/index.js";
 import { heldSessionControlListenConfig } from "../src/applybot/worker-client.js";
-import { createHeldSessionControlServer } from "../src/applybot/worker-control.js";
+import {
+  type HeldSessionControlServer,
+  createHeldSessionControlServer,
+} from "../src/applybot/worker-control.js";
 import { createApplyBotWorker } from "../src/applybot/worker.js";
 import { closePool } from "../src/db/client.js";
 import { findApplicationPreferences } from "../src/db/queries.js";
@@ -142,17 +145,29 @@ async function main(): Promise<void> {
     },
   });
 
+  // THE CONTROL SURFACE IS CREATED BEFORE THE WORKER STARTS POLLING, and
+  // that ORDER is a fix rather than tidiness (ticket 35b79cd's merge gate).
+  // `worker.start()` used to run first and the surface was brought up
+  // afterwards, so a job claimed in between would reach the fill step with
+  // nothing listening and -- now that a filled page is HELD -- would have
+  // held a page nobody could look at. Declared here, assigned below, and
+  // read through a closure so the worker asks about the surface that
+  // actually exists rather than about the one that was configured.
+  let control: HeldSessionControlServer | null = null;
+
   const worker = createApplyBotWorker({
     concurrency,
     chromiumSandbox,
     submissionFor,
+    // CAN THE DASHBOARD SHOW A HELD PAGE? Read off the listening socket, at
+    // every hold, never cached -- see the option's own comment in
+    // src/applybot/worker.ts for why the answer must be about reality and
+    // not about `APPLYBOT_WORKER_CONTROL_TOKEN` being present. With no
+    // surface this answers false and a filled job declines the hold with an
+    // honest sentence instead of parking the user's queue for the TTL.
+    heldSessionsViewable: () => control?.listening === true,
     logger: { info: log("info"), error: log("error") },
   });
-  worker.start();
-  log("info")(
-    { concurrency, chromiumSandbox, fieldMapping: anthropicProvider !== null },
-    "applybot worker started",
-  );
 
   // ----------------------------------------------------------------
   // THE WAY OUT OF THIS PROCESS (ticket f2c6c46, step 2 of the four Nicole
@@ -170,7 +185,7 @@ async function main(): Promise<void> {
   // no token the dashboard reports, truthfully, that it cannot see the page.
   // ----------------------------------------------------------------
   const controlConfig = heldSessionControlListenConfig();
-  const control =
+  control =
     controlConfig === null
       ? null
       : await createHeldSessionControlServer({
@@ -183,9 +198,22 @@ async function main(): Promise<void> {
   if (control === null) {
     log("info")(
       {},
-      "APPLYBOT_WORKER_CONTROL_TOKEN is not set, so no held-session control surface is listening; the dashboard cannot show a held page",
+      "APPLYBOT_WORKER_CONTROL_TOKEN is not set, so no held-session control surface is listening; the dashboard cannot show a held page, so a filled application will not be held open",
     );
   }
+
+  // ONLY NOW. Everything the worker needs to answer "can anybody see a held
+  // page?" is in place, so from its first poll the answer is the true one.
+  worker.start();
+  log("info")(
+    {
+      concurrency,
+      chromiumSandbox,
+      fieldMapping: anthropicProvider !== null,
+      heldSessionsViewable: control?.listening === true,
+    },
+    "applybot worker started",
+  );
 
   let stopping = false;
   async function shutdown(signal: NodeJS.Signals): Promise<void> {

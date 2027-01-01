@@ -320,9 +320,18 @@ describe("ApplicationPreferencesPage", () => {
 
         // 1. THE SETTING IS THE BEHAVIOUR, both halves named on screen.
         expect(text).toContain("What you pick above is what ApplyBot does.");
+        // REWRITTEN BY TICKET 35b79cd, AND THE OLD WORDING IS NOW IN
+        // RETIRED_CLAIMS. It read "types your answers into the real form,
+        // attaches your resume and presses Submit for you", which was exactly
+        // true until `fill` started holding the page open for the user to
+        // press Submit instead. Both halves of the new behaviour are pinned:
+        // ApplyBot still types and attaches (so "it types nothing" can never
+        // come back for this mode), and the page is then HELD for her.
         expect(text).toContain(
-          "types your answers into the real form, attaches your resume and presses Submit for you",
+          "types your answers into the real form, attaches your resume and then holds that page open",
         );
+        expect(text).toContain("press Submit");
+        expect(text).toContain("The last press is yours, on a page you can see.");
         expect(text).toContain(
           "writes down every answer it would have given plus every question it couldn't answer",
         );
@@ -345,6 +354,27 @@ describe("ApplicationPreferencesPage", () => {
         // option named.
         expect(text).toContain("That is the trade you are making");
 
+        // 2a. THE SUBMIT-TIME CHECK, AND ITS HEDGE, PINNED TOGETHER (ticket
+        // 35b79cd, and the hedge is a REVIEW FIX). The first version of
+        // this sentence claimed that her pressing Submit was "the only way
+        // past" those checks and that "nothing reached the employer at all"
+        // when ApplyBot pressed. Both were arguments for the feature rather
+        // than things anyone has measured: §5.4 forbids inferring
+        // non-delivery from an absent confirmation in terms ("nothing may
+        // be inferred from the absence of evidence in either direction"),
+        // and whether a human press in THIS browser clears a bot check is
+        // the one thing this ticket's own code comments record as unknown.
+        //
+        // So what is pinned is the measurement and the hedge, and the hedge
+        // is the half that erodes: a later copy-edit that tidies away "not
+        // something we know yet" turns a careful sentence back into a
+        // promise about somebody else's anti-fraud system.
+        expect(text).toContain("on three applications to three different employers");
+        expect(text).toContain("no confirmation ever came back");
+        expect(text).toContain("is not something we know yet");
+        expect(text).not.toContain("nothing reached the employer");
+        expect(text).not.toContain("the only way past");
+
         // 3. THE LIMITS THAT ARE STILL TRUE AND STILL MATTER (§7.4's
         // attestation, §6.3's visible CAPTCHA, §6.4's USAJOBS login wall,
         // and the write-once submit boundary from migration
@@ -352,10 +382,10 @@ describe("ApplicationPreferencesPage", () => {
         expect(text).toContain('It will never tick "I have read and agree"');
 
         // 3a-pre. PINNED BY `3d38caf`'s `opus` review, after this page's own
-        // "hands you that last click" (paired with "types your answers into
-        // the real form, attaches your resume and presses Submit for you"
-        // two paragraphs up) read as "does everything else and hands it to
-        // you finished" -- which is false on a posting with a required
+        // "hands you that last click" (paired with the fill-and-submit
+        // sentence two paragraphs up, which ticket 35b79cd has since
+        // rewritten -- see above) read as "does everything else and hands it
+        // to you finished" -- which is false on a posting with a required
         // attestation, because `fill.ts` step 6 pauses before anything is
         // typed. The replacement says plainly that nothing gets typed or
         // attached on such a posting, and that the user finishes the WHOLE
@@ -412,7 +442,12 @@ describe("ApplicationPreferencesPage", () => {
 
         expect(text).toContain('stops if a "prove you\'re human" check appears');
         expect(text).toContain("won't act on USAJOBS at all");
-        expect(text).toContain("presses Submit at most once per application, ever");
+        // REWORDED BY TICKET 35b79cd: "it presses Submit at most once"
+        // named the wrong presser once the user became the one pressing.
+        // The GUARANTEE is unchanged and is the one that matters most on
+        // this page -- the write-once `submit_attempted_at` trigger means at
+        // most one attempt per application, ever, whoever asks for it.
+        expect(text).toContain("Submit is pressed at most once per application, ever");
       },
     );
 
@@ -505,6 +540,33 @@ describe("ApplicationPreferencesPage", () => {
       // back as visible JSX immediately above the "will never tick" line
       // left 137/137 green before this needle was added.
       "ApplyBot doesn't tick a box that certifies something on your behalf",
+      // ------------------------------------------------------------------
+      // ADDED BY TICKET 35b79cd (step 3 of epic 389767f) -- four sentences
+      // that were exactly true until a human became the one pressing
+      // Submit, and are now false.
+      //
+      // TWO OF THEM ARE THIS PAGE'S OWN, and they are here for the reason
+      // the whole list exists: they described the behaviour faithfully and
+      // one change of caller made them lies. `fill` now holds the filled
+      // page open and submits only when the user presses Submit, so
+      // ApplyBot does not press it for them, and the option cannot be
+      // labelled as though it did -- CLAUDE.md's rule 1, which exists
+      // because an option labelled "Prepare, don't submit" meant something
+      // else and Nicole decided against it believing she had decided for it.
+      "attaches your resume and presses Submit for you",
+      "Submit the application on my behalf",
+      // AND TWO FROM THE HELD-SESSION PANEL
+      // (../components/dashboard/ApplyBotHeldSessionView.tsx), which is why
+      // this list is scanned over every shipped file under `apps/web/src`
+      // and not only over this page. Step 2 shipped the panel saying, in
+      // those words, that it was watch-only and that she could not type or
+      // click in it -- and said in its own header that step 3 "MUST CHANGE
+      // THAT SENTENCE IN THE SAME COMMIT THAT MAKES IT FALSE". This is that
+      // commit. What replaced it is narrower and still true: Submit is the
+      // only thing that view can press, and she still cannot type into the
+      // page.
+      "Watch only for now",
+      "you can't type or click in it yet",
     ];
 
     /** The paste-safety fold: HAZARD B above, not a third reader. */
@@ -526,7 +588,7 @@ describe("ApplicationPreferencesPage", () => {
       // tripwire tests below repeat this same assertion against the same
       // array so that editing it out of ONE of them cannot disarm the
       // other.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
 
       // THE SELF-CHECK NEEDS ITS OWN GUARD, found by an `opus` re-review:
       // `expect(retired).toBe(pasteFold(retired))`, below, compares a
@@ -652,7 +714,7 @@ describe("ApplicationPreferencesPage", () => {
       // HAZARD A (see RETIRED_CLAIMS's own comment, above): repeated here
       // so that shrinking the shared array cannot disarm THIS test while
       // the self-check test above still passes against a stale copy.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
       for (const retired of RETIRED_CLAIMS) {
@@ -800,7 +862,7 @@ describe("ApplicationPreferencesPage", () => {
         // for the same reason as the source scan's copy of this assertion
         // -- shrinking the shared array must not be able to disarm this
         // test while leaving the other one (or the self-check above) green.
-        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
+        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(13);
 
         for (const retired of RETIRED_CLAIMS) {
           expect(

@@ -471,6 +471,10 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
       // apart, which is politeness rather than this file's subject
       // (test/applybot-rate-limit.test.ts owns that rule).
       rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
+      // SEE `pressSubmit` BELOW: since ticket 35b79cd a real fill HOLDS
+      // the page, and the worker will not hold one nothing can show. This
+      // test is the viewer -- it presses through `worker.heldSessions`.
+      heldSessionsViewable: () => true,
       async submissionFor(job) {
         const capability = await build(job);
         if (!("fill" in capability)) return capability;
@@ -496,6 +500,36 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
       logger: { info: () => {}, error: () => {} },
     });
     running.start();
+  }
+
+  /**
+   * WAITS FOR THE FILLED PAGE TO BE HELD, THEN PRESSES SUBMIT (ticket
+   * 35b79cd). Since step 3, `fill` ends by HOLDING the page open for the
+   * user -- so a test that waited for `succeeded` without pressing would
+   * watch the hold expire and the row end `failed`, which is the feature
+   * working and not a regression. The press goes through the worker's own
+   * registry here; the HTTP path with her session cookie is
+   * test/applybot-held-session-submit.test.ts's subject.
+   */
+  async function pressSubmitWhenHeld(jobId: string, timeoutMs = 120_000): Promise<void> {
+    const worker = running;
+    if (worker === null) throw new Error("no worker is running");
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const session = worker.heldSessions.get(jobId);
+      if (session !== undefined) {
+        const outcome = await session.read.submitOnUserRequest();
+        expect(outcome).toEqual({ kind: "submitted" });
+        return;
+      }
+      if (Date.now() > deadline) {
+        const job = await findApplyJob(jobId);
+        throw new Error(
+          `job ${jobId} was never held, so nothing could press submit (row says ${job?.status}/${job?.phase}, error ${JSON.stringify(job?.error)})`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }
 
   it("THE WHOLE TICKET: she picks the tailored file, and THAT file reaches the employer across the boundary", async () => {
@@ -530,7 +564,9 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
     ).toBe(1);
     expect((await resumeApplyJob(fixture.userId, fixture.jobId)).kind).toBe("resumed");
 
-    // ---- Pass two: it fills, attaches, and crosses the boundary.
+    // ---- Pass two: it fills, attaches, HOLDS the page open -- and her
+    // press is what crosses the boundary (ticket 35b79cd).
+    await pressSubmitWhenHeld(fixture.jobId);
     const finished = await waitForStatus(fixture.jobId, "succeeded", 120_000);
     expect(finished.error).toBeNull();
     // THE BOUNDARY, NOT MERELY THE FILL: phase `submitted` is what `submit`
@@ -589,6 +625,7 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
     ).toBe(1);
     expect((await resumeApplyJob(fixture.userId, fixture.jobId)).kind).toBe("resumed");
 
+    await pressSubmitWhenHeld(fixture.jobId);
     const finished = await waitForStatus(fixture.jobId, "succeeded", 120_000);
     expect(finished.error).toBeNull();
     expect(finished.phase).toBe("submitted");

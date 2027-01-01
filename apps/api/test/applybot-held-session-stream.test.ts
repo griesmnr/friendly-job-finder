@@ -320,6 +320,12 @@ describe("HeldPageReader.screencast, against a real page nobody closes", () => {
       userId: "00000000-0000-4000-8000-000000000001",
       applicationId: "00000000-0000-4000-8000-000000000002",
       page,
+      // NOTHING IN THIS FILE PRESSES SUBMIT (ticket 35b79cd made that
+      // possible; this file is still about frames). An action that throws on
+      // call is how that is enforced rather than asserted.
+      async submitOnUserRequest() {
+        throw new Error("this file must not press submit");
+      },
     });
     return { registry, release };
   }
@@ -704,6 +710,13 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       concurrency: 1,
       maxHeldSessions: 1,
       heldSessionTtlMs: ttlMs,
+      // THIS TEST IS THE VIEWER (ticket 35b79cd's merge gate). The worker
+      // refuses to hold a page nothing can show, and the default is `false`
+      // -- so a test that reads a held session off `worker.heldSessions`
+      // has to say that it can, which it truthfully can: an in-process
+      // reader is a viewer. Production answers this off the control
+      // surface's listening socket instead.
+      heldSessionsViewable: () => true,
       pollIntervalMs: 50,
       heartbeatIntervalMs: 200,
       abandonedAfterMs: 60_000,

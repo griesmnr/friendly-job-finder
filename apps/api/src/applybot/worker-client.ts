@@ -13,11 +13,21 @@
 // is the same two variables expressed as the URL this file fetches. One
 // source, so the two processes cannot disagree about where the port is.
 //
-// NOTHING HERE DECIDES WHO MAY SEE ANYTHING. Every function takes a `userId`
-// that the caller must have obtained from `requireSession`, never from the
-// request's own query string or body. The worker re-checks it against its
-// registry, so the two checks are independent -- but the one that matters is
-// the session, and it happens before anything in this file is called.
+// NOTHING HERE DECIDES WHO MAY SEE OR DO ANYTHING. Every function takes a
+// `userId` that the caller must have obtained from `requireSession`, never
+// from the request's own query string or body.
+//
+// **AND THERE IS NO SECOND CHECK BEHIND IT -- corrected here by ticket
+// 35b79cd, which found this header still carrying a claim step 2's review
+// had already corrected in ./worker-control.ts.** What stood here was "The
+// worker re-checks it against its registry, so the two checks are
+// independent -- but the one that matters is the session". The worker checks
+// that the id it is given OWNS a held session; it cannot check that the id
+// IS the caller, because it has no session table. So a caller that passed a
+// client-supplied id would leak another user's frames -- and, since this
+// ticket, could press Submit on another user's application -- and nothing
+// downstream would stop it. The session check is not the one that matters
+// most; it is the only one there is.
 // --------------------------------------------------------------------------
 
 /** What the worker answers about the session it is holding for one user. */
@@ -131,6 +141,108 @@ export async function lookupHeldSession(userId: string): Promise<HeldSessionLook
     // ECONNREFUSED (no worker), a timeout, or a body that is not JSON. All
     // three mean the same thing to the person looking at the dashboard.
     return { reachable: false, held: null };
+  }
+}
+
+/**
+ * How long the API waits for the worker to press Submit and come back with
+ * what the employer said (ticket 35b79cd).
+ *
+ * LONG, AND NOT A POLL. The worker's answer arrives only once §5.4's
+ * observation has finished: the submit step's own bound
+ * (`SUBMIT_OBSERVATION_TIMEOUT_MS`, 20s) plus the post-click page read
+ * (`POST_CLICK_LOAD_TIMEOUT_MS`, 2s), on top of whatever the click itself
+ * took. 45 seconds is comfortably past that and comfortably inside the API
+ * server's own 5-minute `requestTimeout`.
+ *
+ * AND A TIMEOUT HERE CANCELS NOTHING. `AbortSignal.timeout` closes this
+ * process's connection; the press is already past the submit boundary in
+ * the worker and runs to its verdict regardless, writing the row itself.
+ * So a timeout means "she will have to read the row", never "it did not
+ * happen" -- which is why the caller reports it as unreachable rather than
+ * as a refusal.
+ */
+const SUBMIT_TIMEOUT_MS = 45_000;
+
+/**
+ * Either what her press did, or the fact that the worker could not be asked.
+ *
+ * `outcome: null` with `reachable: true` is the third thing: the worker
+ * answered, and its answer is that it is holding nothing for this user any
+ * more -- the TTL ran out while she was reaching for the button.
+ */
+export type HeldSessionSubmitLookup =
+  | { reachable: true; outcome: HeldSessionSubmitOutcome | null }
+  /** No worker, no answer, or an answer this process could not read. */
+  | { reachable: false };
+
+/**
+ * What the worker answers about a press. MIRRORS
+ * `HeldPageSubmitOutcome` in ./held-sessions.ts, which is the definition;
+ * this is the wire shape, validated on arrival rather than trusted, because
+ * the two processes are deployed and restarted independently.
+ */
+export type HeldSessionSubmitOutcome =
+  | { kind: "submitted" }
+  | { kind: "unresolved"; reason: string }
+  | { kind: "refused"; reason: string }
+  | { kind: "already-pressed" };
+
+const SUBMIT_OUTCOME_KINDS = ["submitted", "unresolved", "refused", "already-pressed"] as const;
+
+/**
+ * PRESSES SUBMIT ON THE PAGE THE WORKER IS HOLDING FOR THIS USER (ticket
+ * 35b79cd, step 3).
+ *
+ * `userId` must have come from `requireSession`, never from the request's
+ * own query string or body -- see this module's header, and
+ * ../applybot/worker-control.ts's for why that is the ONE authorisation for
+ * identity and not one of two.
+ */
+export async function submitHeldSession(userId: string): Promise<HeldSessionSubmitLookup> {
+  const config = heldSessionControlConfig();
+  if (config === null) {
+    return { reachable: false };
+  }
+  let response: Response;
+  try {
+    response = await fetch(
+      `${config.baseUrl}/held-session/submit?userId=${encodeURIComponent(userId)}`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${config.token}` },
+        signal: AbortSignal.timeout(SUBMIT_TIMEOUT_MS),
+      },
+    );
+  } catch {
+    return { reachable: false };
+  }
+  if (response.status === 404) {
+    // Nothing is held for this user any more. Distinct from unreachable:
+    // the worker answered, and its answer is that the page is gone.
+    return { reachable: true, outcome: null };
+  }
+  if (!response.ok) {
+    return { reachable: false };
+  }
+  try {
+    const body = (await response.json()) as { kind?: unknown; reason?: unknown };
+    const kind = SUBMIT_OUTCOME_KINDS.find((candidate) => candidate === body.kind);
+    if (kind === undefined) {
+      // A body this process cannot read is NOT reported as a refusal: the
+      // press may well have happened. Same direction as every other
+      // unknown past the boundary -- never claim nothing was sent.
+      return { reachable: false };
+    }
+    if (kind === "submitted" || kind === "already-pressed") {
+      return { reachable: true, outcome: { kind } };
+    }
+    return {
+      reachable: true,
+      outcome: { kind, reason: typeof body.reason === "string" ? body.reason : "" },
+    };
+  } catch {
+    return { reachable: false };
   }
 }
 

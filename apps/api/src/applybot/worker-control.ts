@@ -2,7 +2,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { HeldSession, HeldSessionRegistry } from "./held-sessions.js";
+import type {
+  HeldPageScreencast,
+  HeldPageSubmitOutcome,
+  HeldSession,
+  HeldSessionRegistry,
+} from "./held-sessions.js";
 
 // --------------------------------------------------------------------------
 // THE WAY OUT OF THE WORKER PROCESS (ticket f2c6c46, step 2 of the four
@@ -97,11 +102,40 @@ import type { HeldSession, HeldSessionRegistry } from "./held-sessions.js";
 // the page. Step 3 (the click) is a new route and a new method on
 // `HeldPageReader`, both of which a reviewer sees; it is not a widening of
 // the screencast route's query string.
+//
+// **AND THAT IS EXACTLY WHAT STEP 3 DID (ticket 35b79cd).** `POST
+// /held-session/submit` is the third path, and it is the only one in this
+// process that can cause anything to happen to a held page. Everything the
+// paragraph above asked for holds:
+//
+//   * IT IS A NEW ROUTE, not a parameter on an existing one. A reviewer
+//     reading this file sees a POST appear next to two GETs.
+//   * IT CARRIES NO INPUT FOR THE PAGE. No coordinates, no keys, no
+//     selector, no body at all -- the request is `userId` and a bearer
+//     token, and what gets pressed was resolved by `plan` long before this
+//     surface existed. See `HeldPageReader.submitOnUserRequest` for why
+//     only-the-submit-control was chosen over relaying her mouse.
+//   * IT IS SCOPED THE SAME WAY THE OTHER TWO ARE, through the same
+//     `heldSessionFor`, with the same three bullets above deciding who may
+//     ask. The API's `requireSession` + `user.id` is still the ONE
+//     authorisation for identity, and this route leaks a submission rather
+//     than frames if that is got wrong -- so it is mutation-tested with a
+//     second user, exactly as the screencast route is.
+//   * A POST IS STILL NOT REACHABLE FROM A BROWSER THAT IS NOT OURS. An
+//     `Authorization` header makes any cross-origin request non-simple, so
+//     it is preceded by an OPTIONS preflight, which `handle` still answers
+//     405 with no CORS headers at all -- the method gate below allows POST
+//     on this one path and nothing else.
 // --------------------------------------------------------------------------
 
-/** The two paths this surface answers. Everything else is a 404. */
+/** The three paths this surface answers. Everything else is a 404. */
 const PRESENCE_PATH = "/held-session";
 const SCREENCAST_PATH = "/held-session/screencast";
+/**
+ * HER PRESS (ticket 35b79cd). The only POST, and the only path here that is
+ * not a read. See this file's header for why it is a separate route.
+ */
+const SUBMIT_PATH = "/held-session/submit";
 
 /**
  * How often the screencast response checks whether the session it is
@@ -164,6 +198,18 @@ export interface HeldSessionControlServer {
    * why it is a method on it rather than a test-only export.
    */
   activeScreencasts(): number;
+  /**
+   * Is this surface ACTUALLY listening right now?
+   *
+   * READ OFF THE SOCKET (`server.listening`), never off the configuration
+   * that asked for it -- which is the whole point of its existing (ticket
+   * 35b79cd's merge gate). The worker must not hold a page open unless
+   * something can show it, and "a token is set in the environment" is an
+   * instrument that reports on configuration: it is true for a surface that
+   * failed to bind, for one that has been closed, and for a process that
+   * never created one. This is true only while a real listener is up.
+   */
+  readonly listening: boolean;
   close(): Promise<void>;
 }
 
@@ -299,13 +345,66 @@ export function createHeldSessionControlServer(
     sendJson(response, 200, { held: await summarise(session) });
   }
 
+  /**
+   * SHE PRESSED SUBMIT ON THE PAGE APPLYBOT IS HOLDING (ticket 35b79cd).
+   *
+   * A 404 when nothing is held FOR THIS USER -- including when the user id
+   * in the query belongs to somebody else, which is the whole of the
+   * scoping and is why this route is mutation-tested with a second user.
+   * Indistinguishable from "there is no such session", the same posture as
+   * the other two routes and as src/applications/routes.ts.
+   *
+   * IT WAITS FOR THE VERDICT rather than answering 202 and leaving her to
+   * guess. She has just pressed the one irreversible button in this
+   * product; the next thing she is owed is what happened, and §5.4's
+   * observation is bounded (the submit step's own timeout plus the
+   * post-click page read). A viewer who gives up and closes the tab
+   * DELIBERATELY DOES NOT CANCEL ANYTHING -- unlike the screencast route,
+   * nothing here listens for the socket closing, because the press has
+   * already crossed the submit boundary and abandoning the observation
+   * would turn a submission into an unexplained one.
+   */
+  async function handleSubmit(response: ServerResponse, userId: string): Promise<void> {
+    const session = heldSessionFor(registry, userId);
+    if (session === undefined) {
+      sendJson(response, 404, { error: "no-held-session" });
+      return;
+    }
+    let outcome: HeldPageSubmitOutcome;
+    try {
+      outcome = await session.read.submitOnUserRequest();
+    } catch (err) {
+      // `HeldSessionReleasedError`: the hold ended between `list()` and the
+      // press -- the TTL ran out while she was reaching for the button. The
+      // same answer as "nothing is held", because that is now true, and the
+      // job's own row already says what happened to it.
+      logger.info(
+        {
+          jobId: session.jobId,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        "applybot could not press submit on a held session",
+      );
+      sendJson(response, 404, { error: "no-held-session" });
+      return;
+    }
+    logger.info(
+      { jobId: session.jobId, outcome: outcome.kind },
+      "applybot pressed submit on a held session at the user's request",
+    );
+    sendJson(response, 200, outcome);
+  }
+
   async function handleScreencast(
     request: IncomingMessage,
     response: ServerResponse,
     userId: string,
   ): Promise<void> {
     let started = false;
-    let screencast: { stop(): Promise<void> } | null = null;
+    // The handle's own type, not a `{ stop() }` structural subset, since
+    // the poll below reads `stopped` off it -- see the displaced-viewer
+    // note there.
+    let screencast: HeldPageScreencast | null = null;
 
     // SHE LOOKED AWAY. Closing the tab, closing the dialog, navigating, or
     // losing the network all land here, and all of them must stop the
@@ -400,6 +499,24 @@ export function createHeldSessionControlServer(
         void finish("released");
         return;
       }
+      // DISPLACED BY A SECOND VIEWER (flagged by this ticket's own review of
+      // step 2, folded in by ticket 35b79cd). A second dashboard tab
+      // REPLACES this screencast rather than being refused -- deliberately,
+      // see `HeldPageReader.screencast`, because refusing would lock a user
+      // out of her own held page after a network blip. But the displaced
+      // response knew nothing about it: the session is still held, so the
+      // check above passes, and this connection sat open and COUNTED in
+      // `activeScreencasts()` showing a frozen picture of a live page, with
+      // no frames and no `ended`, until the hold ended. Ending it here sends
+      // her first tab to the panel's "the live view stopped -- close this
+      // and reopen it to try again", which is the only true sentence for a
+      // viewer that has been replaced. `"closed"` and not `"released"`: the
+      // hold is very much still alive, it just is not this socket's any
+      // more.
+      if (screencast?.stopped === true) {
+        void finish("closed");
+        return;
+      }
       if (Date.now() - lastWriteAt >= KEEPALIVE_AFTER_MS && !response.writableEnded) {
         response.write(": keepalive\n\n");
         lastWriteAt = Date.now();
@@ -434,7 +551,15 @@ export function createHeldSessionControlServer(
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", "http://worker.invalid");
-    if (request.method !== "GET") {
+    // THE METHOD GATE, WIDENED BY EXACTLY ONE (method, path) PAIR (ticket
+    // 35b79cd). Written as "GET, or POST on the one submit path" rather
+    // than as a general method allowlist, so OPTIONS -- the CORS preflight
+    // a browser must send before it may attach an `Authorization` header --
+    // still gets 405 and no CORS headers, which is what keeps a same-host
+    // browser from being used as a confused deputy against this surface.
+    const allowed =
+      request.method === "GET" || (request.method === "POST" && url.pathname === SUBMIT_PATH);
+    if (!allowed) {
       sendJson(response, 405, { error: "method-not-allowed" });
       return;
     }
@@ -454,6 +579,17 @@ export function createHeldSessionControlServer(
     }
     if (url.pathname === SCREENCAST_PATH) {
       await handleScreencast(request, response, userId);
+      return;
+    }
+    if (url.pathname === SUBMIT_PATH) {
+      if (request.method !== "POST") {
+        // A GET of the submit path is not a read of anything -- there is
+        // nothing here to read -- and answering 405 rather than 404 is what
+        // tells an operator the path exists and the method is wrong.
+        sendJson(response, 405, { error: "method-not-allowed" });
+        return;
+      }
+      await handleSubmit(response, userId);
       return;
     }
     sendJson(response, 404, { error: "not-found" });
@@ -493,6 +629,9 @@ export function createHeldSessionControlServer(
         port: address.port,
         boundAddress: address.address,
         activeScreencasts: () => openScreencasts,
+        get listening() {
+          return server.listening;
+        },
         close() {
           return new Promise<void>((done) => {
             // `closeAllConnections` and not a bare `close()`: an open event

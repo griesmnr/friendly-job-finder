@@ -4,6 +4,7 @@ import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import {
   type HeldSessionRelease,
   HeldSessionReleasedError,
+  type HeldSessionSubmitAction,
   createHeldSessionRegistry,
 } from "../src/applybot/held-sessions.js";
 import {
@@ -99,6 +100,15 @@ type LoggedLine = { msg: string; obj: Record<string, unknown> };
  * plan -> fill -> HOLD. `submit` exists (so the capability really is the
  * `{ plan, fill, submit }` half of design §5.5's union, the half that CAN
  * submit) and throws if anything ever calls it.
+ *
+ * STILL THROWS AFTER STEP 3, AND THAT IS NOW A STRONGER CLAIM, NOT A
+ * WEAKER ONE. Since ticket 35b79cd a held session really can reach
+ * `submit` -- when a human presses Submit on it. Nothing in THIS file
+ * presses anything, so a `submit` that throws is how "every hold in this
+ * file ended without a submission" is enforced rather than hoped for, and
+ * the zero-POST assertion at the end of each test is the same claim
+ * measured off the wire. The pressing is
+ * test/applybot-held-session-submit.test.ts's job.
  */
 function holdingSubmission(): (job: ClaimedApplyJob) => Promise<ApplyBotSubmission<Prepared>> {
   return async () => ({
@@ -110,7 +120,7 @@ function holdingSubmission(): (job: ClaimedApplyJob) => Promise<ApplyBotSubmissi
     },
     async submit() {
       throw new Error(
-        "submit must be unreachable from a held session: the hold returns before beginApplyJobSubmit",
+        "no test in this file presses submit: a hold that nobody presses must never reach beginApplyJobSubmit",
       );
     },
   });
@@ -225,6 +235,13 @@ async function waitForExactlyOneDeclined(
  * rather than a real `Page` because the registry's contract with the page is
  * exactly these four calls -- the end-to-end tests in the next describe block
  * are what prove the contract holds against a real Chromium.
+ *
+ * STILL FOUR AFTER STEP 3 (ticket 35b79cd), and that is worth a sentence
+ * rather than silence: `submitOnUserRequest` calls the action the HOLDER
+ * supplied and never touches the page itself, which is exactly why the
+ * registry can own the page's lifetime without knowing what a submission
+ * is. If a future edit made this fake need a `click`, that would be the
+ * registry having grown an opinion about the page it must not have.
  */
 function fakePage(): Page {
   return {
@@ -235,12 +252,25 @@ function fakePage(): Page {
   } as unknown as Page;
 }
 
-function holdInput(jobId: string) {
+/**
+ * A hold whose submit action REFUSES TO BE CALLED (ticket 35b79cd). Every
+ * lifecycle test below is about releasing a hold nobody pressed, so an
+ * action that throws on call is how "nothing in this block presses Submit"
+ * is enforced rather than asserted -- the same instrument as the
+ * `submit` that throws in `holdingSubmission` below. The tests that DO
+ * press pass their own action.
+ */
+function holdInput(jobId: string, submitOnUserRequest?: HeldSessionSubmitAction) {
   return {
     jobId,
     userId: "00000000-0000-4000-8000-000000000001",
     applicationId: "00000000-0000-4000-8000-000000000002",
     page: fakePage(),
+    submitOnUserRequest:
+      submitOnUserRequest ??
+      (async () => {
+        throw new Error("this test must not press submit");
+      }),
   };
 }
 
@@ -369,6 +399,162 @@ describe("the held-session registry's own lifecycle", () => {
     );
   });
 
+  // ----------------------------------------------------------------------
+  // HER PRESS, AT THE REGISTRY LEVEL (ticket 35b79cd, step 3).
+  //
+  // What lives here rather than end-to-end: at-most-once, the refusal after
+  // a release, and the ORDERING between the press and the release. That
+  // ordering cannot be observed end-to-end at all -- the job's own `finally`
+  // closes the context a moment after the hold resolves either way, so a
+  // registry that released before awaiting the press would look identical
+  // from outside unless the press happened to be slow. Here the action
+  // controls its own timing, so "released only after it settled" is an
+  // assertion instead of a hope.
+  // ----------------------------------------------------------------------
+
+  it("presses the holder's action at most ONCE, however many times it is asked", async () => {
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    let calls = 0;
+    const held = registry.hold(
+      holdInput("job-press-once", async () => {
+        calls += 1;
+        return { kind: "submitted" };
+      }),
+    );
+    const session = registry.get("job-press-once");
+    if (session === undefined) throw new Error("expected a held session");
+
+    // TWO PRESSES IN THE SAME TICK -- a double-click, or two dashboard tabs.
+    // Not awaited one after the other, because sequencing them would test a
+    // different thing: the guard has to hold when both callers have already
+    // entered the method.
+    const [first, second] = await Promise.all([
+      session.read.submitOnUserRequest(),
+      session.read.submitOnUserRequest(),
+    ]);
+    const outcomes = [first.kind, second.kind].sort();
+
+    // THE FIELD THAT BURNS AN APPLICATION. One of them pressed; the other
+    // was told it had already been pressed. `submit_attempted_at` is written
+    // by the action, so "called once" is the registry's half of the
+    // guarantee the write-once trigger completes.
+    expect(calls).toBe(1);
+    expect(outcomes).toEqual(["already-pressed", "submitted"]);
+
+    // A THIRD PRESS, AFTER THE FIRST HAS FULLY SETTLED, reaches a released
+    // session -- so it does not even get as far as the at-most-once guard.
+    const release = await held;
+    expect(release.cause).toBe("submitted");
+    expect(registry.size()).toBe(0);
+    await expect(session.read.submitOnUserRequest()).rejects.toThrow(HeldSessionReleasedError);
+    expect(calls).toBe(1);
+  });
+
+  it("releases only AFTER the press has settled, so the page outlives the observation", async () => {
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    let settle: (() => void) | undefined;
+    const pressing = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    let pageWasStillHeldDuringPress = false;
+    const held = registry.hold(
+      holdInput("job-press-ordering", async () => {
+        // WHAT §5.4 DOES HERE IN PRODUCTION: presses the control, waits for
+        // the employer's answer, then reads the post-submit DOM. All of that
+        // needs the page, so the hold must not have resolved yet.
+        pageWasStillHeldDuringPress = registry.get("job-press-ordering") !== undefined;
+        await pressing;
+        return { kind: "submitted" };
+      }),
+    );
+    const session = registry.get("job-press-ordering");
+    if (session === undefined) throw new Error("expected a held session");
+
+    const press = session.read.submitOnUserRequest();
+    // Let the action start and park.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pageWasStillHeldDuringPress).toBe(true);
+    // AND IT IS STILL HELD NOW, mid-press -- raced rather than awaited so a
+    // registry that released early fails as this assertion rather than as a
+    // timeout somewhere else.
+    expect(registry.get("job-press-ordering")).toBeDefined();
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const early = await Promise.race([
+      held.then(() => "released-early" as const),
+      new Promise<"still-held">((resolve) => {
+        deadlineTimer = setTimeout(() => resolve("still-held"), 200);
+      }),
+    ]);
+    clearTimeout(deadlineTimer);
+    expect(early).toBe("still-held");
+
+    settle?.();
+    expect((await press).kind).toBe("submitted");
+    expect((await held).cause).toBe("submitted");
+    expect(registry.get("job-press-ordering")).toBeUndefined();
+  });
+
+  it("does not let the TTL close the page out from under a press in flight", async () => {
+    // THE RACE THAT WOULD LOSE A SUBMISSION. The TTL fires while the
+    // employer's answer is still being observed; releasing then closes the
+    // job's context and turns an application that WAS sent into one nobody
+    // can describe -- §5.4's worst outcome, since there is no "definitely
+    // not submitted" past the click.
+    const registry = createHeldSessionRegistry({ ttlMs: 150 });
+    let settle: (() => void) | undefined;
+    const pressing = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const held = registry.hold(
+      holdInput("job-press-vs-ttl", async () => {
+        await pressing;
+        return { kind: "unresolved", reason: "the employer's server answered 500" };
+      }),
+    );
+    const session = registry.get("job-press-vs-ttl");
+    if (session === undefined) throw new Error("expected a held session");
+
+    const press = session.read.submitOnUserRequest();
+    // Well past the 150ms TTL, which has therefore fired and been ignored.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(registry.get("job-press-vs-ttl")).toBeDefined();
+
+    settle?.();
+    expect((await press).kind).toBe("unresolved");
+    // AND THE RELEASE SAYS `submitted`, NOT `ttl`. Which cause wins decides
+    // what the worker records: `ttl` would write "nothing was sent to the
+    // employer" over a row whose form had just been sent.
+    const release = await held;
+    expect(release.cause).toBe("submitted");
+  });
+
+  it("reports a press whose action THREW as unresolved, and still lets the hold go", async () => {
+    // A HELD PAGE MUST NOT OUTLIVE A BROKEN PRESS. If the action throws and
+    // the hold stays parked, Nicole's only queue slot is occupied until the
+    // TTL by a page whose submit state nobody knows -- the worst of both.
+    // And it is reported as UNRESOLVED, never as "nothing was sent": a throw
+    // from the submit path is exactly §5.4's "the click timed out" and "the
+    // click worked and the answer never came back", which are the same
+    // exception.
+    const registry = createHeldSessionRegistry({ ttlMs: 600_000 });
+    const held = registry.hold(
+      holdInput("job-press-threw", async () => {
+        throw new Error("the browser went away mid-click");
+      }),
+    );
+    const session = registry.get("job-press-threw");
+    if (session === undefined) throw new Error("expected a held session");
+
+    const outcome = await session.read.submitOnUserRequest();
+    expect(outcome.kind).toBe("unresolved");
+    expect(outcome.kind === "unresolved" && outcome.reason).toMatch(
+      /could not tell what happened after Submit was pressed/,
+    );
+    expect(outcome.kind === "unresolved" && outcome.reason).toMatch(/went away mid-click/);
+    expect((await held).cause).toBe("submitted");
+    expect(registry.size()).toBe(0);
+  });
+
   it("refuses a TTL that is not a positive number of milliseconds", () => {
     expect(() => createHeldSessionRegistry({ ttlMs: 0 })).toThrow(
       /positive number of milliseconds/,
@@ -415,6 +601,13 @@ describe("a filled page is held open past the fill step, and released three ways
       concurrency: options.concurrency ?? 1,
       maxHeldSessions: options.maxHeld ?? 1,
       heldSessionTtlMs: options.ttlMs ?? 120_000,
+      // THIS TEST IS THE VIEWER (ticket 35b79cd's merge gate). The worker
+      // refuses to hold a page nothing can show, and the default is `false`
+      // -- so a test that reads a held session off `worker.heldSessions`
+      // has to say that it can, which it truthfully can: an in-process
+      // reader is a viewer. Production answers this off the control
+      // surface's listening socket instead.
+      heldSessionsViewable: () => true,
       pollIntervalMs: 50,
       heartbeatIntervalMs: 200,
       abandonedAfterMs: 60_000,
@@ -475,17 +668,26 @@ describe("a filled page is held open past the fill step, and released three ways
         "userId",
       ]);
       expect(Object.getPrototypeOf(session)).toBe(Object.prototype);
-      // FIVE AS OF TICKET f2c6c46 (step 2), and the fifth is still a READ:
-      // `screencast` streams JPEG frames of what the page already shows and
-      // accepts nothing back. The CDP session it needs is created inside
-      // held-sessions.ts and never handed out -- which matters, because the
-      // protocol carrying screencast frames also carries
-      // `Input.dispatchMouseEvent`. This list is where a reviewer is made to
-      // see step 3 widening the surface, so it is spelled out rather than
-      // counted.
+      // SIX AS OF TICKET 35b79cd (step 3), AND THE SIXTH IS NOT A READ --
+      // which is precisely what this assertion exists to make a reviewer
+      // see. It read five until step 3, with the note that "this list is
+      // where a reviewer is made to see step 3 widening the surface", and
+      // the widening is `submitOnUserRequest`: the one thing in this module
+      // that can cause anything to happen to the page, called by nothing
+      // but a human pressing Submit on her own dashboard.
+      //
+      // WHAT IS STILL NOT HERE, and it is the list that matters: no
+      // `click`, no `fill`, no `type`, no `keyboard`, no `evaluate`, no
+      // `goto`, no CDP session, no `Page`. A coordinate click was
+      // considered and rejected -- see `submitOnUserRequest`'s own comment
+      // for the four reasons and for what the narrow version costs -- so
+      // there is nothing on this object that can press anything but the
+      // submit control `plan` resolved and `resolveSubmitControl`
+      // re-verifies.
       expect(Reflect.ownKeys(session.read).map(String).sort()).toEqual([
         "inputValue",
         "screencast",
+        "submitOnUserRequest",
         "textContent",
         "title",
         "url",

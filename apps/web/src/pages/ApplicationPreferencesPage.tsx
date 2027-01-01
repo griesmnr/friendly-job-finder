@@ -109,9 +109,35 @@ function options<T extends string>(
   return values.map((value) => ({ value, label: labels[value] }));
 }
 
+/**
+ * THE LABEL ON THE SECOND OPTION CHANGED ON 2027-01-01 (ticket 35b79cd),
+ * BECAUSE THE BEHAVIOUR DID.
+ *
+ * It read "Submit the application on my behalf", and ApplyBot really did
+ * press Submit. It now fills the form, HOLDS the page open on the dashboard
+ * and waits for the user to press Submit themselves
+ * (apps/api/src/applybot/submission/fill.ts's last line carries Nicole's
+ * decision and the measurement behind it). Leaving the old label next to
+ * the new behaviour is the single most expensive mistake this project has
+ * made -- CLAUDE.md's rule 1, "A choice you put to her is only as good as
+ * its label", which exists because an option labelled "Prepare, don't
+ * submit" meant something else and she decided against it believing she had
+ * decided for it.
+ *
+ * **WHAT IS STILL MISNAMED, AND IS NOT THIS TICKET'S TO RENAME: the stored
+ * VALUE is still `submit_on_behalf`.** Renaming it is a migration, and
+ * whether that mode should exist at all under any name is explicitly
+ * Nicole's open question (`389767f`: "Whether `submit_on_behalf` survives
+ * at all ... is NOT decided"), settled in step 4 along with retiring
+ * `prep_only`. A reader of the database should treat the value as a
+ * historical spelling and this label as what it does.
+ */
 const SUBMISSION_MODE_OPTIONS: { value: SubmissionMode; label: string }[] = [
   { value: "prep_only", label: "Prep the application, and let me submit it myself" },
-  { value: "submit_on_behalf", label: "Submit the application on my behalf" },
+  {
+    value: "submit_on_behalf",
+    label: "Fill the application in for me, and hold it open so I can press Submit",
+  },
 ];
 
 /** What to ask for when a posting shows a salary range, not just a single number. */
@@ -526,15 +552,17 @@ export default function ApplicationPreferencesPage() {
                 <strong className="text-foreground">
                   What you pick above is what ApplyBot does.
                 </strong>{" "}
-                Pick "Submit the application on my behalf" and ApplyBot opens the real job posting,
-                types your answers into the real form, attaches your resume and presses Submit for
-                you. Pick "Prep the application" and it reads the form, writes down every answer it
-                would have given plus every question it couldn't answer, and types nothing into the
-                page at all -- you apply yourself, in your own browser, using what it found.
+                Pick "Fill the application in for me" and ApplyBot opens the real job posting, types
+                your answers into the real form, attaches your resume and then holds that page open
+                on your dashboard, where you can look at everything it filled in and press Submit.
+                The last press is yours, on a page you can see. Pick "Prep the application" and it
+                reads the form, writes down every answer it would have given plus every question it
+                couldn't answer, and types nothing into the page at all -- you apply yourself, in
+                your own browser, using what it found.
               </p>
               <p>
                 <strong className="text-foreground">
-                  One box works differently, and only when ApplyBot is submitting for you.
+                  One box works differently, and only when ApplyBot is filling the form for you.
                 </strong>{" "}
                 Some applications have a location box that only accepts one of its own suggestions
                 -- typing into it does nothing. To find out what it offers, ApplyBot types your
@@ -551,8 +579,12 @@ export default function ApplicationPreferencesPage() {
                 Every job site we've checked runs a check for automated traffic, and there's no way
                 to know in advance whether a given visit will get flagged. If one is flagged, a real
                 employer may treat that application differently from everyone else's. That is the
-                trade you are making when you ask ApplyBot to submit for you; prepping avoids it,
-                because nothing is ever typed into the page.
+                trade you are making when you ask ApplyBot to fill a form for you; prepping avoids
+                it, because nothing is ever typed into the page. Some sites only run that check at
+                the moment an application is sent: on three applications to three different
+                employers, a bot check ran the instant ApplyBot pressed Submit and no confirmation
+                ever came back. Whether a person pressing Submit in this browser gets past that
+                check is not something we know yet.
               </p>
               <p>
                 <strong className="text-foreground">
@@ -568,8 +600,9 @@ export default function ApplicationPreferencesPage() {
                 -- or if you have left that question unanswered, ApplyBot stops and asks you
                 instead. It also stops if a "prove you're human" check appears on screen. It won't
                 act on USAJOBS at all, which needs a signed-in account before an application can
-                even be started. And it presses Submit at most once per application, ever: if it
-                can't tell whether a submission went through, it asks you instead of trying again.
+                even be started. And Submit is pressed at most once per application, ever: if
+                ApplyBot can't tell whether a submission went through, it asks you instead of trying
+                again.
               </p>
             </div>
           </Section>

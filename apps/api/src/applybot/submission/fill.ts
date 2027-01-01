@@ -31,6 +31,15 @@ import {
  * DESIGN §5.1'S `fill`, STEPS 6-9: "the user's data goes into the page.
  * Only ever reached when something will actually be submitted."
  *
+ * **"SOMETHING" IS NOW NICOLE (ticket 35b79cd, 2027-01-01).** This step's
+ * successful ending used to be `{ kind: "filled" }`, which the worker read
+ * as "submit it"; it is now `{ kind: "hold" }`, which the worker reads as
+ * "hold this page open and stream it to her, and submit only if she presses
+ * Submit". §5.1's sentence survives that unchanged -- the user's data still
+ * only goes into a page that is going to be submitted -- but WHO presses the
+ * control is different, and the last lines of this function carry the
+ * argument and the measurement behind it. Read those before changing them.
+ *
  * Nothing in this file runs for a `prep_only` user, and not because it
  * checks: the capability that user's job is handed has no `fill` property
  * on it at all (design §5.5, ./types.ts, ../worker.ts). That is the whole
@@ -197,7 +206,52 @@ export function createFillStep(
       prepared.adapter.submit.kind === "declared" ? prepared.adapter.submit.matcher : null,
     );
 
-    return { kind: "filled" };
+    // ---- AND THE FORM IS NOW WAITING FOR A HUMAN (ticket 35b79cd, step 3
+    // of the four Nicole approved on 2027-01-01, epic 389767f).
+    //
+    // **THIS LINE IS THE PRODUCT CHANGE. It used to be
+    // `return { kind: "filled" }`, which the worker read as "cross the
+    // submit boundary and press Submit".** It now hands the filled page
+    // back to be HELD OPEN, streamed to her dashboard, and submitted by her
+    // if she presses Submit -- and never submitted at all if she does not.
+    //
+    // HER DECISION, in her own words (`389767f` #5, 2027-01-01), chosen
+    // over "make submit-on-behalf trustworthy instead": **"Keep the session
+    // alive and let me click in"** -- ApplyBot fills everything, holds the
+    // live page open, and she presses Submit herself, in that session. And
+    // the priority she set the same night: "we should be definitely
+    // focusing on the path that fills and then the user has to submit."
+    //
+    // THE EVIDENCE BEHIND IT, because the cost of being wrong here is an
+    // application nobody can get back. On 2027-01-01 she ran three real
+    // applications under `submit_on_behalf` across three different
+    // employers, all Lever. All three pressed Submit. All three produced
+    // the identical outcome: `submit_attempted_at` set, `needs_human`, 11
+    // non-GET requests -- every one to `api.hcaptcha.com` or
+    // `www.linkedin.com`, NONE to Lever's own submit endpoint -- and no
+    // confirmation email. Lever invokes a bot check AT SUBMIT TIME (ticket
+    // af267d5), which is why §6.3's pre-fill challenge read sees nothing.
+    // Identical counts and hosts across three employers is structural. So
+    // on this class of site the submission did not happen at all and
+    // **each attempt permanently burned one application**: the row is past
+    // the write-once boundary and unrecoverable by her own decision
+    // (`8d6db9b`), and three of hers are stuck there now.
+    //
+    // **SHE IS THE HUMAN WHO CAN SATISFY THAT CHECK AND APPLYBOT IS NOT.**
+    // That is the whole of it. Pressing Submit on her behalf is not a
+    // slightly-worse way to do what she wants; on this vendor it is a way
+    // of destroying an application while telling her nothing. Holding the
+    // page costs her one queue slot for up to the TTL and sends nothing if
+    // she walks away -- which is the cheap side of every trade here.
+    //
+    // WHAT THIS DOES *NOT* DECIDE, and it is hers: whether
+    // `submission_mode` should still be SPELLED `submit_on_behalf`, and
+    // whether ApplyBot should ever press Submit itself again on a vendor
+    // measured not to gate it (`389767f`: "Whether `submit_on_behalf`
+    // survives at all" is explicitly undecided; step 4 is where the
+    // vocabulary is settled). `{ kind: "filled" }` is still in the union
+    // and the worker still honours it; nothing in production returns it.
+    return { kind: "hold" };
   };
 }
 

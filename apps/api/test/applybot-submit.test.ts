@@ -816,7 +816,13 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
     await page.goto(`${server.origin}${path}`, { waitUntil: "load" });
     const prepared = await prepare(page, used);
     const outcome = await createFillStep({ deps })(page, prepared.job, prepared);
-    expect(outcome.kind).toBe("filled");
+    // `"hold"` SINCE TICKET 35b79cd, and it is the same claim it always was:
+    // `fill` ran to its end without pausing. What changed is what the worker
+    // does next -- it holds the page open for the user to press Submit
+    // rather than pressing it itself. Every test below then calls
+    // `createSubmitStep` DIRECTLY, which is exactly what her press does, so
+    // this file's subject is unaffected.
+    expect(outcome.kind).toBe("hold");
     return { page, prepared, deps };
   }
 

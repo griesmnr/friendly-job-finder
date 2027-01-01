@@ -227,6 +227,11 @@ const worker = createApplyBotWorker({
   // out in production. It is not what this file is testing, so it is off
   // here rather than making a crash test wait out the real default too.
   rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
+  // A `realSubmission` child HOLDS its filled page (ticket 35b79cd) and the
+  // worker refuses to hold one nothing can show. The presser below is this
+  // child's viewer, so the answer is true exactly when there is one -- and
+  // false for a stub child, which never holds anyway.
+  heldSessionsViewable: () => realSubmissionFor !== undefined,
   // `undefined` when the config names no submission -- a worker that only
   // navigates and records, which is exactly what production ran before
   // ticket af70329 and what several of these tests still want.
@@ -240,6 +245,59 @@ const worker = createApplyBotWorker({
 
 worker.start();
 console.log(JSON.stringify({ level: "info", msg: "child worker started", pid: process.pid }));
+
+// --------------------------------------------------------------------------
+// THE TEST STANDING IN FOR NICOLE'S PRESS (ticket 35b79cd).
+//
+// Since step 3, production's `fill` ends by HOLDING the filled page open for
+// a human to press Submit (src/applybot/submission/fill.ts) -- so a child
+// running the REAL capability now reaches a hold and stops there. The crash
+// tests in test/applybot-crash-retry.test.ts need it to reach the submit
+// boundary with a real POST on the wire, and the only thing that takes it
+// there is a press.
+//
+// **THIS IS THE TEST PRESSING, NOT APPLYBOT.** It is the one place in the
+// repo where anything other than a user's own HTTP request calls
+// `submitOnUserRequest`, and it lives in a `test/helpers/` file that
+// production never loads -- deliberately, rather than putting a
+// press-it-yourself option anywhere a real worker could read. Nothing
+// production ships presses anything.
+//
+// ONLY FOR A `realSubmission` CHILD. The stub children return
+// `{ kind: "filled" }` and exercise the worker's own submit branch directly,
+// so they neither hold nor need this.
+if (realSubmissionFor !== undefined) {
+  const pressing = new Set<string>();
+  const presser = setInterval(() => {
+    for (const session of worker.heldSessions.list()) {
+      if (pressing.has(session.jobId)) continue;
+      pressing.add(session.jobId);
+      void session.read.submitOnUserRequest().then(
+        (outcome) =>
+          console.log(
+            JSON.stringify({
+              level: "info",
+              msg: "test pressed submit",
+              jobId: session.jobId,
+              outcome: outcome.kind,
+            }),
+          ),
+        (err) =>
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "test could not press submit",
+              jobId: session.jobId,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          ),
+      );
+    }
+  }, 25);
+  // Never the reason this process stays alive -- the same posture as the
+  // worker's own upkeep timer and the held-session TTL.
+  presser.unref?.();
+}
 
 // SIGTERM is the graceful path (used to clean up workers a test did not
 // kill). SIGKILL, which is what the crash tests send, arrives here not at
