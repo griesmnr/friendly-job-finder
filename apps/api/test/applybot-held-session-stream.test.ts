@@ -390,12 +390,21 @@ describe("HeldPageReader.screencast, against a real page nobody closes", () => {
           band.style.background = n++ % 2 === 0 ? "#000000" : "#ffffff";
         }
       }, 30);
-      setTimeout(() => clearInterval(id), 900);
+      setTimeout(() => clearInterval(id), 2500);
     });
     await waitFor(
       () => delivered.length >= 1,
       () => "the sink was never called",
     );
+    // LET THE QUEUE FILL. Chromium's unacknowledged-frame window is small but
+    // not one -- measured at three -- and it fills over time, not instantly,
+    // so a stop() issued 50ms after the first frame finds nothing queued
+    // behind it and this test would pin nothing (it did, on the first
+    // attempt: the mutant survived). A second of repainting into a blocked
+    // sink is what puts frames in the queue for stop() to drop.
+    await page.waitForTimeout(1200);
+    // Still exactly one: the sink really is blocked, so everything Chromium
+    // has sent since is sitting in the queue rather than delivered.
     expect(delivered.length).toBe(1);
 
     await screencast.stop();
