@@ -80,6 +80,33 @@ import type { Page } from "playwright";
 // frames would have given step 3's capability away by accident. Step 3 still
 // has to add a named, reviewable method, and the key-list assertion in
 // test/applybot-held-session.test.ts will make it say so out loud.
+//
+// SIX AS OF STEP 3 (ticket 35b79cd), AND THE SIXTH IS NOT A READ. The
+// paragraph above promised that widening this surface would be "a visible,
+// reviewable act rather than something it inherits by default", and
+// `read.submitOnUserRequest()` is that act: it is the only thing in this
+// module that can cause anything to happen to the page, it exists because
+// NICOLE PRESSES IT, and the key-list assertion in
+// test/applybot-held-session.test.ts now reads six names instead of five so
+// that no reviewer can miss it.
+//
+// **THE LINE THIS MODULE DRAWS, AND IT IS THE WHOLE OF STEP 3: the click is
+// HERS.** Three runs against three employers on 2027-01-01 all failed
+// identically at a bot check invoked AT SUBMIT TIME (ticket af267d5), which
+// is a check a human can satisfy and ApplyBot cannot and must never try to.
+// So this module does not choose to submit and has nothing that decides
+// when to: `submitOnUserRequest` does nothing at all unless something calls
+// it, its only production caller is one HTTP route that requires her own
+// session cookie (../applybot/worker-control.ts -> ./routes.ts), and what it
+// actually performs is supplied by the holder
+// (`HoldSessionInput.submitOnUserRequest`) rather than written here. There
+// is no timer, no retry, no "if she has not pressed it by now" anywhere in
+// this file, and a reviewer should treat the appearance of one as the
+// defect this paragraph exists to name.
+//
+// WHY NOT A GENERAL `click(x, y)`, which is the design call step 3 was asked
+// to argue rather than default. See `HeldPageReader.submitOnUserRequest`'s
+// own comment for the argument and for what the narrow version costs.
 // --------------------------------------------------------------------------
 
 /**
@@ -134,7 +161,21 @@ export type HeldSessionReleaseCause =
   /** Something asked for it back -- `HeldSession.release`. */
   | "requested"
   /** The worker is shutting down (SIGTERM/SIGINT -> `worker.stop()`). */
-  | "shutdown";
+  | "shutdown"
+  /**
+   * THE USER PRESSED SUBMIT AND THE EMPLOYER HAS ANSWERED (ticket 35b79cd,
+   * step 3). The fourth release path, and the only one that is not a
+   * disappointment: the hold ended because it did the thing it was being
+   * held for.
+   *
+   * ALWAYS LAST, NEVER RACED. `submitOnUserRequest` releases with this cause
+   * only AFTER the press has settled, and `release` refuses every other
+   * cause while a press is in flight -- see both of their comments. A TTL
+   * that fired mid-submit must not close the page out from under an
+   * observation that is still reading the employer's answer, which would
+   * turn a submission that happened into one nobody can describe.
+   */
+  | "submitted";
 
 /**
  * Every way a job's hold can END, including the one that never began.
@@ -176,6 +217,16 @@ export function heldSessionEndReason(cause: HeldSessionEndCause, ttlMs: number):
       return "ApplyBot let go of this application's filled page without submitting it. Nothing was sent to the employer. Run it again when you are ready to press submit.";
     case "shutdown":
       return "ApplyBot was restarted while it was holding this filled application open for you. Nothing was sent to the employer, and the filled page is gone. Run it again when you are ready to press submit.";
+    case "submitted":
+      // NOT A SENTENCE ANY ROW CARRIES TODAY, and it is here because the
+      // switch is total rather than because something needs it: a press
+      // that reached the employer is recorded by the submit path itself
+      // (../applybot/worker.ts's `crossBoundaryAndSubmit` -> phase
+      // 'submitted'/'succeeded', or §5.4's own question), never by this
+      // table. It says nothing about whether the application went through,
+      // because this module never learns that -- saying it did would be the
+      // exact false-certainty §5.4 spends a page forbidding.
+      return "You pressed Submit on this application's filled page, so ApplyBot let the page go. The application's own row says what happened next.";
     case "declined":
       // THE "for you" AND THE INSTRUCTION CAME OUT (review of this ticket),
       // because both were false in the ONLY case this sentence can reach a
@@ -210,15 +261,25 @@ export interface HeldSessionRelease {
 }
 
 /**
- * A live page is readable and nothing else was thrown in with it. There is
- * no `click`, no `fill`, no `evaluate`, no `keyboard`, and no way to reach
- * the `Page` these four methods close over.
+ * FIVE READS AND, SINCE STEP 3, EXACTLY ONE WRITE -- and the write is hers.
  *
- * That is not squeamishness: ticket 26e06fe's own acceptance criteria say
- * "nothing is submitted, typed or clicked by this ticket", and the cheapest
- * way to hold that is for the capability to be absent rather than merely
- * unused -- design §5.5's argument about `prep_only` applied to a page
- * handle instead of a step function.
+ * **THE NAME NOW UNDERSTATES THIS INTERFACE, deliberately and on the
+ * ticket's own instruction, so read this paragraph before trusting it.**
+ * Until ticket 35b79cd a `HeldPageReader` really was only a reader: there
+ * was no `click`, no `fill`, no `evaluate`, no `keyboard` and no way to
+ * reach the `Page` its methods close over, and the cheapest way to hold
+ * ticket 26e06fe's "nothing is submitted, typed or clicked by this ticket"
+ * was for the capability to be ABSENT rather than merely unused -- design
+ * §5.5's argument about `prep_only` applied to a page handle instead of a
+ * step function. The name is kept because the key-list assertion in
+ * test/applybot-held-session.test.ts is written against this object and is
+ * the tripwire a reviewer is meant to trip over; what changed is that the
+ * list now has six names on it and the sixth is `submitOnUserRequest`.
+ *
+ * What is STILL absent, and is the whole posture: there is no `click`, no
+ * `fill`, no `type`, no `evaluate`, no `keyboard`, no `goto`, no CDP
+ * session and no `Page`. One named method does one named thing, and what
+ * that thing IS comes from the holder, not from here.
  *
  * Every method REFUSES once the session has been released, rather than
  * returning whatever a half-closed Playwright page happens to answer: a
@@ -286,7 +347,131 @@ export interface HeldPageReader {
    * viewer a stopped stream, which is exactly what it already has.
    */
   screencast(onFrame: HeldPageFrameSink): Promise<HeldPageScreencast>;
+  /**
+   * THE USER PRESSED SUBMIT (ticket 35b79cd, step 3 of the four Nicole
+   * approved on 2027-01-01). The sixth member of this interface and the only
+   * one that is not a read.
+   *
+   * ---------------------------------------------------------------------
+   * THE DESIGN CALL STEP 3 WAS ASKED TO ARGUE: ONLY THE SUBMIT CONTROL, NOT
+   * ANY CLICK IN THE FRAME
+   * ---------------------------------------------------------------------
+   *
+   * This method takes NO COORDINATES. It cannot be asked to click at (x, y),
+   * and there is nothing in this module, the worker's control surface or the
+   * dashboard that translates a point on the displayed JPEG into a point on
+   * the real viewport. The alternative -- relaying her mouse through
+   * `Input.dispatchMouseEvent`, which epic 389767f's body sketches -- was
+   * rejected here for four reasons, in descending order of how much they
+   * cost if ignored:
+   *
+   *   1. **A COORDINATE CLICK CANNOT BE VERIFIED AND CANNOT MISS SAFELY.**
+   *      What this method performs instead is the submit control `plan`
+   *      already resolved, re-verified against the element at that address
+   *      immediately before the click (../applybot/submission/submit-
+   *      control.ts's `resolveSubmitControl`: "one element is not the same
+   *      claim as the RIGHT element"). A point has nothing to re-verify
+   *      against, and the things next to a submit button on a real
+   *      application form are "Save draft", "Withdraw", a file input and
+   *      links off the page. Any scaling error, any scroll the page made
+   *      after the frame was captured, and the click lands on one of those
+   *      -- silently, because a mis-click looks exactly like a click.
+   *   2. **IT WOULD MAKE APPLYBOT A REMOTE-CONTROL BROWSER**, which is a
+   *      much larger capability than the one Nicole asked for and a much
+   *      larger one to get wrong. Epic 389767f already names the specific
+   *      hazard: arbitrary input can navigate the page, and "confirm the UI
+   *      design doesn't accidentally add" an address bar. A method that can
+   *      only press one pre-resolved control has no such reachable set.
+   *   3. **IT IS NOT WHAT SHE ASKED FOR.** Her own option text
+   *      (`389767f` #5) scoped this to "the one click rather than full
+   *      take-control -- she does not need to type into fields ApplyBot
+   *      already filled", and her priority statement is "the path that
+   *      fills and then the user has to submit". Building the general thing
+   *      would be answering a question she did not ask.
+   *   4. It is smaller, and the submit path it reuses is already the most
+   *      heavily pinned code in this repo.
+   *
+   * **WHAT THE NARROW VERSION COSTS, said plainly because it is a real cost
+   * and she will meet it.** She cannot scroll the held page, cannot correct
+   * a field ApplyBot filled wrongly, cannot dismiss a cookie banner or an
+   * overlay sitting over the submit button, and cannot advance a
+   * multi-page form. On a posting that needs any of those, the hold simply
+   * expires and she applies by hand in her own browser -- which is exactly
+   * what she does today, so the floor is unchanged. The narrow version
+   * makes the good case work and leaves the awkward case where it already
+   * was; the general version would make the awkward case reachable and put
+   * a silent mis-click into the good one.
+   *
+   * ---------------------------------------------------------------------
+   * WHAT IT GUARANTEES
+   * ---------------------------------------------------------------------
+   *
+   * - **AT MOST ONCE PER SESSION.** A second press -- a double-click, a
+   *   retried fetch, two dashboard tabs -- is answered `already-pressed`
+   *   and the action is not called again. That is the FIRST of three
+   *   independent guards on `submit_attempted_at`, the field that burns an
+   *   application: this one, `beginApplyJobSubmit`'s `filling -> submitting`
+   *   step (a second press finds the row at `submitting` and is refused),
+   *   and the write-once `ENABLE ALWAYS` trigger in migration
+   *   1798700000000. Each is enough on its own; all three are here because
+   *   a row past the submit boundary is unrecoverable by Nicole's own
+   *   decision (`8d6db9b`) and three of hers are already stuck there.
+   * - **NOTHING AFTER A RELEASE.** Like every other method here it throws
+   *   `HeldSessionReleasedError` once the session is gone, so a press that
+   *   arrives after the TTL cannot reach a page that is being torn down.
+   * - **THE HOLD ENDS WITH IT**, and only once the employer has answered:
+   *   this resolves the hold with cause `"submitted"` AFTER the action has
+   *   settled, never before, because the page must stay open for the whole
+   *   of the post-click observation.
+   */
+  submitOnUserRequest(): Promise<HeldPageSubmitOutcome>;
 }
+
+/**
+ * What a user's press DID, as the dashboard has to render it and as the
+ * worker's control surface answers over HTTP.
+ *
+ * THERE IS NO "NOT SUBMITTED" MEMBER past the click, and that is design
+ * §5.4's two-verdict rule rather than vagueness: once the control has been
+ * pressed, "the employer did not receive this" is not a thing this system
+ * can ever know -- an edge can answer 502 over an origin that stored the
+ * application perfectly. `refused` is reachable only BEFORE anything is
+ * sent.
+ */
+export type HeldPageSubmitOutcome =
+  /** §5.4's positive verdict: the employer's server answered and confirmed. */
+  | { kind: "submitted" }
+  /**
+   * It was pressed and ApplyBot could not establish that it went through.
+   * The job's own row carries §5.4's question; `reason` is the one-line
+   * version for the panel she is looking at.
+   */
+  | { kind: "unresolved"; reason: string }
+  /**
+   * NOTHING WAS SENT. The press was refused on the safe side of the
+   * boundary -- in practice the worker no longer owns the job's lease.
+   */
+  | { kind: "refused"; reason: string }
+  /** Submit has already been pressed for this page. Nothing happened. */
+  | { kind: "already-pressed" };
+
+/**
+ * WHAT A PRESS ACTUALLY DOES, supplied by whoever holds the session.
+ *
+ * NOT WRITTEN IN THIS MODULE, deliberately. Crossing the submit boundary is
+ * the worker's ordering (`beginApplyJobSubmit` committed before anything
+ * irreversible, `markApplyJobSubmitted` after), and establishing what the
+ * employer answered is the submission module's §5.4 logic. This registry
+ * knows neither and must not learn either -- it owns the page's LIFETIME.
+ * So the capability this interface exposes is "call the one function the
+ * holder gave me, at most once, when a human asks", which is a sentence a
+ * reviewer can check in full.
+ *
+ * It must not throw. If it does, the press is reported as `unresolved` and
+ * the hold is still released -- a page left held by a thrown action would
+ * sit in her only queue slot until the TTL, which is the worst of both.
+ */
+export type HeldSessionSubmitAction = () => Promise<HeldPageSubmitOutcome>;
 
 /** One screencast frame: the page as it looks right now, and nothing else. */
 export interface HeldPageFrame {
@@ -308,6 +493,23 @@ export type HeldPageFrameSink = (frame: HeldPageFrame) => void | Promise<void>;
 /** A running screencast. `stop` is idempotent and never throws. */
 export interface HeldPageScreencast {
   stop(): Promise<void>;
+  /**
+   * Has this screencast stopped? True once `stop()` has been called on it
+   * -- BY ANYBODY, which is the case this property exists for.
+   *
+   * THE DISPLACED VIEWER (flagged by step 2's review, folded in by ticket
+   * 35b79cd). A second dashboard tab REPLACES the first's screencast by
+   * design -- see `screencast`'s own note on why replacing beats refusing a
+   * reconnecting viewer. The first tab's HTTP response knew nothing about
+   * that: the session is still held, so its poll saw nothing wrong, and it
+   * sat open, counted in `activeScreencasts()`, showing a frozen picture of
+   * a live page, with no `ended` event and no frames, until the hold
+   * ended. Reading this is how ../applybot/worker-control.ts notices it has
+   * been displaced and ends the response, which is what gets the first tab
+   * to "the live view stopped -- close this and reopen it to try again",
+   * the one sentence that is actually true there.
+   */
+  readonly stopped: boolean;
 }
 
 /**
@@ -349,6 +551,12 @@ export interface HeldSession {
    * path or a request handler: the first caller wins and every later one is
    * a no-op, which is what keeps the three release paths from racing each
    * other into two row writes.
+   *
+   * ONE EXCEPTION SINCE STEP 3, AND IT IS A DEFERRAL RATHER THAN A REFUSAL:
+   * while a user's press is in flight, every cause but `"submitted"` is
+   * ignored, because the page has to stay open until the employer's answer
+   * has been observed. The press releases the session itself the moment it
+   * settles. See the implementation's own comment for why nothing is lost.
    */
   release(cause: HeldSessionReleaseCause): void;
 }
@@ -359,6 +567,17 @@ export interface HoldSessionInput {
   applicationId: string;
   /** The job's own live page. Never exposed; only `read` is. */
   page: Page;
+  /**
+   * What `read.submitOnUserRequest()` performs when a human presses Submit
+   * (ticket 35b79cd). REQUIRED, not optional: a held page with no press
+   * behind it is the `prep_only` defect Nicole retired -- a form she can
+   * watch, cannot finish, and which then "just sorta disappeared".
+   *
+   * Called at most once, never by this module's own accord, and never
+   * before something outside this process asks. See
+   * `HeldSessionSubmitAction`.
+   */
+  submitOnUserRequest: HeldSessionSubmitAction;
 }
 
 export interface HeldSessionRegistry {
@@ -382,6 +601,11 @@ export interface HeldSessionRegistry {
    * Releases every held session and refuses new holds until `open()`.
    * `worker.stop()` calls this BEFORE it waits for in-flight jobs, because a
    * held session is an in-flight job that is waiting to be told to stop.
+   *
+   * A session with a press in flight is the one that does NOT go
+   * immediately -- see `HeldSession.release`. `stop()` then waits for it
+   * like any other in-flight job, which is what stops a SIGTERM abandoning
+   * a submission mid-observation.
    */
   close(cause: HeldSessionReleaseCause): void;
   /** Lets holds happen again. Called by `worker.start()`. */
@@ -429,12 +653,6 @@ export function createHeldSessionRegistry(
     return new Promise<HeldSessionRelease>((resolve) => {
       let releasedWith: HeldSessionReleaseCause | null = null;
 
-      function assertLive(): void {
-        if (releasedWith !== null) {
-          throw new HeldSessionReleasedError(input.jobId, releasedWith);
-        }
-      }
-
       /**
        * The screencast currently running for this session, if any. One at a
        * time (see `HeldPageReader.screencast`), and `release()` stops it: a
@@ -443,6 +661,21 @@ export function createHeldSessionRegistry(
        * frames would only be racing a teardown.
        */
       let activeScreencast: HeldPageScreencast | null = null;
+
+      /**
+       * The user's press, once there has been one. Non-null is what makes
+       * `submitOnUserRequest` at-most-once, and it is set BEFORE the action
+       * is awaited so two presses that arrive in the same tick cannot both
+       * see `null` -- the check and the set are in one synchronous run, with
+       * no `await` between them.
+       */
+      let press: Promise<HeldPageSubmitOutcome> | null = null;
+
+      function assertLive(): void {
+        if (releasedWith !== null) {
+          throw new HeldSessionReleasedError(input.jobId, releasedWith);
+        }
+      }
 
       const read: HeldPageReader = {
         url() {
@@ -479,6 +712,9 @@ export function createHeldSessionRegistry(
           let queue: Promise<void> = Promise.resolve();
 
           const handle: HeldPageScreencast = {
+            get stopped() {
+              return stopped;
+            },
             async stop() {
               if (stopped) {
                 return;
@@ -535,10 +771,70 @@ export function createHeldSessionRegistry(
           activeScreencast = handle;
           return handle;
         },
+        async submitOnUserRequest() {
+          // A PRESS AFTER THE HOLD IS OVER REACHES NOTHING. Same refusal as
+          // every read here, and it matters more: the page is about to be
+          // torn down by the job's own `finally`, so a click dispatched
+          // here would be aimed at a closing context -- and the row has
+          // already been written by whichever release got there first.
+          assertLive();
+          if (press !== null) {
+            // AT MOST ONCE. The first of the three guards on
+            // `submit_attempted_at` (see the interface). Answered rather
+            // than thrown, because a double-press is a person pressing
+            // twice, not an error -- and because the honest thing to tell
+            // her is that it has already been pressed.
+            return { kind: "already-pressed" };
+          }
+          // Set BEFORE the await, so a second press in the same tick sees
+          // it. Everything between this line and the `await` below is
+          // synchronous on purpose.
+          press = Promise.resolve()
+            .then(() => input.submitOnUserRequest())
+            .catch((err) => ({
+              // The action is documented not to throw; if it does, the
+              // press is still over and the hold still has to end. Treated
+              // as UNRESOLVED and never as "nothing was sent": a throw from
+              // the submit path is exactly §5.4's "the click timed out" and
+              // "the click worked and the answer never came back", which
+              // are the same exception.
+              kind: "unresolved" as const,
+              reason: `ApplyBot could not tell what happened after Submit was pressed: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            }));
+          const outcome = await press;
+          // RELEASED ONLY NOW. The whole post-click observation -- the
+          // employer's answer, the confirmation page, §5.4's verdict -- runs
+          // inside the await above, with the page still open because the
+          // hold has not resolved. Releasing first would close the context
+          // out from under it and turn a submission that happened into one
+          // nobody can describe.
+          release("submitted");
+          return outcome;
+        },
       };
 
       function release(cause: HeldSessionReleaseCause): void {
         if (releasedWith !== null) {
+          return;
+        }
+        if (press !== null && cause !== "submitted") {
+          // A PRESS IS IN FLIGHT AND THE PAGE MUST STAY OPEN. The TTL, a
+          // `requested` release and `close("shutdown")` all land here while
+          // the employer's answer is still being observed, and all three
+          // must wait: the page is the only place §5.4's verdict can be
+          // read from, and a release closes the job's context a moment
+          // later. Nothing is lost by ignoring the cause -- the press
+          // releases with `"submitted"` the instant it settles, which is
+          // bounded by the submit step's own observation timeout, and a
+          // hold that has ended in a submit has nothing left for a TTL to
+          // say about it.
+          //
+          // `worker.stop()` closes the registry BEFORE waiting for in-flight
+          // jobs, so a shutdown during a press waits out the press and then
+          // sees the session go -- which is the behaviour wanted: SIGTERM
+          // must not abandon a submission mid-flight.
           return;
         }
         releasedWith = cause;

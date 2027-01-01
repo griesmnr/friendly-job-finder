@@ -2521,6 +2521,47 @@ export interface ApplyBotHeldSessionResponse {
   workerReachable: boolean;
 }
 
+/**
+ * WHAT HER PRESS OF SUBMIT DID (ticket 35b79cd, step 3 of epic 389767f) --
+ * the answer to `POST /applybot/held-session/submit`.
+ *
+ * FIVE OUTCOMES, AND THE DIVISION BETWEEN THEM IS "WAS ANYTHING SENT":
+ *
+ *   `submitted`       design §5.4's positive verdict. The employer's server
+ *                     answered and the confirmation was found. The job's own
+ *                     row is `succeeded`.
+ *   `unresolved`      it was pressed and ApplyBot could not establish that
+ *                     it went through. NOT "it failed" -- §5.4 spends a page
+ *                     on why there is no "definitely not submitted" past the
+ *                     click, and the row is `needs_human`, never `failed`.
+ *   `already_pressed` Submit has already been pressed for this page. Nothing
+ *                     happened this time. `submit_attempted_at` is
+ *                     write-once and at most one attempt per application is
+ *                     ever made.
+ *   `refused`         NOTHING WAS SENT. The only outcome here allowed to say
+ *                     that, because it is decided strictly before the click.
+ *   `gone`            ApplyBot is not holding a page for this user any more
+ *                     -- almost always the TTL expiring while she was
+ *                     reaching for the button. Also nothing sent.
+ *
+ * `reason` is a whole sentence for the person who just pressed the button,
+ * present on exactly the outcomes that need one. The durable answer is
+ * always the job's own row; this is what the panel says while she is
+ * looking at it.
+ */
+export type ApplyBotHeldSessionSubmitOutcome =
+  | "submitted"
+  | "unresolved"
+  | "already_pressed"
+  | "refused"
+  | "gone";
+
+export interface ApplyBotHeldSessionSubmitResponse {
+  outcome: ApplyBotHeldSessionSubmitOutcome;
+  /** Null on `submitted` and `already_pressed`, which speak for themselves. */
+  reason: string | null;
+}
+
 // --------------------------------------------------------------------------
 // Email import (epic c7015f7; endpoints built on ticket d558d48, which
 // deliberately left the wire contract for ticket 0022243 -- apps/web's

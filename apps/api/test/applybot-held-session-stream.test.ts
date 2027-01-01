@@ -320,6 +320,12 @@ describe("HeldPageReader.screencast, against a real page nobody closes", () => {
       userId: "00000000-0000-4000-8000-000000000001",
       applicationId: "00000000-0000-4000-8000-000000000002",
       page,
+      // NOTHING IN THIS FILE PRESSES SUBMIT (ticket 35b79cd made that
+      // possible; this file is still about frames). An action that throws on
+      // call is how that is enforced rather than asserted.
+      async submitOnUserRequest() {
+        throw new Error("this file must not press submit");
+      },
     });
     return { registry, release };
   }

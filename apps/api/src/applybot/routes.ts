@@ -7,6 +7,7 @@ import type {
   ApplyBotAnswerQuestionsRequest,
   ApplyBotAnswerQuestionsResponse,
   ApplyBotHeldSessionResponse,
+  ApplyBotHeldSessionSubmitResponse,
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
   ApplyBotQueueStatusResponse,
@@ -28,7 +29,11 @@ import {
   resumeApplyJob,
 } from "./jobs.js";
 import { findApplyJobPlan } from "./submission/store.js";
-import { lookupHeldSession, openHeldSessionScreencast } from "./worker-client.js";
+import {
+  lookupHeldSession,
+  openHeldSessionScreencast,
+  submitHeldSession,
+} from "./worker-client.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot pause-and-resume, surfaced (ticket b1f1a40, child #6 of epic
@@ -57,6 +62,18 @@ import { lookupHeldSession, openHeldSessionScreencast } from "./worker-client.js
 //   GET  /applybot/held-session/stream     -- if so, the frames of it, as
 //                                              Server-Sent Events
 //
+// Plus the ONE step 3 (35b79cd) adds, which is the only route in this file
+// that can cause anything to happen to a page:
+//
+//   POST /applybot/held-session/submit     -- she presses Submit on the
+//                                              page ApplyBot is holding
+//
+// **AND IT IS THE ONLY ROUTE ANYWHERE THAT CROSSES THE SUBMIT BOUNDARY**,
+// which this file's header used to say was out of scope entirely (corrected
+// below). It is a POST with no body: there is nothing for a caller to
+// supply, because the control it presses was resolved by `plan` before the
+// page was ever held.
+//
 // Both of those reach out of this process to the WORKER, which is the only
 // thing that knows -- see ./worker-client.ts and ./worker-control.ts, where
 // the whole transport argument lives.
@@ -71,11 +88,17 @@ import { lookupHeldSession, openHeldSessionScreencast } from "./worker-client.js
 // POST .../applybot-jobs. That route's ownership question is "does this
 // APPLICATION belong to the caller", the composite check
 // enqueueApplyJob's own INSERT already makes -- not "does this JOB belong
-// to the caller", which is what every route in this file checks. The
+// to the caller", which is what every route in this file checks.
+//
+// **CORRECTED 2027-01-01 BY TICKET 35b79cd.** What stood here was: "The
 // submit boundary (child #8) is still OUT of scope and has no route
 // anywhere yet. This file otherwise only ever moves a job that is ALREADY
 // `needs_human` pre-submit -- it never creates a job and never lets one
-// cross the boundary.
+// cross the boundary." There is now exactly one route that does let a job
+// cross it -- POST /applybot/held-session/submit above -- and it does so
+// only when a human presses Submit on a page ApplyBot is already holding
+// open for her. The rest survives: every OTHER route here only moves a job
+// that is already `needs_human` pre-submit, and nothing here creates one.
 // --------------------------------------------------------------------------
 
 // applybot_jobs.id and applybot_job_questions.id are `uuid` columns --
@@ -413,6 +436,77 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
    * which closes the worker's response, which stops the screencast. There is
    * no "stop" message and nothing to remember to send.
    */
+  /**
+   * SHE PRESSES SUBMIT (ticket 35b79cd, step 3 of the four Nicole approved
+   * on 2027-01-01). The one route in this app that crosses the submit
+   * boundary, and the only way a held page can ever be submitted.
+   *
+   * THE CLICK IS HERS AND NOTHING ELSE CAN ASK FOR IT. Read the chain, it is
+   * short: this route requires her session cookie, sends the worker only
+   * `user.id`, and the worker presses Submit only on the session that id
+   * OWNS. There is no schedule, no retry, no "submit it if the TTL is about
+   * to run out" and no other caller of
+   * `HeldPageReader.submitOnUserRequest()` anywhere -- which is the whole
+   * point, because the reason she is the one pressing it is that three real
+   * applications were burned by a submit-time bot check that a human can
+   * satisfy and ApplyBot cannot (ticket af267d5).
+   *
+   * NO BODY, NO PARAMETERS, NO COORDINATES. There is nothing for a caller
+   * to supply: the control was resolved by `plan` before the page was held,
+   * and re-verified before the press (see submission/submit-control.ts).
+   * And no `:jobId` in the path, for the same reason the other two routes
+   * have none -- at most one session can be held per user, so a job id
+   * would be a thing to tamper with that buys nothing.
+   *
+   * IT WAITS for the employer's answer rather than returning 202, because
+   * the next thing she is owed after pressing the one irreversible button
+   * in this product is what happened. See `submitHeldSession`'s timeout for
+   * the bound, and for why a timeout here means "read the row" rather than
+   * "nothing happened".
+   *
+   * **EVERY ANSWER IS A 200**, including the refusals. The question "what
+   * did my press do?" was answered in each case; a 4xx would make the
+   * dashboard's error branch responsible for five different sentences, four
+   * of which are ordinary outcomes. The one exception is the 503 below,
+   * which really is a failure to answer at all.
+   */
+  app.post(
+    "/applybot/held-session/submit",
+    { preHandler: [requireSession] },
+    async (request, reply) => {
+      const user = request.authUser as NonNullable<typeof request.authUser>;
+      const result = await submitHeldSession(user.id);
+      if (!result.reachable) {
+        // The worker is gone, or did not answer inside the bound. NOT reported
+        // as "nothing was sent": a press that crossed the boundary runs to its
+        // verdict in the worker whatever happens to this connection, and the
+        // row is where that lands. §5.4's rule applies to this sentence as
+        // much as to the row's.
+        return reply.code(503).send({
+          error: "worker_unreachable",
+          message:
+            "ApplyBot did not answer. If the page was still open, check this application's own row before pressing Submit again -- ApplyBot will not press it twice.",
+        });
+      }
+      const response: ApplyBotHeldSessionSubmitResponse =
+        result.outcome === null
+          ? {
+              outcome: "gone",
+              reason:
+                "ApplyBot is not holding that page open any more, so nothing was sent to the employer. Run it again when you are ready to press Submit.",
+            }
+          : result.outcome.kind === "submitted"
+            ? { outcome: "submitted", reason: null }
+            : result.outcome.kind === "already-pressed"
+              ? { outcome: "already_pressed", reason: null }
+              : {
+                  outcome: result.outcome.kind === "refused" ? "refused" : "unresolved",
+                  reason: result.outcome.reason,
+                };
+      return response;
+    },
+  );
+
   app.get(
     "/applybot/held-session/stream",
     { preHandler: [requireSession] },

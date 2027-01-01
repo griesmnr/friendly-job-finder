@@ -9,6 +9,7 @@ import {
 } from "./browser-job.js";
 import {
   DEFAULT_HELD_SESSION_TTL_MS,
+  type HeldPageSubmitOutcome,
   type HeldSessionEndCause,
   type HeldSessionRegistry,
   createHeldSessionRegistry,
@@ -156,17 +157,25 @@ export type ApplyBotFillOutcome =
    * boundary is ever approached, and a held session therefore cannot submit
    * anything however it is released.
    *
-   * **DELIBERATELY ABSENT FROM src/applybot/submission/types.ts'S COPY OF
-   * THIS UNION, and that absence is the ticket's safety argument.** The
-   * worker can hold; the submission module cannot yet ASK it to, because its
-   * own `ApplyBotFillOutcome` has no such member and its `fill` is typed
-   * against that. So production fills and submits today exactly as it did
-   * before this ticket -- byte for byte -- and turning the hold on is step 3
-   * (the click) widening that union on purpose, next to the UI that can
-   * actually show the page. Until then, holding a page would occupy Nicole's
-   * only running job slot (see `claimNextApplyJob`'s one-running-job-per-user
-   * predicate) with a browser nobody can see, which is a cost with no benefit
-   * attached.
+   * **IT WAS DELIBERATELY ABSENT FROM src/applybot/submission/types.ts'S
+   * COPY OF THIS UNION, AND AS OF STEP 3 (ticket 35b79cd) IT IS THERE.**
+   * What stood here said: "The worker can hold; the submission module cannot
+   * yet ASK it to, because its own `ApplyBotFillOutcome` has no such member
+   * and its `fill` is typed against that. So production fills and submits
+   * today exactly as it did before this ticket -- byte for byte -- and
+   * turning the hold on is step 3 (the click) widening that union on
+   * purpose, next to the UI that can actually show the page." That is
+   * exactly what step 3 did, so the hold is live: production's own `fill`
+   * ends here (submission/fill.ts's last line), her dashboard shows the
+   * page, and `read.submitOnUserRequest()` is how her press reaches it.
+   *
+   * **`{ kind: "filled" }` IS NOW THE BRANCH NOTHING IN PRODUCTION
+   * RETURNS**, and that is the product change step 3 carries rather than an
+   * accident -- see submission/fill.ts for her decision and the evidence
+   * behind it. The branch stays because it is this file's ordering contract
+   * and the thing its crash-safety tests drive, and because `submit` is
+   * reached through the identical sequence either way (see
+   * `crossBoundaryAndSubmit`): what changed is WHO asks for it.
    */
   | { kind: "hold" };
 
@@ -198,6 +207,24 @@ type SubmissionEnd =
   | { kind: "held-released"; cause: HeldSessionEndCause; reason: string; heldForMs: number };
 
 const RAN: SubmissionEnd = { kind: "ran" };
+
+/**
+ * How one crossing of the submit boundary ended (ticket 35b79cd).
+ *
+ *   `submitted`   design §5.4's positive verdict; the row is already
+ *                 'submitted'/'succeeded'.
+ *   `not-mine`    the lease was gone BEFORE the click, so nothing was sent.
+ *                 The ONLY member this system may ever describe that way.
+ *   `unresolved`  the control was pressed and the outcome is an exception:
+ *                 §5.4's "I do not know", which is `needs_human` and never
+ *                 `failed`. Carries the error so the caller can rethrow it
+ *                 unchanged -- `ApplySubmitBoundaryError` names which
+ *                 question the row asks, and re-wrapping it would lose that.
+ */
+type SubmitAttempt =
+  | { kind: "submitted" }
+  | { kind: "not-mine"; at: string }
+  | { kind: "unresolved"; error: unknown };
 const PAUSED: SubmissionEnd = { kind: "paused" };
 
 /**
@@ -574,24 +601,77 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       // ---- THE FILL STEP ENDED AND THE PAGE STAYS OPEN (ticket 26e06fe).
       // Returns only once the session has been released, so the context,
       // the page and this job's egress proxy all stay up meanwhile. Note
-      // where this sits: BEFORE `beginApplyJobSubmit`, so a held session has
-      // not approached the submit boundary, `submit_attempted_at` is still
-      // NULL, and `step.submit` is not reachable from here by any path.
-      return await holdFilledSession(page, job);
+      // where this sits: BEFORE `beginApplyJobSubmit`, so a held session
+      // that nobody presses has not approached the submit boundary,
+      // `submit_attempted_at` is still NULL, and `step.submit` is reachable
+      // from here by exactly one path -- a human pressing Submit on the
+      // dashboard (ticket 35b79cd). See `holdFilledSession`.
+      return await holdFilledSession(page, job, step, planned.prepared);
     }
 
+    const attempt = await crossBoundaryAndSubmit(page, job, step, planned.prepared);
+    if (attempt.kind === "not-mine") {
+      throw new ApplyJobLeaseLostError(job.id, attempt.at);
+    }
+    if (attempt.kind === "unresolved") {
+      throw attempt.error;
+    }
+    return RAN;
+  }
+
+  /**
+   * THE SUBMIT BOUNDARY, CROSSED IN ONE PLACE AND ONLY ONE (ticket 35b79cd
+   * extracted this out of `runSubmission` unchanged).
+   *
+   * There are now TWO callers -- the `filled` branch above, which is
+   * ApplyBot asking, and a user's press on a held page, which is Nicole
+   * asking -- and the ordering they share is the whole crash-safety story:
+   *
+   *   1. `beginApplyJobSubmit` is AWAITED -- committed -- before
+   *      `step.submit` runs, so there is no instant where the form is on
+   *      its way to an employer while the row still reads pre-submit.
+   *      Reverse those two and ticket c71be74 is undone.
+   *   2. False from it means the lease is gone, which means NOTHING WAS
+   *      SENT: it is the one outcome here that is safe to describe that
+   *      way, because it happens strictly before the click.
+   *   3. `markApplyJobSubmitted` only afterwards, and its own failure is
+   *      not a reason to claim nothing happened.
+   *
+   * **WRITING IT TWICE WAS THE ALTERNATIVE AND WOULD HAVE BEEN THE DEFECT.**
+   * Two copies of a three-step ordering, one of them in a callback reached
+   * from an HTTP handler, is how a later edit fixes one and not the other.
+   *
+   * RETURNS RATHER THAN THROWS, which is what lets the press path answer
+   * "nothing was sent" honestly without having to classify an exception:
+   * `not-mine` is pre-click, `unresolved` is post-click, and the caller in
+   * the `filled` branch converts them straight back into the two throws it
+   * used to make itself, byte for byte.
+   */
+  async function crossBoundaryAndSubmit(
+    page: Page,
+    job: ClaimedApplyJob,
+    step: ApplyBotPlanFillSubmit<P>,
+    prepared: P,
+  ): Promise<SubmitAttempt> {
     if (!(await beginApplyJobSubmit(job.id, job.leaseId))) {
-      throw new ApplyJobLeaseLostError(job.id, "about to submit");
+      return { kind: "not-mine", at: "about to submit" };
     }
     // ---- THE SUBMIT BOUNDARY. The row now says 'submitting' on disk. ----
-    await step.submit(page, job, planned.prepared);
+    try {
+      await step.submit(page, job, prepared);
+    } catch (err) {
+      return { kind: "unresolved", error: err };
+    }
     if (!(await markApplyJobSubmitted(job.id, job.leaseId))) {
       // The submit DID happen. Nothing to do but let the sweep's
       // 'submitting' branch surface it to the user; this worker has no
       // right to write to the row any more.
-      throw new ApplyJobLeaseLostError(job.id, "recording a completed submission");
+      return {
+        kind: "unresolved",
+        error: new ApplyJobLeaseLostError(job.id, "recording a completed submission"),
+      };
     }
-    return RAN;
+    return { kind: "submitted" };
   }
 
   /**
@@ -643,8 +723,28 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
    * because the session in the way is another user's. Checked before the
    * hold, never after: a job that has already parked cannot be un-parked to
    * make room.
+   *
+   * AND SINCE STEP 3 (ticket 35b79cd) A HOLD HAS TWO ENDINGS, NOT ONE. It
+   * can end the way it always did -- nobody pressed anything, and the row
+   * gets `heldSessionEndReason`'s sentence saying so -- or it can end
+   * because SHE PRESSED SUBMIT, in which case the job's ending is the
+   * submit's: `succeeded` at phase `submitted`, or §5.4's question at phase
+   * `submitting`. The `submitOnUserRequest` callback below is the entire
+   * difference, and everything it does goes through
+   * `crossBoundaryAndSubmit`, the same ordering ApplyBot's own click uses.
+   *
+   * **NOTHING HERE DECIDES TO PRESS.** There is no timer, no fallback and
+   * no "submit it if she has not by the time the TTL runs out" -- a hold
+   * nobody presses expires and the employer never hears about it, which is
+   * the whole point after three applications were burned by a submit-time
+   * bot check only a human can satisfy (ticket af267d5).
    */
-  async function holdFilledSession(page: Page, job: ClaimedApplyJob): Promise<SubmissionEnd> {
+  async function holdFilledSession(
+    page: Page,
+    job: ClaimedApplyJob,
+    step: ApplyBotPlanFillSubmit<P>,
+    prepared: P,
+  ): Promise<SubmissionEnd> {
     if (heldSessions.size() >= maxHeldSessions) {
       logger.info(
         { jobId: job.id, userId: job.userId, held: heldSessions.size(), maxHeldSessions },
@@ -661,16 +761,80 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       { jobId: job.id, userId: job.userId, ttlMs: heldSessions.ttlMs },
       "applybot is holding a filled application open for the user",
     );
+    /**
+     * What her press decided, if she pressed. Read after the hold resolves,
+     * because the press happens on an HTTP handler's stack (the worker's
+     * control surface) and this function is parked on `hold()` throughout.
+     *
+     * A one-field object and not a bare `let`, for the same TypeScript
+     * reason `execute`'s `step` below is: a local assigned only inside a
+     * callback keeps its initializer's narrowing, and `pressed === null`
+     * afterwards would be flagged as a comparison that cannot be false.
+     */
+    const press: { outcome: SubmitAttempt | null } = { outcome: null };
+
     const released = await heldSessions.hold({
       jobId: job.id,
       userId: job.userId,
       applicationId: job.applicationId,
       page,
+      /**
+       * SHE PRESSED SUBMIT (ticket 35b79cd). The only thing in this system
+       * that reaches `step.submit` for a held page, and it is called by
+       * nothing but `HeldPageReader.submitOnUserRequest`, which is called
+       * by nothing but one HTTP route that requires her own session cookie.
+       *
+       * IT CROSSES THE BOUNDARY THROUGH THE SAME FUNCTION AS APPLYBOT'S OWN
+       * CLICK, so there is one ordering in this file and not two -- see
+       * `crossBoundaryAndSubmit`. What it adds is the translation from that
+       * ordering's three endings into the three things worth telling the
+       * person who just pressed a button and is watching the page.
+       */
+      async submitOnUserRequest(): Promise<HeldPageSubmitOutcome> {
+        const attempt = await crossBoundaryAndSubmit(page, job, step, prepared);
+        press.outcome = attempt;
+        if (attempt.kind === "submitted") {
+          return { kind: "submitted" };
+        }
+        if (attempt.kind === "not-mine") {
+          // STRICTLY PRE-CLICK, which is why this sentence is allowed to
+          // say that nothing was sent. `beginApplyJobSubmit` refused, so
+          // the row never reached 'submitting' and no control was pressed.
+          return {
+            kind: "refused",
+            reason:
+              "ApplyBot no longer had hold of this application when you pressed Submit, so it did not press anything. Nothing was sent to the employer. Run it again when you are ready.",
+          };
+        }
+        // POST-CLICK. §5.4's two-verdict rule: there is no "definitely not
+        // submitted" from here, so this must not imply one. The row carries
+        // the full question (`recordApplyJobError`, from the phase, in SQL);
+        // this is the line she reads in the panel she pressed it from.
+        return {
+          kind: "unresolved",
+          reason:
+            "Submit was pressed, and ApplyBot could not establish that the application went through. It will not try again. This application's own row says what it saw.",
+        };
+      },
     });
     logger.info(
       { jobId: job.id, userId: job.userId, ...released },
       "applybot released a held application",
     );
+    if (press.outcome !== null) {
+      // SHE PRESSED IT, so this job's ending is the submit's and not the
+      // hold's: `held-released` means "filled and never submitted", and
+      // recording that sentence over a real submission would be the worst
+      // lie this feature could tell.
+      const attempt = press.outcome;
+      if (attempt.kind === "not-mine") {
+        throw new ApplyJobLeaseLostError(job.id, attempt.at);
+      }
+      if (attempt.kind === "unresolved") {
+        throw attempt.error;
+      }
+      return RAN;
+    }
     return { kind: "held-released", ...released };
   }
 

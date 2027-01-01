@@ -241,6 +241,17 @@ export interface SubmitStepOptions {
  * generous: a row from the operator CLI `scripts/applybot-enqueue.ts` has
  * no press behind it and never reaches this function at all.
  *
+ * **AND AS OF 2027-01-01 (ticket 35b79cd) THE CALLER IS A PERSON.** The
+ * worker no longer reaches this function off the back of a successful fill
+ * -- ./fill.ts now ends in `{ kind: "hold" }`, the page is held open and
+ * streamed to her dashboard, and this function runs when SHE presses Submit
+ * on it (../held-sessions.ts's `submitOnUserRequest` ->
+ * ../worker.ts's `crossBoundaryAndSubmit`). Nothing inside this file
+ * changed for that and nothing needed to: it was always "one click and then
+ * observation", and it is still exactly one click. What changed is that the
+ * human who can satisfy a submit-time bot check is the one asking for it,
+ * which is the whole of ticket af267d5's finding.
+ *
  * SO NOTHING STANDS BETWEEN THIS FUNCTION AND A REAL EMPLOYER EXCEPT THE
  * THINGS MEANT TO. The user's own `submission_mode` (a `prep_only` user's
  * worker holds no `submit` to call at all), §6.3's visible-CAPTCHA pause,
@@ -360,7 +371,15 @@ export function createSubmitStep(
     }
 
     throw new ApplySubmitBoundaryError(
-      `ApplyBot clicked submit and could not establish that the application went through: ${detail}.`,
+      // "Submit was pressed" rather than "ApplyBot clicked submit", as of
+      // ticket 35b79cd: in production this function is reached because
+      // NICOLE pressed Submit on a held page, and this message is written
+      // verbatim to `applybot_jobs.error`, which she reads. Saying ApplyBot
+      // clicked it would be CLAUDE.md's copy rule broken by a sentence that
+      // was true until the caller changed -- the same shape as the
+      // preferences page once stating as fact that ApplyBot "does not type
+      // anything into the page". The wording is true of either caller.
+      `Submit was pressed on this application and ApplyBot could not establish that it went through: ${detail}.`,
       verdict.httpStatus === undefined
         ? UNKNOWN_SUBMIT_REASON
         : employerServerAnsweredReason(verdict.httpStatus),

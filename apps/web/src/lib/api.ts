@@ -9,6 +9,7 @@ import type {
   ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsResponse,
   ApplyBotHeldSessionResponse,
+  ApplyBotHeldSessionSubmitResponse,
   ApplyBotQueueStatusResponse,
   ApplyBotResumeResponse,
   DataSourceId,
@@ -2330,6 +2331,67 @@ export async function getApplyBotHeldSession(): Promise<GetApplyBotHeldSessionRe
  * lifetime, because closing it is how the screencast stops.
  */
 export const APPLYBOT_HELD_SESSION_STREAM_URL = `${API_BASE_URL}/applybot/held-session/stream`;
+
+export type SubmitApplyBotHeldSessionResult =
+  | { ok: true; data: ApplyBotHeldSessionSubmitResponse }
+  | { ok: false; status: number };
+
+/**
+ * SHE PRESSED SUBMIT on the page ApplyBot is holding open (ticket 35b79cd,
+ * step 3 of epic 389767f). POST /applybot/held-session/submit.
+ *
+ * THE ONE IRREVERSIBLE CALL IN THIS FILE, and the only one whose failure
+ * must never be read as "nothing happened". `{ ok: false }` here means this
+ * REQUEST did not land -- the network dropped, or the API answered 503
+ * because the worker did not come back inside its bound. It does NOT mean
+ * the application was not sent: the press crosses the submit boundary in
+ * the worker process and runs to its verdict whatever happens to this
+ * connection. So the caller must say "check the application's own row",
+ * never "try again", and this function deliberately has no retry of any
+ * kind -- `submit_attempted_at` is write-once and a second press is refused
+ * anyway, but the UI must not invite one.
+ *
+ * NO BODY AND NO PARAMETERS. Which control gets pressed was decided by the
+ * server before the page was ever held; there is nothing for this side to
+ * say about it. See apps/api/src/applybot/held-sessions.ts's
+ * `submitOnUserRequest` for why it is that control and not a coordinate.
+ *
+ * IT CAN TAKE TENS OF SECONDS, because the answer is the employer's: the
+ * server waits for design §5.4's observation before replying. The caller
+ * has to render that wait rather than assume it is instant.
+ */
+export async function submitApplyBotHeldSession(): Promise<SubmitApplyBotHeldSessionResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/applybot/held-session/submit`, { method: "POST" });
+  } catch {
+    return { ok: false, status: 0 };
+  }
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+  try {
+    const data = (await response.json()) as Partial<ApplyBotHeldSessionSubmitResponse> | null;
+    if (
+      data?.outcome !== "submitted" &&
+      data?.outcome !== "unresolved" &&
+      data?.outcome !== "already_pressed" &&
+      data?.outcome !== "refused" &&
+      data?.outcome !== "gone"
+    ) {
+      // An outcome this client cannot read is a failure, never a guess --
+      // and in this one case the failure is on the side that says "go and
+      // look at the row", because the press may well have happened.
+      return { ok: false, status: 0 };
+    }
+    return {
+      ok: true,
+      data: { outcome: data.outcome, reason: typeof data.reason === "string" ? data.reason : null },
+    };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
 
 export type GetApplyBotQueueStatusResult =
   | { ok: true; data: ApplyBotQueueStatusResponse }

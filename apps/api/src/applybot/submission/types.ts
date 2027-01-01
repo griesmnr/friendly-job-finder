@@ -106,8 +106,37 @@ export type ApplyBotPlanOutcome<P> =
 
 /** What `fill` returns. A mismatch or an operation failure THROWS. */
 export type ApplyBotFillOutcome =
+  /**
+   * The form is filled and ApplyBot should submit it itself.
+   *
+   * **NOTHING IN PRODUCTION RETURNS THIS AS OF TICKET 35b79cd** -- see
+   * `"hold"` below, and ./fill.ts's last line for the argument. It is kept
+   * because the worker's boundary ordering is written against it and
+   * because the question "should ApplyBot ever press Submit itself again?"
+   * is Nicole's, not this ticket's (`389767f`: "Whether `submit_on_behalf`
+   * survives at all ... is NOT decided").
+   */
   | { kind: "filled" }
-  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
+  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] }
+  /**
+   * THE FORM IS FILLED AND THE PAGE STAYS OPEN FOR THE USER TO PRESS SUBMIT
+   * (ticket 35b79cd, step 3 of the four Nicole approved on 2027-01-01).
+   *
+   * **THIS MEMBER'S ABSENCE WAS STEP 1'S SAFETY ARGUMENT AND ITS ARRIVAL IS
+   * STEP 3'S WHOLE JOB.** ../worker.ts has had a `hold` branch since ticket
+   * 26e06fe and this union deliberately did not, so production could not
+   * ask for one: "the worker can hold; the submission module cannot yet ASK
+   * it to". Holding a page nobody could see would have occupied Nicole's
+   * only running job slot for nothing. Step 2 made it visible and step 3
+   * makes it pressable, so the ask is now worth making.
+   *
+   * What the worker does with it: holds this job's browser session open
+   * (../held-sessions.ts), streams it to her dashboard, and waits. If she
+   * presses Submit, `submit` runs -- through the same boundary ordering
+   * ApplyBot's own click would have used. If she does not, the hold expires
+   * and nothing was ever sent.
+   */
+  | { kind: "hold" };
 
 /**
  * `prep_only`: the plan, and nothing else. Design §5.5 -- "the capability
@@ -118,7 +147,19 @@ export interface PlanOnlyCapability<P> {
   plan(page: SubmissionPage, job: ClaimedApplyJob): Promise<ApplyBotPlanOutcome<P>>;
 }
 
-/** `submit_on_behalf`: all three, in the one order the worker enforces. */
+/**
+ * `submit_on_behalf`: all three, in the one order the worker enforces.
+ *
+ * WHO CALLS `submit` CHANGED ON 2027-01-01 (ticket 35b79cd) AND THE UNION
+ * DID NOT. Since `fill` ends in `{ kind: "hold" }`, the worker no longer
+ * reaches `submit` off the back of a successful fill -- a human pressing
+ * Submit on the held page does, through
+ * `HeldPageReader.submitOnUserRequest`. The capability still has to CARRY
+ * it for the same §5.5 reason it always did: a `prep_only` user's object
+ * has no `submit` property, so no press of anything can submit their
+ * application, and that is checkable by looking at the object rather than
+ * by watching a call not happen.
+ */
 export interface FillAndSubmitCapability<P> extends PlanOnlyCapability<P> {
   fill(page: SubmissionPage, job: ClaimedApplyJob, prepared: P): Promise<ApplyBotFillOutcome>;
   submit(page: SubmissionPage, job: ClaimedApplyJob, prepared: P): Promise<void>;
