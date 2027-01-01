@@ -555,6 +555,43 @@ describe("questionDraftFor (submission/types.ts) -- the boundary a boolean quest
       expect(isAttestationPauseQuestion({ kind: draft.kind })).toBe(false);
     }
   });
+
+  /**
+   * TICKET 5911aec -- `maxLength`/`multiline` only ever reach the wire for
+   * a `text` question. `booleanPlanQuestion`'s `shape: "boolean"` maps to
+   * `controlKind: "choice"` (QUESTION_CONTROL_KIND), so overriding the
+   * plan question's `maxLength`/`multiline` here is a control case: if the
+   * `controlKind === "text"` guard ever came out, this is the test that
+   * would start failing on a CHOICE question carrying a limit that makes
+   * no sense for it.
+   */
+  it("never carries maxLength/multiline onto a non-text draft, even if the plan question has them", () => {
+    const draft = questionDraftFor(booleanPlanQuestion({ maxLength: 500, multiline: true }));
+    expect(draft.controlKind).toBe("choice");
+    expect(draft.maxLength).toBeUndefined();
+    expect(draft.multiline).toBeUndefined();
+  });
+
+  it("carries maxLength/multiline onto a text draft when the plan question has them", () => {
+    const draft = questionDraftFor(
+      booleanPlanQuestion({
+        shape: "text",
+        reason: "never_own_words",
+        maxLength: 1000,
+        multiline: true,
+      }),
+    );
+    expect(draft.controlKind).toBe("text");
+    expect(draft.maxLength).toBe(1000);
+    expect(draft.multiline).toBe(true);
+  });
+
+  it("leaves maxLength/multiline ABSENT on a text draft with neither (the common, short-field case)", () => {
+    const draft = questionDraftFor(booleanPlanQuestion({ shape: "text" }));
+    expect(draft.controlKind).toBe("text");
+    expect(draft.maxLength).toBeUndefined();
+    expect(draft.multiline).toBeUndefined();
+  });
 });
 
 /**
@@ -776,6 +813,46 @@ describe("GET /applybot/jobs/needs-input", () => {
     expect(questions[0].questionText).toBe(EMPLOYER_QUESTION_TEXT);
     expect(questions[0].structural).toBe(false);
     expect(questions[0].answer).toBeNull();
+  });
+
+  it("carries maxLength/multiline through the DB round trip (ticket 5911aec), and omits them where they were never set", async () => {
+    const app = buildApp({ logger: false });
+    const fixture = await makeJob();
+    const { leaseId } = await claimFixture(fixture);
+    await pauseFixture(fixture, leaseId, [
+      {
+        questionText: "Why are you interested in this role?",
+        controlKind: "text",
+        kind: "field",
+        maxLength: 1000,
+        multiline: true,
+      },
+      {
+        questionText: "Phone number",
+        controlKind: "text",
+        kind: "field",
+        maxLength: 20,
+      },
+      // The common case: a plain text question with neither. Must not
+      // come back as 0/false by accident -- NULL/false are the real
+      // defaults this asserts.
+      ...fieldQuestion("Referred by"),
+    ]);
+
+    const token = await signInAs(fixture.userId);
+    const response = await request(app, "GET", "/applybot/jobs/needs-input", token);
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { jobs: Array<{ questions: Array<Record<string, unknown>> }> };
+    const questions = body.jobs[0].questions;
+
+    const essay = questions.find((q) => q.questionText === "Why are you interested in this role?");
+    expect(essay).toMatchObject({ maxLength: 1000, multiline: true });
+
+    const phone = questions.find((q) => q.questionText === "Phone number");
+    expect(phone).toMatchObject({ maxLength: 20, multiline: false });
+
+    const referred = questions.find((q) => q.questionText === "Referred by");
+    expect(referred).toMatchObject({ maxLength: null, multiline: false });
   });
 
   it("marks a structural pause as structural, and a plain yes/no field question as not", async () => {
