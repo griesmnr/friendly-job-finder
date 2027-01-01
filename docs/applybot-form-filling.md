@@ -1655,6 +1655,18 @@ kind, `attestation` — this section went un-amended for it, which is what
     bullet answers it; the present tense above ("refuses", "doesn't tick")
     describes the current build, not a permanent commitment either way.
 
+    **Corrected 2026-12-31 (`a4fd1a7`): she decided, so it is no longer
+    live.** Asked as a quiz question, she chose "Settled — it never
+    attests." The refusal behaviour is unchanged — `never_attestation`
+    still refuses unconditionally on every plan, exactly as described
+    above — only the open question is closed: this is now a permanent
+    commitment, not a build state, and the dashboard copy strengthened
+    from "doesn't tick" to "will never tick" to say so (the preferences
+    page's own wording already said "will never"; the card now matches
+    it). If she ever reverses this, the copy is what changes first, and
+    per CLAUDE.md's copy rule it must then describe what her setting
+    DOES, not a build state.
+
   The existing `error` text column is the wrong home for any of these three
   kinds of reason — it is a human sentence, and
   `applybot_jobs_error_explains_status` requires one. `error` stays the

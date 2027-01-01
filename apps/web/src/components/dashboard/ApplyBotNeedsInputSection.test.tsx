@@ -2463,6 +2463,14 @@ describe("ApplyBotNeedsInputSection", () => {
       // VERBATIM, still: the user has to recognise which box is theirs.
       expect(notice).toHaveTextContent(ATTESTATION_LABEL);
       expect(notice).toHaveTextContent("This one is yours to tick, on the employer's own form.");
+      // SETTLED, not hedged (ticket `a4fd1a7`, decided 2026-12-31): "will
+      // never", not "doesn't" -- the never-attest rule is no longer an
+      // open question, so the copy states the settled position rather than
+      // describing only the current build. Matches the preferences page's
+      // own pinned wording ("It will never tick 'I have read and agree'").
+      expect(notice).toHaveTextContent(
+        "ApplyBot will never tick a box that certifies something on your behalf",
+      );
 
       // And NOT as any of the answerable renderings. The yes/no pair is the
       // one this fixture would otherwise have produced.

@@ -341,7 +341,7 @@ describe("pauseSummary (submission/fill.ts) -- the line a scanning user reads", 
   it("does not ask for an answer when the only thing outstanding is an attestation", () => {
     const summary = pauseSummary([attestation("I certify that this is accurate.")]);
     expect(summary).toBe(
-      "ApplyBot stopped on a box it doesn't tick for you, so this application is yours to finish.",
+      "ApplyBot stopped on a box it will never tick for you, so this application is yours to finish.",
     );
     // THE CONTRADICTION, pinned as an absence: the notice beneath this line
     // says there is nothing to answer here.
@@ -351,7 +351,7 @@ describe("pauseSummary (submission/fill.ts) -- the line a scanning user reads", 
 
   it("pluralises the boxes rather than claiming one", () => {
     expect(pauseSummary([attestation("I certify."), attestation("I agree to the terms.")])).toBe(
-      "ApplyBot stopped on 2 boxes it doesn't tick for you, so this application is yours to finish.",
+      "ApplyBot stopped on 2 boxes it will never tick for you, so this application is yours to finish.",
     );
   });
 
@@ -365,7 +365,7 @@ describe("pauseSummary (submission/fill.ts) -- the line a scanning user reads", 
       attestation("I agree to the terms."),
     ]);
     expect(summary).toBe(
-      "ApplyBot stopped on 2 boxes it doesn't tick for you, so this application is yours to finish." +
+      "ApplyBot stopped on 2 boxes it will never tick for you, so this application is yours to finish." +
         " It couldn't answer one other question either.",
     );
     expect(summary).not.toContain("3 answers");
@@ -373,7 +373,7 @@ describe("pauseSummary (submission/fill.ts) -- the line a scanning user reads", 
 
   it("pluralises the other questions too", () => {
     expect(pauseSummary([attestation("I certify."), field("a"), field("b")])).toBe(
-      "ApplyBot stopped on a box it doesn't tick for you, so this application is yours to finish." +
+      "ApplyBot stopped on a box it will never tick for you, so this application is yours to finish." +
         " It couldn't answer 2 other questions either.",
     );
   });

@@ -492,6 +492,19 @@ describe("ApplicationPreferencesPage", () => {
       // unchanged -- no ANSWER is filled in -- so the replacement sentence
       // says that instead, and the lookup has a disclosure of its own.
       "before typing or attaching anything",
+      // Added by `a4fd1a7`'s `opus` review (F3): the needs-input card's
+      // attestation notice used to hedge ("doesn't tick") because Nicole's
+      // never-attest position was open. She settled it 2026-12-31 -- it
+      // never attests -- and the notice strengthened to "will never tick"
+      // to match this page's own pinned "It will never tick 'I have read
+      // and agree'..." sentence a few lines above. The hedge was chosen
+      // SPECIFICALLY to describe a build state while her answer was
+      // pending; its silent return would read as though that answer were
+      // open again, on the single most-pinned surface in the app. Proven
+      // necessary by measurement, not by argument: planting this sentence
+      // back as visible JSX immediately above the "will never tick" line
+      // left 137/137 green before this needle was added.
+      "ApplyBot doesn't tick a box that certifies something on your behalf",
     ];
 
     /** The paste-safety fold: HAZARD B above, not a third reader. */
@@ -513,7 +526,7 @@ describe("ApplicationPreferencesPage", () => {
       // tripwire tests below repeat this same assertion against the same
       // array so that editing it out of ONE of them cannot disarm the
       // other.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(8);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
 
       // THE SELF-CHECK NEEDS ITS OWN GUARD, found by an `opus` re-review:
       // `expect(retired).toBe(pasteFold(retired))`, below, compares a
@@ -639,7 +652,7 @@ describe("ApplicationPreferencesPage", () => {
       // HAZARD A (see RETIRED_CLAIMS's own comment, above): repeated here
       // so that shrinking the shared array cannot disarm THIS test while
       // the self-check test above still passes against a stale copy.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(8);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
       for (const retired of RETIRED_CLAIMS) {
@@ -787,7 +800,7 @@ describe("ApplicationPreferencesPage", () => {
         // for the same reason as the source scan's copy of this assertion
         // -- shrinking the shared array must not be able to disarm this
         // test while leaving the other one (or the self-check above) green.
-        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(8);
+        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(9);
 
         for (const retired of RETIRED_CLAIMS) {
           expect(
