@@ -351,6 +351,34 @@ describe("ApplyBotHeldSessionView", () => {
     );
   });
 
+  it("does NOT close her panel because one poll found the worker unreachable", async () => {
+    // A REAL BUG THE REVIEW FOUND, not a precaution. A 200 carrying
+    // `workerReachable: false` used to fall through to `setHeld(null)`, which
+    // unmounted the panel and closed her EventSource mid-watch -- and it
+    // contradicted the component's own comment that a failed poll is not
+    // evidence nothing is held. The answer is easy to provoke: the API's
+    // lookup times out after two seconds while the worker's reply awaits
+    // page.title() on a real employer page under a ~50fps encode.
+    mockPresence.mockResolvedValue(heldFor(300));
+    render(<ApplyBotHeldSessionView applications={[makeApplication()]} hasRunningJob={true} />);
+    fireEvent.click(await screen.findByTestId("applybot-held-session-open"));
+    act(() => lastSource().emit("frame", frameEvent()));
+    const source = lastSource();
+
+    mockPresence.mockResolvedValue({ ok: true, data: { held: null, workerReachable: false } });
+    await waitFor(() => expect(mockPresence.mock.calls.length).toBeGreaterThan(1), {
+      timeout: 10_000,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Still watching: the strip is there, the panel is there, the frame she
+    // was looking at is there, and the connection was never closed.
+    expect(screen.getByTestId("applybot-held-session-strip")).toBeTruthy();
+    expect(screen.getByTestId("applybot-held-session-panel")).toBeTruthy();
+    expect(screen.getByTestId("applybot-held-session-frame")).toBeTruthy();
+    expect(source.closed).toBe(false);
+  }, 20_000);
+
   it("takes the panel away when the hold disappears between polls", async () => {
     mockPresence.mockResolvedValue(heldFor(300));
     render(<ApplyBotHeldSessionView applications={[makeApplication()]} hasRunningJob={true} />);
