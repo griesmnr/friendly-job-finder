@@ -519,6 +519,26 @@ export function isOwnWordsControl(control: InventoryControl): boolean {
 }
 
 /**
+ * Should the pause card render this free-text control as a multi-line box
+ * (ticket 5911aec)? Two STRUCTURAL limbs only -- the control's own tag and
+ * its own `maxlength` -- deliberately not the third and fourth limbs
+ * `isOwnWordsControl` above uses (the label-length heuristic and the
+ * `OWN_WORDS_PHRASES` match): 5911aec is explicit that sizing the box must
+ * never be a guess from the label, only from attributes the employer's own
+ * markup carries. The two functions therefore agree whenever a `textarea`
+ * or a large `maxlength` is present, and can disagree on a control own-
+ * words flags by label alone (a short box with a long or own-words-ish
+ * label) -- that disagreement is intentional: such a box genuinely holds a
+ * short answer and a textarea there would be the "every question becomes
+ * an essay box" failure 5911aec's acceptance criteria forbid.
+ */
+export function isMultilineTextControl(control: InventoryControl): boolean {
+  if (!isFreeTextControl(control)) return false;
+  if (control.kind === "textarea") return true;
+  return (control.maxLength ?? 0) > MAX_NON_ESSAY_TEXT_MAXLENGTH;
+}
+
+/**
  * Normalisation for a SKILL NAME and for the label it is looked up in.
  * Unlike `normalizeLabel` it keeps `+` and `#`, because they are the whole
  * difference between C, C++ and C#.

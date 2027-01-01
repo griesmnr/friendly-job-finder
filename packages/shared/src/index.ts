@@ -1793,6 +1793,19 @@ export interface ApplyBotQuestion {
   reason: ApplyBotAskReason;
   /** The preference this would have answered, when one was identified. */
   preferenceKey: ApplyBotPreferenceKey | null;
+  /**
+   * The employer's own `maxlength`, structural (read off the control),
+   * never derived from the label (ticket 5911aec). `null` for a
+   * non-free-text shape and for a free-text control with no attribute.
+   */
+  maxLength: number | null;
+  /**
+   * True when the employer's control is a `<textarea>`, or a text input
+   * whose `maxLength` exceeds `MAX_NON_ESSAY_TEXT_MAXLENGTH` -- the same
+   * structural signal `isOwnWordsControl` already uses, never the label
+   * (ticket 5911aec). Always false for a non-`text`-shaped question.
+   */
+  multiline: boolean;
 }
 
 /**
@@ -2181,6 +2194,22 @@ export interface ApplyBotPausedQuestionResponse {
    * is matched ONCE, by the planner, and apps/web never re-derives it.
    */
   attestation: boolean;
+  /**
+   * The employer's own `maxlength` on this control, where one exists.
+   * `null` for anything but a `text` question with no attribute (ticket
+   * 5911aec). Shown to the user -- 0550509's refusal for an answer that
+   * would not fit is silent from her side without it.
+   */
+  maxLength: number | null;
+  /**
+   * True when the answer box on the employer's page is a `<textarea>`, or
+   * a text input whose `maxLength` is large enough to be prose rather
+   * than a short field (ticket 5911aec). Computed server-side from the
+   * control the question was asked against, never from `questionText` --
+   * apps/web renders a multi-line box exactly when this is true and a
+   * single-line one otherwise, and must not re-derive it from the label.
+   */
+  multiline: boolean;
   /**
    * What the user answered, exactly as given -- never normalised. `null`
    * while the question is outstanding. A single string for `text`,

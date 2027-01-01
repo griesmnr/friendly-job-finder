@@ -550,5 +550,13 @@ export function questionDraftFor(question: ApplyBotQuestion): ApplyJobQuestionDr
       label: option.label,
     }));
   }
+  // TICKET 5911aec: only a `text` question has a box the card sizes by
+  // these -- `question.maxLength`/`question.multiline` are already
+  // null/false for every other shape (fields/plan.ts's buildQuestion), so
+  // this guard is belt-and-braces, not load-bearing.
+  if (controlKind === "text") {
+    if (question.maxLength !== null) draft.maxLength = question.maxLength;
+    if (question.multiline) draft.multiline = true;
+  }
   return draft;
 }

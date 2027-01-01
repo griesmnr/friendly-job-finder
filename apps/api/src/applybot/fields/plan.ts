@@ -39,6 +39,7 @@ import {
   isBotCheckControl,
   isChoiceControl,
   isFreeTextControl,
+  isMultilineTextControl,
   isOwnWordsControl,
   isPaymentControl,
   labelMatches,
@@ -746,7 +747,19 @@ function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBot
       if (typeof answer !== "string") return null;
       // Trimmed, as `textFill` trims a stored string: whitespace is not an
       // answer, and leading whitespace is not part of one.
-      const text = answer.trim();
+      //
+      // CRLF NORMALISED TO LF HERE (ticket 5911aec, found by 0550509's
+      // `fable` review). The card's own textarea can never produce `\r\n`
+      // -- only a direct API client bypassing it can -- but if one does,
+      // `fill`'s `applyValue` types this exact string into the control and
+      // `readBack` then compares it, character for character, against
+      // Playwright's `inputValue()`, which normalises a textarea's line
+      // breaks to `\n` on read. An un-normalised `\r\n` would type fine and
+      // then fail the job on read-back over a line-ending difference the
+      // user never made. Normalising the one string both sides derive from
+      // keeps them in agreement instead of chasing the mismatch at the
+      // comparison.
+      const text = answer.trim().replace(/\r\n?/g, "\n");
       if (text === "") return null;
       // A BOX THAT CANNOT HOLD THE WHOLE ANSWER DOES NOT GET PART OF IT
       // (ticket 0550509). Reachable at all only now that a long answer can
@@ -876,6 +889,12 @@ function buildQuestion(
     required: control.required,
     reason,
     preferenceKey,
+    // TICKET 5911aec: structural signals for the pause card's rendering,
+    // never the label. `null`/`false` for anything not free text -- a
+    // `number` or `date` control is asked through this same function but
+    // neither has a box the card sizes by these two fields.
+    maxLength: isFreeTextControl(control) ? (control.maxLength ?? null) : null,
+    multiline: isMultilineTextControl(control),
   };
 }
 

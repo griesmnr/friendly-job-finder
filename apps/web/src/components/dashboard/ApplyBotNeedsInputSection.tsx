@@ -1324,18 +1324,62 @@ function QuestionField({
 
   // "text" and "date".
   const textValue = typeof value === "string" ? value : "";
+  // TICKET 5911aec. `question.multiline`/`question.maxLength` are
+  // structural signals off the employer's OWN control (fields/plan.ts's
+  // buildQuestion, never guessed from `questionText`) and are only ever
+  // set for a `text` question -- the `&&` guard is belt-and-braces against
+  // a `date` control, which the wire contract never gives either field to
+  // but whose rendering must not change regardless.
+  const isMultiline = question.controlKind === "text" && question.multiline;
+  const maxLength = question.controlKind === "text" ? question.maxLength : null;
+  const sharedProps = {
+    id: testIdBase,
+    "data-testid": testIdBase,
+    value: textValue,
+    // A NATIVE maxLength where the employer's control has one: the box
+    // itself then refuses the keystroke that would make this answer the
+    // one 0550509 silently sends back unfilled, rather than only telling
+    // the user about the limit after she has already typed past it.
+    maxLength: maxLength ?? undefined,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+      onChange(event.target.value),
+  };
   return (
     <div className="text-sm">
       <label className="flex flex-col gap-1" htmlFor={testIdBase}>
         <span className="text-foreground">{question.questionText}</span>
-        <input
-          id={testIdBase}
-          data-testid={testIdBase}
-          type={question.controlKind === "date" ? "date" : "text"}
-          value={textValue}
-          onChange={(event) => onChange(event.target.value)}
-          className={INPUT_CLASS}
-        />
+        {isMultiline ? (
+          // Sized for a paragraph (design note, ticket 5911aec): six rows
+          // is visible without scrolling for most answers, `resize-y` lets
+          // the user grow it for a longer one, and a textarea scrolls
+          // rather than clipping once content outgrows even that --
+          // native behaviour, not anything this adds. Plain text only: no
+          // rich-text control reaches this box, because the employer's own
+          // control does not take one either (out of scope, ticket
+          // 5911aec).
+          <textarea {...sharedProps} rows={6} className={`${INPUT_CLASS} resize-y`} />
+        ) : (
+          <input
+            {...sharedProps}
+            type={question.controlKind === "date" ? "date" : "text"}
+            className={INPUT_CLASS}
+          />
+        )}
+        {maxLength !== null ? (
+          // THE ONE THING 0550509's REFUSAL MADE SILENT FROM HER SIDE: an
+          // answer longer than this is not filled and the question comes
+          // back, with nothing on screen before now to explain why.
+          <span
+            data-testid={`${testIdBase}-char-count`}
+            className={
+              textValue.length > maxLength
+                ? "text-xs text-destructive"
+                : "text-xs text-muted-foreground"
+            }
+          >
+            {textValue.length} / {maxLength} characters
+          </span>
+        ) : null}
       </label>
     </div>
   );

@@ -487,6 +487,8 @@ describe("questionDraftFor (submission/types.ts) -- the boundary a boolean quest
       required: false,
       reason: "no_stored_answer",
       preferenceKey: "willingToRelocate",
+      maxLength: null,
+      multiline: false,
       ...overrides,
     };
   }

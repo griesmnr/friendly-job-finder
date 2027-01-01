@@ -91,6 +91,11 @@ function makeQuestion(
     // pre-existing fixture in this file keeps describing exactly what it
     // described before, and only a test that opts in gets the notice.
     attestation: false,
+    // Ticket 5911aec -- same posture: the default is "an ordinary short
+    // field", so every pre-existing fixture keeps rendering a single-line
+    // input until a test opts into a limit or a textarea.
+    maxLength: null,
+    multiline: false,
     answer: null,
     answeredAt: null,
     ...overrides,
@@ -514,6 +519,8 @@ describe("ApplyBotNeedsInputSection", () => {
                       required: true,
                       reason: "no_stored_answer",
                       preferenceKey: null,
+                      maxLength: null,
+                      multiline: false,
                     },
                     polarity: null,
                     label: "How many years of Kubernetes experience do you have?",
@@ -573,6 +580,8 @@ describe("ApplyBotNeedsInputSection", () => {
                       required: false,
                       reason: "no_stored_answer",
                       preferenceKey: "willingToRelocate",
+                      maxLength: null,
+                      multiline: false,
                     },
                     polarity: null,
                     label: "Are you willing to relocate?",
@@ -2481,6 +2490,8 @@ describe("ApplyBotNeedsInputSection", () => {
                         required: true,
                         reason: "never_attestation",
                         preferenceKey: null,
+                        maxLength: null,
+                        multiline: false,
                       },
                       polarity: "direct",
                       label: ATTESTATION_LABEL,

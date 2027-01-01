@@ -86,6 +86,10 @@ function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionR
     // both) -- rather than joined from the plan, which the answers route
     // does not load and which is nullable besides.
     attestation: isAttestationPauseQuestion(question),
+    // Ticket 5911aec: straight off the row -- `null`/`false` for anything
+    // but a `text` question that carried them (jobs.ts's mapQuestionRow).
+    maxLength: question.maxLength,
+    multiline: question.multiline,
     // `answer` is `unknown` end to end (jsonb) -- this route is the one
     // place it is asserted into the wire shape every writer here actually
     // produces (see answerApplyJobQuestions' own input type and
