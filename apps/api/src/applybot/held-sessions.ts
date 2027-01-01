@@ -44,6 +44,22 @@ import type { Page } from "playwright";
 // what the worker was doing -- three new ways to leak a Chromium, for no
 // gain over "the job has not finished yet", which is true anyway.
 //
+// TWO CONSEQUENCES OF THE HOLD WORTH KNOWING BEFORE YOU DEBUG THEM.
+//
+//   1. The job's egress proxy stays up for the whole hold, which is what
+//      keeps the held page filtered -- but `runBrowserJob` checks
+//      `proxy.blocked` AFTER `onPageReady` returns, so a page that reaches
+//      for a private address while it sits idle fails the job with
+//      `SsrfBlockedError` instead of recording the release's own sentence.
+//      That is the filter doing its job and the right outcome; it is just
+//      not the message the release would have written.
+//
+//   2. Nothing outside this process can release a session. A user who
+//      cancels, or an operator who wants the slot back, reaches the API,
+//      and the API is a different process (see ../applybot/worker.ts's
+//      header). The TTL is the backstop for every such case today, and a
+//      transport between the two is step 2's to design.
+//
 // NOTHING HERE TYPES, CLICKS OR SUBMITS ANYTHING. The page is exposed only
 // through `HeldPageReader`, which can read four things and write none; the
 // `Page` itself is deliberately private to this module. Step 3 (the click)
