@@ -1,0 +1,957 @@
+import type { Browser, Page } from "playwright";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
+import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
+import { launchFilteredChromium } from "../src/applybot/browser-job.js";
+import {
+  type HeldPageFrame,
+  createHeldSessionRegistry,
+} from "../src/applybot/held-sessions.js";
+import {
+  type ApplyJob,
+  type ClaimedApplyJob,
+  enqueueApplyJob,
+  findApplyJob,
+} from "../src/applybot/jobs.js";
+import {
+  type HeldSessionControlServer,
+  createHeldSessionControlServer,
+} from "../src/applybot/worker-control.js";
+import {
+  type ApplyBotSubmission,
+  type ApplyBotWorker,
+  createApplyBotWorker,
+} from "../src/applybot/worker.js";
+import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
+import { hashToken } from "../src/auth/tokens.js";
+import { generateToken } from "../src/auth/tokens.js";
+import { closePool, getPool } from "../src/db/client.js";
+import { createApplication, createSession, createUser } from "../src/db/queries.js";
+import { TEST_CHROMIUM_SANDBOX } from "./helpers/chromium-sandbox-mode.js";
+import {
+  type FixtureRoute,
+  type FixtureServer,
+  startFixtureServer,
+} from "./helpers/recording-http-server.js";
+import { truncateTestTables } from "./helpers/test-db-guard.js";
+
+// --------------------------------------------------------------------------
+// TICKET f2c6c46: THE SEEING. Step 2 of the four Nicole approved on
+// 2027-01-01 (epic 389767f) -- step 1 holds a filled page open, this step is
+// what gets it onto her dashboard, and step 3 is the click.
+//
+// WHAT THIS FILE HAS TO PROVE, in the ticket's own words, and the standard it
+// holds itself to:
+//
+//   1. "the dashboard shows the real page, and a change made on that page by
+//      the test (not by a user) appears in the view -- PROVEN BY READING THE
+//      FRAME STREAM, not by asserting a socket opened."
+//
+//      So the first test DECODES THE JPEG. A frame is pushed through a real
+//      Chromium canvas and its mean luminance is measured: the held page
+//      starts with a large white band, the test flips that band to black by
+//      changing its own fixture server's state, and the measurement of a
+//      LATER frame has to come back more than 80 grey levels darker. Nothing
+//      about that assertion can pass against a stream of the wrong page, a
+//      stale frame, or a socket that merely opened.
+//
+//   2. "No frames reach a client that is not the session's own user." A
+//      SECOND user, signed in, with a live held session belonging to the
+//      first -- asked both routes, and asked them with the first user's id
+//      in the query string for good measure.
+//
+//   3. "Closing the view stops the screencast", and the session's TTL is
+//      unaffected by being watched.
+//
+//   4. Every "nothing to show" case renders something true.
+//
+// THE REGISTRY-LEVEL BLOCK COMES FIRST, and the division of labour is
+// deliberate. Stopping is a property of `HeldPageReader.screencast`, and the
+// end-to-end path cannot see it: a released session's page is closed by the
+// job's own `finally` a moment later, so frames would stop either way and the
+// test would pass against a screencast that was never stopped at all. That
+// block owns a page nobody closes, so "no further frames" means the
+// screencast stopped and nothing else.
+//
+// PRIVACY. Every value on every page here is invented -- "Avery Quinn",
+// "Example Co". Nothing in this file touches a real application, a real
+// employer, or Nicole's own answers.
+// --------------------------------------------------------------------------
+
+const pool = getPool();
+
+/** The shared secret the API and the worker's control surface both read. */
+const CONTROL_TOKEN = "f2c6c46-test-control-token-not-a-real-secret";
+
+const SILENT = { info: () => {}, error: () => {} };
+
+// --------------------------------------------------------------------------
+// Reading an event stream, and measuring a frame.
+// --------------------------------------------------------------------------
+
+interface SseEvent {
+  event: string;
+  data: string;
+}
+
+/**
+ * Parses an SSE body into events. Keepalive comment lines (`: keepalive`)
+ * carry no `data:` and no `event:`, so they fall out here rather than being
+ * counted as frames -- which matters, because a test that counted them could
+ * not tell a repaint-driven stream from a timer.
+ */
+async function* readSse(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): AsyncGenerator<SseEvent> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) {
+      return;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    for (;;) {
+      const boundary = buffer.indexOf("\n\n");
+      if (boundary === -1) {
+        break;
+      }
+      const raw = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      let event = "";
+      const data: string[] = [];
+      for (const line of raw.split("\n")) {
+        if (line.startsWith("event: ")) {
+          event = line.slice("event: ".length);
+        } else if (line.startsWith("data: ")) {
+          data.push(line.slice("data: ".length));
+        }
+      }
+      if (event !== "") {
+        yield { event, data: data.join("\n") };
+      }
+    }
+  }
+}
+
+interface SseSink {
+  events: SseEvent[];
+  frames: () => SseEvent[];
+  lastFrame: () => SseEvent | undefined;
+  ended: () => boolean;
+  stop: () => Promise<void>;
+}
+
+/**
+ * Drains an event stream into an array the test can watch grow.
+ *
+ * THE READER IS HELD, NOT THE BODY, and that distinction cost a measurement
+ * the first time this file ran: `body.cancel()` on a stream that already has
+ * a reader REJECTS (the stream is locked), so a `stop()` written that way
+ * cancelled nothing, the connection stayed open, and every test that closed
+ * a view sat there until the session's 120-second TTL released it -- three
+ * tests at almost exactly 120s each, which is what gave it away. Cancelling
+ * the READER really does close the connection, which is the whole gesture
+ * these tests are about.
+ */
+function collectSse(body: ReadableStream<Uint8Array>): SseSink {
+  const events: SseEvent[] = [];
+  const reader = body.getReader();
+  let finished = false;
+  const reading = (async () => {
+    try {
+      for await (const event of readSse(reader)) {
+        events.push(event);
+      }
+    } catch {
+      // The test cancelled it, or the server went away. Either is an ending.
+    }
+    finished = true;
+  })();
+  return {
+    events,
+    frames: () => events.filter((event) => event.event === "frame"),
+    lastFrame: () => events.filter((event) => event.event === "frame").at(-1),
+    ended: () => finished,
+    async stop() {
+      // SHE LOOKED AWAY. Cancelling closes the HTTP connection, which is
+      // exactly what a closed dialog or a closed tab does.
+      await reader.cancel().catch(() => {});
+      await reading;
+    },
+  };
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  describeFailure: () => string,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out after ${timeoutMs}ms: ${describeFailure()}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+interface FrameMeasurement {
+  width: number;
+  height: number;
+  /** Mean of (R+G+B)/3 across every pixel. 255 is pure white, 0 pure black. */
+  mean: number;
+}
+
+/**
+ * Decodes a screencast frame and measures it.
+ *
+ * THROUGH A REAL BROWSER, because there is no image library in this package
+ * and adding one to decode a JPEG in a test would be a dependency bought for
+ * an assertion. Chromium is already here, it is the thing that ENCODED the
+ * frame, and a `data:` URL needs no network -- so the picture is drawn on a
+ * canvas and its pixels read back. That is what makes "the view shows the
+ * real page" a measurement rather than a claim.
+ */
+async function measureFrame(decoder: Page, dataBase64: string): Promise<FrameMeasurement> {
+  return await decoder.evaluate(async (base64: string) => {
+    const image = new Image();
+    image.src = `data:image/jpeg;base64,${base64}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext("2d");
+    if (context === null) {
+      throw new Error("no 2d context");
+    }
+    context.drawImage(image, 0, 0);
+    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += (data[i] + data[i + 1] + data[i + 2]) / 3;
+    }
+    return { width: canvas.width, height: canvas.height, mean: sum / (data.length / 4) };
+  }, dataBase64);
+}
+
+/** The JPEG out of one `frame` event. */
+function frameJpeg(event: SseEvent): string {
+  return (JSON.parse(event.data) as { jpeg: string }).jpeg;
+}
+
+// --------------------------------------------------------------------------
+// THE REGISTRY'S SCREENCAST, against a page this file owns and nobody closes.
+// --------------------------------------------------------------------------
+
+/** A page that is mostly one big band whose colour the test controls. */
+const BAND_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Held Page</title><style>html,body{margin:0}#band{height:600px;background:#ffffff}</style>
+</head><body><div id="band"></div><p>Example Co -- Staff Engineer</p></body></html>`;
+
+describe("HeldPageReader.screencast, against a real page nobody closes", () => {
+  let browser: Browser;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await launchFilteredChromium({ sandbox: TEST_CHROMIUM_SANDBOX });
+  }, 120_000);
+
+  afterAll(async () => {
+    await browser?.close();
+  });
+
+  beforeEach(async () => {
+    const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+    page = await context.newPage();
+    await page.setContent(BAND_PAGE);
+  });
+
+  afterEach(async () => {
+    await page?.context().close();
+  });
+
+  /** Repaints the page by flipping the band, and waits for the paint. */
+  async function flipBand(to: string): Promise<void> {
+    await page.evaluate((colour: string) => {
+      const band = document.getElementById("band");
+      if (band !== null) {
+        band.style.background = colour;
+      }
+    }, to);
+    await page.waitForTimeout(400);
+  }
+
+  function registryWithPage(ttlMs = 120_000) {
+    const registry = createHeldSessionRegistry({ ttlMs });
+    const release = registry.hold({
+      jobId: "job-screencast",
+      userId: "00000000-0000-4000-8000-000000000001",
+      applicationId: "00000000-0000-4000-8000-000000000002",
+      page,
+    });
+    return { registry, release };
+  }
+
+  it("stops producing frames once the handle is stopped, with the page still open", async () => {
+    const { registry, release } = registryWithPage();
+    const session = registry.get("job-screencast");
+    if (session === undefined) {
+      throw new Error("expected the session to be registered");
+    }
+    const frames: HeldPageFrame[] = [];
+    const screencast = await session.read.screencast((frame) => {
+      frames.push(frame);
+    });
+
+    // A repaint produces a frame -- the control, so that "no frames after
+    // stop" is a measurement and not an instrument that never worked.
+    await flipBand("#000000");
+    await waitFor(
+      () => frames.length >= 1,
+      () => `no frame arrived for the first repaint (got ${frames.length})`,
+    );
+    const beforeStop = frames.length;
+
+    await screencast.stop();
+
+    // Three more real repaints, with the page still very much open.
+    await flipBand("#ffffff");
+    await flipBand("#000000");
+    await flipBand("#ffffff");
+    expect(frames.length).toBe(beforeStop);
+    expect(page.isClosed()).toBe(false);
+
+    session.release("requested");
+    await release;
+  }, 60_000);
+
+  it("stops the screencast when the sink throws -- which is what a closed viewer looks like", async () => {
+    const { registry, release } = registryWithPage();
+    const session = registry.get("job-screencast");
+    if (session === undefined) {
+      throw new Error("expected the session to be registered");
+    }
+    let calls = 0;
+    await session.read.screencast(() => {
+      calls += 1;
+      // The sink this models is a write to a socket that has gone away.
+      throw new Error("the viewer's connection is gone");
+    });
+
+    await waitFor(
+      () => calls >= 1,
+      () => `the sink was never called (${calls})`,
+    );
+    const afterFirstThrow = calls;
+
+    await flipBand("#000000");
+    await flipBand("#ffffff");
+    await flipBand("#112233");
+    expect(calls).toBe(afterFirstThrow);
+
+    session.release("requested");
+    await release;
+  }, 60_000);
+
+  it("stops the screencast when the session is RELEASED, without waiting for the page to close", async () => {
+    const { registry, release } = registryWithPage();
+    const session = registry.get("job-screencast");
+    if (session === undefined) {
+      throw new Error("expected the session to be registered");
+    }
+    const frames: HeldPageFrame[] = [];
+    await session.read.screencast((frame) => {
+      frames.push(frame);
+    });
+    await flipBand("#000000");
+    await waitFor(
+      () => frames.length >= 1,
+      () => `no frame arrived before the release (${frames.length})`,
+    );
+
+    session.release("requested");
+    expect((await release).cause).toBe("requested");
+    // Give the asynchronous half of `stop()` a moment to land.
+    await page.waitForTimeout(300);
+    const afterRelease = frames.length;
+
+    await flipBand("#ffffff");
+    await flipBand("#000000");
+    expect(frames.length).toBe(afterRelease);
+    // The page is still open -- this is the registry stopping, not a teardown.
+    expect(page.isClosed()).toBe(false);
+  }, 60_000);
+
+  it("replaces a running screencast rather than refusing a reconnecting viewer", async () => {
+    const { registry, release } = registryWithPage();
+    const session = registry.get("job-screencast");
+    if (session === undefined) {
+      throw new Error("expected the session to be registered");
+    }
+    const first: HeldPageFrame[] = [];
+    const second: HeldPageFrame[] = [];
+    await session.read.screencast((frame) => {
+      first.push(frame);
+    });
+    await flipBand("#000000");
+    await waitFor(
+      () => first.length >= 1,
+      () => "the first viewer never got a frame",
+    );
+
+    // A second viewer (a reconnect after a network blip) must WORK, and a
+    // refusal here would lock the user out of her own page until the TTL.
+    await session.read.screencast((frame) => {
+      second.push(frame);
+    });
+    const firstAtHandover = first.length;
+    await flipBand("#ffffff");
+    await waitFor(
+      () => second.length >= 1,
+      () => "the reconnecting viewer never got a frame",
+    );
+    expect(first.length).toBe(firstAtHandover);
+
+    session.release("requested");
+    await release;
+  }, 60_000);
+});
+
+// --------------------------------------------------------------------------
+// END TO END: a real job, a real held session, the worker's control surface,
+// the real API, and a client reading frames over HTTP.
+// --------------------------------------------------------------------------
+
+/**
+ * The page the worker holds open. Mostly one white band, which the page
+ * itself re-reads from `/paint` on a short poll -- so THE TEST changes what
+ * is on the page by changing its own fixture server's answer, never by
+ * reaching into the browser. `HeldPageReader` could not let it reach in
+ * anyway: there is no write on that interface, which is the point of step 1.
+ *
+ * The poll itself paints nothing when the answer has not changed, so a quiet
+ * page stays quiet and "frames only arrive on a real repaint" is testable.
+ */
+const STREAMED_FORM = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Apply -- Streamed Open</title>
+<style>html,body{margin:0;background:#ffffff;font:16px sans-serif}
+#band{height:600px;background:#ffffff}</style></head>
+<body><div id="band" data-state="light"></div>
+<h1 id="heading">Application for Staff Engineer</h1>
+<form id="application-form" method="POST" action="/apply">
+  <div><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" value="Avery" required></div>
+  <div><label for="last_name">Last Name *</label><input id="last_name" name="last_name" type="text" value="Quinn" required></div>
+  <button type="submit">Submit application</button>
+</form>
+<script>
+setInterval(async () => {
+  const response = await fetch("/paint");
+  const next = await response.text();
+  const band = document.getElementById("band");
+  if (band.dataset.state !== next) {
+    band.dataset.state = next;
+    band.style.background = next === "dark" ? "#000000" : "#ffffff";
+  }
+}, 120);
+</script></body></html>`;
+
+/** Flipped by the test; read by the held page's own poll. */
+let paintState: "light" | "dark" = "light";
+
+function route(method: string, path: string): FixtureRoute {
+  if (method === "GET" && path === "/posting") {
+    return { body: STREAMED_FORM };
+  }
+  if (method === "GET" && path === "/paint") {
+    return { contentType: "text/plain", body: paintState };
+  }
+  if (method === "POST" && path === "/apply") {
+    // Reachable only if something here clicked submit, which is the defect
+    // this whole epic's step 1 made structurally impossible. Answered rather
+    // than refused so a failure shows up as a recorded request.
+    return { body: "<!doctype html><title>Submitted</title><p>This must never happen.</p>" };
+  }
+  return { status: 404, contentType: "text/plain", body: "not found" };
+}
+
+type Prepared = { readonly marker: "held-session-stream-test" };
+
+/** plan -> fill -> HOLD, with a `submit` that throws if anything calls it. */
+function holdingSubmission(): (job: ClaimedApplyJob) => Promise<ApplyBotSubmission<Prepared>> {
+  return async () => ({
+    async plan() {
+      return { kind: "fill" as const, prepared: { marker: "held-session-stream-test" as const } };
+    },
+    async fill() {
+      return { kind: "hold" as const };
+    },
+    async submit() {
+      throw new Error("submit must be unreachable from a held session");
+    },
+  });
+}
+
+let emailCounter = 0;
+async function makeUser(): Promise<{ id: string; cookie: string }> {
+  emailCounter += 1;
+  const user = await createUser(`applybot-stream-${emailCounter}@example.com`);
+  const token = generateToken();
+  await createSession({
+    userId: user.id,
+    tokenHash: hashToken(token),
+    // Ten minutes, not one: these tests hold a session, watch it, close the
+    // view and reopen it, and a one-minute session expiring mid-test reads
+    // exactly like a scoping bug (it did -- a 401 on a reopened stream).
+    expiresAt: new Date(Date.now() + 600_000),
+  });
+  return { id: user.id, cookie: `${SESSION_COOKIE_NAME}=${token}` };
+}
+
+describe("streaming a held session to the dashboard, watch-only", () => {
+  let server: FixtureServer;
+  let decoderBrowser: Browser;
+  let decoder: Page;
+  let apiOrigin: string;
+  let tightApiOrigin: string;
+  let closeApis: () => Promise<void>;
+  let control: HeldSessionControlServer | null = null;
+  let running: ApplyBotWorker | null = null;
+
+  beforeAll(async () => {
+    server = await startFixtureServer(route);
+    decoderBrowser = await launchFilteredChromium({ sandbox: TEST_CHROMIUM_SANDBOX });
+    const context = await decoderBrowser.newContext();
+    decoder = await context.newPage();
+    await decoder.setContent("<!doctype html><title>decoder</title><body></body>");
+
+    const app = buildApp({ logger: false });
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const address = app.server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("expected a TCP address");
+    }
+    apiOrigin = `http://127.0.0.1:${address.port}`;
+
+    // A SECOND app with a deliberately tiny requestTimeout. The streaming
+    // route calls `reply.hijack()`, which the comment on REQUEST_TIMEOUT_MS
+    // in src/app.ts used to say this app never did -- so one test streams
+    // frames well past that timeout to show the correction is true rather
+    // than merely written down.
+    const tightApp = buildApp({ logger: false, requestTimeoutMs: 1200 });
+    await tightApp.listen({ port: 0, host: "127.0.0.1" });
+    const tightAddress = tightApp.server.address();
+    if (tightAddress === null || typeof tightAddress === "string") {
+      throw new Error("expected a TCP address");
+    }
+    tightApiOrigin = `http://127.0.0.1:${tightAddress.port}`;
+
+    closeApis = async () => {
+      await app.close();
+      await tightApp.close();
+    };
+  }, 180_000);
+
+  afterAll(async () => {
+    await closeApis?.();
+    await decoderBrowser?.close();
+    await server?.close();
+    await closePool();
+  });
+
+  beforeEach(async () => {
+    paintState = "light";
+    await truncateTestTables(pool, [
+      "users",
+      "sessions",
+      "applications",
+      "applybot_jobs",
+      "applybot_job_plans",
+      "applybot_job_questions",
+    ]);
+  });
+
+  afterEach(async () => {
+    await control?.close();
+    control = null;
+    await running?.stop();
+    running = null;
+    delete process.env.APPLYBOT_WORKER_CONTROL_TOKEN;
+    delete process.env.APPLYBOT_WORKER_CONTROL_PORT;
+  });
+
+  function startWorker(ttlMs: number): ApplyBotWorker {
+    const worker = createApplyBotWorker<Prepared>({
+      concurrency: 1,
+      maxHeldSessions: 1,
+      heldSessionTtlMs: ttlMs,
+      pollIntervalMs: 50,
+      heartbeatIntervalMs: 200,
+      abandonedAfterMs: 60_000,
+      recoverySweepIntervalMs: 30_000,
+      navigationTimeoutMs: 20_000,
+      chromiumSandbox: TEST_CHROMIUM_SANDBOX,
+      egress: { unsafeAllowedAddresses: [new URL(server.origin).host] },
+      rateLimiter: new DomainRateLimiter({ minIntervalMs: 0 }),
+      submissionFor: holdingSubmission(),
+      logger: SILENT,
+    });
+    worker.start();
+    running = worker;
+    return worker;
+  }
+
+  /** Brings the worker's control surface up and points the API at it. */
+  async function startControl(worker: ApplyBotWorker): Promise<HeldSessionControlServer> {
+    const surface = await createHeldSessionControlServer({
+      registry: worker.heldSessions,
+      token: CONTROL_TOKEN,
+      port: 0,
+      logger: SILENT,
+    });
+    control = surface;
+    process.env.APPLYBOT_WORKER_CONTROL_TOKEN = CONTROL_TOKEN;
+    process.env.APPLYBOT_WORKER_CONTROL_PORT = String(surface.port);
+    return surface;
+  }
+
+  async function holdAJob(worker: ApplyBotWorker, ttlNote = 90_000) {
+    const user = await makeUser();
+    const application = await createApplication({
+      userId: user.id,
+      company: "Example Co",
+      role: "Staff Engineer",
+      jobUrl: `${server.origin}/posting`,
+    });
+    const outcome = await enqueueApplyJob(user.id, application.id, "user");
+    if (outcome.kind !== "enqueued") {
+      throw new Error(`expected enqueued, got ${outcome.kind}`);
+    }
+    const jobId = outcome.job.id;
+    const deadline = Date.now() + ttlNote;
+    for (;;) {
+      const session = worker.heldSessions.get(jobId);
+      if (session !== undefined) {
+        return { user, applicationId: application.id, jobId, session };
+      }
+      if (Date.now() > deadline) {
+        const job = await findApplyJob(jobId);
+        throw new Error(
+          `job ${jobId} was not held (row says ${job?.status}/${job?.phase}, error ${JSON.stringify(job?.error)})`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  async function openStream(origin: string, cookie: string, query = ""): Promise<Response> {
+    return await fetch(`${origin}/applybot/held-session/stream${query}`, {
+      headers: { cookie, accept: "text/event-stream" },
+    });
+  }
+
+  it("shows the real page, and a change the TEST makes to it appears in the frame stream", async () => {
+    const worker = startWorker(120_000);
+    const { user, applicationId, jobId, session } = await holdAJob(worker);
+    await startControl(worker);
+
+    // ---- WHAT SHE IS TOLD IS THERE.
+    const presence = await fetch(`${apiOrigin}/applybot/held-session`, {
+      headers: { cookie: user.cookie },
+    });
+    expect(presence.status).toBe(200);
+    const presenceBody = (await presence.json()) as {
+      workerReachable: boolean;
+      held: { jobId: string; applicationId: string; url: string; title: string; expiresAt: string };
+    };
+    expect(presenceBody.workerReachable).toBe(true);
+    expect(presenceBody.held.jobId).toBe(jobId);
+    expect(presenceBody.held.applicationId).toBe(applicationId);
+    expect(presenceBody.held.url).toBe(`${server.origin}/posting`);
+    expect(presenceBody.held.title).toBe("Apply -- Streamed Open");
+    expect(Date.parse(presenceBody.held.expiresAt)).toBe(session.expiresAt);
+
+    // ---- AND THE FRAMES.
+    const stream = await openStream(apiOrigin, user.cookie);
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get("content-type")).toContain("text/event-stream");
+    if (stream.body === null) {
+      throw new Error("the stream had no body");
+    }
+    const sink = collectSse(stream.body);
+
+    await waitFor(
+      () => sink.frames().length >= 1,
+      () => `no frame arrived: ${JSON.stringify(sink.events.map((e) => e.event))}`,
+    );
+    expect(sink.events[0].event).toBe("held");
+    expect((JSON.parse(sink.events[0].data) as { jobId: string }).jobId).toBe(jobId);
+
+    const firstFrame = sink.frames()[0];
+    const before = await measureFrame(decoder, frameJpeg(firstFrame));
+    // The frame is a picture of the job's own 1280x800 viewport.
+    expect(before.width).toBe(1280);
+    expect(before.height).toBe(800);
+    // The held page is mostly a white band, so it reads bright.
+    expect(before.mean).toBeGreaterThan(180);
+
+    // ---- FRAMES FOLLOW REPAINTS, NOT A CLOCK. The page is idle (its own
+    // poll paints nothing while the answer is unchanged), so a timer-driven
+    // screencast at the ~50fps this environment measured would add dozens of
+    // frames here. A repaint-driven one adds next to none.
+    const quietBefore = sink.frames().length;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(sink.frames().length - quietBefore).toBeLessThanOrEqual(3);
+
+    // ---- THE CHANGE. The test flips its own fixture's answer; the held page
+    // picks it up on its next poll and repaints. Nothing here reaches into
+    // the browser, and nothing could: `HeldPageReader` has no write.
+    const framesAtChange = sink.frames().length;
+    paintState = "dark";
+    await waitFor(
+      () => sink.frames().length > framesAtChange,
+      () => "no frame arrived after the page changed",
+      15_000,
+    );
+    // Settle, so the measurement is of the repainted page rather than a
+    // frame captured mid-paint.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const latest = sink.lastFrame();
+    if (latest === undefined) {
+      throw new Error("expected a frame after the change");
+    }
+    const after = await measureFrame(decoder, frameJpeg(latest));
+    expect(after.mean).toBeLessThan(before.mean - 80);
+
+    // ---- SHE LOOKED AWAY. Closing the view closes the connection, and the
+    // session is NOT released by being unwatched.
+    await sink.stop();
+    expect(sink.ended()).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(worker.heldSessions.get(jobId)).toBeDefined();
+
+    // ---- AND A STREAM OUTLIVES THE SERVER'S requestTimeout, which this
+    // route is the first in the app to depend on.
+    const tight = await openStream(tightApiOrigin, user.cookie);
+    expect(tight.status).toBe(200);
+    if (tight.body === null) {
+      throw new Error("the tight-timeout stream had no body");
+    }
+    const tightSink = collectSse(tight.body);
+    await waitFor(
+      () => tightSink.frames().length >= 1,
+      () => "the tight-timeout stream produced no first frame",
+    );
+    // Well past the 1200ms requestTimeout that app was built with.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(tightSink.ended()).toBe(false);
+    const beforeLateChange = tightSink.frames().length;
+    paintState = "light";
+    await waitFor(
+      () => tightSink.frames().length > beforeLateChange,
+      () => "no frame after the late change: the stream was cut by requestTimeout",
+      15_000,
+    );
+    await tightSink.stop();
+
+    // ---- NOTHING WAS EVER SUBMITTED.
+    expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
+  }, 180_000);
+
+  it("sends NO frames to a second user, even one naming the first user's id", async () => {
+    const worker = startWorker(120_000);
+    const { user: owner, jobId } = await holdAJob(worker);
+    await startControl(worker);
+    const stranger = await makeUser();
+
+    // The owner really can see it -- the control, so the refusals below are
+    // a scope result and not a broken instrument.
+    const ownerStream = await openStream(apiOrigin, owner.cookie);
+    expect(ownerStream.status).toBe(200);
+    if (ownerStream.body === null) {
+      throw new Error("the owner's stream had no body");
+    }
+    const ownerSink = collectSse(ownerStream.body);
+    await waitFor(
+      () => ownerSink.frames().length >= 1,
+      () => "the owner never got a frame, so this test proves nothing",
+    );
+
+    // ---- THE STRANGER. Presence: nothing held, though the worker is up.
+    const strangerPresence = await fetch(`${apiOrigin}/applybot/held-session`, {
+      headers: { cookie: stranger.cookie },
+    });
+    expect(strangerPresence.status).toBe(200);
+    expect(await strangerPresence.json()).toEqual({ held: null, workerReachable: true });
+
+    // ---- The stream: a 404, indistinguishable from "there is no such
+    // session", and NOT an event stream.
+    for (const query of ["", `?userId=${encodeURIComponent(owner.id)}`, `?jobId=${jobId}`]) {
+      const strangerStream = await openStream(apiOrigin, stranger.cookie, query);
+      expect(strangerStream.status).toBe(404);
+      expect(strangerStream.headers.get("content-type") ?? "").not.toContain("text/event-stream");
+      const text = await strangerStream.text();
+      expect(text).not.toContain("jpeg");
+      expect(text).not.toContain("event: frame");
+    }
+
+    // ---- And the same for presence with the owner's id in the query.
+    const spoofedPresence = await fetch(
+      `${apiOrigin}/applybot/held-session?userId=${encodeURIComponent(owner.id)}`,
+      { headers: { cookie: stranger.cookie } },
+    );
+    expect(await spoofedPresence.json()).toEqual({ held: null, workerReachable: true });
+
+    await ownerSink.stop();
+    expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
+  }, 180_000);
+
+  it("requires a session on both routes, and a bearer token on the worker's own surface", async () => {
+    const worker = startWorker(120_000);
+    const { user: owner } = await holdAJob(worker);
+    const surface = await startControl(worker);
+
+    for (const path of ["/applybot/held-session", "/applybot/held-session/stream"]) {
+      const response = await fetch(`${apiOrigin}${path}`);
+      expect(response.status).toBe(401);
+      expect((await response.json()) as { error: string }).toEqual(
+        expect.objectContaining({ error: "unauthenticated" }),
+      );
+    }
+
+    // The worker's loopback surface is not an authorisation boundary by
+    // itself, but it is not open either: no token and a wrong token are both
+    // refused, and neither leaks whether anything is held.
+    const base = `http://127.0.0.1:${surface.port}/held-session?userId=${encodeURIComponent(owner.id)}`;
+    const noToken = await fetch(base);
+    expect(noToken.status).toBe(401);
+    const wrongToken = await fetch(base, { headers: { authorization: "Bearer not-the-token" } });
+    expect(wrongToken.status).toBe(401);
+    expect(await wrongToken.json()).toEqual({ error: "unauthorized" });
+    const rightToken = await fetch(base, {
+      headers: { authorization: `Bearer ${CONTROL_TOKEN}` },
+    });
+    expect(rightToken.status).toBe(200);
+    expect(((await rightToken.json()) as { held: unknown }).held).not.toBeNull();
+  }, 180_000);
+
+  it("tells her the truth when the hold expires while she is watching, and the TTL is not extended by watching", async () => {
+    const worker = startWorker(3000);
+    const { user, jobId } = await holdAJob(worker);
+    await startControl(worker);
+
+    const stream = await openStream(apiOrigin, user.cookie);
+    expect(stream.status).toBe(200);
+    if (stream.body === null) {
+      throw new Error("the stream had no body");
+    }
+    const sink = collectSse(stream.body);
+    const watchingSince = Date.now();
+    await waitFor(
+      () => sink.frames().length >= 1,
+      () => "no first frame",
+    );
+
+    // WATCHING DOES NOT EXTEND THE HOLD. Her whole queue waits on a held
+    // session (`claimNextApplyJob` allows one running job per user), and a
+    // tab left open is a poor liveness signal, so the TTL is the TTL -- see
+    // DEFAULT_HELD_SESSION_TTL_MS. Keep watching, keep the page repainting,
+    // and it still ends on time.
+    paintState = "dark";
+    await waitFor(
+      () => sink.events.some((event) => event.event === "ended"),
+      () => `never told the viewer it ended: ${JSON.stringify(sink.events.map((e) => e.event))}`,
+      20_000,
+    );
+    const elapsed = Date.now() - watchingSince;
+    expect(elapsed).toBeGreaterThanOrEqual(2000);
+    // A hold that the watching had extended would still be open here.
+    expect(elapsed).toBeLessThan(12_000);
+    await waitFor(
+      () => sink.ended(),
+      () => "the stream never closed after the session ended",
+    );
+    expect(worker.heldSessions.get(jobId)).toBeUndefined();
+
+    // And the row says what happened, in step 1's own words.
+    const finished = await findApplyJob(jobId);
+    expect(finished?.status).toBe("failed");
+    expect(finished?.error ?? "").toContain("Nothing was sent to the employer");
+    expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
+  }, 180_000);
+
+  it("says something true when there is nothing to show", async () => {
+    // (a) The worker is up and holding nothing.
+    const worker = startWorker(120_000);
+    await startControl(worker);
+    const user = await makeUser();
+
+    const idle = await fetch(`${apiOrigin}/applybot/held-session`, {
+      headers: { cookie: user.cookie },
+    });
+    expect(idle.status).toBe(200);
+    expect(await idle.json()).toEqual({ held: null, workerReachable: true });
+    const idleStream = await openStream(apiOrigin, user.cookie);
+    expect(idleStream.status).toBe(404);
+    expect(await idleStream.json()).toEqual({ error: "no_held_session" });
+
+    // (b) The worker restarted, or is simply gone. Presence is still a 200 --
+    // "ApplyBot is not running" is an answer, not a failure to answer -- and
+    // the stream says so with a sentence rather than a silence.
+    await control?.close();
+    control = null;
+    const down = await fetch(`${apiOrigin}/applybot/held-session`, {
+      headers: { cookie: user.cookie },
+    });
+    expect(down.status).toBe(200);
+    expect(await down.json()).toEqual({ held: null, workerReachable: false });
+    const downStream = await openStream(apiOrigin, user.cookie);
+    expect(downStream.status).toBe(503);
+    expect((await downStream.json()) as { error: string; message: string }).toEqual({
+      error: "worker_unreachable",
+      message: "ApplyBot is not running right now.",
+    });
+
+    // (c) Nothing is configured at all -- no token, so the worker never
+    // opened a port. Same two honest answers.
+    delete process.env.APPLYBOT_WORKER_CONTROL_TOKEN;
+    const unconfigured = await fetch(`${apiOrigin}/applybot/held-session`, {
+      headers: { cookie: user.cookie },
+    });
+    expect(await unconfigured.json()).toEqual({ held: null, workerReachable: false });
+    const unconfiguredStream = await openStream(apiOrigin, user.cookie);
+    expect(unconfiguredStream.status).toBe(503);
+  }, 120_000);
+
+  it("starts the frames again for a viewer who comes back", async () => {
+    const worker = startWorker(120_000);
+    const { user, jobId } = await holdAJob(worker);
+    await startControl(worker);
+
+    const first = await openStream(apiOrigin, user.cookie);
+    if (first.body === null) {
+      throw new Error("no body");
+    }
+    const firstSink = collectSse(first.body);
+    await waitFor(
+      () => firstSink.frames().length >= 1,
+      () => "the first viewer got no frame",
+    );
+    await firstSink.stop();
+
+    const second = await openStream(apiOrigin, user.cookie);
+    expect(second.status).toBe(200);
+    if (second.body === null) {
+      throw new Error("no body");
+    }
+    const secondSink = collectSse(second.body);
+    await waitFor(
+      () => secondSink.frames().length >= 1,
+      () => "the returning viewer got no frame",
+    );
+    // Step 1's hold is untouched by any of this watching.
+    expect(worker.heldSessions.get(jobId)).toBeDefined();
+    await secondSink.stop();
+    expect(server.requestsTo("POST", "/apply")).toHaveLength(0);
+  }, 180_000);
+});
