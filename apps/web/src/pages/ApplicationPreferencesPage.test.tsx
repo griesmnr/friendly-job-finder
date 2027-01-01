@@ -466,6 +466,19 @@ describe("ApplicationPreferencesPage", () => {
       // posting with a required attestation, where nothing is typed or
       // attached at all (see fill.ts step 6, and §7.4's correction).
       "hands you that last click",
+      // Added by `a4fd1a7`'s `opus` review (F3): the needs-input card's
+      // attestation notice used to hedge ("doesn't tick") because Nicole's
+      // never-attest position was open. She settled it 2026-12-31 -- it
+      // never attests -- and the notice strengthened to "will never tick"
+      // to match this page's own pinned "It will never tick 'I have read
+      // and agree'..." sentence a few lines above. The hedge was chosen
+      // SPECIFICALLY to describe a build state while her answer was
+      // pending; its silent return would read as though that answer were
+      // open again, on the single most-pinned surface in the app. Proven
+      // necessary by measurement, not by argument: planting this sentence
+      // back as visible JSX immediately above the "will never tick" line
+      // left 137/137 green before this needle was added.
+      "ApplyBot doesn't tick a box that certifies something on your behalf",
     ];
 
     /** The paste-safety fold: HAZARD B above, not a third reader. */
