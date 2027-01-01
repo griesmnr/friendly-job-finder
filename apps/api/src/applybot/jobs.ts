@@ -1515,6 +1515,154 @@ export async function findActiveApplyBotJobsForApplications(
 }
 
 /**
+ * THE PER-APPLICATION ANSWER TO "what did ApplyBot's last run do, when it
+ * did not send anything" -- ticket 843d8d9, the sibling of
+ * findActiveApplyBotJobsForApplications just above and carried on the same
+ * GET /applications row (`lastApplyBotOutcome`).
+ *
+ * WHY IT EXISTS AT ALL, which is the whole ticket. A `failed` job's `error`
+ * was rendered NOWHERE. `applybot_jobs_error_explains_status` (migration
+ * 1797300000000) guarantees every `failed` row HAS a sentence -- `status
+ * NOT IN ('failed', 'needs_human') OR error IS NOT NULL` -- and nothing
+ * read it: this endpoint's only ApplyBot field is scoped to
+ * ACTIVE_STATUSES, and `failed` is not one of those, so the sentence
+ * ApplyBot wrote landed on a row no screen showed. Nicole lost two
+ * evenings to that ("it just sorta disappeared"), and the PM had to read
+ * the sentence out of the database for her.
+ *
+ * THE TWO KINDS, AND WHY THEY SHARE ONE FIELD. Both are a finished job
+ * that sent NOTHING to the employer, which is the one fact the user was
+ * missing in each case:
+ *
+ *   - `failed`: the worker stopped pre-submit. `recordApplyJobError`'s own
+ *     CASE makes this status reachable ONLY pre-submit (past the boundary
+ *     it writes `needs_human` instead), so a `failed` row provably never
+ *     crossed the boundary. The sentence is the job's own `error`, which
+ *     this function passes through untouched -- the ticket is about that
+ *     sentence being READABLE, not about writing a new one.
+ *
+ *   - `succeeded` with `submit_attempted_at IS NULL`: the job ran to
+ *     completion and never reached `step.submit`. This is the `prep_only`
+ *     shape (and the `prepared-only` destination decline, and any
+ *     `origin: 'operator'` row -- see ApplyJobOrigin), which marks itself
+ *     `succeeded` having typed nothing. That is the OTHER half of the same
+ *     confusion, and the half Nicole hit most recently: a Palantir job
+ *     that read a form, typed nothing, and reported success.
+ *
+ * `submit_attempted_at IS NULL` IS THE LOAD-BEARING SIGNAL for the second
+ * kind, and it is the strongest one this schema has: the column is
+ * WRITE-ONCE in the database (trigger, migration 1798700000000,
+ * `ENABLE ALWAYS`) and CHECK-tied to the phase
+ * (`(submit_attempted_at IS NOT NULL) = (phase IN ('submitting',
+ * 'submitted'))`). So NULL is not an inference about what the worker
+ * happened to do -- it is the database's own statement that the job never
+ * crossed the submit boundary, and `beginApplyJobSubmit` is awaited before
+ * `step.submit` runs (worker.ts's runSubmission, property 2). Keying the
+ * copy on this rather than on `phase` or on `result` is deliberate:
+ * `ApplyJobResult` is navigation-level only (finalUrl/pageTitle/
+ * httpStatus) and says nothing about whether anything was typed or sent.
+ *
+ * WHAT IT DELIBERATELY DOES NOT COVER, and this is ticket 8d6db9b's,
+ * parked by Nicole: a job stopped AT or PAST the submit boundary is
+ * `needs_human`, not `failed`, and is therefore excluded here by the
+ * status filter rather than by an extra condition. Her decision is that
+ * such a row offers nothing, because "nobody may decide on the user's
+ * behalf whether a job that may have submitted becomes requeueable" --
+ * and a notice that said "nothing was sent" would be the one claim that
+ * state cannot honestly make. The row already carries "ApplyBot stopped on
+ * this one" on its disabled button; this field adds nothing to it.
+ *
+ * LATEST JOB ONLY, not every failure ever. `DISTINCT ON (application_id)`
+ * with `created_at DESC` takes the most recent job and then asks what it
+ * was, so a failure FOLLOWED by a fresh queued/running/succeeded-and-
+ * submitted job reports nothing -- the notice clears itself the moment the
+ * user tries again, which is what keeps it from accumulating on a row
+ * forever. The filter is applied in TypeScript rather than in the WHERE
+ * clause on purpose: filtering in SQL would make this "the latest job that
+ * LOOKS like this", which would resurrect a months-old failure sitting
+ * underneath a newer successful submission.
+ *
+ * ONE QUERY FOR THE PAGE, same `?limit=1000` reason as
+ * findActiveApplyBotJobsForApplications and findApplicationIdsWithPostings;
+ * and scoped to `user_id` as well as the ids for the same defence-in-depth
+ * and index-availability reasons as that function gives.
+ */
+export interface LastApplyBotOutcomeSummary {
+  applicationId: string;
+  /**
+   * Which of the two "finished, sent nothing" shapes this was. NOT a
+   * status: `succeeded-without-submitting` is a `succeeded` row, and the
+   * distinction it draws (did anything reach the employer) is one `status`
+   * alone cannot answer.
+   */
+  kind: "failed" | "succeeded-without-submitting";
+  /**
+   * The job's own sentence, passed through untouched. NON-NULL for
+   * `failed` -- applybot_jobs_error_explains_status guarantees it -- and
+   * NULL for `succeeded-without-submitting`, where the job recorded no
+   * error because nothing went wrong: it did what it was asked, and what
+   * it was asked did not include sending anything.
+   */
+  error: string | null;
+  finishedAt: Date | null;
+}
+
+export async function findLastApplyBotOutcomesForApplications(
+  userId: string,
+  applicationIds: readonly string[],
+): Promise<Map<string, LastApplyBotOutcomeSummary>> {
+  if (applicationIds.length === 0) return new Map();
+
+  const result = await getPool().query<{
+    applicationId: string;
+    status: ApplyJobStatus;
+    error: string | null;
+    finishedAt: Date | null;
+    submitAttempted: boolean;
+  }>(
+    `SELECT DISTINCT ON (application_id)
+            application_id AS "applicationId",
+            status,
+            error,
+            finished_at AS "finishedAt",
+            (submit_attempted_at IS NOT NULL) AS "submitAttempted"
+       FROM applybot_jobs
+      WHERE user_id = $1
+        AND application_id = ANY($2::uuid[])
+      ORDER BY application_id, created_at DESC, id DESC`,
+    [userId, [...applicationIds]],
+  );
+
+  const byApplication = new Map<string, LastApplyBotOutcomeSummary>();
+  for (const row of result.rows) {
+    // `failed` is pre-submit by construction (recordApplyJobError's CASE),
+    // so it needs no submitAttempted check of its own -- asserting it here
+    // would restate that invariant in a second place. The `succeeded` arm
+    // checks the column because that is the ONLY thing separating a job
+    // that submitted from one that never tried.
+    if (row.status === "failed") {
+      byApplication.set(row.applicationId, {
+        applicationId: row.applicationId,
+        kind: "failed",
+        error: row.error,
+        finishedAt: row.finishedAt,
+      });
+    } else if (row.status === "succeeded" && !row.submitAttempted) {
+      byApplication.set(row.applicationId, {
+        applicationId: row.applicationId,
+        kind: "succeeded-without-submitting",
+        // Deliberately not row.error: a succeeded row's error is NULL (the
+        // CHECK does not require one and nothing writes one), and reading
+        // it here would invite a reader to think there might be a sentence.
+        error: null,
+        finishedAt: row.finishedAt,
+      });
+    }
+  }
+  return byApplication;
+}
+
+/**
  * THE STRUCTURAL-PAUSE SENTINEL (ticket b1f1a40, design §6.8, following up
  * on af70329's note that §6.8's "question text exactly as the user would
  * read it on the form" cannot apply to a structural pause -- a multi-page

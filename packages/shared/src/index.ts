@@ -652,6 +652,79 @@ export interface ApplicationApplyBotJobResponse {
   pastSubmitBoundary: boolean;
 }
 
+/**
+ * WHICH "ApplyBot finished and sent nothing" SHAPE a row's last run was --
+ * ticket 843d8d9. Mirrors LastApplyBotOutcomeSummary["kind"] in
+ * apps/api/src/applybot/jobs.ts, which is where the two are derived.
+ *
+ *  - `failed`: the worker stopped before the submit boundary. `error`
+ *    carries the job's own sentence explaining what happened.
+ *  - `succeeded-without-submitting`: the job ran to completion and never
+ *    reached the submit step at all (`submit_attempted_at IS NULL`) -- the
+ *    `prep_only` shape, a `prepared-only` destination decline, or an
+ *    operator-originated row. There is no error, because nothing went
+ *    wrong; the news is that nothing was sent.
+ *
+ * NEITHER IS AN ACTIVE STATUS, which is exactly why this is a separate
+ * field from `activeApplyBotJob` and not another value on it: both of these
+ * are terminal, both sit OUTSIDE
+ * `applybot_jobs_one_active_per_application`, and the application really is
+ * re-enqueueable in both cases. Folding them into `activeApplyBotJob` would
+ * make a re-enqueueable row report itself as blocked.
+ */
+export type ApplicationApplyBotOutcomeKind = "failed" | "succeeded-without-submitting";
+
+/**
+ * WHAT APPLYBOT'S LAST RUN ON THIS APPLICATION DID, when that run finished
+ * without sending anything to the employer -- ticket 843d8d9, and null
+ * whenever there is nothing to say.
+ *
+ * THIS FIELD EXISTS BECAUSE THE SENTENCE HAD NOWHERE TO GO. Every `failed`
+ * ApplyBot job carries an `error` explaining itself -- the database
+ * requires one (`applybot_jobs_error_explains_status`) -- and until this
+ * ticket nothing rendered it anywhere: `/applybot/jobs/needs-input` filters
+ * to paused pre-submit jobs, `/applybot/jobs/queue` counts only
+ * `queued`/`running`, and `activeApplyBotJob` is scoped to
+ * ACTIVE_STATUSES. `failed` is in none of those three populations, so the
+ * explanation landed on a row no screen showed. Nicole lost two evenings to
+ * it: "it just sorta disappeared."
+ *
+ * IT IS INFORMATION, NOT AN ACTION, and that distinction is load-bearing
+ * rather than stylistic. Ticket 8d6db9b is Nicole's decision to leave a
+ * post-submit-boundary row offering nothing at all, because "nobody may
+ * decide on the user's behalf whether a job that may have submitted becomes
+ * requeueable". Showing what happened is not the same as offering a retry,
+ * and this field carries no action, no job id and no resolution affordance
+ * -- it is a sentence. (It also never DESCRIBES that state: a job stopped
+ * at or past the boundary is `needs_human`, which this field excludes.)
+ *
+ * NULL IS THE COMMON CASE and means "ApplyBot's last run on this
+ * application has nothing to report": no job at all, a job still queued or
+ * running, a paused job (which has its own card in "Needs your input"), a
+ * job stopped at the submit boundary (8d6db9b's state, which the row's own
+ * disabled button already names), a cancelled job, or a job that really did
+ * submit. The dashboard renders nothing whatsoever for null, so a user who
+ * has never used ApplyBot sees exactly the row they see today.
+ *
+ * SELF-CLEARING: it reports the LATEST job only, so re-queuing the
+ * application replaces it with `null` as soon as the new job exists. That
+ * is what stops a failure from accumulating on a row indefinitely, and it
+ * is why no dismiss control was added -- a dismissal would need to be
+ * stored, and the state it would hide already disappears on the next
+ * attempt.
+ */
+export interface ApplicationApplyBotOutcomeResponse {
+  kind: ApplicationApplyBotOutcomeKind;
+  /**
+   * The job's own sentence, verbatim -- never rewritten, summarised or
+   * truncated here. NON-NULL for `failed`; NULL for
+   * `succeeded-without-submitting`, where the job recorded no error.
+   */
+  error: string | null;
+  /** ISO 8601, or null in the (unreachable-by-CHECK) case of a finished job with no finished_at. */
+  finishedAt: string | null;
+}
+
 export interface ApplicationResponse {
   id: string;
   company: string;
@@ -793,6 +866,20 @@ export interface ApplicationResponse {
    * -- see ApplicationApplyBotJobStatus above.
    */
   activeApplyBotJob: ApplicationApplyBotJobResponse | null;
+  /**
+   * Ticket 843d8d9: what ApplyBot's LAST run on this application did, when
+   * that run finished without sending anything -- and null when there is
+   * nothing to say, which is most rows. See
+   * ApplicationApplyBotOutcomeResponse above for the whole argument,
+   * including why this is a second field rather than another value on
+   * `activeApplyBotJob` (these are terminal states; that field is scoped to
+   * the states that BLOCK an enqueue, and these do not).
+   *
+   * Answered by the same one-query-per-page posture as the three batched
+   * fields above it -- findLastApplyBotOutcomesForApplications in
+   * apps/api/src/applybot/jobs.ts -- for the same `?limit=1000` reason.
+   */
+  lastApplyBotOutcome: ApplicationApplyBotOutcomeResponse | null;
 }
 
 export interface ApplicationsPagination {

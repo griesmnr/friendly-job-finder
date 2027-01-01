@@ -144,6 +144,13 @@ function makeApplication(
     // enabled. The "ApplyBot already has this row" describe block below
     // overrides it explicitly, and is the only place that should.
     activeApplyBotJob: null,
+    // Ticket 843d8d9: the default is "ApplyBot's last run on this
+    // application has nothing to report", which is what every fixture in
+    // this file implicitly assumed before the field existed -- the row
+    // renders no ApplyBot notice at all. The "ApplyBot's last run" describe
+    // block below overrides it explicitly, and is the only place that
+    // should.
+    lastApplyBotOutcome: null,
     ...rest,
   };
 }
@@ -7721,6 +7728,364 @@ describe("DashboardPage", () => {
 
         expect(listCalls()).toBe(1);
         expect(screen.getByTestId("apply-for-me-button")).not.toBeDisabled();
+      });
+    });
+  });
+
+  /**
+   * TICKET 843d8d9 -- A FAILED APPLYBOT JOB'S OWN SENTENCE, ON THE ROW IT
+   * BELONGS TO.
+   *
+   * THE DEFECT, measured on `main` before anything was built: a `failed`
+   * job's `error` was rendered in NO screen at all.
+   * GET /applybot/jobs/needs-input filters to paused pre-submit jobs,
+   * GET /applybot/jobs/queue counts only `queued`/`running`, and the row's
+   * `activeApplyBotJob` is scoped to ACTIVE_STATUSES
+   * (`queued|running|needs_human`). `failed` is in none of those three
+   * populations, so the sentence ApplyBot wrote explaining what went wrong
+   * landed on a row nothing displayed. Nicole: "it just sorta disappeared."
+   *
+   * EVERY SENTENCE IN THESE FIXTURES IS INVENTED. None of Nicole's real
+   * employers, answers or job rows appear here -- her ApplyBot rows are
+   * personal data, and the one real sentence quoted in the ticket is
+   * deliberately NOT reproduced. What is pinned is that whatever sentence
+   * the server sends arrives on screen verbatim, which is a property of the
+   * rendering, not of any particular text.
+   *
+   * THE QUEUE AND NEEDS-INPUT ENDPOINTS ANSWER EMPTY THROUGHOUT, on
+   * purpose and for the same reason the 3aa8f47 block above does it: those
+   * two are exactly the surfaces a `failed` job provably never reaches, so
+   * leaving them empty is what proves the ROW is doing the work here.
+   */
+  describe("ApplyBot's last run, on the row it belongs to (ticket 843d8d9)", () => {
+    type Outcome = NonNullable<ApplicationResponse["lastApplyBotOutcome"]>;
+
+    /**
+     * An invented failure sentence in the shape ApplyBot really writes --
+     * a read-back mismatch, naming a field and stopping short of submit.
+     * Long enough and specific enough that a truncating or summarising
+     * renderer would be caught by the verbatim assertion below.
+     */
+    const FAILED_SENTENCE =
+      "ApplyBot checked what it typed and found something different in Preferred pronouns: " +
+      "the box holds 4 character(s) and ApplyBot typed 11. It stopped before submitting.";
+
+    function mockFetchForRows(
+      applications: readonly ApplicationResponse[],
+    ): ReturnType<typeof vi.fn> {
+      const body: ListApplicationsResponse = {
+        applications: [...applications],
+        pagination: { limit: 20, offset: 0, total: applications.length },
+      };
+      const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/application-preferences")) {
+          return Promise.resolve(jsonResponse({ configured: true }));
+        }
+        if (url.includes("/applybot/jobs/queue")) {
+          return Promise.resolve(
+            jsonResponse({ queuedCount: 0, runningCount: 0, applicationIds: [] }),
+          );
+        }
+        if (url.includes("/applybot/jobs/needs-input")) {
+          return Promise.resolve(jsonResponse({ jobs: [] }));
+        }
+        return Promise.resolve(jsonResponse(body));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function rowWithOutcome(lastApplyBotOutcome: Outcome | null): ApplicationResponse {
+      return makeApplication({
+        id: "stopped-app",
+        company: "Northwind Logistics",
+        role: "Platform Engineer",
+        // backlog, so the row's own ApplyBot button renders at all -- the
+        // "this is not an action" test below needs it present to assert it
+        // is unchanged.
+        currentStatus: "backlog",
+        lastApplyBotOutcome,
+      });
+    }
+
+    async function renderRowWith(lastApplyBotOutcome: Outcome | null): Promise<void> {
+      mockFetchForRows([rowWithOutcome(lastApplyBotOutcome)]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getByTestId("application-row")).toBeInTheDocument();
+      });
+      // The queue read resolves asynchronously; flush it so nothing below
+      // races a pending first read. An empty queue with nothing paused
+      // hides the queue panel entirely (ticket 774e67a), so there is no
+      // testid to wait on for that settle -- only the flush.
+      await act(async () => {});
+    }
+
+    it("FAILED: the job's own sentence is on the application's row, verbatim", async () => {
+      await renderRowWith({
+        kind: "failed",
+        error: FAILED_SENTENCE,
+        finishedAt: "2026-12-31T21:00:00.000Z",
+      });
+
+      // THE ACCEPTANCE CRITERION, asserted on the exact full sentence
+      // rather than on a recognisable fragment: a renderer that truncated
+      // it, summarised it, or replaced it with a generic apology would
+      // still pass a `toContain("ApplyBot")`, and all three are the failure
+      // this ticket exists to prevent.
+      expect(screen.getByTestId("applybot-last-run-sentence")).toHaveTextContent(FAILED_SENTENCE);
+
+      // It is ON THE ROW, not in a panel elsewhere on the page -- the
+      // sentence losing its application is how it got lost in the first
+      // place.
+      expect(screen.getByTestId("application-row")).toContainElement(
+        screen.getByTestId("applybot-last-run"),
+      );
+
+      // And attributed, because `recordApplyJobError` stores whatever was
+      // thrown: a navigation failure or a Playwright timeout arrives here
+      // as a fragment that names nobody.
+      expect(screen.getByTestId("applybot-last-run")).toHaveTextContent("Last ApplyBot run");
+    });
+
+    it("FAILED: shows what happened without offering a retry (ticket 8d6db9b's line)", async () => {
+      await renderRowWith({
+        kind: "failed",
+        error: FAILED_SENTENCE,
+        finishedAt: "2026-12-31T21:00:00.000Z",
+      });
+
+      // NOTHING INSIDE THE NOTICE IS PRESSABLE. "Showing what happened is
+      // not the same as offering a retry" -- the notice is text, and this
+      // asserts that structurally rather than by reading its copy.
+      const notice = screen.getByTestId("applybot-last-run");
+      expect(notice.querySelectorAll("button, a, input, select, textarea")).toHaveLength(0);
+
+      // And the row's OWN ApplyBot button is exactly what it was before
+      // this notice existed: enabled with the idle offer, because `failed`
+      // is terminal and outside applybot_jobs_one_active_per_application,
+      // so the application really is re-enqueueable. The notice neither
+      // enables this nor disables it -- it is the same button the 3aa8f47
+      // block above pins for a row with no active job.
+      const button = screen.getByTestId("apply-for-me-button");
+      expect(button).not.toBeDisabled();
+      expect(button).not.toHaveTextContent("ApplyBot stopped on this one");
+    });
+
+    it("SUCCEEDED WITHOUT SUBMITTING: says nothing was sent, which the status alone does not", async () => {
+      await renderRowWith({
+        kind: "succeeded-without-submitting",
+        error: null,
+        finishedAt: "2027-01-01T04:00:00.000Z",
+      });
+
+      // The second half of the same confusion, and the half Nicole hit most
+      // recently: a job that read a form, typed nothing, and marked itself
+      // `succeeded` was indistinguishable on this screen from one that
+      // really applied.
+      expect(screen.getByTestId("applybot-last-run-sentence")).toHaveTextContent(
+        "ApplyBot finished without submitting this application -- nothing was sent to the employer.",
+      );
+      expect(screen.getByTestId("applybot-last-run")).toHaveAttribute(
+        "data-kind",
+        "succeeded-without-submitting",
+      );
+    });
+
+    it("NOTHING TO SAY: a row whose last run has nothing to report renders no notice at all", async () => {
+      await renderRowWith(null);
+
+      // The acceptance criterion's other half. `null` is what the server
+      // sends for a row with no ApplyBot job, a queued or running one, a
+      // paused one, a job stopped at the submit boundary (8d6db9b's state,
+      // which this surface deliberately never describes), a cancelled one,
+      // and a job that really did submit -- so this one assertion covers
+      // every state a user who has never touched ApplyBot is in.
+      expect(screen.queryByTestId("applybot-last-run")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("applybot-last-run-sentence")).not.toBeInTheDocument();
+      // The row itself is untouched, so this is "no notice", not "no row".
+      expect(screen.getByTestId("application-row")).toBeInTheDocument();
+    });
+
+    it("NOTHING TO SAY: a failed outcome that arrives with no sentence renders no empty notice", async () => {
+      // Unreachable through the database --
+      // `applybot_jobs_error_explains_status` requires a sentence on every
+      // `failed` row -- but the wire type permits null, and the failure
+      // mode if this were unguarded is a heading with nothing under it,
+      // which reads as the app having lost the explanation. Pinned because
+      // an invented fallback ("Something went wrong") would be exactly the
+      // uninformative shrug this ticket replaces.
+      await renderRowWith({ kind: "failed", error: null, finishedAt: null });
+
+      expect(screen.queryByTestId("applybot-last-run")).not.toBeInTheDocument();
+      expect(screen.getByTestId("application-row")).toBeInTheDocument();
+    });
+
+    it("APPLYBOT_UI_ENABLED = false: no ApplyBot sentence on any row", async () => {
+      featureFlags.applybotUiEnabled = false;
+
+      await renderRowWith({
+        kind: "failed",
+        error: FAILED_SENTENCE,
+        finishedAt: "2026-12-31T21:00:00.000Z",
+      });
+
+      // Gated like every other ApplyBot surface on this page: with the flag
+      // off there is no ApplyBot UI for this to belong to, and a lone
+      // ApplyBot sentence beside a hidden ApplyBot button would be
+      // unattributable.
+      expect(screen.queryByTestId("applybot-last-run")).not.toBeInTheDocument();
+      expect(screen.queryByText(FAILED_SENTENCE)).not.toBeInTheDocument();
+    });
+
+    it("the sentence lands on ITS OWN row when another application has nothing to report", async () => {
+      mockFetchForRows([
+        makeApplication({
+          id: "quiet-app",
+          company: "Quiet Co",
+          role: "Data Engineer",
+          currentStatus: "backlog",
+          lastApplyBotOutcome: null,
+        }),
+        makeApplication({
+          id: "stopped-app",
+          company: "Northwind Logistics",
+          role: "Platform Engineer",
+          currentStatus: "backlog",
+          lastApplyBotOutcome: {
+            kind: "failed",
+            error: FAILED_SENTENCE,
+            finishedAt: "2026-12-31T21:00:00.000Z",
+          },
+        }),
+      ]);
+      render(<DashboardPage />);
+      await waitFor(() => {
+        expect(screen.getAllByTestId("application-row")).toHaveLength(2);
+      });
+      await act(async () => {});
+
+      // EXACTLY ONE notice across two rows, and it is inside the row whose
+      // job it was. A notice rendered once per page -- or once per row
+      // regardless of the row -- would both pass a bare
+      // `getByText(FAILED_SENTENCE)`.
+      const notices = screen.getAllByTestId("applybot-last-run");
+      expect(notices).toHaveLength(1);
+      const rows = screen.getAllByTestId("application-row");
+      const owner = rows.find((row) => row.textContent?.includes("Northwind Logistics"));
+      expect(owner).toBeDefined();
+      expect(owner).toContainElement(notices[0] ?? null);
+    });
+
+    /**
+     * FIX 2 FROM THIS TICKET'S `fable` REVIEW -- the notice must never
+     * outlive the only thing that can clear it.
+     *
+     * THE HOLE IT FOUND. The implementation argued that no dismiss control
+     * was needed because the notice self-clears: the server reports the
+     * LATEST job, so pressing "Apply with ApplyBot" again replaces it with
+     * null. True -- and only WHERE THAT BUTTON EXISTS. It renders for
+     * `backlog`/`needs_action` only (APPLY_FOR_ME_STATUSES), so on a row
+     * moved to `applied`, `rejected` or `not_interested` the notice would
+     * have stood forever with nothing on the row able to retire it. A lone
+     * ApplyBot sentence beside a hidden ApplyBot button is the same
+     * unattributable shape the flag-off test below pins, reached from the
+     * other direction.
+     *
+     * PINNED AS A BICONDITIONAL, NOT AS A SECOND COPY OF THE LIST. The
+     * assertion is "the notice is present exactly where the re-run button
+     * is present", swept over every ApplicationStatus there is. Restating
+     * `["backlog", "needs_action"]` here would pass just as well against a
+     * notice that had drifted onto its own private set -- and drift is the
+     * whole risk, since DISMISSIBLE_STATUSES' two aliases exist precisely
+     * so a future ticket CAN split them. This way the test follows the
+     * split instead of contradicting it.
+     */
+    describe("the notice never outlives its re-run button (review FIX 2)", () => {
+      it("renders on exactly the statuses that still offer Apply with ApplyBot", async () => {
+        // One row per status, every one of them carrying the same real
+        // failure, so the ONLY thing that can differ between rows is the
+        // status gate.
+        mockFetchForRows(
+          APPLICATION_STATUSES.map((currentStatus, index) =>
+            makeApplication({
+              id: `status-${currentStatus}`,
+              company: `Fixture ${index} Ltd`,
+              role: "Engineer",
+              currentStatus,
+              lastApplyBotOutcome: {
+                kind: "failed",
+                error: FAILED_SENTENCE,
+                finishedAt: "2026-12-31T21:00:00.000Z",
+              },
+            }),
+          ),
+        );
+        render(<DashboardPage />);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(
+            APPLICATION_STATUSES.length,
+          );
+        });
+        await act(async () => {});
+
+        const rows = screen.getAllByTestId("application-row");
+        const seen: Array<{ status: string; notice: boolean; button: boolean }> = [];
+        for (const row of rows) {
+          const status = row.getAttribute("data-status") ?? "none";
+          seen.push({
+            status,
+            notice: within(row).queryByTestId("applybot-last-run") !== null,
+            button: within(row).queryByTestId("apply-for-me-button") !== null,
+          });
+        }
+
+        // THE BICONDITIONAL.
+        for (const { status, notice, button } of seen) {
+          expect(
+            notice,
+            `status ${status}: notice ${notice ? "shown" : "hidden"} but re-run button ${
+              button ? "shown" : "hidden"
+            }`,
+          ).toBe(button);
+        }
+
+        // POSITIVE AND NEGATIVE CONTROLS, because a biconditional alone is
+        // satisfied by a notice that renders NOWHERE (false === false for
+        // every status). Both populations must be non-empty, and these are
+        // the statuses they are non-empty for today.
+        const shown = seen.filter((s) => s.notice).map((s) => s.status);
+        const hidden = seen.filter((s) => !s.notice).map((s) => s.status);
+        expect(shown.sort()).toEqual(["backlog", "needs_action"]);
+        expect(hidden.length).toBeGreaterThan(0);
+      });
+
+      it("a row she has moved on from keeps no ApplyBot sentence", async () => {
+        // The concrete case: she applied manually, marked it applied, and
+        // the row must not go on reporting what ApplyBot did or did not do
+        // with no way to retire the line.
+        mockFetchForRows([
+          makeApplication({
+            id: "moved-on",
+            company: "Northwind Logistics",
+            role: "Platform Engineer",
+            currentStatus: "applied",
+            lastApplyBotOutcome: {
+              kind: "succeeded-without-submitting",
+              error: null,
+              finishedAt: "2027-01-01T04:00:00.000Z",
+            },
+          }),
+        ]);
+        render(<DashboardPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("application-row")).toBeInTheDocument();
+        });
+        await act(async () => {});
+
+        expect(screen.queryByTestId("applybot-last-run")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
       });
     });
   });

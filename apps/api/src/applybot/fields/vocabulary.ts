@@ -428,18 +428,27 @@ export const COMPANY_SPECIFIC_ANSWER_PHRASES = [
   // currently employed?" (no "here"), and "Are you a member of a professional
   // organization?" (no "this"/"our"), all still reusable.
 
+  // Synonyms for employment status, measured `reusable` on the pre-screen
+  // questionnaire before being added. These match questions like "Are you a
+  // present employee?" and "Are you an existing employee?" on a radio group,
+  // offering a default-checked save-answer box for an employer-specific
+  // response.
+  "present employee",
+  "existing employee",
+
   // THE ADJECTIVE-PAIR FAMILY, added by the `fable` confirmation review of
   // this same ticket. "current employee" and "former employee" above anchor
   // on the NOUN; the stable part of THIS family is the adjective pair, and
   // it is the more common shape on real forms. Every entry below was
   // measured `reusable` / `no_company_signal` against the shipped module
-  // before being added: "current or past employee", "current or previous
-  // employee", "present employee", "existing employee", and -- the retail
-  // and hospitality standard phrasing of the same pre-screen question --
-  // "current or former team member" / "associate" / "intern". The two
-  // existing noun entries stay ABOVE this block on purpose, so
-  // `firstMatchingPhrase`'s list order still reports the more specific noun
-  // match ("former employee") on a question that contains both.
+  // before being added. The pairs catch questions like "Are you a current or
+  // past employee?" -- matching on the adjective pair, not the full phrase
+  // with "employee". The status-based forms ("internal candidate" /
+  // "internal applicant") are the same pre-screen question worded as a
+  // status rather than a tenure. The two existing noun entries stay ABOVE
+  // this block on purpose, so `firstMatchingPhrase`'s list order still
+  // reports the more specific noun match ("former employee") on a question
+  // that contains both.
   "current or former",
   "former or current",
   "current or previous",
