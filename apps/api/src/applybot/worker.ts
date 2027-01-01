@@ -8,6 +8,13 @@ import {
   runBrowserJob,
 } from "./browser-job.js";
 import {
+  DEFAULT_HELD_SESSION_TTL_MS,
+  type HeldSessionEndCause,
+  type HeldSessionRegistry,
+  createHeldSessionRegistry,
+  heldSessionEndReason,
+} from "./held-sessions.js";
+import {
   type ApplyJobQuestionDraft,
   ApplySubmitBoundaryError,
   type ClaimedApplyJob,
@@ -133,10 +140,65 @@ export type ApplyBotPlanOutcome<P> =
 
 export type ApplyBotFillOutcome =
   | { kind: "filled" }
-  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] };
+  | { kind: "pause"; summary: string; questions: readonly ApplyJobQuestionDraft[] }
+  /**
+   * THE FILLED FORM IS ON THE PAGE AND THE PAGE SHOULD STAY OPEN (ticket
+   * 26e06fe, step 1 of the four Nicole approved on 2027-01-01). The worker
+   * holds this job's browser session -- see ./held-sessions.ts -- instead of
+   * letting the context close, so there is still something for her to look
+   * at and press submit in.
+   *
+   * IT IS A FOURTH BRANCH, NOT A FLAG, for the reason design §6.3 gives for
+   * `ApplyBotPlanOutcome`'s kinds: the decision is a property of what the
+   * step returned, at the one point where the next step would be called, so
+   * there is no boolean for a later reader to forget. `submit` is reachable
+   * only from `{ kind: "filled" }`; this branch returns before the submit
+   * boundary is ever approached, and a held session therefore cannot submit
+   * anything however it is released.
+   *
+   * **DELIBERATELY ABSENT FROM src/applybot/submission/types.ts'S COPY OF
+   * THIS UNION, and that absence is the ticket's safety argument.** The
+   * worker can hold; the submission module cannot yet ASK it to, because its
+   * own `ApplyBotFillOutcome` has no such member and its `fill` is typed
+   * against that. So production fills and submits today exactly as it did
+   * before this ticket -- byte for byte -- and turning the hold on is step 3
+   * (the click) widening that union on purpose, next to the UI that can
+   * actually show the page. Until then, holding a page would occupy Nicole's
+   * only running job slot (see `claimNextApplyJob`'s one-running-job-per-user
+   * predicate) with a browser nobody can see, which is a cost with no benefit
+   * attached.
+   */
+  | { kind: "hold" };
 
 /** Builds the capability for ONE job -- `submission_mode` is per user. */
 export type ApplyBotSubmissionFor<P> = (job: ClaimedApplyJob) => Promise<ApplyBotSubmission<P>>;
+
+/**
+ * How the plan -> fill -> submit sequence ended, as `execute` needs to see
+ * it. Three endings, and only the first of them is `markApplyJobSucceeded`'s
+ * business:
+ *
+ *   `ran`           the sequence ran to its end -- submitted, or prepared
+ *                   without filling. `execute` records the success.
+ *   `paused`        `pauseApplyJobForQuestions` has ALREADY written the row
+ *                   (`needs_human`, pre-submit, resumable). `execute` writes
+ *                   nothing.
+ *   `held-released` a held session ended without anything submitting it
+ *                   (ticket 26e06fe). Nothing is written yet; `execute`
+ *                   records the release's own sentence, which the database
+ *                   turns into `failed` because the phase is pre-submit.
+ *
+ * An object rather than a bare string union because the third carries the
+ * sentence the user reads, and passing that out of `runSubmission` is
+ * cheaper than making `execute` re-derive it from a cause.
+ */
+type SubmissionEnd =
+  | { kind: "ran" }
+  | { kind: "paused" }
+  | { kind: "held-released"; cause: HeldSessionEndCause; reason: string; heldForMs: number };
+
+const RAN: SubmissionEnd = { kind: "ran" };
+const PAUSED: SubmissionEnd = { kind: "paused" };
 
 /**
  * This worker no longer owns the job -- its lease was cleared, which only
@@ -216,6 +278,50 @@ export interface ApplyBotWorkerOptions<P = unknown> {
   /** Chromium's OS sandbox. Default "required" -- see launchFilteredChromium. */
   chromiumSandbox?: ChromiumSandboxMode;
   /**
+   * How long a filled page is held open for the user (ticket 26e06fe).
+   * Default `DEFAULT_HELD_SESSION_TTL_MS` -- five minutes, argued at length
+   * in ./held-sessions.ts, which is also where the number's cost is
+   * explained (a held session stalls that user's whole queue, not one slot).
+   */
+  heldSessionTtlMs?: number;
+  /**
+   * How many sessions this worker may hold at once. Default
+   * `max(1, concurrency - 1)`, i.e. ONE at the production default of 2.
+   *
+   * THE POINT IS TO KEEP A HOLD FROM CONSUMING EVERY SLOT. A held session is
+   * waiting on a human, so a worker whose every slot is held is a worker
+   * doing nothing while its queue backs up behind it; at the production
+   * default of 2, leaving one slot free means another user's queued job still
+   * runs.
+   *
+   * **AT `concurrency: 1` THE HOLD DOES TAKE THE ONLY SLOT, and that is
+   * deliberate** -- corrected after this ticket's review caught the sentence
+   * above claiming otherwise. `max(1, c - 1)` floors at 1 rather than 0
+   * because a worker that may hold ZERO sessions cannot do the one thing this
+   * ticket exists for, so a single-slot worker holds its slot and claims
+   * nothing else until the session is released. The test file below runs in
+   * exactly that configuration on purpose.
+   *
+   * For Nicole specifically the default of 1 is also the honest product
+   * answer rather than a mere safety margin: she can only look at one filled
+   * form at a time, and `claimNextApplyJob` already serialises her jobs (at
+   * most one `running` per user), so a second concurrent hold of hers is not
+   * reachable anyway. A job that wants to hold while the limit is reached is
+   * not held at all -- it ends `failed` with `heldSessionEndReason
+   * ("declined", ...)`, which tells the user that ApplyBot is holding another
+   * application open and to try again shortly. Deliberately NOT "finish that
+   * one first": the cap is reachable only across two users, so the session in
+   * the way belongs to somebody else and the reader cannot finish it. See
+   * that function for the full argument.
+   *
+   * Must be a whole number of at least 1. `0` is refused rather than honoured:
+   * `size() >= 0` is true before anything is held, so a worker configured that
+   * way would tell every user it was "already holding another application
+   * open" while holding none -- the same false-copy defect, arrived at through
+   * a setting instead of a sentence.
+   */
+  maxHeldSessions?: number;
+  /**
    * Spaces this worker's own navigations to the same host apart (design
    * §7.3, ./ats/rate-limit.ts). Default a real `DomainRateLimiter` with
    * its own default interval. Typed as the narrower `RateLimiter`
@@ -228,8 +334,27 @@ export interface ApplyBotWorkerOptions<P = unknown> {
 
 export interface ApplyBotWorker {
   start(): void;
-  /** Stops claiming, waits for in-flight jobs to finish, closes the browser. */
+  /**
+   * Stops claiming, releases every held session, waits for in-flight jobs to
+   * finish, closes the browser. The release comes FIRST and it has to: a held
+   * session is an in-flight job parked on a promise, so waiting for in-flight
+   * jobs before releasing them would wait forever.
+   */
   stop(): Promise<void>;
+  /**
+   * The browser sessions this worker is holding open past the fill step
+   * (ticket 26e06fe). Addressable by job id, readable, releasable -- and
+   * nothing more than that: see ./held-sessions.ts for why the `Page` itself
+   * is not on offer.
+   *
+   * IN THIS PROCESS ONLY, which is the open question step 2 inherits. The
+   * worker is its own process (see this file's header), so the API server
+   * cannot reach this registry at all; streaming a held page to the dashboard
+   * needs a transport between the two (a CDP endpoint the API connects to, or
+   * an HTTP surface on the worker). That decision is step 2's, and nothing
+   * here prejudges it -- but nothing here provides it either.
+   */
+  readonly heldSessions: HeldSessionRegistry;
 }
 
 const DEFAULT_ABANDONED_AFTER_MS = 90_000;
@@ -257,6 +382,22 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const { logger, submissionFor } = options;
   const rateLimiter = options.rateLimiter ?? new DomainRateLimiter();
+  const heldSessions = createHeldSessionRegistry({
+    ttlMs: options.heldSessionTtlMs ?? DEFAULT_HELD_SESSION_TTL_MS,
+  });
+  const maxHeldSessions = options.maxHeldSessions ?? Math.max(1, concurrency - 1);
+  // Mirrors the TTL's guard in ./held-sessions.ts, and for a sharper reason
+  // than symmetry: `0` makes `size() >= maxHeldSessions` true before anything
+  // is held, so every filled job would be declined with a sentence claiming
+  // another application is already open; `NaN` (or anything non-numeric from
+  // an env var) makes the same comparison permanently FALSE, silently removing
+  // the cap altogether. Both are worse than a startup error, and neither is
+  // visible in any log.
+  if (!Number.isInteger(maxHeldSessions) || maxHeldSessions < 1) {
+    throw new Error(
+      `applybot worker misconfigured: maxHeldSessions must be a whole number of at least 1; got ${String(maxHeldSessions)}. 0 would decline every filled job with a sentence saying another application is already held, and a non-number would remove the cap entirely.`,
+    );
+  }
 
   if (abandonedAfterMs < heartbeatIntervalMs * MIN_HEARTBEATS_PER_WINDOW) {
     throw new Error(
@@ -381,15 +522,19 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
    *     already given up on stops here instead of submitting an
    *     application the new owner is also about to submit.
    *
-   * Returns how the job ended, because a PAUSE is a terminal state this
-   * function has already written (`needs_human`, pre-submit, resumable --
-   * design §6.8) and `execute` must not then record it as a success.
+   * Returns how the job ended, because two of the three endings are not
+   * successes and `execute` must not record them as one: a PAUSE is a
+   * terminal state this function has already written (`needs_human`,
+   * pre-submit, resumable -- design §6.8), and a RELEASED HOLD is a job that
+   * filled a form nobody submitted, which `execute` records with
+   * `recordApplyJobError` and the sentence the release carries (ticket
+   * 26e06fe).
    */
   async function runSubmission(
     page: Page,
     job: ClaimedApplyJob,
     step: ApplyBotSubmission<P>,
-  ): Promise<"ran" | "paused"> {
+  ): Promise<SubmissionEnd> {
     const planned = await step.plan(page, job);
     if (planned.kind === "pause") {
       return await pause(job, planned.summary, planned.questions, "planning the application");
@@ -415,7 +560,7 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
         },
         "applybot prepared an application without filling it",
       );
-      return "ran";
+      return RAN;
     }
 
     if (!(await markApplyJobFilling(job.id, job.leaseId))) {
@@ -424,6 +569,15 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     const filled = await step.fill(page, job, planned.prepared);
     if (filled.kind === "pause") {
       return await pause(job, filled.summary, filled.questions, "filling the form");
+    }
+    if (filled.kind === "hold") {
+      // ---- THE FILL STEP ENDED AND THE PAGE STAYS OPEN (ticket 26e06fe).
+      // Returns only once the session has been released, so the context,
+      // the page and this job's egress proxy all stay up meanwhile. Note
+      // where this sits: BEFORE `beginApplyJobSubmit`, so a held session has
+      // not approached the submit boundary, `submit_attempted_at` is still
+      // NULL, and `step.submit` is not reachable from here by any path.
+      return await holdFilledSession(page, job);
     }
 
     if (!(await beginApplyJobSubmit(job.id, job.leaseId))) {
@@ -437,7 +591,7 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       // right to write to the row any more.
       throw new ApplyJobLeaseLostError(job.id, "recording a completed submission");
     }
-    return "ran";
+    return RAN;
   }
 
   /**
@@ -454,7 +608,7 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     summary: string,
     questions: readonly ApplyJobQuestionDraft[],
     at: string,
-  ): Promise<"paused"> {
+  ): Promise<SubmissionEnd> {
     const outcome = await pauseApplyJobForQuestions(job.id, job.leaseId, summary, questions);
     if (outcome !== "paused") {
       throw new ApplyJobLeaseLostError(job.id, at);
@@ -463,7 +617,61 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       { jobId: job.id, userId: job.userId, questions: questions.length },
       "applybot paused to ask the user",
     );
-    return "paused";
+    return PAUSED;
+  }
+
+  /**
+   * HOLDS THIS JOB'S FILLED PAGE OPEN (ticket 26e06fe) and does not return
+   * until it is released -- by the TTL, by an explicit `release`, or by
+   * `stop()` closing the registry. See ./held-sessions.ts for the mechanism
+   * and for the argument about the TTL's length.
+   *
+   * THE ROW IS NOT WRITTEN HERE, and that is deliberate. While the session
+   * is held the row says exactly what is true: `running`, phase `filling`,
+   * lease held, heartbeat beating, `finished_at` NULL, `error` NULL,
+   * `submit_attempted_at` NULL. No new status, no new phase, no migration --
+   * because "this job has not finished" is not a new state, and writing a
+   * durable `held` onto a row whose liveness dies with this process would be
+   * claiming a persistence the session does not have. That is the failure
+   * that started this epic, in a new costume.
+   *
+   * CAPACITY. `maxHeldSessions` keeps holds from consuming every slot (at
+   * `concurrency: 1` it is the only slot, by design -- see the option's own
+   * doc comment). A job that cannot be held is not held, and ends with the
+   * `"declined"` sentence, which says another application is being held and
+   * to try again shortly -- not that the reader should go and finish it,
+   * because the session in the way is another user's. Checked before the
+   * hold, never after: a job that has already parked cannot be un-parked to
+   * make room.
+   */
+  async function holdFilledSession(page: Page, job: ClaimedApplyJob): Promise<SubmissionEnd> {
+    if (heldSessions.size() >= maxHeldSessions) {
+      logger.info(
+        { jobId: job.id, userId: job.userId, held: heldSessions.size(), maxHeldSessions },
+        "applybot filled an application but is already holding its limit; not holding this one",
+      );
+      return {
+        kind: "held-released",
+        cause: "declined",
+        reason: heldSessionEndReason("declined", heldSessions.ttlMs),
+        heldForMs: 0,
+      };
+    }
+    logger.info(
+      { jobId: job.id, userId: job.userId, ttlMs: heldSessions.ttlMs },
+      "applybot is holding a filled application open for the user",
+    );
+    const released = await heldSessions.hold({
+      jobId: job.id,
+      userId: job.userId,
+      applicationId: job.applicationId,
+      page,
+    });
+    logger.info(
+      { jobId: job.id, userId: job.userId, ...released },
+      "applybot released a held application",
+    );
+    return { kind: "held-released", ...released };
   }
 
   async function execute(job: ClaimedApplyJob): Promise<void> {
@@ -520,7 +728,7 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
       // callback, so `ended === "paused"` below would be flagged as a
       // comparison that cannot be true. A property's narrowing is dropped
       // at the next function call, which is what makes this spelling work.
-      const step = { ended: "ran" as "ran" | "paused" };
+      const step = { ended: RAN };
       const result = await runBrowserJob(
         browser,
         {
@@ -541,10 +749,34 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
                 },
         },
       );
-      if (step.ended === "paused") {
+      if (step.ended.kind === "paused") {
         logger.info(
           { ...logContext, ...result, durationMs: Date.now() - started },
           "applybot job stopped to ask the user",
+        );
+        return;
+      }
+      if (step.ended.kind === "held-released") {
+        // A FILLED FORM NOBODY SUBMITTED (ticket 26e06fe). Recorded through
+        // recordApplyJobError, which reads the phase in SQL: the phase is
+        // still `filling`, so the row becomes `failed` with this sentence as
+        // its `error`. `failed` rather than `succeeded` because the job did
+        // not do what it was queued to do, and rather than a new status
+        // because `failed` already means the right things -- terminal, not
+        // auto-retried, and absent from ACTIVE_STATUSES, so she can simply
+        // press "Apply with ApplyBot" again. The sentence itself says that
+        // nothing reached the employer; see heldSessionEndReason.
+        const outcome = await recordApplyJobError(job.id, job.leaseId, step.ended.reason);
+        logger.info(
+          {
+            ...logContext,
+            ...result,
+            cause: step.ended.cause,
+            heldForMs: step.ended.heldForMs,
+            outcome,
+            durationMs: Date.now() - started,
+          },
+          "applybot filled an application that was never submitted",
         );
         return;
       }
@@ -698,11 +930,14 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
   }
 
   return {
+    heldSessions,
     start() {
       if (loopPromise !== null) {
         return;
       }
       stopping = false;
+      // A worker that was stopped and started again may hold sessions again.
+      heldSessions.open();
       loopPromise = loop();
       upkeepTimer = setInterval(() => {
         void beat();
@@ -713,6 +948,22 @@ export function createApplyBotWorker<P>(options: ApplyBotWorkerOptions<P>): Appl
     },
     async stop() {
       stopping = true;
+      // ---- BEFORE ANY WAIT, AND THAT ORDER IS LOAD-BEARING (ticket
+      // 26e06fe). A held session is an in-flight job parked on a promise that
+      // only a release resolves, so `await Promise.all(inFlight)` below would
+      // wait for the TTL -- minutes -- or forever. `close` also REFUSES later
+      // holds, which closes the race where a job finishes filling after this
+      // line and parks on a hold nobody is left to release.
+      //
+      // Each released job then records its own row on the way out, with the
+      // "ApplyBot was restarted" sentence, so a restart -- which the PM does
+      // routinely -- tells the user what happened instead of leaving a row
+      // that says `running` until the sweep notices. A SIGKILL still cannot
+      // run this, and the honest answer there is the one that was already
+      // true for every pre-submit crash: the heartbeat stops, and up to
+      // `abandonedAfterMs` later the recovery sweep requeues the job and it
+      // fills again from scratch.
+      heldSessions.close("shutdown");
       wake?.();
       await loopPromise;
       loopPromise = null;
