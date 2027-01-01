@@ -241,9 +241,37 @@ const LOCATION_AUTOCOMPLETE_FORM = readFileSync(
   "utf8",
 );
 
+/**
+ * Ticket `20576dc`: a form carrying TWO list-backed boxes. The adapter's
+ * option selector is document-wide (that is how the vendor's own script
+ * addresses it), so with two widgets the options of one would read as the
+ * options of the other -- and the user would be choosing a city for the
+ * wrong question. Inline rather than a committed fixture because nothing
+ * here needs the widget's BEHAVIOUR: the refusal happens before anything
+ * is typed, which is the property under test.
+ */
+const TWO_LOCATION_BOXES_FORM = `<!doctype html><html><head><title>Two</title>
+<style>.dropdown-container{display:none}.hidden{display:none}</style></head><body>
+<form id="application-form" method="POST">
+<ul>
+<li class="application-question"><label><div class="application-label">Full name *</div>
+<div class="application-field"><input type="text" name="name" required></div></label></li>
+<li class="application-question"><label><div class="application-label">Current location *</div>
+<div class="application-field"><input class="location-input" id="location-input" type="text" name="location">
+<div class="dropdown-container"><div class="dropdown-results"></div>
+<div class="dropdown-no-results">No location found</div></div></div></label></li>
+<li class="application-question"><label><div class="application-label">Preferred office *</div>
+<div class="application-field"><input class="location-input" id="office-input" type="text" name="office">
+</div></label></li>
+</ul>
+<button id="hcaptchaSubmitBtn" type="submit" class="hidden">Submit</button>
+<button id="btn-submit" type="button" data-qa="btn-submit">Submit application</button>
+</form></body></html>`;
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
   "/location-autocomplete": LOCATION_AUTOCOMPLETE_FORM,
+  "/two-location-boxes": TWO_LOCATION_BOXES_FORM,
   "/valueless-checkbox-group": VALUELESS_CHECKBOX_GROUP_FORM,
   "/multi-choice": MULTI_CHOICE_FORM,
   "/hostile": HOSTILE_FORM,
@@ -2462,6 +2490,10 @@ describe("a list-backed location box (ticket 20576dc)", () => {
   const AMBIGUOUS_QUERY = "Fernbrook";
   /** A query it answers with none. */
   const UNKNOWN_QUERY = "Nowhereville";
+  /** A name the fixture's geocoder returns TWICE, identically. */
+  const DUPLICATED = "Twinned Cityville, Atlantis";
+  /** A name that is a strict prefix of another the same query returns. */
+  const PREFIX_OF_ANOTHER = "Harlow Point, Atlantis";
 
   function preferencesWithLocation(location: string): ApplicationPreferences {
     return { ...sentinelPreferences(), currentLocation: location };
@@ -2749,6 +2781,88 @@ describe("a list-backed location box (ticket 20576dc)", () => {
     expect(error).toBeInstanceOf(ControlNotOperableError);
     expect((error as Error).message).toContain("only accepts one of its own suggestions");
     expect(await page.locator("#location-input").inputValue()).toBe("");
+  });
+
+  // ---- Never guessing, in the three shapes a mutation battery found ------
+  //
+  // Each of these three was a SURVIVING MUTANT before it was written: the
+  // suite passed with the guard removed. They are all in the same place --
+  // the decision about which option, which is the one decision Nicole
+  // reserved entirely to herself -- so a silent hole there is the most
+  // expensive kind this ticket could leave behind.
+
+  it("refuses two IDENTICAL suggestions rather than clicking whichever came first", async () => {
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation("Twinned"),
+      priorAnswers: [{ questionText: "Current location ✱", answer: DUPLICATED }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    const error = await createFillStep({ deps: testDeps() })(
+      page,
+      planned.prepared.job,
+      planned.prepared,
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("more than once");
+    // AND NOTHING WAS PUT IN THE PAGE. A wrong city reaching a real
+    // employer under her name is the one outcome worse than failing.
+    expect(await page.locator("#selected-location").inputValue()).toBe("");
+  });
+
+  it("offers a duplicated suggestion only ONCE on the card", async () => {
+    // The other half of the same problem: the user must not be shown the
+    // same choice twice and left to wonder which is which.
+    const outcome = await planOutcome({ preferences: preferencesWithLocation("Twinned") });
+    if (outcome.kind !== "fill") throw new Error(`expected a fill outcome, got ${outcome.kind}`);
+
+    const control = locationControlOf(outcome.prepared);
+    const entry = outcome.prepared.plan.entries.find(
+      (candidate) => candidate.controlId === control.controlId,
+    );
+    if (entry?.action !== "ask") throw new Error("expected an ask");
+    expect(entry.question.options.map((option) => option.value)).toEqual([DUPLICATED]);
+  });
+
+  it("matches a suggestion EXACTLY, so a longer one that contains it is not a rival", async () => {
+    // "Harlow Point, Atlantis" is a strict prefix of "Harlow Point,
+    // Atlantis (Metro)". Under substring matching both match and the
+    // choice becomes ambiguous; under exact matching hers wins outright.
+    // This test therefore fails in BOTH directions: loosen the match and
+    // it throws, break the click and it never fills.
+    const planned = await planOutcome({
+      preferences: preferencesWithLocation("Harlow"),
+      priorAnswers: [{ questionText: "Current location ✱", answer: PREFIX_OF_ANOTHER }],
+    });
+    if (planned.kind !== "fill") throw new Error(`expected a fill outcome, got ${planned.kind}`);
+
+    const outcome = await createFillStep({ deps: testDeps() })(
+      page,
+      planned.prepared.job,
+      planned.prepared,
+    );
+
+    expect(outcome).toEqual({ kind: "filled" });
+    expect(await page.locator("#location-input").inputValue()).toBe(PREFIX_OF_ANOTHER);
+  });
+
+  it("refuses a form with TWO list-backed boxes instead of offering one's options as the other's", async () => {
+    await page.goto(`${server.origin}/two-location-boxes`);
+    const error = await createPlanStep({
+      deps: testDeps({ preferences: preferencesWithLocation(AMBIGUOUS_QUERY) }),
+      submissionMode: "submit_on_behalf",
+      fillCapability: "present",
+      userPresence: "present",
+    })(page, fakeJob({ jobUrl: `${server.origin}/two-location-boxes` })).catch(
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(ControlNotOperableError);
+    expect((error as Error).message).toContain("cannot tell their options apart");
+    // Refused BEFORE typing: neither box was touched.
+    expect(await page.locator("#location-input").inputValue()).toBe("");
+    expect(await page.locator("#office-input").inputValue()).toBe("");
   });
 
   it("READ-BACK IS UNCHANGED: typing into this widget still fails the job, exactly as it did for Nicole", async () => {

@@ -96,6 +96,17 @@
           "Fernbrook, North Province, Atlantis",
           "Fernbrook Heights, North Province, Atlantis",
           "Calder Bay, South Province, Atlantis",
+          // A name that is a strict PREFIX of the next one. Exact matching
+          // picks one of these; substring matching matches both, which is
+          // the difference a test has to be able to see.
+          "Harlow Point, Atlantis",
+          "Harlow Point, Atlantis (Metro)",
+          // THE SAME NAME TWICE, which a real geocoder can return for two
+          // distinct places. The widget renders two identical options that
+          // no click can tell apart -- so ApplyBot must refuse rather than
+          // take whichever came first.
+          "Twinned Cityville, Atlantis",
+          "Twinned Cityville, Atlantis",
         ];
         var SEARCH_DELAY = 120;
         var searched;
