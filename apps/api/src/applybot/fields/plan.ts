@@ -39,6 +39,7 @@ import {
   isBotCheckControl,
   isChoiceControl,
   isFreeTextControl,
+  isMultilineTextControl,
   isOwnWordsControl,
   isPaymentControl,
   labelMatches,
@@ -746,8 +747,35 @@ function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBot
       if (typeof answer !== "string") return null;
       // Trimmed, as `textFill` trims a stored string: whitespace is not an
       // answer, and leading whitespace is not part of one.
-      const text = answer.trim();
+      //
+      // CRLF NORMALISED TO LF HERE (ticket 5911aec, found by 0550509's
+      // `fable` review). The card's own textarea can never produce `\r\n`
+      // -- only a direct API client bypassing it can -- but if one does,
+      // `fill`'s `applyValue` types this exact string into the control and
+      // `readBack` then compares it, character for character, against
+      // Playwright's `inputValue()`, which normalises a textarea's line
+      // breaks to `\n` on read. An un-normalised `\r\n` would type fine and
+      // then fail the job on read-back over a line-ending difference the
+      // user never made. Normalising the one string both sides derive from
+      // keeps them in agreement instead of chasing the mismatch at the
+      // comparison.
+      const text = answer.trim().replace(/\r\n?/g, "\n");
       if (text === "") return null;
+      // A SINGLE-LINE CONTROL CANNOT HOLD A PARAGRAPH BREAK (review fix,
+      // ticket 5911aec FINDING 1b). `isMultilineTextControl` now draws a
+      // textarea ONLY for a real `<textarea>` control, so a non-textarea
+      // control here is, by construction, single-line -- but a stored
+      // answer can still carry a `\n` two different ways: the control's
+      // own shape narrowed since the answer was typed (the card answered a
+      // textarea, the employer's re-rendered form now offers a plain
+      // `<input>` under the same label), or the API was called directly,
+      // bypassing the card entirely. Either way, filling it would DOM-strip
+      // the newline on a real `<input>` and fail `readBack`'s
+      // character-for-character comparison against what was typed -- so
+      // this asks again, the same posture as the `maxLength` refusal
+      // immediately below: the control cannot carry it, so it does not get
+      // part of it.
+      if (control.kind !== "textarea" && text.includes("\n")) return null;
       // A BOX THAT CANNOT HOLD THE WHOLE ANSWER DOES NOT GET PART OF IT
       // (ticket 0550509). Reachable at all only now that a long answer can
       // be transcribed: an essay box carrying a `maxlength` the user's text
@@ -876,6 +904,12 @@ function buildQuestion(
     required: control.required,
     reason,
     preferenceKey,
+    // TICKET 5911aec: structural signals for the pause card's rendering,
+    // never the label. `null`/`false` for anything not free text -- a
+    // `number` or `date` control is asked through this same function but
+    // neither has a box the card sizes by these two fields.
+    maxLength: isFreeTextControl(control) ? (control.maxLength ?? null) : null,
+    multiline: isMultilineTextControl(control),
   };
 }
 

@@ -91,6 +91,11 @@ function makeQuestion(
     // pre-existing fixture in this file keeps describing exactly what it
     // described before, and only a test that opts in gets the notice.
     attestation: false,
+    // Ticket 5911aec -- same posture: the default is "an ordinary short
+    // field", so every pre-existing fixture keeps rendering a single-line
+    // input until a test opts into a limit or a textarea.
+    maxLength: null,
+    multiline: false,
     answer: null,
     answeredAt: null,
     ...overrides,
@@ -514,6 +519,8 @@ describe("ApplyBotNeedsInputSection", () => {
                       required: true,
                       reason: "no_stored_answer",
                       preferenceKey: null,
+                      maxLength: null,
+                      multiline: false,
                     },
                     polarity: null,
                     label: "How many years of Kubernetes experience do you have?",
@@ -573,6 +580,8 @@ describe("ApplyBotNeedsInputSection", () => {
                       required: false,
                       reason: "no_stored_answer",
                       preferenceKey: "willingToRelocate",
+                      maxLength: null,
+                      multiline: false,
                     },
                     polarity: null,
                     label: "Are you willing to relocate?",
@@ -719,6 +728,168 @@ describe("ApplyBotNeedsInputSection", () => {
       ]),
     );
     expect(await screen.findByDisplayValue("five years")).toBeInTheDocument();
+  });
+
+  /**
+   * TICKET 5911aec. Before this ticket every `text`-shaped question
+   * rendered a single-line `<input>`, whatever the employer's own control
+   * actually was -- so a paragraph break typed into an essay box could
+   * never reach the employer's form at all. This pins the OTHER half of
+   * the acceptance criteria first: an ordinary short question must keep
+   * rendering a single-line input, not become a textarea by default.
+   */
+  it("renders a single-line input for an ordinary question -- not a textarea by default", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(field.tagName).toBe("INPUT");
+    expect(field).toHaveAttribute("type", "text");
+  });
+
+  it("renders a textarea for a multiline question, and a typed paragraph break survives to save", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ questions: [makeQuestion({ multiline: true })] })] },
+    });
+    mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(field.tagName).toBe("TEXTAREA");
+
+    const typed = "First invented paragraph.\n\nSecond invented paragraph.";
+    fireEvent.change(field, { target: { value: typed } });
+    expect(field).toHaveValue(typed);
+
+    fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+    await waitFor(() =>
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-1", answer: typed }]),
+    );
+  });
+
+  it("shows the character limit and a live count when the control has a maxLength, and shows neither when it does not", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ questions: [makeQuestion({ maxLength: 50 })] })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(await screen.findByTestId("applybot-question-job-1-q-1-char-count")).toHaveTextContent(
+      "0 / 50 characters",
+    );
+
+    fireEvent.change(field, { target: { value: "twelve chars" } });
+    expect(screen.getByTestId("applybot-question-job-1-q-1-char-count")).toHaveTextContent(
+      "12 / 50 characters",
+    );
+  });
+
+  it("shows no character count at all for a question with no maxLength -- the common case", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(screen.queryByTestId("applybot-question-job-1-q-1-char-count")).not.toBeInTheDocument();
+  });
+
+  /**
+   * Review fix, ticket 5911aec FINDING 2. Every browser truncates PASTED
+   * content to fit a native `maxLength`, silently -- and an essay arrives
+   * by paste. The old test above asserted `field` carried a native
+   * `maxLength` attribute; that attribute is gone now, and this test
+   * asserts the reason: a value past the limit is no longer cut short by
+   * the DOM, it is just flagged. `fireEvent.change` with an over-length
+   * value stands in for "paste", which is exactly the case a native
+   * `maxLength` would otherwise have silently clipped before React ever
+   * saw the full string.
+   */
+  it("does NOT truncate a value past maxLength -- the box has no native cap (review fix, FINDING 2)", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ questions: [makeQuestion({ maxLength: 10 })] })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    // The attribute a native cap would truncate through is simply absent.
+    expect(field).not.toHaveAttribute("maxLength");
+
+    const pasted = "this is a pasted string much longer than the limit";
+    fireEvent.change(field, { target: { value: pasted } });
+    // Nothing was cut -- the full pasted string is what the box holds.
+    expect(field).toHaveValue(pasted);
+  });
+
+  /**
+   * Review fix, ticket 5911aec FINDING 3. Forcing the over-limit class
+   * expression never to take its `text-destructive` branch left the
+   * pre-fix suite fully green: nothing asserted it. Under FINDING 2's fix
+   * this styling is the ONLY thing telling her an answer is too long, so
+   * it is now load-bearing. Reached via `seedDrafts`: a prior answer
+   * longer than a newly-present `maxLength` is set programmatically, the
+   * same path the ticket's own review names.
+   */
+  it("flags the counter as over-limit (text-destructive) when a seeded prior answer exceeds maxLength (review fix, FINDING 3)", async () => {
+    const overLong = "this prior answer is much longer than the new ten-character limit";
+    mockList.mockResolvedValue({
+      ok: true,
+      data: {
+        jobs: [
+          makeJob({
+            questions: [
+              makeQuestion({
+                maxLength: 10,
+                answer: overLong,
+                answeredAt: "2026-12-30T00:00:00.000Z",
+              }),
+            ],
+          }),
+        ],
+      },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const counter = await screen.findByTestId("applybot-question-job-1-q-1-char-count");
+    expect(counter).toHaveTextContent(`${overLong.length} / 10 characters`);
+    expect(counter).toHaveClass("text-destructive");
+    expect(counter).not.toHaveClass("text-muted-foreground");
+  });
+
+  /**
+   * Review fix, ticket 5911aec: the counter `<span>` used to sit INSIDE the
+   * `<label>`, so the control's accessible name became
+   * "<question text> 0 / 300 characters" and mutated on every keystroke.
+   * Moved outside the label -- this asserts the accessible name is just
+   * the question text and stays that way as the count changes.
+   */
+  it("keeps the control's accessible name as just the question text, not the character count (review fix)", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ questions: [makeQuestion({ maxLength: 50 })] })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    const byLabel = screen.getByLabelText("How many years of Kubernetes experience do you have?", {
+      exact: true,
+    });
+    expect(byLabel).toBe(field);
+
+    fireEvent.change(field, { target: { value: "twelve chars" } });
+    // Still findable by the unchanged label text after typing -- the
+    // count never joined the accessible name to begin with.
+    expect(
+      screen.getByLabelText("How many years of Kubernetes experience do you have?", {
+        exact: true,
+      }),
+    ).toBe(field);
   });
 
   it("does not call the API at all when nothing has been typed", async () => {
@@ -2481,6 +2652,8 @@ describe("ApplyBotNeedsInputSection", () => {
                         required: true,
                         reason: "never_attestation",
                         preferenceKey: null,
+                        maxLength: null,
+                        multiline: false,
                       },
                       polarity: "direct",
                       label: ATTESTATION_LABEL,

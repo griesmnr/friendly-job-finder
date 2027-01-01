@@ -1793,6 +1793,21 @@ export interface ApplyBotQuestion {
   reason: ApplyBotAskReason;
   /** The preference this would have answered, when one was identified. */
   preferenceKey: ApplyBotPreferenceKey | null;
+  /**
+   * The employer's own `maxlength`, structural (read off the control),
+   * never derived from the label (ticket 5911aec). `null` for anything but
+   * a `text` question, and for a `text` question with no attribute.
+   */
+  maxLength: number | null;
+  /**
+   * True exactly when the employer's control is a real `<textarea>` --
+   * ONE structural limb, never the label and, since the ticket 5911aec
+   * review fix, never `maxLength` either: a single-line `<input>` cannot
+   * hold a paragraph break no matter how large its `maxlength` is, so a
+   * large `maxlength` is no longer enough to set this. Always false for a
+   * non-`text`-shaped question.
+   */
+  multiline: boolean;
 }
 
 /**
@@ -2181,6 +2196,30 @@ export interface ApplyBotPausedQuestionResponse {
    * is matched ONCE, by the planner, and apps/web never re-derives it.
    */
   attestation: boolean;
+  /**
+   * The employer's own `maxlength` on this control, where one exists.
+   * `null` for anything but a `text` question, and for a `text` question
+   * with no attribute (ticket 5911aec). Shown to the user -- 0550509's
+   * refusal for an answer that would not fit is silent from her side
+   * without it, and since the ticket 5911aec review fix this counter is
+   * also the ONLY signal: the card's box no longer carries a native
+   * `maxLength`, because that silently truncates a pasted essay instead of
+   * refusing it.
+   */
+  maxLength: number | null;
+  /**
+   * True exactly when the answer box on the employer's page is a real
+   * `<textarea>` -- ONE structural limb. Since the ticket 5911aec review
+   * fix this is no longer also true for a text input whose `maxLength` is
+   * large: a single-line `<input>` cannot hold a paragraph break, however
+   * large its `maxlength` is, so drawing a textarea over one would be a
+   * box that accepts what it cannot actually submit. Computed server-side
+   * from the control the question was asked against, never from
+   * `questionText` -- apps/web renders a multi-line box exactly when this
+   * is true and a single-line one otherwise, and must not re-derive it
+   * from the label.
+   */
+  multiline: boolean;
   /**
    * What the user answered, exactly as given -- never normalised. `null`
    * while the question is outstanding. A single string for `text`,
