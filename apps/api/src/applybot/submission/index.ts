@@ -470,6 +470,14 @@ export function buildSubmissionDependencies(options: {
  * tailored-first display order, are `0329400`/`17cb833`'s, not this
  * function's.
  *
+ * **AND `17cb833` HAS NOW LANDED, so the sentence above describes the
+ * DEFAULT rather than the only behaviour.** ApplyBot still waits for an
+ * answer from a user who has not said otherwise -- which is everyone until
+ * they tick the box -- but a user who has granted `resumeChoiceConsent`
+ * asked, once, not to be asked again. (`0329400` is parked and is not
+ * coming: the score-comparison filter it carried was never Nicole's
+ * decision. Nothing in this file waits on it.)
+ *
  * A tailored option's value still carries
  * `TAILORED_RESUME_OPTION_VALUE_PREFIX`, and that is now a ROUTE rather than
  * only a tripwire: ./index.ts's `loadResumeFile` reads it to decide which
@@ -481,6 +489,17 @@ export function buildSubmissionDependencies(options: {
  * fields/plan.ts owns that gate (§4.1's row); choosing which resume a plan
  * would send is a different question, and a user who later grants consent
  * should not find that the plan was built as though they had no resume.
+ *
+ * `resumeChoiceConsent` IS read here, and it is the other half of that
+ * sentence (ticket 17cb833). It answers the question this function owns --
+ * who picks -- so a user who has said "pick for me" gets the recommendation
+ * as a `chosen` and no pause at all. EVERY RULE ABOVE IS UNCHANGED BY IT:
+ * the three-line rule still decides what would be asked, the tailored file
+ * still displays first, and `recommendedOptionValue` still decides which
+ * option wins. Consent only decides whether that answer is returned or
+ * confirmed. See `consentedChoice` below for the argument, the
+ * highest-score-including-tailored rule it implements, and the case where
+ * a consenting user is still asked (nothing on offer has a score).
  *
  * --------------------------------------------------------------------
  * TICKET 988c9c9: AND NOW IT READS THE ANSWER BACK.
@@ -566,18 +585,29 @@ export async function chooseResume(job: ResumeChoiceContext): Promise<ResumeChoi
       resume: { resumeId: only.id, fileName: only.fileName, contentType: only.contentType },
     };
   }
-  const [scoresByApplication, priorAnswer] = await Promise.all([
+  const [scoresByApplication, priorAnswer, preferences] = await Promise.all([
     listResumeScoresForApplications(userId, [applicationId]),
     // READ ONLY WHEN THERE IS SOMETHING TO ASK. The two early returns above
     // never asked anything, so a job in either of those states has no
     // resume answer to find and this query would always come back empty.
     findAnsweredResumeChoice(job),
+    // TICKET 17cb833, AND IT IS READ HERE FOR THE SAME REASON: consent only
+    // changes what happens when there is something to ASK. Both early
+    // returns above already choose without asking, so a user's answer to
+    // this question cannot change their outcome and this query would be
+    // spent finding that out.
+    findApplicationPreferences(userId),
   ]);
   return resumeChoiceFor({
     resumes,
     scores: scoresByApplication.get(applicationId),
     tailored,
     priorAnswer,
+    // A user who has never saved preferences is ASKED -- the same direction
+    // `DEFAULT_APPLICATION_PREFERENCES` carries, read through it rather
+    // than re-spelled as a literal `false` so the default lives in exactly
+    // one place.
+    consent: (preferences ?? DEFAULT_APPLICATION_PREFERENCES).resumeChoiceConsent,
   });
 }
 
@@ -886,8 +916,17 @@ export function resumeChoiceFor(inputs: {
    * behaviour every caller had before this ticket.
    */
   priorAnswer?: unknown;
+  /**
+   * TICKET 17cb833: `application_preferences.resume_choice_consent` -- has
+   * this user said ApplyBot may pick the file instead of asking?
+   *
+   * Defaults to `false`, which is both the stored default and exactly the
+   * behaviour every caller had before this ticket, so an omitted argument
+   * cannot silently opt anybody in.
+   */
+  consent?: boolean;
 }): ResumeChoice {
-  const { resumes, scores, tailored, priorAnswer = null } = inputs;
+  const { resumes, scores, tailored, priorAnswer = null, consent = false } = inputs;
   const measuredScore = (resumeId: string): number | null =>
     scores?.find((entry) => entry.resumeId === resumeId)?.matchScore ?? null;
 
@@ -902,6 +941,13 @@ export function resumeChoiceFor(inputs: {
   // label, every score and every tie rule below -- all of which exist to
   // decide what to ASK, and none of which gets a say once the person whose
   // documents these are has said which one to send.
+  //
+  // AND BEFORE 17cb833'S CONSENT, WHICH IS THE ORDER THAT TICKET SETTLED
+  // (see `consentedChoice` below for the whole of the argument): a stored
+  // answer is this user's word about THIS posting, and a general standing
+  // permission must not overrule it. The case that makes the order visible
+  // is a user who answers a paused job's resume question and THEN ticks the
+  // consent box: the file they named is still the file that gets sent.
   const answered = answeredResumeChoice({ resumes, tailored, priorAnswer });
   if (answered !== null) return { kind: "chosen", resume: answered };
 
@@ -912,7 +958,13 @@ export function resumeChoiceFor(inputs: {
     // another is not. `0c08b43` shipped this branch with nothing ever
     // marked (see the test named for that below); same options, same
     // labels, same order here -- only the recommendation suffix is new.
-    return askWith(baseOptions, recommendedOptionValue(baseOptions));
+    return consentedChoice({
+      displayOrder: baseOptions,
+      recommended: recommendedOptionValue(baseOptions),
+      resumes,
+      tailored,
+      consent,
+    });
   }
 
   const fromName = resumes.find((resume) => resume.id === tailored.resumeId)?.name ?? null;
@@ -931,7 +983,131 @@ export function resumeChoiceFor(inputs: {
   // for the job reading as the afterthought. Position says "this one is
   // about this job"; the suffix says which one scores best. Those are
   // different claims and are allowed to point at different options.
-  return askWith([tailoredOption, ...baseOptions], recommended);
+  //
+  // AND WHEN CONSENT TURNS THIS INTO A CHOICE, THE DISPLAY ORDER IS NOT
+  // WHAT GETS SENT -- the RECOMMENDATION is. That is deliberate and it is
+  // the one place these two rules could have been confused: see
+  // `consentedChoice`.
+  return consentedChoice({
+    displayOrder: [tailoredOption, ...baseOptions],
+    recommended,
+    resumes,
+    tailored,
+    consent,
+  });
+}
+
+/**
+ * TICKET 17cb833 -- NICOLE'S CONSENT BOX, AND THE WHOLE OF WHAT IT DOES.
+ *
+ * Her design, in her own words (2026-12-31): "we should explain ApplyBot's
+ * default behavior is to upload the highest scoring resume, including
+ * tailored ones that are often the highest score. If you don't like that
+ * default behavior, don't consent to us uploading a resume for you and
+ * choose which one you want each time."
+ *
+ * So: one boolean, and the question it answers is WHO PICKS, never WHICH
+ * ONE. Everything above this function -- the labels, the tie rule, the
+ * tailored-first display order, `recommendedOptionValue` -- is untouched
+ * and is still the only thing that decides which file wins. This function
+ * decides only whether the answer it already computed is returned as a
+ * CHOICE or handed to the user as an ASK.
+ *
+ * THE RULE, STATED SO IT CAN BE ARGUED WITH:
+ *
+ *   consent + a recommendation exists  ->  send the recommended file
+ *   consent + NO recommendation         ->  ask, exactly as today
+ *   no consent                          ->  ask, exactly as today
+ *
+ * WHAT "THE RECOMMENDED FILE" RESOLVES TO, AND WHY THIS IS THE RULE --
+ * the question the ticket said to settle rather than assume, which is what
+ * a consenting user gets when the highest-scoring resume is a TAILORED one,
+ * or when a tailored file exists with no score at all.
+ *
+ * 1. THE RECOMMENDATION IS THE ANSWER, INCLUDING WHEN IT IS THE TAILORED
+ *    FILE. `recommendedOptionValue` already implements "highest score,
+ *    tailored or not" -- it is Nicole's own rule from `0c08b43`, and a
+ *    tailored option carrying a projection competes in it on the number.
+ *    Her sentence here says "the highest scoring resume, including tailored
+ *    ones", which is that rule verbatim. Consent sends the file the ask
+ *    path would have marked " -- highest score, recommended".
+ *
+ *    That identity is the point, not a convenience: the label a
+ *    non-consenting user reads and the file a consenting user gets are the
+ *    SAME computation, so the option text cannot drift away from the
+ *    behaviour it describes. (`CLAUDE.md`, "Working With Nicole" rule 1 --
+ *    the costliest class of mistake on this project is a label whose
+ *    plain-English reading differs from what the code does.)
+ *
+ * 2. THE DISPLAY ORDER IS NOT THE ANSWER, and the ticket flagged this as
+ *    the thing most likely to go wrong. The tailored file displays FIRST
+ *    whatever it scores (see the call site above), on purpose. A consenting
+ *    user does not get "the first one in the list"; they get the highest
+ *    score. Those two deliberately differ, and only one of them is a claim
+ *    about which document is best.
+ *
+ * 3. AN UNSCORED TAILORED FILE DOES NOT WIN, so a consenting user whose
+ *    highest MEASURED score is a plain resume gets that plain resume. This
+ *    is not a new decision: `recommendedOptionValue`'s rule 1 is that a
+ *    null score is not a candidate at all, recorded on `0c08b43` as a named
+ *    requirement. Her sentence asks for "the highest scoring resume", and a
+ *    file with no recorded score is not a higher-scoring one -- it is a
+ *    file nothing has measured. Reading it as a winner would mean inventing
+ *    a score for it, which is exactly what this module's projection
+ *    labelling exists to avoid.
+ *
+ * 4. NO SCORES AT ALL MEANS ASK, and this is the case that matters most for
+ *    real data rather than least. When nothing on offer carries a score,
+ *    `recommendedOptionValue` returns null -- there is no highest-scoring
+ *    resume, so her sentence names no file, and the honest thing to do with
+ *    a consent given to "upload the highest scoring resume" is to notice
+ *    that there is not one and ask. Four of Nicole's own six tailored
+ *    resumes had no stored score, so this is the state a consenting user
+ *    can really be in. The alternative -- picking whichever option happened
+ *    to be built first -- would be the silent substitution Nicole ruled out
+ *    on `a98738f`, dressed up as a recommendation.
+ *
+ * WHY THE FILE IS RESOLVED THROUGH `answeredResumeChoice`. The recommended
+ * value is a string in the same namespace as a stored answer (a bare
+ * `resumes.id`, or a `tailored:`-prefixed `tailored_resumes.id`), so the
+ * function that already turns such a string into a file is reused rather
+ * than re-implemented. That is not only less code: it makes it structurally
+ * impossible for the consent path to produce a file identity the answered
+ * path could not, including the prefix-routing that keeps the two id spaces
+ * apart.
+ *
+ * ITS NULL IS UNREACHABLE HERE AND IS STILL HANDLED. `recommended` always
+ * names one of the options built from these same `resumes`/`tailored` rows,
+ * so the lookup cannot miss. It is written as a fallback to the ASK rather
+ * than as a non-null assertion because the failure direction matters: a
+ * future bug that breaks that invariant should cost a user one pause, not
+ * attach a file nobody chose.
+ *
+ * WHAT THIS FUNCTION IS NOT. It is not a gate on ATTACHING a resume --
+ * `resumeUploadConsent` is that, and fields/plan.ts owns it (§4.1's row).
+ * A user who grants this consent but not the upload consent gets a plan
+ * that attaches nothing, unchanged; it just no longer asks WHICH file --
+ * a required file control still becomes an `ask` on
+ * `resume_consent_withheld` there, so such a user can still be paused about
+ * the resume, just not about choosing between them. And it is not an ordering, a
+ * ranking or a per-application preference: Nicole named that as the
+ * complexity trap in the same breath as the design and excluded it.
+ */
+function consentedChoice(inputs: {
+  /** The options as the user would READ them, if this ends up an ask. */
+  displayOrder: readonly RankableOption[];
+  /** `recommendedOptionValue`'s verdict over the RANKING order. */
+  recommended: string | null;
+  resumes: readonly { id: string; fileName: string; contentType: string }[];
+  tailored: { id: string; fileName: string; contentType: string } | null;
+  consent: boolean;
+}): ResumeChoice {
+  const { displayOrder, recommended, resumes, tailored, consent } = inputs;
+  if (consent && recommended !== null) {
+    const picked = answeredResumeChoice({ resumes, tailored, priorAnswer: recommended });
+    if (picked !== null) return { kind: "chosen", resume: picked };
+  }
+  return askWith(displayOrder, recommended);
 }
 
 function askWith(

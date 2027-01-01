@@ -328,6 +328,7 @@ const APPLICATION_PREFERENCES_PARSERS = {
   aiToolsUsed: nameList,
   howDidYouHearAboutUs: optionalText(MAX_LONG_TEXT_LENGTH),
   resumeUploadConsent: requiredBoolean,
+  resumeChoiceConsent: requiredBoolean,
   submissionMode,
 } satisfies { [K in keyof ApplicationPreferences]: Parser<ApplicationPreferences[K]> };
 
@@ -373,6 +374,10 @@ export const DEFAULT_APPLICATION_PREFERENCES: ApplicationPreferences = {
   aiToolsUsed: [],
   howDidYouHearAboutUs: null,
   resumeUploadConsent: false,
+  // ASK, for a user who has never saved. Ticket 17cb833 pins this
+  // direction: not consenting is both the safe answer and exactly
+  // today's behaviour, so an existing user keeps what they had.
+  resumeChoiceConsent: false,
   submissionMode: "prep_only",
 };
 
