@@ -761,6 +761,21 @@ function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBot
       // comparison.
       const text = answer.trim().replace(/\r\n?/g, "\n");
       if (text === "") return null;
+      // A SINGLE-LINE CONTROL CANNOT HOLD A PARAGRAPH BREAK (review fix,
+      // ticket 5911aec FINDING 1b). `isMultilineTextControl` now draws a
+      // textarea ONLY for a real `<textarea>` control, so a non-textarea
+      // control here is, by construction, single-line -- but a stored
+      // answer can still carry a `\n` two different ways: the control's
+      // own shape narrowed since the answer was typed (the card answered a
+      // textarea, the employer's re-rendered form now offers a plain
+      // `<input>` under the same label), or the API was called directly,
+      // bypassing the card entirely. Either way, filling it would DOM-strip
+      // the newline on a real `<input>` and fail `readBack`'s
+      // character-for-character comparison against what was typed -- so
+      // this asks again, the same posture as the `maxLength` refusal
+      // immediately below: the control cannot carry it, so it does not get
+      // part of it.
+      if (control.kind !== "textarea" && text.includes("\n")) return null;
       // A BOX THAT CANNOT HOLD THE WHOLE ANSWER DOES NOT GET PART OF IT
       // (ticket 0550509). Reachable at all only now that a long answer can
       // be transcribed: an essay box carrying a `maxlength` the user's text

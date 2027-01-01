@@ -1336,11 +1336,23 @@ function QuestionField({
     id: testIdBase,
     "data-testid": testIdBase,
     value: textValue,
-    // A NATIVE maxLength where the employer's control has one: the box
-    // itself then refuses the keystroke that would make this answer the
-    // one 0550509 silently sends back unfilled, rather than only telling
-    // the user about the limit after she has already typed past it.
-    maxLength: maxLength ?? undefined,
+    // NO native `maxLength` HERE (review fix, ticket 5911aec FINDING 2).
+    // The comment this replaced said the box "refuses the keystroke" --
+    // true for typing, false for paste, and an essay arrives by paste.
+    // Every browser TRUNCATES pasted content to fit a native `maxLength`,
+    // silently, and the counter below would then read a reassuring
+    // "2000 / 2000 characters" over an answer that already lost its
+    // ending. That is exactly what 0550509 refused in the comment three
+    // lines above the code it edited in `fields/plan.ts`: "A BOX THAT
+    // CANNOT HOLD THE WHOLE ANSWER DOES NOT GET PART OF IT ... the user
+    // is then told the real question on the card and can shorten it
+    // themselves -- which is the only party allowed to decide which of
+    // their sentences to drop." A native attribute hands that decision to
+    // the browser instead, which drops the end -- and makes the
+    // server-side refusal unreachable from this card. So: no native cap.
+    // The counter and the over-limit state below are what is left to
+    // carry the limit, and under this fix they become the ONLY signal she
+    // gets before the server refuses to fill an over-length answer.
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
       onChange(event.target.value),
   };
@@ -1365,22 +1377,29 @@ function QuestionField({
             className={INPUT_CLASS}
           />
         )}
-        {maxLength !== null ? (
-          // THE ONE THING 0550509's REFUSAL MADE SILENT FROM HER SIDE: an
-          // answer longer than this is not filled and the question comes
-          // back, with nothing on screen before now to explain why.
-          <span
-            data-testid={`${testIdBase}-char-count`}
-            className={
-              textValue.length > maxLength
-                ? "text-xs text-destructive"
-                : "text-xs text-muted-foreground"
-            }
-          >
-            {textValue.length} / {maxLength} characters
-          </span>
-        ) : null}
       </label>
+      {maxLength !== null ? (
+        // THE ONE THING 0550509's REFUSAL MADE SILENT FROM HER SIDE: an
+        // answer longer than this is not filled and the question comes
+        // back, with nothing on screen before now to explain why.
+        //
+        // OUTSIDE THE `<label>` (review fix, ticket 5911aec): a `<span>`
+        // inside a `<label>` becomes part of the control's accessible
+        // name, so this counter used to make the name read
+        // "<question text> 0 / 300 characters" and mutate it on every
+        // keystroke. Moved below the label so the accessible name is just
+        // the question.
+        <span
+          data-testid={`${testIdBase}-char-count`}
+          className={
+            textValue.length > maxLength
+              ? "text-xs text-destructive"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {textValue.length} / {maxLength} characters
+        </span>
+      ) : null}
     </div>
   );
 }

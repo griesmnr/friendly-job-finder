@@ -102,6 +102,12 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   });
 }
 
+// DESTRUCTIVE, noted here because it is easy to miss reading the `up` side
+// alone: `dropColumns` below discards every row's stored `max_length` and
+// `multiline` value, not just the columns' definitions. There is no
+// corresponding re-derivation on the way back up -- the same "no backfill"
+// reasoning above applies in reverse -- so rolling back and forward again
+// loses any `max_length`/`multiline` a row picked up while down.
 export async function down(pgm: MigrationBuilder): Promise<void> {
   pgm.dropConstraint(QUESTIONS, MULTILINE_CHECK);
   pgm.dropConstraint(QUESTIONS, MAX_LENGTH_CHECK);

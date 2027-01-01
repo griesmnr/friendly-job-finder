@@ -714,22 +714,29 @@ export function isOwnWordsControl(control: InventoryControl): boolean {
 
 /**
  * Should the pause card render this free-text control as a multi-line box
- * (ticket 5911aec)? Two STRUCTURAL limbs only -- the control's own tag and
- * its own `maxlength` -- deliberately not the third and fourth limbs
- * `isOwnWordsControl` above uses (the label-length heuristic and the
- * `OWN_WORDS_PHRASES` match): 5911aec is explicit that sizing the box must
- * never be a guess from the label, only from attributes the employer's own
- * markup carries. The two functions therefore agree whenever a `textarea`
- * or a large `maxlength` is present, and can disagree on a control own-
- * words flags by label alone (a short box with a long or own-words-ish
- * label) -- that disagreement is intentional: such a box genuinely holds a
- * short answer and a textarea there would be the "every question becomes
- * an essay box" failure 5911aec's acceptance criteria forbid.
+ * (ticket 5911aec)? ONE structural limb -- the control's own tag, nothing
+ * else.
+ *
+ * CORRECTED BY REVIEW (`opus`, 2027-01-01, ticket 5911aec FINDING 1): this
+ * used to also flag a single-line `<input>` whose `maxLength` exceeds
+ * `MAX_NON_ESSAY_TEXT_MAXLENGTH`, on the theory that a long `maxlength` on
+ * a short-looking box implies the employer meant it to hold prose. That
+ * theory is irrelevant to what this function answers: a single-line
+ * `<input>` CANNOT HOLD A PARAGRAPH BREAK, no matter how large its
+ * `maxlength` is. Measured in jsdom: the same two-paragraph string reads
+ * back with its interior newlines intact from a `<textarea>` and with them
+ * STRIPPED from an `<input>`. So a textarea drawn over that control was a
+ * lie about what would be submitted (the ticket's own OUT clause): she
+ * would type two paragraphs, the length check would pass, `applyValue`
+ * would fill the `<input>`, the DOM would silently strip the breaks, and
+ * `readBack`'s character-for-character comparison would then fail the
+ * job. `isOwnWordsControl` above is UNCHANGED and still uses the
+ * `maxLength` limb -- that function decides whether a control may ever be
+ * answered at all, which a large `maxlength` still bears on; this function
+ * only decides how the box is DRAWN, which it does not.
  */
 export function isMultilineTextControl(control: InventoryControl): boolean {
-  if (!isFreeTextControl(control)) return false;
-  if (control.kind === "textarea") return true;
-  return (control.maxLength ?? 0) > MAX_NON_ESSAY_TEXT_MAXLENGTH;
+  return isFreeTextControl(control) && control.kind === "textarea";
 }
 
 /**
