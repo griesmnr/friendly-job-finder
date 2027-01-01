@@ -26,6 +26,7 @@ import type {
   PriorQuestionAnswer,
   StructuralClaim,
 } from "../src/applybot/fields/types.js";
+import { isOwnWordsControl } from "../src/applybot/fields/vocabulary.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot's fill plan (ticket 1a7b0e8, child 2 of
@@ -3172,6 +3173,14 @@ describe("551ddf0: a never-answer refusal still re-asks, answered or not", () =>
   // would re-offer a box, accept a tick, and put ApplyBot's name on an
   // attestation it is not allowed to make (ticket 439cdbb, which is why the
   // dashboard renders one as a notice rather than an answer box).
+  //
+  // ONE REASON LEFT THIS TABLE ON 2026-12-31 and it did so by Nicole's
+  // decision, not by a cleanup: `never_own_words` is consumable now, because
+  // carrying the user's own typed sentence into the box is TRANSCRIPTION and
+  // the refusal is about AUTHORSHIP (ticket 0550509 -- its own describe block
+  // below holds that behaviour and the four cases where own-words still
+  // refuses). Every other reason here is unchanged and the table still names
+  // them.
   const refusals: ReadonlyArray<[string, InventoryControl, unknown]> = [
     [
       "never_attestation",
@@ -3182,16 +3191,6 @@ describe("551ddf0: a never-answer refusal still re-asks, answered or not", () =>
         visibleLabel: "I certify that the information provided is accurate",
       }),
       "Yes",
-    ],
-    [
-      "never_own_words",
-      ctrl({
-        controlId: "essay",
-        kind: "textarea",
-        required: true,
-        visibleLabel: "Why do you want to work here?",
-      }),
-      "an invented essay",
     ],
     [
       "never_bot_check",
@@ -3246,16 +3245,392 @@ describe("551ddf0: a never-answer refusal still re-asks, answered or not", () =>
     expect(plan.entries.filter((candidate) => candidate.action === "fill")).toEqual([]);
   });
 
-  it("refuses EVERY never-answer reason, so widening the set cannot quietly open one", () => {
-    // The table above names six of the eight by hand. This asserts the two it
-    // does not reach are still unreachable: a reason in NEVER_ANSWER_REASONS
-    // may never appear on a `fill` entry, whatever is stored.
+  it("refuses every never-answer reason BUT never_own_words, so widening cannot quietly open one", () => {
+    // The table above names five of the eight by hand. This asserts the ones
+    // it does not reach are still unreachable: a reason in
+    // NEVER_ANSWER_REASONS may never appear on a `fill` entry, whatever is
+    // stored -- with `never_own_words` the single, decided exception, which
+    // is why the table no longer carries its row and this sentence names it.
     for (const [, control, answer] of refusals) {
       const plan = planFor([control], { priorAnswers: [answered(control.visibleLabel, answer)] });
       for (const candidate of plan.entries) {
         expect(candidate.action, control.controlId).not.toBe("fill");
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ticket 0550509: TRANSCRIPTION, NOT AUTHORSHIP.
+//
+// Nicole decided this on 2026-12-31 from three options each stating what it
+// does. Hers, in the option's own words: "Transcribe what you typed" --
+// ApplyBot fills a long-answer box with the exact text the user typed on the
+// card. "It still never writes prose itself: the refusal becomes 'ApplyBot
+// doesn't author an essay' rather than 'ApplyBot won't touch a big box.'"
+//
+// Why it was blocking rather than annoying: `isOwnWordsControl` is true for
+// EVERY textarea whatever its wording, and `fill` pauses on ANY outstanding
+// ask before it types anything into the page -- so one unanswerable own-words
+// control meant nothing was filled and nothing was submitted, for any form
+// carrying a long-answer box, however mundane.
+//
+// PRIVACY: every question and answer below is invented. The real ones are a
+// real person's motivation essay.
+// ---------------------------------------------------------------------------
+
+/** An own-words control for each of the four signals `isOwnWordsControl` reads. */
+const OWN_WORDS_LABEL = "A long-answer question only this employer asks";
+const LONG_LABEL = `${"An invented question long enough to read as an essay prompt ".repeat(3)}?`;
+
+describe("0550509: a long-answer box is filled with the EXACT text the user typed", () => {
+  it("THE WHOLE TICKET: an own-words textarea answered once is filled, not asked a fifth time", () => {
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    // The first plan asks, with the refusal's own reason -- unchanged.
+    const first = planFor([control]);
+    expect(entry(first, "essay")).toMatchObject({ action: "ask", reason: "never_own_words" });
+
+    // The user types. The next plan transcribes it, byte for byte.
+    const typed = "An invented sentence the user wrote about an invented company.";
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, typed)] }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: typed });
+    expect(filled.derivation).toBe("user_answer");
+    expect(filled.preferenceKey).toBeNull();
+    // And the form has nothing left outstanding, which is the only state in
+    // which `fill` types anything at all.
+    expect(
+      planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, typed)] }).questions,
+    ).toEqual([]);
+  });
+
+  it("transcribes whichever of the FOUR own-words signals classified the control", () => {
+    // `isOwnWordsControl` returns true four different ways, and she chose
+    // transcription precisely so that no judgement call separates them. A row
+    // here per signal, so a change that unblocks only the textarea shape is a
+    // visible failure rather than a silent partial fix.
+    const typed = "An invented answer.";
+    const byShape = ctrl({
+      controlId: "shape",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const byMaxLength = ctrl({
+      controlId: "maxlen",
+      kind: "text",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+      maxLength: 5000,
+    });
+    const byLabelLength = ctrl({
+      controlId: "longlabel",
+      kind: "text",
+      required: true,
+      visibleLabel: LONG_LABEL,
+    });
+    // The phrase signal on a PLAIN TEXT INPUT -- her own question looped
+    // twice over, once as a textarea and once by phrase, and this is the
+    // second of the two.
+    const byPhrase = ctrl({
+      controlId: "phrase",
+      kind: "text",
+      required: true,
+      visibleLabel: "Why are you interested in this role at an invented company?",
+    });
+    for (const control of [byShape, byMaxLength, byLabelLength, byPhrase]) {
+      expect(entry(planFor([control]), control.controlId), control.controlId).toMatchObject({
+        action: "ask",
+        reason: "never_own_words",
+      });
+      const filled = onlyFill(
+        planFor([control], { priorAnswers: [answered(control.visibleLabel, typed)] }),
+      );
+      expect(filled.value, control.controlId).toEqual({ kind: "text", text: typed });
+      expect(filled.derivation, control.controlId).toBe("user_answer");
+    }
+  });
+
+  it("fills a MUNDANE long box too, which is why this was blocking and not cosmetic", () => {
+    // The `551ddf0` reviewer's measured case: a textarea labelled "Additional
+    // information" matches no phrase, is about no company, and still returned
+    // forever. Nothing about the essay was special; the SHAPE was the signal.
+    const control = ctrl({
+      controlId: "extra",
+      kind: "textarea",
+      required: false,
+      visibleLabel: "Additional information",
+    });
+    const filled = onlyFill(
+      planFor([control], {
+        priorAnswers: [answered("Additional information", "Nothing further.")],
+      }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: "Nothing further." });
+  });
+
+  it("carries the text VERBATIM: no summarising, no reflowing, no trailing punctuation", () => {
+    // TRANSCRIPTION means the string the user typed and no other string. The
+    // one normalisation is the surrounding whitespace `textFill` also trims,
+    // so an interior newline or double space -- a paragraph break in an essay
+    // -- survives exactly.
+    const typed = "First invented paragraph.\n\nSecond invented paragraph,  spaced oddly.";
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, `  ${typed}\n`)] }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: typed });
+  });
+
+  it("still ASKS when nothing is stored -- the refusal is intact where it does its job", () => {
+    // ApplyBot does not author. With no answer there is nothing to transcribe
+    // and the only honest outcome is the question, on every plan, forever.
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    for (const priorAnswers of [
+      [],
+      // An answer to a DIFFERENT question on the same job is not an answer to
+      // this one, and a stale label is not a handle (551ddf0's matching rule,
+      // which this ticket reuses unchanged).
+      [answered("A different invented question", "An invented answer.")],
+      [answered(`${OWN_WORDS_LABEL} (revised)`, "An invented answer.")],
+    ]) {
+      const plan = planFor([control], { priorAnswers });
+      expect(entry(plan, "essay")).toMatchObject({ action: "ask", reason: "never_own_words" });
+      expect(filledValues(plan)).toEqual([]);
+    }
+  });
+
+  it("will not SYNTHESISE prose: no preference, claim or mapping can produce own-words text", () => {
+    // THE AUTHORSHIP HALF, pinned from the one direction that could go wrong.
+    // Every input that is not the user's typed answer is offered at once --
+    // both readers agreeing on a free-text preference key, a stored value for
+    // it, and layer 4 naming it -- and the box still asks. The only string
+    // that ever reaches an own-words control is one the user typed.
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const plan = planFor([control], {
+      preferences: { howDidYouHearAboutUs: "An invented referral story" },
+      forceClaims: [
+        { controlId: "essay", preferenceKey: "howDidYouHearAboutUs", polarity: "direct" },
+      ],
+    });
+    expect(entry(plan, "essay")).toMatchObject({ action: "ask", reason: "never_own_words" });
+    expect(filledValues(plan)).toEqual([]);
+    // And with the user's answer present, what gets filled is the user's
+    // answer -- not the stored preference the rules could have reached for.
+    const filled = onlyFill(
+      planFor([control], {
+        preferences: { howDidYouHearAboutUs: "An invented referral story" },
+        forceClaims: [
+          { controlId: "essay", preferenceKey: "howDidYouHearAboutUs", polarity: "direct" },
+        ],
+        priorAnswers: [answered(OWN_WORDS_LABEL, "What the user actually typed.")],
+      }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: "What the user actually typed." });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
+  it("takes only a STRING: an array or a non-string stored against the label asks again", () => {
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    for (const answer of [["An invented answer."], 42, true, null, { text: "x" }, "   "]) {
+      const plan = planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, answer)] });
+      expect(entry(plan, "essay").action, JSON.stringify(answer)).toBe("ask");
+    }
+  });
+
+  it("a box that cannot HOLD the whole answer asks again rather than typing part of it", () => {
+    // Reachable only now that a long answer can be transcribed. A box with a
+    // `maxlength` the answer exceeds has two bad outcomes if filled anyway --
+    // a truncated essay submitted under the user's name, or a read-back
+    // mismatch that fails the job -- so it degrades the way every other
+    // unplaceable answer does: it asks.
+    const tight = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+      maxLength: 20,
+    });
+    expect(
+      entry(
+        planFor([tight], { priorAnswers: [answered(OWN_WORDS_LABEL, "x".repeat(21))] }),
+        "essay",
+      ).action,
+    ).toBe("ask");
+    // Exactly at the limit still fills: the guard is "cannot hold it", not
+    // "is nearly full".
+    expect(
+      onlyFill(planFor([tight], { priorAnswers: [answered(OWN_WORDS_LABEL, "x".repeat(20))] }))
+        .value,
+    ).toEqual({ kind: "text", text: "x".repeat(20) });
+  });
+});
+
+describe("0550509: an own-words control refused on ANOTHER ground stays refused", () => {
+  // THE LOAD-BEARING GUARD, and the reason it is needed is an ordering
+  // accident: `decideControl` runs `isOwnWordsControl` BEFORE the attestation
+  // rule, the bundled-consent rule and the §4.1 row that produces
+  // `never_disclose_floor`. So a TEXTAREA attestation is reported as
+  // `never_own_words` and never reaches the attestation check at all. While
+  // both reasons refused that was harmless. Making own-words consumable turns
+  // it into a hole, and these are the cases that must not open.
+  //
+  // NEVER-ATTEST IS SETTLED (Nicole, 2026-12-10, confirmed again 2026-12-31 on
+  // ticket a4fd1a7). Transcription is not an exception to it: an attestation is
+  // a legal statement about a person, not a sentence they were asked to write.
+
+  it("THE MOST IMPORTANT TEST IN THIS TICKET: a textarea ATTESTATION never becomes fillable", () => {
+    const attestations = [
+      "I certify that everything written above is accurate and complete",
+      "I acknowledge that I have read the privacy notice of an invented company",
+      "I agree to the terms of an invented company, under penalty of perjury",
+    ];
+    for (const label of attestations) {
+      const control = ctrl({
+        controlId: "att",
+        kind: "textarea",
+        required: true,
+        visibleLabel: label,
+      });
+      // It is an own-words control (a textarea always is), so without the
+      // guard it would be exactly the case the ticket just opened.
+      expect(isOwnWordsControl(control), label).toBe(true);
+      const plan = planFor([control], {
+        priorAnswers: [answered(label, "I certify. -- the user")],
+      });
+      expect(entry(plan, "att").action, label).toBe("ask");
+      expect(filledValues(plan), label).toEqual([]);
+    }
+  });
+
+  it("an OPTIONAL textarea attestation with a stored answer is not transcribed either (fable review, reachability via 0550509+d27018f)", () => {
+    // Every test above makes the control `required: true`, so a guard
+    // that only ran for required controls would pass all of them and
+    // still be wrong. The guard must be required-independent: it is a
+    // re-decision of the REFUSAL, not a promotion to `ask`/`skip`, and
+    // those two things happen at different points in this file (the
+    // guard runs inside `consumePriorAnswer`, well before `toEntry`'s
+    // required/optional split).
+    //
+    // Low reachability TODAY, recorded so it is not re-litigated: an
+    // optional never-answer control ordinarily resolves to
+    // `skip reason=never_answered` with no question ever stored, so a
+    // stored answer against this exact label requires `required` to have
+    // flipped between rounds. `d27018f` (saving answers across
+    // applications) widens that window -- this test is what keeps the
+    // guard honest once it does.
+    const label = "I certify that everything written above is accurate and complete";
+    const control = ctrl({
+      controlId: "att-optional",
+      kind: "textarea",
+      required: false,
+      visibleLabel: label,
+    });
+    const plan = planFor([control], {
+      priorAnswers: [answered(label, "I certify. -- the user")],
+    });
+    expect(entry(plan, "att-optional").action).not.toBe("fill");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("an attestation in a LONG-LABEL text input is refused too, not only in a textarea", () => {
+    // The same hole through a different own-words signal: a plain `text`
+    // input whose label is over the essay-length bound.
+    const label =
+      "I certify that every answer given on this invented application form is accurate and complete, and I understand that an invented company may verify it";
+    const control = ctrl({ controlId: "att", kind: "text", required: true, visibleLabel: label });
+    expect(isOwnWordsControl(control)).toBe(true);
+    const plan = planFor([control], { priorAnswers: [answered(label, "I certify. -- the user")] });
+    expect(entry(plan, "att").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("a BUNDLED CONSENT phrased as a long box stays refused", () => {
+    const label = "I consent to a background check and to a drug screen by an invented company";
+    const control = ctrl({
+      controlId: "bundle",
+      kind: "textarea",
+      required: true,
+      visibleLabel: label,
+    });
+    const plan = planFor([control], {
+      preferences: { backgroundCheckConsent: true },
+      forceClaims: [
+        { controlId: "bundle", preferenceKey: "backgroundCheckConsent", polarity: "direct" },
+      ],
+      priorAnswers: [answered(label, "I consent. -- the user")],
+    });
+    expect(entry(plan, "bundle").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("the SALARY FLOOR stays refused: a walk-away number is not a sentence you were asked to write", () => {
+    // Never-answer item 6. The floor is a negotiating position the user set
+    // as the point at which they walk away, not an answer to this form, and
+    // the §4.1 row that refuses it sits after the own-words check.
+    const label =
+      "Tell us about your compensation expectations for this invented role, in as much detail as you like";
+    const control = ctrl({
+      controlId: "floor",
+      kind: "textarea",
+      required: true,
+      visibleLabel: label,
+    });
+    const plan = planFor([control], {
+      preferences: { minAnnualSalaryUsd: 123_456 },
+      forceClaims: [
+        { controlId: "floor", preferenceKey: "minAnnualSalaryUsd", polarity: "direct" },
+      ],
+      priorAnswers: [answered(label, "An invented number the user typed")],
+    });
+    expect(entry(plan, "floor").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("the guard is a RE-DECISION, not a list: a mundane own-words box beside a refused one still fills", () => {
+    // The guard must not be a switch that turns transcription off for the
+    // form. One textarea is an attestation and stays refused; the one next to
+    // it is ordinary and is transcribed, on the same plan.
+    const attestation = "I certify that everything above is accurate and complete";
+    const controls = [
+      ctrl({ controlId: "att", kind: "textarea", required: true, visibleLabel: attestation }),
+      ctrl({ controlId: "essay", kind: "textarea", required: true, visibleLabel: OWN_WORDS_LABEL }),
+    ];
+    const plan = planFor(controls, {
+      priorAnswers: [
+        answered(attestation, "I certify. -- the user"),
+        answered(OWN_WORDS_LABEL, "An invented answer."),
+      ],
+    });
+    expect(entry(plan, "att").action).toBe("ask");
+    expect(entry(plan, "essay")).toMatchObject({ action: "fill", derivation: "user_answer" });
+    expect(filledValues(plan)).toEqual(["An invented answer."]);
   });
 });
 

@@ -347,10 +347,17 @@ export function buildFillPlan(input: FillPlanInput): ApplyBotFillPlan {
     // Last, and deliberately last. `decideControl` above has already run
     // every never-answer rule, every agreement rule and the whole §4.1
     // table; this only ever turns an `unanswered` into a `fill`, and only
-    // for a reason that is not a refusal. It cannot reach a control the
-    // rules filled (there is nothing to ask, so nothing was ever asked) and
-    // it cannot reach one they refused (see `consumePriorAnswer`).
-    const outcome = consumePriorAnswer(control, decided, priorAnswers);
+    // for a reason that is not a refusal -- with the single exception
+    // ticket 0550509 added, `never_own_words`, which is TRANSCRIPTION and
+    // not authorship (see `consumePriorAnswer`). It cannot reach a control
+    // the rules filled (there is nothing to ask, so nothing was ever
+    // asked).
+    const outcome = consumePriorAnswer(control, decided, priorAnswers, {
+      claim,
+      mapping,
+      hasSemanticReading: semantic !== null,
+      input,
+    });
 
     const entry = toEntry(control, outcome);
     entries.push(entry);
@@ -451,14 +458,53 @@ function priorAnswersByLabel(input: FillPlanInput): ReadonlyMap<string, unknown>
  * that the two readers could not. That is a deliberate inclusion, not an
  * oversight -- the whole point of a pause is that the human is the better
  * reader.
+ *
+ * TICKET 0550509 ADDS EXACTLY ONE EXCEPTION TO THAT PARAGRAPH:
+ * `never_own_words`. Nicole decided it on 2026-12-31, choosing between
+ * three options each stating what it does, and the option she chose is
+ * "transcribe what you typed" -- ApplyBot fills a long-answer box with the
+ * EXACT TEXT THE USER TYPED ON THE CARD. Her words for what the refusal
+ * becomes: *"ApplyBot doesn't author an essay"* rather than *"ApplyBot
+ * won't touch a big box."*
+ *
+ * **TRANSCRIPTION, NOT AUTHORSHIP, AND THE DIFFERENCE IS THE WHOLE
+ * DECISION.** Never-answer item 1 forbids ApplyBot AUTHORING prose -- the
+ * harm is a model inventing a person's motivation and submitting it under
+ * their name. Carrying a sentence the user typed themselves, verbatim, into
+ * the box they were shown it next to is a different act. So the refusal is
+ * unchanged where it is doing its job: `answeredFillValue` below only ever
+ * returns a string the user supplied, this file has no code path from a
+ * model's reply to a form value (property 1 at the top of this file), and
+ * an own-words control with NO stored answer still asks, forever, exactly
+ * as before.
+ *
+ * WHY IT MATTERED ENOUGH TO CHANGE. `isOwnWordsControl` is true for EVERY
+ * textarea regardless of wording, and `fill` pauses on ANY outstanding ask
+ * before it types anything into the page. So one unanswerable own-words
+ * control meant nothing on the form got filled and nothing got submitted --
+ * a user could never finish an application carrying a long-answer box, no
+ * matter how mundane the box or how many times they answered it. Measured
+ * on a real posting on 2026-12-31: after 551ddf0 landed, five of six
+ * questions filled from the user's answers and the sixth came back a fourth
+ * time with `reason: never_own_words`.
+ *
+ * `isOwnWordsControl` AND `OWN_WORDS_PHRASES` ARE DELIBERATELY UNTOUCHED.
+ * The option she did NOT choose was narrowing the rule so a box's SHAPE
+ * stops being the signal; keeping the classification as broad as it is means
+ * no judgement call about which textareas are essays has to be made
+ * anywhere.
  */
 function consumePriorAnswer(
   control: InventoryControl,
   outcome: Outcome,
   priorAnswers: ReadonlyMap<string, unknown>,
+  context: ControlDecisionContext,
 ): Outcome {
   if (outcome.kind !== "unanswered") return outcome;
-  if (isNeverAnswerReason(outcome.askReason)) return outcome;
+  if (isNeverAnswerReason(outcome.askReason)) {
+    if (outcome.askReason !== "never_own_words") return outcome;
+    if (ownWordsHidesAnotherRefusal(control, context)) return outcome;
+  }
   const label = control.visibleLabel.trim();
   if (!priorAnswers.has(label)) return outcome;
   const value = answeredFillValue(control, priorAnswers.get(label));
@@ -480,6 +526,75 @@ function consumePriorAnswer(
     // `"user_answer"` is the record of that.
     polarity: outcome.polarity ?? "direct",
   };
+}
+
+/**
+ * Everything `decideControl` was given about this control, so a decision
+ * can be re-asked for with one rule suppressed. Ticket 0550509's only
+ * caller; `buildFillPlan` already holds all four.
+ */
+interface ControlDecisionContext {
+  claim: StructuralClaim | null;
+  mapping: FieldMapping | null;
+  hasSemanticReading: boolean;
+  input: FillPlanInput;
+}
+
+/**
+ * TICKET 0550509'S LOAD-BEARING GUARD: is this own-words control ALSO
+ * refused on some other ground, which the own-words rule reached first?
+ *
+ * **THE HAZARD, AND IT IS AN ORDERING ACCIDENT RATHER THAN ANYTHING
+ * VISIBLE.** `decideControl` runs `isOwnWordsControl` BEFORE the attestation
+ * rule, the bundled-consent rule and the §4.1 table that produces
+ * `never_disclose_floor`. So a TEXTAREA whose label reads *"I certify that
+ * the information provided is accurate and complete"* is reported as
+ * `never_own_words` and never reaches the attestation check at all -- the
+ * refusal that actually applies to it is the one it never gets. Before this
+ * ticket that was harmless, because both reasons refuse. Making
+ * `never_own_words` consumable turns it into a hole: a stored answer against
+ * that label would have let ApplyBot tick an accuracy attestation.
+ *
+ * **NEVER-ATTEST IS SETTLED** (Nicole, 2026-12-10 and confirmed again
+ * 2026-12-31, ticket `a4fd1a7`): there is no "unless" clause, no escape
+ * hatch, and transcription is no exception -- an attestation is a legal
+ * statement about a person, not a sentence they are being asked to write.
+ * The same holds for the other two: a bundled consent is not the one consent
+ * ApplyBot may give, and never-answer item 6's salary floor is a negotiating
+ * position the user set as a walk-away number, not an answer they typed on a
+ * card.
+ *
+ * **SO THE GUARD IS A RE-DECISION, NOT A SECOND COPY OF THE RULES.** It asks
+ * `decideControl` the same question with own-words classification suppressed
+ * and reports whether what comes back is still a refusal. A duplicated list
+ * of "the refusals that come after own-words" would be a second statement of
+ * a fact that lives in `decideControl`'s ordering -- exactly the kind of
+ * sentence this codebase keeps finding has rotted -- whereas this one cannot
+ * drift: any refusal a future edit adds anywhere after the own-words check is
+ * respected here the day it lands, with no edit to this function.
+ * `decideControl` is pure (it reads its arguments and returns an outcome;
+ * nothing in this file mutates through it), so asking it twice is free of
+ * consequence beyond the answer.
+ *
+ * A re-decision that comes back `fill` is NOT a refusal and does not block
+ * transcription: it means the rules know a stored-preference answer for a
+ * control they were forbidden to fill, and the user has since typed one
+ * themselves against the label they were shown. Their own words win, which is
+ * the whole point of the pause.
+ */
+function ownWordsHidesAnotherRefusal(
+  control: InventoryControl,
+  context: ControlDecisionContext,
+): boolean {
+  const withoutOwnWords = decideControl(
+    control,
+    context.claim,
+    context.mapping,
+    context.hasSemanticReading,
+    context.input,
+    "ignore_own_words",
+  );
+  return withoutOwnWords.kind === "unanswered" && isNeverAnswerReason(withoutOwnWords.askReason);
 }
 
 /**
@@ -632,7 +747,20 @@ function answeredFillValue(control: InventoryControl, answer: unknown): ApplyBot
       // Trimmed, as `textFill` trims a stored string: whitespace is not an
       // answer, and leading whitespace is not part of one.
       const text = answer.trim();
-      return text === "" ? null : { kind: "text", text };
+      if (text === "") return null;
+      // A BOX THAT CANNOT HOLD THE WHOLE ANSWER DOES NOT GET PART OF IT
+      // (ticket 0550509). Reachable at all only now that a long answer can
+      // be transcribed: an essay box carrying a `maxlength` the user's text
+      // exceeds has exactly two bad outcomes if this fills anyway -- a
+      // truncated essay submitted under their name, or a read-back mismatch
+      // that fails the job (`submission/fill.ts`'s `readBack` compares the
+      // box against the string it typed, character for character). Both are
+      // worse than asking again, which is this path's standing answer to
+      // "the control cannot carry it". The user is then told the real
+      // question on the card and can shorten it themselves -- which is the
+      // only party allowed to decide which of their sentences to drop.
+      if (typeof control.maxLength === "number" && text.length > control.maxLength) return null;
+      return { kind: "text", text };
     }
   }
 }
@@ -782,6 +910,15 @@ function decideControl(
   mapping: FieldMapping | null,
   hasSemanticReading: boolean,
   input: FillPlanInput,
+  /**
+   * Ticket 0550509. `"ignore_own_words"` suppresses the own-words
+   * classification ONLY, so `ownWordsHidesAnotherRefusal` can find out what
+   * this control would have been refused for if the own-words rule had not
+   * reached it first. Never passed on the production path -- `buildFillPlan`
+   * always decides with the rule in force, and the suppressed decision is
+   * used as a predicate, never as a plan entry.
+   */
+  ownWords: "classify" | "ignore_own_words" = "classify",
 ): Outcome {
   // ---- The never-answer classes that depend on nothing but the control.
   // These run FIRST so that no mapping, from either layer, can route
@@ -802,7 +939,7 @@ function decideControl(
     // explicit rather than implied.
     return unanswered("never_untold_personal_data", "never_answered");
   }
-  if (isOwnWordsControl(control)) {
+  if (ownWords === "classify" && isOwnWordsControl(control)) {
     return unanswered("never_own_words", "never_answered");
   }
 

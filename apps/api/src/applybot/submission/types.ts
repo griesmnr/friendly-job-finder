@@ -528,12 +528,20 @@ export function questionDraftFor(question: ApplyBotQuestion): ApplyJobQuestionDr
     // jobs.ts's APPLY_JOB_QUESTION_KINDS.
     //
     // DELIBERATELY ONLY `never_attestation`, and that is a scope decision
-    // rather than a finding. Every reason in `fields/plan.ts`'s
-    // NEVER_ANSWER_REASONS re-fires on a re-plan the same way, so the
+    // rather than a finding. The other seven reasons in `fields/plan.ts`'s
+    // NEVER_ANSWER_REASONS re-fire on a re-plan unchanged, so for them the
     // futility is not attestation-specific -- but WHICH of them should stop
     // offering an answer box is a product call, and 439cdbb's is scoped to
-    // the one Nicole has seen. A later ticket widening this set changes
-    // this expression and nothing else.
+    // the one Nicole has seen.
+    //
+    // TICKET 0550509 IS THE ONE EXCEPTION: `never_own_words` re-fires
+    // UNLESS the user's own typed answer is available to transcribe, and
+    // even then only if re-deciding the control with own-words
+    // classification suppressed (`fields/plan.ts`'s
+    // `ownWordsHidesAnotherRefusal`) does not surface another refusal. So
+    // offering a `field` box for it is no longer always futile -- it is
+    // sometimes how the user's own words get in. A later ticket widening
+    // this set changes this expression and nothing else.
     kind: question.reason === "never_attestation" ? "attestation" : "field",
   };
   if (kindTakesOptions(controlKind) && question.options.length > 0) {
