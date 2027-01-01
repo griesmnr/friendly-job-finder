@@ -2342,6 +2342,40 @@ export interface ApplyBotPausedQuestionResponse {
    */
   attestation: boolean;
   /**
+   * Should the dashboard offer a "save this answer for future applications"
+   * checkbox beside this question? (Ticket `0974a0b`, child of Nicole's
+   * saved-answers decision `d27018f`.)
+   *
+   * `false` for an `attestation`, a `structural` question, or a `file`
+   * question ALWAYS, before anything else is even considered -- she scoped
+   * saving to general questions and excluded attestations explicitly, a
+   * structural pause has no question text of the form's own to classify,
+   * and a `file` question has no typed-or-chosen answer on this card at
+   * all for a save to attach to (apps/web's `QuestionField` renders it as
+   * a plain notice, with no draft state). Otherwise this is
+   * `classifyQuestionReuse`'s (apps/api's fields/reuse.ts, ticket
+   * `f4caf89`) own `reusableAcrossEmployers` field, never a comparison this
+   * type performs itself: that function returns three verdicts --
+   * `reusable`, `company_specific` and `undecided` -- and only the first
+   * offers the checkbox. `undecided` is a REAL third answer, not folded
+   * into either neighbour, precisely so a caller cannot accidentally offer
+   * the checkbox on it by writing `verdict !== "company_specific"`.
+   *
+   * NOT OFFERED BEATS OFFERED-UNCHECKED, in her own words: *"on company
+   * specific ones, we simply should not offer that save check mark."* An
+   * unchecked box still implies the answer could be saved and invites a
+   * careless click; absence says "this one is always yours." So `false`
+   * here means the dashboard renders NO checkbox at all beside this
+   * question, not a disabled or unchecked one.
+   *
+   * Computed server-side (apps/api's routes.ts,
+   * `offerSaveForFutureApplications`) in the one response mapper both read
+   * paths share -- the paused-jobs list and the answers route's echo --
+   * from the question's own text/control shape plus the employer name on
+   * the application this question came from, never re-derived by apps/web.
+   */
+  offerSaveForFutureApplications: boolean;
+  /**
    * The employer's own `maxlength` on this control, where one exists.
    * `null` for anything but a `text` question, and for a `text` question
    * with no attribute (ticket 5911aec). Shown to the user -- 0550509's
@@ -2418,6 +2452,24 @@ export interface ListApplyBotPausedJobsResponse {
 export interface ApplyBotAnswerInput {
   questionId: string;
   answer: string | string[];
+  /**
+   * Was the "save this answer for future applications" checkbox checked
+   * when this answer was submitted? (Ticket `0974a0b`.) Carried on the SAME
+   * write as `answer` -- Nicole's scope for this ticket is "submitted with
+   * the answer, so the flag and the text are one write" -- never a second
+   * round trip.
+   *
+   * `false` for a question whose `offerSaveForFutureApplications` was
+   * `false` (no checkbox was ever on screen to check), and otherwise the
+   * checkbox's own state at submit time -- `true` on the untouched default
+   * path, since the control renders checked.
+   *
+   * CARRIED TO THE SERVER AND NO FURTHER BY THIS TICKET. Persisting it and
+   * reusing it on a later application is `6aff263`'s scope, its sibling
+   * under `d27018f`; this field exists so that work has something to read
+   * once it lands, without a second API change.
+   */
+  saveForFutureApplications: boolean;
 }
 
 export interface ApplyBotAnswerQuestionsRequest {

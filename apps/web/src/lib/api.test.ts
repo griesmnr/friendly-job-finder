@@ -1258,20 +1258,24 @@ describe("answerApplyBotJobQuestions", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await answerApplyBotJobQuestions("job-1", [{ questionId: "q-1", answer: "five years" }]);
+    await answerApplyBotJobQuestions("job-1", [
+      { questionId: "q-1", answer: "five years", saveForFutureApplications: true },
+    ]);
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/api/applybot/jobs/job-1/answers");
     expect(init.method).toBe("POST");
     expect(JSON.parse(init.body as string)).toEqual({
-      answers: [{ questionId: "q-1", answer: "five years" }],
+      answers: [{ questionId: "q-1", answer: "five years", saveForFutureApplications: true }],
     });
   });
 
   it("returns a failure result on a non-2xx response", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 404 })));
     await expect(
-      answerApplyBotJobQuestions("job-1", [{ questionId: "q-1", answer: "x" }]),
+      answerApplyBotJobQuestions("job-1", [
+        { questionId: "q-1", answer: "x", saveForFutureApplications: false },
+      ]),
     ).resolves.toEqual({ ok: false, status: 404 });
   });
 });

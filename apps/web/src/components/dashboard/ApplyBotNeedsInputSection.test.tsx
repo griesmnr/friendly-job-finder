@@ -96,6 +96,12 @@ function makeQuestion(
     // pre-existing fixture in this file keeps describing exactly what it
     // described before, and only a test that opts in gets the notice.
     attestation: false,
+    // Ticket 0974a0b -- same posture again: the DEFAULT is "no checkbox",
+    // so every pre-existing fixture in this file keeps rendering exactly
+    // what it rendered before this ticket, and only a test that opts in
+    // (by overriding this to `true`) exercises the save-for-future
+    // checkbox at all.
+    offerSaveForFutureApplications: false,
     // Ticket 5911aec -- same posture: the default is "an ordinary short
     // field", so every pre-existing fixture keeps rendering a single-line
     // input until a test opts into a limit or a textarea.
@@ -729,7 +735,7 @@ describe("ApplyBotNeedsInputSection", () => {
 
     await waitFor(() =>
       expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-        { questionId: "q-1", answer: "five years" },
+        { questionId: "q-1", answer: "five years", saveForFutureApplications: false },
       ]),
     );
     expect(await screen.findByDisplayValue("five years")).toBeInTheDocument();
@@ -770,7 +776,9 @@ describe("ApplyBotNeedsInputSection", () => {
 
     fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
     await waitFor(() =>
-      expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-1", answer: typed }]),
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+        { questionId: "q-1", answer: typed, saveForFutureApplications: false },
+      ]),
     );
   });
 
@@ -936,7 +944,9 @@ describe("ApplyBotNeedsInputSection", () => {
     fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
 
     await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(1));
-    expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-2", answer: "2 weeks" }]);
+    expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+      { questionId: "q-2", answer: "2 weeks", saveForFutureApplications: false },
+    ]);
   });
 
   it("shows a calm error line and keeps the job visible when saving fails", async () => {
@@ -1652,7 +1662,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // ...and the chosen resume went WITH it, which is what makes the one
       // press worth spending: `chooseResume` has a row to read.
       expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-        { questionId: "q-resume-choice", answer: "resume-b" },
+        { questionId: "q-resume-choice", answer: "resume-b", saveForFutureApplications: false },
       ]);
     });
 
@@ -1706,7 +1716,7 @@ describe("ApplyBotNeedsInputSection", () => {
 
       await waitFor(() =>
         expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-          { questionId: "q-resume-choice", answer: "resume-b" },
+          { questionId: "q-resume-choice", answer: "resume-b", saveForFutureApplications: false },
         ]),
       );
       expect(mockResume).toHaveBeenCalledTimes(0);
@@ -1906,7 +1916,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // row's id must not appear: a write to `q-stale` is the lap.
       await waitFor(() =>
         expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-          { questionId: "q-fresh", answer: "tailored:t2" },
+          { questionId: "q-fresh", answer: "tailored:t2", saveForFutureApplications: false },
         ]),
       );
       expect(mockAnswer).toHaveBeenCalledTimes(1);
@@ -2031,7 +2041,7 @@ describe("ApplyBotNeedsInputSection", () => {
       fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
       await waitFor(() =>
         expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-          { questionId: "q-fresh", answer: ["resume-a"] },
+          { questionId: "q-fresh", answer: ["resume-a"], saveForFutureApplications: false },
         ]),
       );
       expect(mockAnswer).toHaveBeenCalledTimes(1);
@@ -2152,7 +2162,7 @@ describe("ApplyBotNeedsInputSection", () => {
 
       await waitFor(() =>
         expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-          { questionId: "q-picker", answer: "option-two" },
+          { questionId: "q-picker", answer: "option-two", saveForFutureApplications: false },
         ]),
       );
       // The save is in flight and not yet resolved -- Resume must not have
@@ -2199,7 +2209,7 @@ describe("ApplyBotNeedsInputSection", () => {
 
       await waitFor(() =>
         expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-          { questionId: "q-1", answer: "Four invented years" },
+          { questionId: "q-1", answer: "Four invented years", saveForFutureApplications: false },
         ]),
       );
       await waitFor(() => expect(mockResume).toHaveBeenCalledTimes(1));
@@ -2288,7 +2298,7 @@ describe("ApplyBotNeedsInputSection", () => {
 
       await waitFor(() =>
         expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-          { questionId: "q-picker", answer: "option-one" },
+          { questionId: "q-picker", answer: "option-one", saveForFutureApplications: false },
         ]),
       );
       expect(mockResume).toHaveBeenCalledTimes(0);
@@ -2405,7 +2415,7 @@ describe("ApplyBotNeedsInputSection", () => {
       // test passes on a component that never saved, because the second
       // list response is a fixture rather than a consequence.
       expect(mockAnswer).toHaveBeenCalledWith("job-1", [
-        { questionId: "q-picker", answer: "option-two" },
+        { questionId: "q-picker", answer: "option-two", saveForFutureApplications: false },
       ]);
 
       rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
@@ -2596,7 +2606,9 @@ describe("ApplyBotNeedsInputSection", () => {
       // regress it). Only the answerable one is sent: the attestation has
       // no control to draft an answer into.
       await waitFor(() =>
-        expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-years", answer: "6" }]),
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-years", answer: "6", saveForFutureApplications: false },
+        ]),
       );
       expect(mockAnswer).toHaveBeenCalledTimes(1);
       // Saving is independent of resuming: no run was queued by it.
@@ -2710,7 +2722,9 @@ describe("ApplyBotNeedsInputSection", () => {
       });
       fireEvent.click(resume);
       await waitFor(() => expect(mockResume).toHaveBeenCalledWith("job-1"));
-      expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-years", answer: "6" }]);
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+        { questionId: "q-years", answer: "6", saveForFutureApplications: false },
+      ]);
     });
 
     it("leaves a STRUCTURAL pause's Resume enabled too -- that pause is not this ticket's", async () => {
@@ -2777,6 +2791,456 @@ describe("ApplyBotNeedsInputSection", () => {
       const reason = await screen.findByTestId("applybot-resume-blocked-job-1");
       expect(reason).toHaveTextContent("Open the application and finish it yourself.");
       expect(reason).not.toHaveTextContent("listed above");
+    });
+  });
+
+  /**
+   * The "save this answer for future applications" checkbox (ticket
+   * `0974a0b`, child of Nicole's saved-answers decision `d27018f`). Her
+   * own control: "to the right of the question, defaulted to already
+   * checked". Her own suppression rule: "on company specific ones, we
+   * simply should not offer that save check mark" -- not offered beats
+   * offered-unchecked, so the company-specific/attestation/structural
+   * tests below assert ABSENCE, never an unchecked box.
+   *
+   * ALL of that suppression is a SERVER decision this ticket's own routes.ts
+   * makes (`offerSaveForFutureApplications`), carried over the wire as one
+   * boolean -- `makeQuestion`'s default is `false` (see its own comment),
+   * so a test exercises the checkbox only by overriding it to `true`.
+   */
+  describe('the "save this answer for future applications" checkbox (ticket 0974a0b)', () => {
+    function saveCheckboxTestId(questionId: string): string {
+      return `applybot-question-job-1-${questionId}-save-for-future`;
+    }
+
+    it("renders to the right of a text question, checked on first render, with no user action", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] })],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const checkbox = (await screen.findByTestId(saveCheckboxTestId("q-1"))) as HTMLInputElement;
+      expect(checkbox).toBeInTheDocument();
+      expect(checkbox.type).toBe("checkbox");
+      // Checked WITHOUT having been touched -- "defaulted to already
+      // checked" is the control's resting state, not something a press
+      // has to produce.
+      expect(checkbox.checked).toBe(true);
+      expect(checkbox).toHaveAccessibleName("Save this answer for future applications");
+
+      // "To the right of the question": a sibling of the question's own
+      // label/input block, not a descendant of it -- which is also what
+      // keeps the INPUT's own accessible name just the question text (the
+      // 5911aec lesson this ticket's code comment names). The question's
+      // field and the checkbox sit in the same flex row.
+      const field = screen.getByTestId("applybot-question-job-1-q-1");
+      expect(field).toHaveAccessibleName("How many years of Kubernetes experience do you have?");
+      const row = checkbox.closest("div");
+      expect(row).toContainElement(field);
+    });
+
+    /**
+     * Review fix (opus, F1): the checkbox used to sit INSIDE the
+     * `<legend>`, which made "Save this answer for future applications"
+     * part of the fieldset's own accessible name -- announced on EVERY
+     * radio inside the group. Hoisted to a sibling of the fieldset, this
+     * now asserts the opposite of what an earlier version of this test
+     * asserted: the checkbox is NOT inside the fieldset, and the group's
+     * accessible name is the question text ALONE. `toHaveAccessibleName`
+     * would fail here if the checkbox's own label text had leaked back in.
+     */
+    it("renders to the right of a choice question's fieldset, checked by default, without joining the group's accessible name", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  id: "q-choice",
+                  questionText: "Which tools have you used?",
+                  controlKind: "choice",
+                  options: [
+                    { value: "a", label: "Claude" },
+                    { value: "b", label: "Cursor" },
+                  ],
+                  offerSaveForFutureApplications: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const checkbox = (await screen.findByTestId(
+        saveCheckboxTestId("q-choice"),
+      )) as HTMLInputElement;
+      expect(checkbox.checked).toBe(true);
+      // NOT inside the fieldset -- a sibling of it, "to the right".
+      const fieldset = screen.getByTestId("applybot-question-job-1-q-choice-choice");
+      expect(fieldset).not.toContainElement(checkbox);
+      // The fieldset's OWN accessible name (computed from its `<legend>`)
+      // is the question text alone -- never the checkbox's label text.
+      expect(screen.getByRole("group", { name: "Which tools have you used?" })).toBe(fieldset);
+    });
+
+    /** Same fix, same reason, for the boolean (yes/no) fieldset branch. */
+    it("renders to the right of a yes/no question's fieldset, without joining the group's accessible name", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "Are you willing to relocate?",
+                  controlKind: "choice",
+                  options: null,
+                  offerSaveForFutureApplications: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const checkbox = (await screen.findByTestId(saveCheckboxTestId("q-1"))) as HTMLInputElement;
+      expect(checkbox.checked).toBe(true);
+      const fieldset = screen.getByTestId("applybot-question-job-1-q-1-boolean");
+      expect(fieldset).not.toContainElement(checkbox);
+      expect(screen.getByRole("group", { name: "Are you willing to relocate?" })).toBe(fieldset);
+    });
+
+    /**
+     * HER EXACT WORDS: "on company specific ones, we simply should not
+     * offer that save check mark." Asserted by ABSENCE -- a test that
+     * instead checked `.checked === false` would pass on the one rendering
+     * her ticket explicitly rejects (offered, just unchecked).
+     */
+    it("renders NO checkbox at all on a company-specific question -- not a disabled or unchecked one", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "Why are you interested in Wealthfront?",
+                  offerSaveForFutureApplications: false,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      await screen.findByTestId("applybot-question-job-1-q-1");
+      expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Save this answer for future applications"),
+      ).not.toBeInTheDocument();
+    });
+
+    /**
+     * The same absence for `undecided` -- f4caf89's real third verdict,
+     * which does not offer saving either. Nothing server-side in this test
+     * distinguishes `company_specific` from `undecided`; both arrive as the
+     * same `false`, which is the point of collapsing them onto one wire
+     * field (see that field's own comment on `reusableAcrossEmployers`).
+     * This test exists so a reader does not mistake the one test above for
+     * covering both verdicts by accident.
+     */
+    it("renders no checkbox on an undecided question either -- same false, same absence", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "What would your first ninety days look like?",
+                  multiline: true,
+                  offerSaveForFutureApplications: false,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      await screen.findByTestId("applybot-question-job-1-q-1");
+      expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
+    });
+
+    /**
+     * Attestations are excluded from saving entirely, and Nicole's reason is
+     * architectural, not merely "the server happens to say false": the
+     * attestation branch renders a NOTICE, with no answer at all to attach
+     * a save-flag to. Proven by forcing the server field to `true` and
+     * showing the frontend's own early return still wins -- so a bug that
+     * forgot the server-side suppression would still be caught here rather
+     * than passing by coincidence.
+     */
+    it("renders no checkbox on an attestation, even if the server forgot to suppress it", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "I certify the above is true and accurate.",
+                  attestation: true,
+                  offerSaveForFutureApplications: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      await screen.findByTestId("applybot-question-job-1-q-1-attestation");
+      expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
+    });
+
+    /** Same proof, same reason, for a structural pause. */
+    it("renders no checkbox on a structural pause, even if the server forgot to suppress it", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "This application has more than one page.",
+                  structural: true,
+                  offerSaveForFutureApplications: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      await screen.findByTestId("applybot-question-job-1-q-1-structural");
+      expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
+    });
+
+    /** And for a `file` question -- nothing here ever drafts an answer for one to attach to. */
+    it("renders no checkbox on a file question, even if the server forgot to suppress it", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [
+                makeQuestion({
+                  questionText: "Attach your portfolio.",
+                  controlKind: "file",
+                  offerSaveForFutureApplications: true,
+                }),
+              ],
+            }),
+          ],
+        },
+      });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      await screen.findByTestId("applybot-question-job-1-q-1-file");
+      expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
+    });
+
+    /**
+     * THE DEFAULT PATH: type an answer, touch nothing else, save -- the
+     * flag sent is `true`, because the control renders checked and nothing
+     * here un-checks it.
+     */
+    it("sends the flag as true on the default path -- typed, untouched checkbox, saved", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] })],
+        },
+      });
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const input = await screen.findByTestId("applybot-question-job-1-q-1");
+      fireEvent.change(input, { target: { value: "five years" } });
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-1", answer: "five years", saveForFutureApplications: true },
+        ]),
+      );
+    });
+
+    /** UNCHECKING IT: the flag sent is `false`, on the same write as the answer. */
+    it("sends the flag as false when the user unchecks it before saving", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] })],
+        },
+      });
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const input = await screen.findByTestId("applybot-question-job-1-q-1");
+      fireEvent.change(input, { target: { value: "five years" } });
+      const checkbox = screen.getByTestId(saveCheckboxTestId("q-1"));
+      fireEvent.click(checkbox); // default true -> false
+      expect((checkbox as HTMLInputElement).checked).toBe(false);
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-1", answer: "five years", saveForFutureApplications: false },
+        ]),
+      );
+    });
+
+    /**
+     * And re-checking a box that was unchecked sends `true` again -- the
+     * draft is a real toggle, not a one-way latch.
+     */
+    it("sends the flag as true again after an uncheck/recheck", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] })],
+        },
+      });
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const input = await screen.findByTestId("applybot-question-job-1-q-1");
+      fireEvent.change(input, { target: { value: "five years" } });
+      const checkbox = screen.getByTestId(saveCheckboxTestId("q-1"));
+      fireEvent.click(checkbox);
+      fireEvent.click(checkbox);
+      expect((checkbox as HTMLInputElement).checked).toBe(true);
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-1", answer: "five years", saveForFutureApplications: true },
+        ]),
+      );
+    });
+
+    /**
+     * A question that never offered the checkbox still sends the flag, as
+     * `false` -- `ApplyBotAnswerInput.saveForFutureApplications` is not
+     * optional on the wire, and nothing here should read a missing
+     * checkbox as "default true" for a question that was never offered
+     * one in the first place.
+     */
+    it("sends the flag as false for a question that never offered the checkbox at all", async () => {
+      mockList.mockResolvedValue({
+        ok: true,
+        data: {
+          jobs: [
+            makeJob({
+              questions: [makeQuestion({ offerSaveForFutureApplications: false })],
+            }),
+          ],
+        },
+      });
+      mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+      render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+      const input = await screen.findByTestId("applybot-question-job-1-q-1");
+      fireEvent.change(input, { target: { value: "five years" } });
+      expect(screen.queryByTestId(saveCheckboxTestId("q-1"))).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+
+      await waitFor(() =>
+        expect(mockAnswer).toHaveBeenCalledWith("job-1", [
+          { questionId: "q-1", answer: "five years", saveForFutureApplications: false },
+        ]),
+      );
+    });
+
+    /**
+     * Review fix (opus, F7): `0513370`'s own pattern, applied to this
+     * ticket's new per-job map. A job that leaves via a REFETCH (not a
+     * button -- `removeJob` already clears `saveForFuture`, so every path
+     * through a button leaves nothing for arrival clearing to do) and then
+     * returns must not inherit its own prior uncheck. Without the arrival
+     * clear (`setSaveForFutureDrafts((prev) => withoutJobIds(prev,
+     * arrived))`), the stale `false` entry survives keyed on the same
+     * jobId/questionId pair and the returning card opens pre-unchecked,
+     * silently, with no action of hers on the new pause at all.
+     */
+    it("does not inherit a stale UNCHECKED box when a job leaves via a refetch and returns", async () => {
+      mockList
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            jobs: [
+              makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] }),
+            ],
+          },
+        })
+        .mockResolvedValueOnce({ ok: true, data: { jobs: [] } })
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            jobs: [
+              makeJob({ questions: [makeQuestion({ offerSaveForFutureApplications: true })] }),
+            ],
+          },
+        });
+
+      const { rerender } = render(
+        <ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={0} />,
+      );
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const firstCheckbox = (await screen.findByTestId(
+        saveCheckboxTestId("q-1"),
+      )) as HTMLInputElement;
+      expect(firstCheckbox.checked).toBe(true);
+      fireEvent.click(firstCheckbox); // unchecked, with no Save/Resume pressed
+      expect(firstCheckbox.checked).toBe(false);
+
+      // The job leaves -- resumed from another tab, answered elsewhere,
+      // whatever -- and a later refetch brings it straight back.
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={1} />);
+      await waitFor(() =>
+        expect(screen.queryByTestId("applybot-needs-input")).not.toBeInTheDocument(),
+      );
+      rerender(<ApplyBotNeedsInputSection applications={[makeApplication()]} refreshToken={2} />);
+
+      fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+      const returnedCheckbox = (await screen.findByTestId(
+        saveCheckboxTestId("q-1"),
+      )) as HTMLInputElement;
+      // Back to the default -- checked -- not the stale false it left with.
+      expect(returnedCheckbox.checked).toBe(true);
     });
   });
 });

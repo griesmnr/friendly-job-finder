@@ -337,6 +337,39 @@ function collapseRepeatedQuestions(
 /** A draft answer per question, keyed by questionId, scoped to one job. */
 type AnswerDrafts = Record<string, string | string[]>;
 
+/**
+ * The "save this answer for future applications" checkbox's OWN draft
+ * state per question, keyed by questionId, scoped to one job (ticket
+ * `0974a0b`) -- deliberately a SEPARATE map from `AnswerDrafts` above,
+ * never folded into it: a missing entry here means "never touched",
+ * which this file reads as the checked default, while a missing entry in
+ * `AnswerDrafts` means "nothing typed", which is blank. Conflating the two
+ * would make an untouched checkbox indistinguishable from an unanswered
+ * question.
+ *
+ * ABSENCE IS THE DEFAULT-CHECKED STATE, ON PURPOSE. Nicole's control is
+ * "defaulted to already checked", and a `Record` with no entry for a
+ * question the card has not yet rendered a toggle for is exactly that --
+ * no `useState` initialization has to walk every question on every job to
+ * pre-seed `true` into this map. `isSaveForFutureChecked` below is the one
+ * place that reads "missing" as `true`.
+ */
+type SaveForFutureDrafts = Record<string, boolean>;
+
+/**
+ * The checkbox's current value for one question -- `true` until the user
+ * touches it, exactly as `SaveForFutureDrafts`'s own comment says. This is
+ * the one place that default lives; every reader (the checkbox's own
+ * `checked` prop, and `persistAnswers`' submit-time read) goes through
+ * this function rather than each re-deriving "missing means true".
+ */
+function isSaveForFutureChecked(
+  drafts: SaveForFutureDrafts | undefined,
+  questionId: string,
+): boolean {
+  return drafts?.[questionId] ?? true;
+}
+
 function isBlankDraft(value: string | string[] | undefined): boolean {
   if (value === undefined) return true;
   return Array.isArray(value) ? value.length === 0 : value.trim().length === 0;
@@ -526,6 +559,9 @@ export function ApplyBotNeedsInputSection({
   const [state, setState] = useState<LoadState>({ phase: "loading" });
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [drafts, setDrafts] = useState<Record<string, AnswerDrafts>>({});
+  // Ticket 0974a0b: the save-for-future checkbox's own per-question state,
+  // kept apart from `drafts` -- see `SaveForFutureDrafts`'s own comment.
+  const [saveForFuture, setSaveForFutureDrafts] = useState<Record<string, SaveForFutureDrafts>>({});
   const [saving, setSaving] = useState<Record<string, boolean>>({});
   const [resuming, setResuming] = useState<Record<string, boolean>>({});
   const [abandoning, setAbandoning] = useState<Record<string, boolean>>({});
@@ -555,6 +591,7 @@ export function ApplyBotNeedsInputSection({
         : prev,
     );
     setDrafts((prev) => withoutJobId(prev, jobId));
+    setSaveForFutureDrafts((prev) => withoutJobId(prev, jobId));
     setExpanded((prev) => withoutJobId(prev, jobId));
     setSaving((prev) => withoutJobId(prev, jobId));
     setResuming((prev) => withoutJobId(prev, jobId));
@@ -643,6 +680,7 @@ export function ApplyBotNeedsInputSection({
       });
       if (arrived.size > 0) {
         setExpanded((prev) => withoutJobIds(prev, arrived));
+        setSaveForFutureDrafts((prev) => withoutJobIds(prev, arrived));
         setSaving((prev) => withoutJobIds(prev, arrived));
         setResuming((prev) => withoutJobIds(prev, arrived));
         setAbandoning((prev) => withoutJobIds(prev, arrived));
@@ -656,6 +694,14 @@ export function ApplyBotNeedsInputSection({
 
   function setDraft(jobId: string, questionId: string, value: string | string[]) {
     setDrafts((prev) => ({ ...prev, [jobId]: { ...(prev[jobId] ?? {}), [questionId]: value } }));
+  }
+
+  /** The save-for-future checkbox's own setter (ticket 0974a0b) -- `setDraft`'s twin, over the separate map. */
+  function setSaveForFuture(jobId: string, questionId: string, checked: boolean) {
+    setSaveForFutureDrafts((prev) => ({
+      ...prev,
+      [jobId]: { ...(prev[jobId] ?? {}), [questionId]: checked },
+    }));
   }
 
   /**
@@ -682,9 +728,32 @@ export function ApplyBotNeedsInputSection({
    */
   async function persistAnswers(jobId: string): Promise<AnswerWriteOutcome> {
     const jobDrafts = drafts[jobId] ?? {};
+    // Ticket 0974a0b: "submitted with the answer, so the flag and the text
+    // are one write" -- looked up here, at the one place that write is
+    // built, rather than carried separately. `offerSaveForFutureApplications`
+    // is the single source of truth for whether a checkbox was ever on
+    // screen for this question; a question this job does not currently
+    // have (or that never offered the checkbox) always sends `false`,
+    // whatever stray state `saveForFuture` might hold for its id.
+    const job =
+      state.phase === "loaded" ? state.jobs.find((candidate) => candidate.jobId === jobId) : null;
+    const offersSaveByQuestionId = new Map(
+      (job?.questions ?? []).map((question) => [
+        question.id,
+        question.offerSaveForFutureApplications,
+      ]),
+    );
+    const saveForFutureDrafts = saveForFuture[jobId];
     const answers: ApplyBotAnswerInput[] = Object.entries(jobDrafts)
       .filter(([, value]) => !isBlankDraft(value))
-      .map(([questionId, answer]) => ({ questionId, answer }));
+      .map(([questionId, answer]) => ({
+        questionId,
+        answer,
+        saveForFutureApplications:
+          offersSaveByQuestionId.get(questionId) === true
+            ? isSaveForFutureChecked(saveForFutureDrafts, questionId)
+            : false,
+      }));
     if (answers.length === 0) return "nothing-to-store";
 
     setSaving((prev) => ({ ...prev, [jobId]: true }));
@@ -1042,6 +1111,10 @@ export function ApplyBotNeedsInputSection({
                       question={question}
                       value={drafts[job.jobId]?.[question.id]}
                       onChange={(value) => setDraft(job.jobId, question.id, value)}
+                      saveForFuture={isSaveForFutureChecked(saveForFuture[job.jobId], question.id)}
+                      onSaveForFutureChange={(checked) =>
+                        setSaveForFuture(job.jobId, question.id, checked)
+                      }
                     />
                   ))}
 
@@ -1201,6 +1274,47 @@ export function ApplyBotNeedsInputSection({
 }
 
 /**
+ * "Save this answer for future applications" (her own label, ticket
+ * `0974a0b`) -- CHECKED BY DEFAULT, rendered to the right of the question
+ * it belongs to. A standalone component because every branch of
+ * `QuestionField` below puts it next to a differently-shaped question (a
+ * `<legend>`, a `<label>`'s own text), and the control itself -- the input,
+ * the label text, the test id -- must be byte-identical wherever it lands.
+ *
+ * NEVER RENDERED UNCONDITIONALLY BY THIS COMPONENT ITSELF: every call site
+ * below gates it on `question.offerSaveForFutureApplications`, which is
+ * where ALL the suppression rules (company-specific, undecided, attestation,
+ * structural) already live -- server-side, once, in the one response mapper
+ * both read paths share (`apps/api`'s routes.ts). This component has no
+ * opinion of its own about when it should appear; it only renders the
+ * control once a caller has decided to.
+ */
+function SaveForFutureCheckbox({
+  jobId,
+  questionId,
+  checked,
+  onChange,
+}: {
+  jobId: string;
+  questionId: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex shrink-0 items-center gap-1.5 text-xs font-normal text-muted-foreground">
+      <input
+        type="checkbox"
+        data-testid={`applybot-question-${jobId}-${questionId}-save-for-future`}
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+        className="h-4 w-4 shrink-0"
+      />
+      <span>Save this answer for future applications</span>
+    </label>
+  );
+}
+
+/**
  * One question's input, shaped by `controlKind` and by `structural` (§6.8,
  * af70329's stretched contract made visible). A structural pause is about
  * the form's SHAPE, not a field -- there is nothing to type, so this
@@ -1212,13 +1326,33 @@ function QuestionField({
   question,
   value,
   onChange,
+  saveForFuture,
+  onSaveForFutureChange,
 }: {
   jobId: string;
   question: ApplyBotPausedQuestionResponse;
   value: string | string[] | undefined;
   onChange: (value: string | string[]) => void;
+  /** The save-for-future checkbox's own current value (ticket 0974a0b) -- meaningless, and ignored, when `question.offerSaveForFutureApplications` is false. */
+  saveForFuture: boolean;
+  onSaveForFutureChange: (checked: boolean) => void;
 }) {
   const testIdBase = `applybot-question-${jobId}-${question.id}`;
+  /**
+   * Built once and reused by every branch below rather than each branch
+   * re-reading `question.offerSaveForFutureApplications` and re-wiring the
+   * same three props. `null` means "not offered here" -- a branch renders
+   * nothing in that case, never a disabled or unchecked control (her own
+   * distinction: absence, not an unchecked box).
+   */
+  const saveForFutureCheckbox = question.offerSaveForFutureApplications ? (
+    <SaveForFutureCheckbox
+      jobId={jobId}
+      questionId={question.id}
+      checked={saveForFuture}
+      onChange={onSaveForFutureChange}
+    />
+  ) : null;
 
   /**
    * TICKET 439cdbb -- an attestation renders as a NOTICE, not a control.
@@ -1284,23 +1418,35 @@ function QuestionField({
     // fact. See APPLYBOT_BOOLEAN_ANSWER_YES's comment in packages/shared.
     const current = typeof value === "string" ? value : null;
     return (
-      <fieldset data-testid={`${testIdBase}-boolean`} className="text-sm">
-        <legend className="text-foreground">{question.questionText}</legend>
-        <div className="mt-1 flex gap-2">
-          {[APPLYBOT_BOOLEAN_ANSWER_YES, APPLYBOT_BOOLEAN_ANSWER_NO].map((option) => (
-            <Button
-              key={option}
-              type="button"
-              size="sm"
-              variant={current === option ? "default" : "outline"}
-              data-testid={`${testIdBase}-boolean-${option.toLowerCase()}`}
-              onClick={() => onChange(option)}
-            >
-              {option}
-            </Button>
-          ))}
-        </div>
-      </fieldset>
+      // TICKET 0974a0b, review fix (opus, F1). The checkbox used to sit
+      // INSIDE the `<legend>`, which made it part of the fieldset's own
+      // accessible name -- a `<legend>` IS the group's name, and a group's
+      // name is announced with EVERY option inside it (measured: "Which
+      // tools have you used? Save this answer for future applications" on
+      // every radio). Hoisted out to a sibling flex row instead, the exact
+      // shape the text/date branch below already uses and for the same
+      // reason its own comment gives: nesting it inside the thing whose
+      // name gets read aloud is the defect, not merely a style choice.
+      <div className="flex items-start justify-between gap-3">
+        <fieldset data-testid={`${testIdBase}-boolean`} className="flex-1 text-sm">
+          <legend className="text-foreground">{question.questionText}</legend>
+          <div className="mt-1 flex gap-2">
+            {[APPLYBOT_BOOLEAN_ANSWER_YES, APPLYBOT_BOOLEAN_ANSWER_NO].map((option) => (
+              <Button
+                key={option}
+                type="button"
+                size="sm"
+                variant={current === option ? "default" : "outline"}
+                data-testid={`${testIdBase}-boolean-${option.toLowerCase()}`}
+                onClick={() => onChange(option)}
+              >
+                {option}
+              </Button>
+            ))}
+          </div>
+        </fieldset>
+        {saveForFutureCheckbox}
+      </div>
     );
   }
 
@@ -1309,33 +1455,43 @@ function QuestionField({
     const multi = question.controlKind === "multi_choice";
     const selected = Array.isArray(value) ? value : value !== undefined ? [value] : [];
     return (
-      <fieldset data-testid={`${testIdBase}-choice`} className="text-sm">
-        <legend className="text-foreground">{question.questionText}</legend>
-        <div className="mt-1 flex flex-col gap-1">
-          {options.map((option) => (
-            <label key={option.value} className="flex items-center gap-2">
-              <input
-                type={multi ? "checkbox" : "radio"}
-                name={question.id}
-                checked={selected.includes(option.value)}
-                onChange={(event) => {
-                  if (!multi) {
-                    onChange(option.value);
-                    return;
-                  }
-                  onChange(
-                    event.target.checked
-                      ? [...selected, option.value]
-                      : selected.filter((v) => v !== option.value),
-                  );
-                }}
-                className="h-4 w-4"
-              />
-              <span>{option.label}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      // Same fix, same reason -- see the boolean branch's comment above.
+      // ALSO fixes a second measured defect specific to this branch: with
+      // the checkbox inside the fieldset it was the FIRST `role=checkbox`
+      // in DOM order, ahead of the real options, so a `multi_choice`
+      // question read as though it had an extra option at position zero.
+      // Outside the fieldset entirely, it is neither in the group's name
+      // nor in its option list.
+      <div className="flex items-start justify-between gap-3">
+        <fieldset data-testid={`${testIdBase}-choice`} className="flex-1 text-sm">
+          <legend className="text-foreground">{question.questionText}</legend>
+          <div className="mt-1 flex flex-col gap-1">
+            {options.map((option) => (
+              <label key={option.value} className="flex items-center gap-2">
+                <input
+                  type={multi ? "checkbox" : "radio"}
+                  name={question.id}
+                  checked={selected.includes(option.value)}
+                  onChange={(event) => {
+                    if (!multi) {
+                      onChange(option.value);
+                      return;
+                    }
+                    onChange(
+                      event.target.checked
+                        ? [...selected, option.value]
+                        : selected.filter((v) => v !== option.value),
+                    );
+                  }}
+                  className="h-4 w-4"
+                />
+                <span>{option.label}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        {saveForFutureCheckbox}
+      </div>
     );
   }
 
@@ -1375,26 +1531,40 @@ function QuestionField({
   };
   return (
     <div className="text-sm">
-      <label className="flex flex-col gap-1" htmlFor={testIdBase}>
-        <span className="text-foreground">{question.questionText}</span>
-        {isMultiline ? (
-          // Sized for a paragraph (design note, ticket 5911aec): six rows
-          // is visible without scrolling for most answers, `resize-y` lets
-          // the user grow it for a longer one, and a textarea scrolls
-          // rather than clipping once content outgrows even that --
-          // native behaviour, not anything this adds. Plain text only: no
-          // rich-text control reaches this box, because the employer's own
-          // control does not take one either (out of scope, ticket
-          // 5911aec).
-          <textarea {...sharedProps} rows={6} className={`${INPUT_CLASS} resize-y`} />
-        ) : (
-          <input
-            {...sharedProps}
-            type={question.controlKind === "date" ? "date" : "text"}
-            className={INPUT_CLASS}
-          />
-        )}
-      </label>
+      <div className="flex items-start justify-between gap-3">
+        {/*
+          TICKET 0974a0b: the checkbox is a SIBLING of this `<label>`, never
+          a child of it -- same lesson 5911aec already applied to the
+          char-count `<span>` two sections below. `getByLabelText` resolves
+          a control's accessible name from everything this `<label>` wraps,
+          so nesting "Save this answer for future applications" in here
+          would make the input's accessible name grow a second sentence
+          on top of it, exactly the defect that ticket's review fix
+          removed for the character counter. Kept out here instead, this
+          checkbox can never join it.
+        */}
+        <label className="flex flex-1 flex-col gap-1" htmlFor={testIdBase}>
+          <span className="text-foreground">{question.questionText}</span>
+          {isMultiline ? (
+            // Sized for a paragraph (design note, ticket 5911aec): six rows
+            // is visible without scrolling for most answers, `resize-y` lets
+            // the user grow it for a longer one, and a textarea scrolls
+            // rather than clipping once content outgrows even that --
+            // native behaviour, not anything this adds. Plain text only: no
+            // rich-text control reaches this box, because the employer's own
+            // control does not take one either (out of scope, ticket
+            // 5911aec).
+            <textarea {...sharedProps} rows={6} className={`${INPUT_CLASS} resize-y`} />
+          ) : (
+            <input
+              {...sharedProps}
+              type={question.controlKind === "date" ? "date" : "text"}
+              className={INPUT_CLASS}
+            />
+          )}
+        </label>
+        {saveForFutureCheckbox}
+      </div>
       {maxLength !== null ? (
         // THE ONE THING 0550509's REFUSAL MADE SILENT FROM HER SIDE: an
         // answer longer than this is not filled and the question comes

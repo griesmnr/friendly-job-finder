@@ -3,7 +3,6 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import type {
   ApplyBotAbandonResponse,
-  ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsRequest,
   ApplyBotAnswerQuestionsResponse,
   ApplyBotHeldSessionResponse,
@@ -16,11 +15,15 @@ import type {
 } from "@friendly-job-finder/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
+import { findCompanyNameForApplication } from "../db/queries.js";
+import { classifyQuestionReuse } from "./fields/reuse.js";
 import {
   type ApplyJob,
   type ApplyJobQuestion,
+  type ApplyJobQuestionAnswerInput,
   abandonApplyJob,
   answerApplyJobQuestions,
+  findApplyJob,
   getApplyBotQueueStatusForUser,
   isAttestationPauseQuestion,
   isStructuralPauseQuestion,
@@ -111,7 +114,80 @@ function badRequest(reply: FastifyReply, error: string, message: string): Fastif
   return reply.code(400).send({ error, message });
 }
 
-function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionResponse {
+/**
+ * Is the "save this answer for future applications" checkbox offered on
+ * this question at all (ticket `0974a0b`, child of Nicole's saved-answers
+ * decision `d27018f`)? THE ONE PLACE THIS IS DECIDED -- both read paths
+ * below (the paused-jobs list and the answers route's echo) go through
+ * `toQuestionResponse`, which calls this, so the web never has to compose
+ * this rule itself out of several fields.
+ *
+ * SUPPRESSED ON ATTESTATIONS AND STRUCTURAL PAUSES, BEFORE THE CLASSIFIER
+ * EVER RUNS -- Nicole scoped saving to general questions and excluded
+ * attestations explicitly (`a4fd1a7` settled that ApplyBot will never tick
+ * one), and a structural pause has no question text of the form's own to
+ * classify at all (see `ApplyBotPausedQuestionResponse.structural`'s own
+ * comment). Checked first so a structural/attestation row never even builds
+ * the synthetic control below.
+ *
+ * OTHERWISE, `classifyQuestionReuse`'s OWN `reusableAcrossEmployers` FIELD
+ * DECIDES IT -- never a comparison against `verdict` written here. That
+ * field is deliberately redundant with `verdict` so a caller cannot
+ * mistake `undecided` for offering the checkbox; see reuse.ts's own
+ * comment on why `verdict !== "company_specific"` is the wrong test.
+ *
+ * THE SYNTHETIC CONTROL. `classifyQuestionReuse` was designed against the
+ * field-inventory shape fields/plan.ts builds while reading a live form,
+ * but by the time a question reaches THIS route it has already been
+ * flattened to an `applybot_job_questions` row (ticket b1f1a40) --
+ * `questionText`/`controlKind`/`multiline`, no live DOM control in sight.
+ * Reconstructing a control here rather than persisting a verdict column
+ * keeps the classification a live read of the CURRENT employer name (a
+ * company row's name can change after the question was asked) and needs no
+ * migration: of every member of `ControlKind` (fields/types.ts),
+ * `classifyQuestionReuse` only ever treats `"textarea"` specially
+ * (fields/reuse.ts's `FREE_PROSE_CONTROL_KINDS`), which is exactly what
+ * `multiline` already records.
+ *
+ * ONLY `kind` AND `visibleLabel` ARE CONSTRUCTED -- review fix (`opus`, F3,
+ * ticket `0974a0b`). An earlier version of this function also invented a
+ * `controlId` and a hardcoded `required: false` because `classifyQuestionReuse`
+ * took the full `InventoryControl` and the type demanded them; nothing ever
+ * read either, which mutation confirmed by flipping `required` to `true`
+ * and watching the whole suite stay green. `classifyQuestionReuse`'s
+ * parameter is now narrowed to `Pick<InventoryControl, "visibleLabel" |
+ * "kind">` for exactly that reason, so this object can supply only what the
+ * persisted row actually has an honest answer for -- no field here is a
+ * fabricated placeholder the compiler merely tolerates.
+ */
+function offerSaveForFutureApplications(
+  question: ApplyJobQuestion,
+  employerName: string | null,
+): boolean {
+  if (isAttestationPauseQuestion(question)) return false;
+  if (isStructuralPauseQuestion(question)) return false;
+  // Ticket 0974a0b, beyond the ticket's own named suppressions: a `file`
+  // question has no typed-or-chosen answer on this card at all
+  // (QuestionField's own `file` branch renders a plain "attach this
+  // yourself" notice, with no draft state and no `onChange` wired to it),
+  // so "save this answer" has nothing to attach to. Classifying its LABEL
+  // text for reuse regardless would have offered a checked-by-default
+  // checkbox next to a control nothing here ever writes an answer into.
+  if (question.controlKind === "file") return false;
+  const classification = classifyQuestionReuse(
+    {
+      kind: question.multiline ? "textarea" : "text",
+      visibleLabel: question.questionText,
+    },
+    employerName,
+  );
+  return classification.reusableAcrossEmployers;
+}
+
+function toQuestionResponse(
+  question: ApplyJobQuestion,
+  employerName: string | null,
+): ApplyBotPausedQuestionResponse {
   return {
     id: question.id,
     ordinal: question.ordinal,
@@ -127,6 +203,11 @@ function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionR
     // both) -- rather than joined from the plan, which the answers route
     // does not load and which is nullable besides.
     attestation: isAttestationPauseQuestion(question),
+    // Ticket 0974a0b: same posture as `attestation`/`structural` above --
+    // computed here, in the one mapper both read paths share, rather than
+    // left for the web to re-derive from `classifyQuestionReuse` plus the
+    // two suppression rules itself.
+    offerSaveForFutureApplications: offerSaveForFutureApplications(question, employerName),
     // Ticket 5911aec: straight off the row -- `null`/`false` for anything
     // but a `text` question that carried them (jobs.ts's mapQuestionRow).
     maxLength: question.maxLength,
@@ -142,9 +223,13 @@ function toQuestionResponse(question: ApplyJobQuestion): ApplyBotPausedQuestionR
 }
 
 async function toPausedJobResponse(job: ApplyJob): Promise<ApplyBotPausedJobResponse> {
-  const [questions, plan] = await Promise.all([
+  const [questions, plan, employerName] = await Promise.all([
     listApplyJobQuestions(job.userId, job.id),
     findApplyJobPlan(job.id),
+    // Ticket 0974a0b: NOT already plumbed here -- measured, not assumed;
+    // see that ticket's own note for the positive control. One lookup per
+    // job, reused for every question on it.
+    findCompanyNameForApplication(job.applicationId),
   ]);
   return {
     jobId: job.id,
@@ -155,7 +240,7 @@ async function toPausedJobResponse(job: ApplyJob): Promise<ApplyBotPausedJobResp
     // honest about the column's own nullability rather than asserting.
     summary: job.error ?? "",
     pausedAt: (job.finishedAt ?? job.createdAt).toISOString(),
-    questions: questions.map(toQuestionResponse),
+    questions: questions.map((question) => toQuestionResponse(question, employerName)),
     plan,
   };
 }
@@ -198,9 +283,19 @@ function isWellFormedAnswer(value: unknown): value is string | string[] {
   return isNonEmptyStringArray(value);
 }
 
+/**
+ * Ticket 0974a0b: returns `ApplyJobQuestionAnswerInput[]` -- jobs.ts's
+ * narrower write-side type (`questionId`/`answer` only) -- rather than the
+ * wire type `ApplyBotAnswerInput`. The wire type now also carries
+ * `saveForFutureApplications`, which this route does not read: persisting
+ * that flag is `6aff263`'s scope, this ticket's sibling under `d27018f`.
+ * Reaching for the narrower type here, which is all `answerApplyJobQuestions`
+ * below ever needed, means this function does not have to invent a value
+ * for a field it has nothing to do with.
+ */
 function parseAnswers(
   body: unknown,
-): { ok: true; value: ApplyBotAnswerInput[] } | { ok: false; message: string } {
+): { ok: true; value: ApplyJobQuestionAnswerInput[] } | { ok: false; message: string } {
   if (body === null || typeof body !== "object" || !("answers" in body)) {
     return { ok: false, message: "body must be { answers: [...] }." };
   }
@@ -208,7 +303,7 @@ function parseAnswers(
   if (!Array.isArray(answers) || answers.length === 0) {
     return { ok: false, message: "answers must be a non-empty array." };
   }
-  const parsed: ApplyBotAnswerInput[] = [];
+  const parsed: ApplyJobQuestionAnswerInput[] = [];
   for (const entry of answers) {
     if (
       entry === null ||
@@ -223,6 +318,50 @@ function parseAnswers(
       return {
         ok: false,
         message: "each answer's `answer` must be a non-empty string, or a non-empty array of them.",
+      };
+    }
+    // Review fix (opus, F4, ticket 0974a0b): `ApplyBotAnswerInput.
+    // saveForFutureApplications` is declared a required `boolean` on the
+    // wire and was validated NOWHERE -- a request omitting it, or sending
+    // `"maybe"`/`null`/`{}`, was accepted silently, because this function
+    // discards the field today (persisting it is `6aff263`'s job). Harmless
+    // while nothing reads it back; not harmless once `6aff263` starts
+    // reading it as the consent record authorising cross-employer reuse.
+    // So: reject a non-boolean here, while STILL discarding the value --
+    // this function's contract (`ApplyJobQuestionAnswerInput` has no such
+    // field) is unchanged, only the acceptance of malformed input is.
+    //
+    // THIS CHECK RUNS LAST, AND THAT ORDERING IS ITSELF A HAZARD -- caught
+    // by the opus re-review, which is why it is written down here and not
+    // only in a git-bug comment. CORRECTED the same night: the first
+    // version of this comment said a check "placed before the behaviour a
+    // test is exercising" un-pins older payloads -- backwards, and
+    // measured to be backwards. This check runs AFTER every guard above it
+    // (the questionId-uuid check, `isWellFormedAnswer`) and every guard
+    // earlier in this route (the `jobId` `UUID_PATTERN` guard), and it
+    // returns the SAME 400 status as every one of them. That is what makes
+    // it dangerous: deleting one of those earlier guards does not flip a
+    // malformed-input test's response to 200/404 where it would be caught
+    // loudly -- this check still fires on the same payload and returns the
+    // identical 400, so the test stays green and the deletion is masked.
+    // `test/applybot-questions-ui.test.ts` had exactly three rows un-pinned
+    // this way until it was repaired to supply
+    // `saveForFutureApplications: true` on every payload those rows
+    // exercise -- confirmed by mutation, not assumed: with each of those
+    // three guards deleted and the repair NOT yet applied, the row named
+    // for that guard still passed. So the rule is not about where a new
+    // check sits relative to the behaviour under test -- it is that ANY
+    // check returning the same status as an existing one can mask that
+    // other check's deletion, whichever order they run in. The payloads to
+    // repair are every older one that can now trip the new check too, not
+    // only the ones a given change happens to touch.
+    if (
+      typeof (entry as { saveForFutureApplications?: unknown }).saveForFutureApplications !==
+      "boolean"
+    ) {
+      return {
+        ok: false,
+        message: "each answer's `saveForFutureApplications` must be a boolean.",
       };
     }
     parsed.push({ questionId: (entry as { questionId: string }).questionId, answer });
@@ -301,9 +440,20 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
         return reply.code(404).send({ error: "job_not_answerable" });
       }
 
+      // Ticket 0974a0b: the write above already confirmed this job is the
+      // caller's own, so the post-write read here needs no ownership check
+      // of its own -- `findApplyJob` is unscoped by user for exactly that
+      // reason (see its own comment). `job` is never null in practice (the
+      // write just touched rows under this job_id), but a null here falls
+      // back to an unknown employer -- `offerSaveForFutureApplications`'s
+      // `undecided` path -- rather than throwing on an echo of a write that
+      // already succeeded.
+      const job = await findApplyJob(jobId);
+      const employerName =
+        job === null ? null : await findCompanyNameForApplication(job.applicationId);
       const questions = await listApplyJobQuestions(user.id, jobId);
       const response: ApplyBotAnswerQuestionsResponse = {
-        questions: questions.map(toQuestionResponse),
+        questions: questions.map((question) => toQuestionResponse(question, employerName)),
       };
       return response;
     },
