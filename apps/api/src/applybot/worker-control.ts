@@ -118,6 +118,22 @@ export interface HeldSessionControlServerOptions {
 export interface HeldSessionControlServer {
   /** The port actually bound (resolved, so `port: 0` is usable in tests). */
   readonly port: number;
+  /**
+   * How many screencasts this surface is currently streaming.
+   *
+   * IT IS HERE SO THE LEAK CAN BE ASSERTED. "Closing the view stops the
+   * screencast" is the one acceptance criterion of ticket f2c6c46 that has
+   * no other observable: frames stop arriving at a viewer who has gone away
+   * whether or not the camera was turned off, so a test watching the client
+   * side cannot tell a stopped screencast from one still running inside
+   * Nicole's only worker slot. A mutation that removed BOTH of the route's
+   * abort paths survived every other assertion in that file; this is what
+   * kills it.
+   *
+   * It is also simply the number worth knowing about this surface, which is
+   * why it is a method on it rather than a test-only export.
+   */
+  activeScreencasts(): number;
   close(): Promise<void>;
 }
 
@@ -223,6 +239,8 @@ export function createHeldSessionControlServer(
 ): Promise<HeldSessionControlServer> {
   const { registry, token, logger } = options;
   const host = options.host ?? "127.0.0.1";
+  /** Every screencast response currently open -- see `activeScreencasts`. */
+  let openScreencasts = 0;
 
   async function summarise(session: HeldSession): Promise<HeldSessionSummary | null> {
     try {
@@ -283,6 +301,9 @@ export function createHeldSessionControlServer(
     // something happened to change -- which, on a page waiting for a human,
     // is possibly never.
     response.write(sseEvent("held", JSON.stringify(summary)));
+    // Counted from here, where the stream really begins, and decremented by
+    // `finish` -- which is the only way out, whichever end closes first.
+    openScreencasts += 1;
 
     let lastWriteAt = Date.now();
     let finished = false;
@@ -294,6 +315,7 @@ export function createHeldSessionControlServer(
         return;
       }
       finished = true;
+      openScreencasts -= 1;
       clearInterval(poll);
       await screencast?.stop();
       if (reason === "released" && !response.writableEnded) {
@@ -419,6 +441,7 @@ export function createHeldSessionControlServer(
       );
       resolve({
         port: address.port,
+        activeScreencasts: () => openScreencasts,
         close() {
           return new Promise<void>((done) => {
             // `closeAllConnections` and not a bare `close()`: an open event

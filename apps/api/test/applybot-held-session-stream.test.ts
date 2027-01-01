@@ -354,6 +354,63 @@ describe("HeldPageReader.screencast, against a real page nobody closes", () => {
     await release;
   }, 60_000);
 
+  it("hands no frame to the sink after stop(), including one already in flight", async () => {
+    // WHAT THIS PINS, because the obvious test does not reach it: `stop()`
+    // sends `Page.stopScreencast`, so frames stop at Chromium either way and
+    // a test that merely repaints after stopping passes even with the
+    // `stopped` flag deleted (measured -- that mutant survived the test
+    // above). The flag's real job is the frames ALREADY QUEUED behind a slow
+    // sink, which is exactly the case a closing socket produces.
+    const { registry, release } = registryWithPage();
+    const session = registry.get("job-screencast");
+    if (session === undefined) {
+      throw new Error("expected the session to be registered");
+    }
+    const delivered: string[] = [];
+    let unblock: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    let blockNext = true;
+    const screencast = await session.read.screencast(async (frame) => {
+      delivered.push(frame.dataBase64.slice(0, 8));
+      if (blockNext) {
+        blockNext = false;
+        await gate;
+      }
+    });
+
+    // Repaint repeatedly while the sink is blocked, so Chromium's small
+    // unacknowledged-frame window fills up behind it.
+    await page.evaluate(() => {
+      let n = 0;
+      const id = setInterval(() => {
+        const band = document.getElementById("band");
+        if (band !== null) {
+          band.style.background = n++ % 2 === 0 ? "#000000" : "#ffffff";
+        }
+      }, 30);
+      setTimeout(() => clearInterval(id), 900);
+    });
+    await waitFor(
+      () => delivered.length >= 1,
+      () => "the sink was never called",
+    );
+    expect(delivered.length).toBe(1);
+
+    await screencast.stop();
+    unblock();
+    await page.waitForTimeout(600);
+
+    // Exactly the one frame that was already inside the sink when stop() was
+    // called. Anything queued behind it was dropped rather than handed to a
+    // viewer that has gone.
+    expect(delivered.length).toBe(1);
+
+    session.release("requested");
+    await release;
+  }, 60_000);
+
   it("stops the screencast when the sink throws -- which is what a closed viewer looks like", async () => {
     const { registry, release } = registryWithPage();
     const session = registry.get("job-screencast");
@@ -959,6 +1016,10 @@ describe("streaming a held session to the dashboard, watch-only", () => {
     const { user, jobId } = await holdAJob(worker);
     await startControl(worker);
 
+    const surface = control;
+    if (surface === null) {
+      throw new Error("expected a control surface");
+    }
     const first = await openStream(apiOrigin, user.cookie);
     if (first.body === null) {
       throw new Error("no body");
@@ -968,7 +1029,20 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       () => firstSink.frames().length >= 1,
       () => "the first viewer got no frame",
     );
+    expect(surface.activeScreencasts()).toBe(1);
     await firstSink.stop();
+
+    // CLOSING THE VIEW STOPS THE SCREENCAST, asserted at the far end of the
+    // chain rather than at the near end. From the client there is nothing to
+    // see -- frames stop arriving at a viewer who left whether or not the
+    // camera was turned off -- so this reads the worker's own count. A
+    // mutation that removed BOTH of the route's abort paths passed every
+    // other assertion in this file and fails here.
+    await waitFor(
+      () => surface.activeScreencasts() === 0,
+      () => `the worker is still streaming ${surface.activeScreencasts()} screencast(s)`,
+      10_000,
+    );
 
     const second = await openStream(apiOrigin, user.cookie);
     expect(second.status).toBe(200);
