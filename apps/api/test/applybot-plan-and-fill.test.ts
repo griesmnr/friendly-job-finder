@@ -223,6 +223,15 @@ const VALUELESS_CHECKBOX_GROUP_FORM = MULTI_CHOICE_FORM.replace(
  * question would add a second reason to pause.
  */
 const EMPLOYER_QUESTION_LABEL = "A question only this employer asks";
+/**
+ * Ticket 6aff263's fixture label, and it is a DIFFERENT question from
+ * `EMPLOYER_QUESTION_LABEL` for a measured reason: that one contains the
+ * words "this employer", which is an entry in
+ * `COMPANY_SPECIFIC_ANSWER_PHRASES`, so a saved answer against it is
+ * correctly refused and would make a useless fixture for the reuse path.
+ * This one is Nicole's own reusable example from `d27018f`'s table.
+ */
+const SAVED_QUESTION_LABEL = "What was your major field of study?";
 const EMPLOYER_QUESTION_FORM = `<!doctype html><html lang="en">
 <head><meta charset="utf-8"><title>Employer question</title></head>
 <body><form id="application-form" method="POST" action="/apply">
@@ -328,6 +337,19 @@ silentInput.addEventListener("blur", function () {
 });
 </script></body></html>`;
 
+/**
+ * Ticket 6aff263: one reusable question and one preference-backed box, so a
+ * saved answer can be seen reaching the employer's own control while
+ * everything around it behaves as it did.
+ */
+const SAVED_ANSWER_FORM = `<!doctype html><html lang="en">
+<head><meta charset="utf-8"><title>Saved answer</title></head>
+<body><form id="application-form" method="POST" action="/apply">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" name="first_name" type="text" required></div>
+  <div class="field"><label for="q1">${SAVED_QUESTION_LABEL} *</label><input id="q1" name="q1" type="text" required></div>
+  <button type="submit">Submit application</button>
+</form></body></html>`;
+
 const PAGES: Record<string, string> = {
   "/fillable": FILLABLE_FORM,
   "/location-autocomplete": LOCATION_AUTOCOMPLETE_FORM,
@@ -342,6 +364,7 @@ const PAGES: Record<string, string> = {
   "/continue-only": CONTINUE_ONLY_FORM,
   "/label-not-value": LABEL_NOT_VALUE_FORM,
   "/employer-question": EMPLOYER_QUESTION_FORM,
+  "/saved-answer": SAVED_ANSWER_FORM,
 };
 
 function routeFor(method: string, pathname: string): FixtureRoute {
@@ -2553,6 +2576,166 @@ describe("551ddf0: an employer's own question, answered once, is filled on the n
     expect(outcome.kind).toBe("pause");
     // Nothing was typed anywhere: the pause comes before the writes.
     expect(await page.locator("#q1").inputValue()).toBe("");
+  });
+});
+
+// ==========================================================================
+// TICKET 6aff263: an answer the user SAVED reaches a DIFFERENT employer's
+// form, and the application that used it is counted.
+//
+// The unit tests in test/applybot-fill-plan.test.ts own the RULES -- which
+// saved answers may be consumed and which are refused. These own the two
+// links those cannot see, both of which are this ticket's own plumbing:
+//
+//   1. `submission/plan.ts` actually CALLS `deps.loadSavedAnswers` (for the
+//      user) and `deps.employerName` (for the application), and hands both
+//      to `buildFillPlan`. A mutant that drops either from that call site
+//      stops cross-application reuse dead and looks exactly like a user who
+//      has saved nothing.
+//   2. `submission/fill.ts` calls `deps.recordSavedAnswerUses` with the
+//      labels it actually filled from -- after the value is in the
+//      employer's own box and has passed the read-back -- and with NOTHING
+//      when the fill came from this job's own answer instead.
+//
+// PRIVACY: the question, the answer and both employers below are invented.
+// ==========================================================================
+
+describe("6aff263: a saved answer fills another employer's form, and the use is recorded", () => {
+  let browser: Browser;
+  let server: FixtureServer;
+  let page: Page;
+
+  const SAVED_ANSWER = "An invented field of study";
+  const INVENTED_EMPLOYER = "Meridian Fabrication";
+
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true });
+    server = await startFixtureServer(routeFor);
+    page = await browser.newPage();
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  it("WIRING: `plan` asks for this USER's saved answers and this APPLICATION's employer, and uses both", async () => {
+    await page.goto(`${server.origin}/saved-answer`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const employerNameAskedFor: string[] = [];
+    const job = fakeJob({ jobUrl: `${server.origin}/saved-answer` });
+    const savedAnswersAskedFor: string[] = [];
+    const deps: SubmissionDependencies = {
+      ...testDeps({ recorded, employerName: INVENTED_EMPLOYER, employerNameAskedFor }),
+      async loadSavedAnswers(userId) {
+        savedAnswersAskedFor.push(userId);
+        return [{ questionText: `${SAVED_QUESTION_LABEL} *`, answer: SAVED_ANSWER }];
+      },
+    };
+    const outcome = await createPlanStep({
+      deps,
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+      userPresence: "present",
+    })(page, job);
+
+    expect(outcome.kind).toBe("prepared-only");
+    // THE USER for the saved answers -- they outlive the application, which
+    // is the whole point of them -- and THE APPLICATION for the employer
+    // name, which is where `company` lives.
+    expect(savedAnswersAskedFor).toEqual([job.userId]);
+    expect(employerNameAskedFor).toEqual([job.applicationId]);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].plan.questions).toEqual([]);
+    expect(
+      recorded[0].plan.entries.find((entry) => entry.label === `${SAVED_QUESTION_LABEL} *`),
+    ).toMatchObject({
+      action: "fill",
+      value: { kind: "text", text: SAVED_ANSWER },
+      derivation: "saved_answer",
+    });
+  });
+
+  it("WITHOUT THE EMPLOYER NAME NOTHING IS REUSED: the same plan asks instead", async () => {
+    // The gate in the safe direction, through the real call site: if the
+    // employer-name plumbing is dropped, saved answers stop being used
+    // rather than being used unchecked. `testDeps` answers `null` by
+    // default, which is exactly what an unplumbed worker would pass.
+    await page.goto(`${server.origin}/saved-answer`);
+    const recorded: ApplyBotPlanRecord[] = [];
+    const job = fakeJob({ jobUrl: `${server.origin}/saved-answer` });
+    const deps: SubmissionDependencies = {
+      ...testDeps({ recorded }),
+      async loadSavedAnswers() {
+        return [{ questionText: `${SAVED_QUESTION_LABEL} *`, answer: SAVED_ANSWER }];
+      },
+    };
+    await createPlanStep({
+      deps,
+      submissionMode: "prep_only",
+      fillCapability: "absent",
+      userPresence: "present",
+    })(page, job);
+
+    expect(recorded[0].plan.questions.map((question) => question.text)).toEqual([
+      `${SAVED_QUESTION_LABEL} *`,
+    ]);
+  });
+
+  it("THE SAVED ANSWER IS TYPED INTO THE REAL BOX, AND THE APPLICATION IS COUNTED ONCE", async () => {
+    await page.goto(`${server.origin}/saved-answer`);
+    const prepared = await prepare(page, {
+      employerName: INVENTED_EMPLOYER,
+      savedAnswers: [{ questionText: `${SAVED_QUESTION_LABEL} *`, answer: SAVED_ANSWER }],
+    });
+    expect(prepared.plan.questions).toEqual([]);
+
+    const savedAnswerUses: {
+      context: { userId: string; applicationId: string };
+      questionTexts: string[];
+    }[] = [];
+    const outcome = await createFillStep({ deps: testDeps({ savedAnswerUses }) })(
+      page,
+      prepared.job,
+      prepared,
+    );
+    expect(outcome).toEqual({ kind: "hold" });
+
+    // The answer is in the employer's own box, verbatim, having passed
+    // `fill`'s read-back.
+    expect(await page.locator("#q1").inputValue()).toBe(SAVED_ANSWER);
+
+    // AND THE USE IS RECORDED -- once, for this application, naming the one
+    // label it actually filled from. `recordSavedAnswerUses`'s own primary
+    // key is what makes a re-fill idempotent; this pins that `fill` reports
+    // the right thing in the first place.
+    expect(savedAnswerUses).toEqual([
+      {
+        context: prepared.job,
+        questionTexts: [`${SAVED_QUESTION_LABEL} *`],
+      },
+    ]);
+  });
+
+  it("RECORDS NOTHING when the fill came from this job's OWN answer rather than a saved one", async () => {
+    // The falsifying half of the test above: a `fill` that reported every
+    // filled label, or every `user_answer` fill, would count an application
+    // as having "used" a saved answer the user never saved.
+    await page.goto(`${server.origin}/saved-answer`);
+    const prepared = await prepare(page, {
+      employerName: INVENTED_EMPLOYER,
+      priorAnswers: [{ questionText: `${SAVED_QUESTION_LABEL} *`, answer: SAVED_ANSWER }],
+    });
+    expect(
+      prepared.plan.entries.find((entry) => entry.label === `${SAVED_QUESTION_LABEL} *`),
+    ).toMatchObject({ action: "fill", derivation: "user_answer" });
+
+    const savedAnswerUses: {
+      context: { userId: string; applicationId: string };
+      questionTexts: string[];
+    }[] = [];
+    await createFillStep({ deps: testDeps({ savedAnswerUses }) })(page, prepared.job, prepared);
+    expect(savedAnswerUses).toEqual([{ context: prepared.job, questionTexts: [] }]);
   });
 });
 

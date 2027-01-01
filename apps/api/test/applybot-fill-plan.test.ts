@@ -1,4 +1,5 @@
 import {
+  APPLYBOT_BOOLEAN_ANSWER_YES,
   APPLYBOT_COMPOSITE_PREFERENCE_KEYS,
   APPLYBOT_PREFERENCE_KEYS,
   APPLYBOT_STORED_PREFERENCE_KEYS,
@@ -4269,5 +4270,471 @@ describe("5911aec FINDING 1b (review fix): a multi-line stored answer is refused
       planFor([control], { priorAnswers: [answered(control.visibleLabel, typed)] }),
     );
     expect(filled.value).toEqual({ kind: "text", text: typed });
+  });
+});
+
+// ===========================================================================
+// TICKET 6aff263: an answer the user SAVED reaches a DIFFERENT employer's
+// form -- and reaches it only because they said it may.
+//
+// Nicole's decision (`d27018f`, 2026-12-31): "save this answer for future
+// applications. And then every future application should answer with that."
+// And the constraint she set in the same breath, which every refusal below
+// serves: "That's my way of offering the intelligent learning that I would
+// want from a bot, letting them know that it's happening, and then letting
+// them control it and change it if they don't like it anymore."
+//
+// THE DISTINCTION THESE TESTS EXIST TO PIN: `551ddf0` (the block above)
+// reuses an answer within ONE application because the user just typed it
+// there. These cross an employer boundary, which is permitted only by a
+// consent record -- and at this layer that record is the presence of an
+// entry in `savedAnswers` at all. A test that passes `savedAnswers: []`
+// where the user ticked nothing IS the no-consent case.
+//
+// PRIVACY: every question, answer and employer below is invented.
+// ===========================================================================
+
+/**
+ * One of Nicole's own reusable examples, from `d27018f`'s table.
+ *
+ * CHOSEN RATHER THAN REUSED: `INVENTED_QUESTION` above contains the words
+ * "this employer", which is an entry in `COMPANY_SPECIFIC_ANSWER_PHRASES`,
+ * so layer 2 classifies it company-specific and a saved answer against it
+ * could never fill. That is correct behaviour and it would make a useless
+ * fixture for the fill path.
+ */
+const SAVED_QUESTION = "What was your major field of study?";
+
+function saved(questionText: string, answer: unknown): SavedQuestionAnswer {
+  return { questionText, answer };
+}
+
+describe("6aff263: a SAVED answer crosses to another employer's form", () => {
+  it("THE WHOLE TICKET: an answer saved on one application fills the same question on another employer's form", () => {
+    const control = ctrl({
+      controlId: "major",
+      kind: "text",
+      required: true,
+      visibleLabel: SAVED_QUESTION,
+    });
+
+    // THE CONTROL FOR EVERYTHING BELOW, and it is also the acceptance
+    // criterion this ticket calls load-bearing: with NOTHING saved -- which
+    // is exactly what an answer given with the box unticked leaves behind --
+    // the new employer's form asks. Without this half, "does not ask" proves
+    // nothing, because a control that never asked cannot stop asking.
+    const unconsented = planFor([control], { employerName: "Meridian Fabrication" });
+    expect(unconsented.questions.map((question) => question.text)).toEqual([SAVED_QUESTION]);
+    expect(entry(unconsented, "major").action).toBe("ask");
+
+    // A DIFFERENT EMPLOYER -- not the one the answer was saved against --
+    // and the same question. It fills.
+    const consented = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(SAVED_QUESTION, "Invented Studies")],
+    });
+    expect(consented.questions).toEqual([]);
+    const filled = onlyFill(consented);
+    expect(filled.controlId).toBe("major");
+    expect(filled.value).toEqual({ kind: "text", text: "Invented Studies" });
+    expect(filled.label).toBe(SAVED_QUESTION);
+    expect(filled.preferenceKey).toBeNull();
+    // THE DERIVATION IS ITS OWN LABEL, not `user_answer`, and that is not
+    // cosmetic: it is the only thing telling the user's plan "this came from
+    // an answer you saved" rather than "you typed this here", and it is the
+    // handle `fill` counts usage from (`recordSavedAnswerUses`).
+    expect(filled.derivation).toBe("saved_answer");
+  });
+
+  it("THIS JOB'S OWN ANSWER BEATS A SAVED ONE: the nearer word wins, and the derivation says which", () => {
+    const control = ctrl({
+      controlId: "major",
+      kind: "text",
+      required: true,
+      visibleLabel: SAVED_QUESTION,
+    });
+    const filled = onlyFill(
+      planFor([control], {
+        employerName: "Meridian Fabrication",
+        priorAnswers: [answered(SAVED_QUESTION, "What the user typed on THIS job")],
+        savedAnswers: [saved(SAVED_QUESTION, "What the user saved months ago")],
+      }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: "What the user typed on THIS job" });
+    expect(filled.derivation).toBe("user_answer");
+  });
+
+  it("the two lists are separate: a saved answer fills where this job has been asked nothing at all", () => {
+    // The inverse of the test above, so that "prior wins" is not passing
+    // because saved answers are simply never read.
+    const control = ctrl({
+      controlId: "major",
+      kind: "text",
+      required: true,
+      visibleLabel: SAVED_QUESTION,
+    });
+    const filled = onlyFill(
+      planFor([control], {
+        employerName: "Meridian Fabrication",
+        priorAnswers: [],
+        savedAnswers: [saved(SAVED_QUESTION, "What the user saved months ago")],
+      }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: "What the user saved months ago" });
+  });
+
+  // -------------------------------------------------------------------
+  // THE CLASSIFICATION GATE, RE-RUN AT CONSUME TIME -- the reason
+  // `FillPlanInput.employerName` exists, and the debt this ticket pays.
+  // -------------------------------------------------------------------
+
+  it("A SAVED ANSWER WHOSE QUESTION NAMES *THIS* EMPLOYER IS REFUSED, however it was saved", () => {
+    // The question names Meridian. On whatever form this answer was saved
+    // from, that was not the employer -- so the checkbox was offered and the
+    // user ticked it in good faith. Here it IS the employer, and filling a
+    // stranger's answer into a question about Meridian is the surprise
+    // `d27018f` exists to prevent. Layer 1 catches it, from the employer
+    // name this ticket plumbed through.
+    const label = "Have you ever applied to Meridian Fabrication before?";
+    const control = ctrl({ controlId: "q", kind: "text", required: true, visibleLabel: label });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(label, "An invented answer")],
+    });
+    expect(entry(plan, "q").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+
+    // AND THE SAME SAVED ANSWER FILLS FOR AN EMPLOYER THE QUESTION DOES NOT
+    // NAME, which is what makes the line above the gate firing rather than
+    // the label simply not matching.
+    const elsewhere = planFor([control], {
+      employerName: "Thornquist Robotics",
+      savedAnswers: [saved(label, "An invented answer")],
+    });
+    expect(onlyFill(elsewhere).value).toEqual({ kind: "text", text: "An invented answer" });
+  });
+
+  it("NO EMPLOYER NAME MEANS NO REUSE: an unplumbed worker stops reusing rather than reusing unchecked", () => {
+    // `classifyQuestionReuse` answers `undecided` / `employer_name_unknown`
+    // when layer 1 cannot run, and `undecided` does not reuse. This is the
+    // failure direction the whole feature is tuned for: if the employer-name
+    // plumbing this ticket added is ever removed or broken, saved answers
+    // quietly stop being used -- they do not quietly get used unchecked.
+    const control = ctrl({
+      controlId: "major",
+      kind: "text",
+      required: true,
+      visibleLabel: SAVED_QUESTION,
+    });
+    const plan = planFor([control], {
+      employerName: null,
+      savedAnswers: [saved(SAVED_QUESTION, "Invented Studies")],
+    });
+    expect(entry(plan, "major").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("a generically company-specific question is refused by layer 2, with no employer name needed", () => {
+    const label = "Why do you want to work here?";
+    const control = ctrl({ controlId: "q", kind: "text", required: true, visibleLabel: label });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(label, "An invented essay about a different employer")],
+    });
+    expect(entry(plan, "q").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("free prose is refused: a textarea has no deterministic reading, so `undecided` does not reuse", () => {
+    // `FREE_PROSE_CONTROL_KINDS`. A phrase list can read a question; it
+    // cannot read the answer the question invites, and "What would your
+    // first ninety days look like?" names no employer and is nonetheless
+    // about exactly one.
+    const label = "What would your first ninety days look like?";
+    const control = ctrl({ controlId: "q", kind: "textarea", required: true, visibleLabel: label });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(label, "An invented essay")],
+    });
+    expect(entry(plan, "q").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  // -------------------------------------------------------------------
+  // THE REFUSALS, WHICH ARE STRICTER HERE THAN FOR THIS JOB'S OWN ANSWERS.
+  // -------------------------------------------------------------------
+
+  it("AN ATTESTATION NEVER FILLS FROM A SAVED ANSWER -- the planner's half of the two guards", () => {
+    // The write path never stores one (`isSaveableAnswerRow` rejects a
+    // non-`field` row), so this fixture is a row that should not exist. It
+    // is tested anyway because "cannot happen" is not a guarantee: this is
+    // the second, independent guard, and `a4fd1a7` settled that never-attest
+    // has no "unless" clause.
+    const label = "I certify that the information provided is accurate and complete";
+    const control = ctrl({
+      controlId: "attest",
+      kind: "checkbox",
+      required: true,
+      visibleLabel: label,
+    });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(label, APPLYBOT_BOOLEAN_ANSWER_YES)],
+    });
+    expect(entry(plan, "attest")).toMatchObject({ action: "ask", reason: "never_attestation" });
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("AN OWN-WORDS BOX NEVER FILLS FROM A SAVED ANSWER, although it DOES from this job's own", () => {
+    // Ticket 0550509 made `never_own_words` consumable for THIS job's own
+    // answer, on the ground that repeating back the sentence the user typed
+    // beside that very box is transcription rather than authorship. A saved
+    // answer is not that: carrying an essay written for one employer into a
+    // different employer's essay box is the first surprise Nicole named.
+    // So `consumeSavedAnswer` takes no exception to any never-answer reason.
+    const control = ctrl({
+      controlId: "essay",
+      kind: "textarea",
+      required: true,
+      visibleLabel: OWN_WORDS_LABEL,
+    });
+    const typed = "An invented sentence the user wrote.";
+
+    const fromSaved = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(OWN_WORDS_LABEL, typed)],
+    });
+    expect(entry(fromSaved, "essay")).toMatchObject({
+      action: "ask",
+      reason: "never_own_words",
+    });
+    expect(filledValues(fromSaved)).toEqual([]);
+
+    // THE CONTRAST, in one test so the asymmetry cannot be read as a bug:
+    // the identical control and the identical text, typed on THIS job, still
+    // fills -- 0550509's behaviour is untouched.
+    const fromThisJob = planFor([control], {
+      employerName: "Meridian Fabrication",
+      priorAnswers: [answered(OWN_WORDS_LABEL, typed)],
+    });
+    expect(onlyFill(fromThisJob).derivation).toBe("user_answer");
+  });
+
+  // -------------------------------------------------------------------
+  // THE MATCHING RULES, WHICH ARE `priorAnswersByLabel`'S, APPLIED AGAIN.
+  // -------------------------------------------------------------------
+
+  it("a label the form renders TWICE is not a handle for a saved answer either", () => {
+    const controls = [
+      ctrl({ controlId: "a", kind: "text", required: true, visibleLabel: SAVED_QUESTION }),
+      ctrl({ controlId: "b", kind: "text", required: true, visibleLabel: SAVED_QUESTION }),
+    ];
+    const plan = planFor(controls, {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(SAVED_QUESTION, "Invented Studies")],
+    });
+    expect(entry(plan, "a").action).toBe("ask");
+    expect(entry(plan, "b").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("an EMPTY saved label identifies nothing and is never consumed", () => {
+    const control = ctrl({ controlId: "q", kind: "text", required: true, visibleLabel: "" });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved("", "An invented answer")],
+    });
+    expect(entry(plan, "q").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("matches the label EXACTLY, trimming whitespace and nothing else", () => {
+    const control = ctrl({
+      controlId: "major",
+      kind: "text",
+      required: true,
+      visibleLabel: SAVED_QUESTION,
+    });
+    for (const stored of [
+      `${SAVED_QUESTION}?`,
+      SAVED_QUESTION.toLowerCase(),
+      SAVED_QUESTION.slice(0, 10),
+      `${SAVED_QUESTION} (required)`,
+    ]) {
+      const plan = planFor([control], {
+        employerName: "Meridian Fabrication",
+        savedAnswers: [saved(stored, "Invented Studies")],
+      });
+      expect(entry(plan, "major").action, stored).toBe("ask");
+    }
+    const trimmed = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(`  ${SAVED_QUESTION}  `, "Invented Studies")],
+    });
+    expect(entry(trimmed, "major").action).toBe("fill");
+  });
+
+  // -------------------------------------------------------------------
+  // TICKET 678820d'S HAZARD: OPTION VALUES DIFFER PER SITE EVEN WHERE
+  // LABELS MATCH. This is the block that says what this ticket does about
+  // it, and the answer is: refuse.
+  // -------------------------------------------------------------------
+
+  const CHOICE_LABEL = "Highest level of education completed";
+
+  it("A SAVED OPTION VALUE THE NEW FORM DOES NOT OFFER IS REFUSED, and the question is asked again", () => {
+    // The commonest shape of `678820d` once answers travel: employer A's
+    // select used `"bachelors"`, employer B's uses `"EDU_4"` for the same
+    // visible choice. Matching on the VALUE is what keeps a wrong option out
+    // of a real employer's form, and the cost of being right here is one
+    // click.
+    const control = ctrl({
+      controlId: "edu",
+      kind: "select",
+      required: true,
+      visibleLabel: CHOICE_LABEL,
+      options: [
+        { value: "EDU_4", label: "Bachelor's degree" },
+        { value: "EDU_5", label: "Master's degree" },
+      ],
+    });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(CHOICE_LABEL, "bachelors")],
+    });
+    expect(entry(plan, "edu").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+  });
+
+  it("a saved option value the new form DOES offer fills, by value and with the new form's own label", () => {
+    const control = ctrl({
+      controlId: "edu",
+      kind: "select",
+      required: true,
+      visibleLabel: CHOICE_LABEL,
+      options: [
+        { value: "bachelors", label: "Bachelor's (Meridian's own wording)" },
+        { value: "masters", label: "Master's (Meridian's own wording)" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([control], {
+        employerName: "Meridian Fabrication",
+        savedAnswers: [saved(CHOICE_LABEL, "bachelors")],
+      }),
+    );
+    expect(filled.value).toEqual({
+      kind: "option",
+      option: "bachelors",
+      optionLabel: "Bachelor's (Meridian's own wording)",
+    });
+    expect(filled.derivation).toBe("saved_answer");
+  });
+
+  it("AN INDISTINGUISHABLE OPTION GROUP IS REFUSED RATHER THAN RESOLVED TO ITS FIRST MEMBER", () => {
+    // `678820d` comment #1, measured: 28 of 28 Ashby radios ship with no
+    // `value=`, so every member submits the same placeholder. Within one
+    // application that ends in a loud `ControlNotOperableError` at fill
+    // time. Across applications, matching a saved placeholder would silently
+    // pick whatever this employer's FIRST option happens to say -- a wrong
+    // answer in a real employer's form, caught two steps later if at all.
+    // So the plan refuses it here, which closes the loop instead of moving
+    // it.
+    const control = ctrl({
+      controlId: "radios",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: CHOICE_LABEL,
+      options: [
+        { value: "on", label: "Bachelor's degree" },
+        { value: "on", label: "Master's degree" },
+      ],
+    });
+    const plan = planFor([control], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(CHOICE_LABEL, "on")],
+    });
+    expect(entry(plan, "radios").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+
+    // AND THE SAME ANSWER FILLS WHERE THE VALUE IDENTIFIES EXACTLY ONE
+    // OPTION, so the refusal above is the ambiguity guard and not a blanket
+    // ban on the placeholder value.
+    const distinguishable = ctrl({
+      controlId: "radios",
+      kind: "radio_group",
+      required: true,
+      visibleLabel: CHOICE_LABEL,
+      options: [
+        { value: "on", label: "Bachelor's degree" },
+        { value: "masters", label: "Master's degree" },
+      ],
+    });
+    const filled = onlyFill(
+      planFor([distinguishable], {
+        employerName: "Meridian Fabrication",
+        savedAnswers: [saved(CHOICE_LABEL, "on")],
+      }),
+    );
+    expect(filled.value).toMatchObject({ kind: "option", option: "on" });
+  });
+
+  it("a multi-select refuses unless EVERY saved value identifies exactly one of this form's options", () => {
+    const label = "Which of these tools have you used?";
+    const options = [
+      { value: "tool-a", label: "Invented Tool A" },
+      { value: "tool-b", label: "Invented Tool B" },
+      { value: "tool-a", label: "Invented Tool A (duplicate value)" },
+    ];
+    const ambiguous = ctrl({
+      controlId: "tools",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: label,
+      options,
+    });
+    const plan = planFor([ambiguous], {
+      employerName: "Meridian Fabrication",
+      savedAnswers: [saved(label, ["tool-a", "tool-b"])],
+    });
+    expect(entry(plan, "tools").action).toBe("ask");
+    expect(filledValues(plan)).toEqual([]);
+
+    const clean = ctrl({
+      controlId: "tools",
+      kind: "multi_select",
+      required: true,
+      visibleLabel: label,
+      options: options.slice(0, 2),
+    });
+    const filled = onlyFill(
+      planFor([clean], {
+        employerName: "Meridian Fabrication",
+        savedAnswers: [saved(label, ["tool-a", "tool-b"])],
+      }),
+    );
+    expect(filled.value).toMatchObject({ kind: "options", options: ["tool-a", "tool-b"] });
+  });
+
+  it("does not disturb a control the RULES already answered: a saved answer only ever turns an ask into a fill", () => {
+    // A control layer 3 and layer 4 both claim, with a stored preference
+    // behind it. A saved answer carrying different text must not overwrite
+    // what the rule table decided -- `consumeSavedAnswer` is reached only
+    // for an `unanswered` outcome, and this is the test of that.
+    const control = ctrl({
+      controlId: "first-name",
+      kind: "text",
+      required: true,
+      visibleLabel: "First name",
+    });
+    const filled = onlyFill(
+      planFor([control], {
+        preferences: { firstName: "Invented" },
+        employerName: "Meridian Fabrication",
+        savedAnswers: [saved("First name", "Somebody Else")],
+      }),
+    );
+    expect(filled.value).toEqual({ kind: "text", text: "Invented" });
+    expect(filled.derivation).toBe("stored");
   });
 });
