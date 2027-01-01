@@ -1158,7 +1158,11 @@ export function ApplyBotNeedsInputSection({
                       re-planning reaches the identical refusal. There is no
                       fix on the other side of it that would make the press
                       productive -- only Nicole deciding ApplyBot may tick
-                      the box, which is hers and undecided.
+                      the box, which is hers. (Settled 2026-12-31, `a4fd1a7`:
+                      she decided it never will. This guard is unaffected
+                      either way -- it never depended on which way she'd
+                      decide, only on there being no decided way to make the
+                      press productive.)
 
                       `aria-describedby` points at the reason paragraph
                       above, so the explanation is attached to the control

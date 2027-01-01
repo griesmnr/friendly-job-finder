@@ -228,6 +228,20 @@ export function createFillStep(
  * position is open. "a box it doesn't tick for you" is also deliberately
  * not "a box only you can tick": the second claims she is the only one who
  * ever could, which is hers to decide and not ours to assert.
+ *
+ * RETIRED 2026-12-31 (`a4fd1a7`): she decided -- "Settled -- it never
+ * attests." Caught by that ticket's own `opus` review, one layer down: the
+ * notice beneath this headline strengthened from "doesn't" to "will never",
+ * and the paragraph above's whole argument was that the two have to read
+ * as one thought, so leaving this one hedged recreated, inside a single
+ * card, the exact two-surfaces-disagree defect the ticket was filed to
+ * fix. Strengthened to match below -- "it doesn't tick for you" to "it
+ * will never tick for you" -- for the same reason the notice did: the
+ * hedge protected against retracting a stronger promise while her answer
+ * was pending, and that protection has nothing left to do now that she
+ * has answered. The paragraph above's second half (not "a box only you
+ * can tick") is untouched by her decision and still holds: she decided
+ * ApplyBot never will, not that she is the only one who ever could have.
  */
 export function pauseSummary(questions: readonly ApplyJobQuestionDraft[]): string {
   const attestations = questions.filter((question) => question.kind === "attestation").length;
@@ -240,7 +254,7 @@ export function pauseSummary(questions: readonly ApplyJobQuestionDraft[]): strin
   }
 
   const boxes = attestations === 1 ? "a box" : `${attestations} boxes`;
-  const stopped = `ApplyBot stopped on ${boxes} it doesn't tick for you, so this application is yours to finish.`;
+  const stopped = `ApplyBot stopped on ${boxes} it will never tick for you, so this application is yours to finish.`;
   if (answerable === 0) return stopped;
   return answerable === 1
     ? `${stopped} It couldn't answer one other question either.`
