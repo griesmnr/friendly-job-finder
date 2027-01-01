@@ -926,13 +926,16 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        --
        -- WHAT IS PINNED AND WHAT IS NOT, measured: mutating this count to
        -- 0 now fails two tests (ticket 6aff263's review fix, F1), but
-       -- swapping the join to go through `applications` instead SURVIVES,
-       -- because a seeded user's usage row still has its application so
+       -- swapping the join to go through applications instead SURVIVES,
+       -- because a seeded user's usage row still has its application, so
        -- both joins return the same number. The two differ only for a
        -- usage row whose application was deleted -- which cannot exist,
        -- since that FK cascades. So the join choice is a correctness
        -- argument about a state the schema forbids, not a behaviour a test
        -- can distinguish; it is written this way to match the lock below.
+       -- (And note, for the second time in this one file: NO BACKTICKS.
+       -- Adding this very note with one around a table name ended the
+       -- template literal and broke the build.)
        (SELECT count(*) FROM applybot_saved_answer_uses u
           JOIN applybot_saved_answers sa ON sa.id = u.saved_answer_id
           WHERE sa.user_id = $1)::int AS applybot_saved_answer_uses,
