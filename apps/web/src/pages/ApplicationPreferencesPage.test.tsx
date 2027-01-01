@@ -358,8 +358,25 @@ describe("ApplicationPreferencesPage", () => {
         // typed. The replacement says plainly that nothing gets typed or
         // attached on such a posting, and that the user finishes the WHOLE
         // thing themselves -- the same claim §7.4 makes about the code.
-        expect(text).toContain("before typing or attaching anything");
+        //
+        // REWORDED BY `20576dc`, and the old wording is now in
+        // RETIRED_CLAIMS. "Before typing or attaching anything" became
+        // false when `plan` was allowed to type a lookup query into a
+        // list-backed location box before any pause is reached. What is
+        // still exactly true is that the attestation stop happens before
+        // any ANSWER of hers is filled in, so that is what this asserts --
+        // narrowed to the surviving claim rather than deleted, which would
+        // have retired the pin along with the sentence.
+        expect(text).toContain("without filling in any of your answers");
         expect(text).toContain("you finish that whole application yourself, in your own browser");
+
+        // 3a-pre-ii. THE LOOKUP'S OWN DISCLOSURE (`20576dc`). The sentence
+        // above is only honest while this one stands next to it: ApplyBot
+        // does type into one box before she answers, and she is told so,
+        // told it never chooses for her, and told it does not happen at
+        // all under prep_only.
+        expect(text).toContain("types your saved location into it as a search");
+        expect(text).toContain("It never picks one for you, even when there is only one");
 
         // 3a. THE ONE EXCEPTION, AND ITS THREE CONDITIONS -- pinned because
         // the sentence above over-claimed until the `fable` review of
@@ -466,6 +483,13 @@ describe("ApplicationPreferencesPage", () => {
       // posting with a required attestation, where nothing is typed or
       // attached at all (see fill.ts step 6, and §7.4's correction).
       "hands you that last click",
+      // Added by ticket `20576dc`. This described the ATTESTATION stop as
+      // happening "before typing or attaching anything", which was true
+      // until `plan` was allowed to type a lookup query into a list-backed
+      // location box before any pause is reached. The stop itself is
+      // unchanged -- no ANSWER is filled in -- so the replacement sentence
+      // says that instead, and the lookup has a disclosure of its own.
+      "before typing or attaching anything",
     ];
 
     /** The paste-safety fold: HAZARD B above, not a third reader. */
@@ -487,7 +511,7 @@ describe("ApplicationPreferencesPage", () => {
       // tripwire tests below repeat this same assertion against the same
       // array so that editing it out of ONE of them cannot disarm the
       // other.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(8);
 
       // THE SELF-CHECK NEEDS ITS OWN GUARD, found by an `opus` re-review:
       // `expect(retired).toBe(pasteFold(retired))`, below, compares a
@@ -613,7 +637,7 @@ describe("ApplicationPreferencesPage", () => {
       // HAZARD A (see RETIRED_CLAIMS's own comment, above): repeated here
       // so that shrinking the shared array cannot disarm THIS test while
       // the self-check test above still passes against a stale copy.
-      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+      expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(8);
       expect(files.map(readable).join(" ")).toContain("What you pick above is what ApplyBot does.");
 
       for (const retired of RETIRED_CLAIMS) {
@@ -761,7 +785,7 @@ describe("ApplicationPreferencesPage", () => {
         // for the same reason as the source scan's copy of this assertion
         // -- shrinking the shared array must not be able to disarm this
         // test while leaving the other one (or the self-check above) green.
-        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(7);
+        expect(RETIRED_CLAIMS.length).toBeGreaterThanOrEqual(8);
 
         for (const retired of RETIRED_CLAIMS) {
           expect(
