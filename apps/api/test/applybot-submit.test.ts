@@ -252,6 +252,33 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
     expect(verdict.kind === "unknown" && verdict.httpStatus).toBeUndefined();
   });
 
+  it("REFUSES the signature when nobody said whether the press landed", () => {
+    // **THE FAIL-CLOSED DEFAULT, PINNED.** `clickCompleted` is documented as
+    // treating `undefined` as "did not complete", and a documented safety
+    // property with no test is a comment wider than its code -- the exact
+    // shape ./bot-check.ts's own header already warns about ("a safety
+    // control is allowed to be narrow; it is not allowed to be wider than
+    // its own description").
+    //
+    // FOUND AS A MUTANT SURVIVOR in the review-fix pass: relaxing
+    // `clickCompleted === true` to `!== false` left the whole suite green,
+    // because every other call site -- production and test alike -- passes
+    // an explicit boolean, so nothing reached the branch with the value
+    // absent. The next caller to forget it is who this protects.
+    //
+    // NOTE WHAT IS OMITTED BELOW AND NOTHING ELSE: the record is the same
+    // one the positive case names a bot check for.
+    const verdict = decideSubmitVerdict({
+      endpoint: DECLARED,
+      observed: botCheckRecord(),
+      page: CLEAN_PAGE,
+    });
+    expect(verdict.kind === "unknown" && verdict.detail).toMatch(
+      /no request matched this application system's submit endpoint/,
+    );
+    expect(verdict.kind === "unknown" && verdict.detail).not.toMatch(/bot check/);
+  });
+
   it("REFUSES the signature when the bot-check call was not FIRST", () => {
     // CONDITION 2 OF THE SIGNATURE. What was measured is a challenge call
     // ahead of everything else; a challenge host appearing later in a
