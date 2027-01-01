@@ -1298,6 +1298,9 @@ describe("§4.2 scoping: walk the inventory, never the preference model", () => 
         required: true,
         reason: "no_stored_answer",
         preferenceKey: null,
+        // Ticket 5911aec -- a `choice`-shaped question never carries either.
+        maxLength: null,
+        multiline: false,
       },
     ]);
   });
@@ -3410,7 +3413,9 @@ describe("0550509: a long-answer box is filled with the EXACT text the user type
       required: true,
       visibleLabel: OWN_WORDS_LABEL,
     });
-    const filled = onlyFill(planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, typed)] }));
+    const filled = onlyFill(
+      planFor([control], { priorAnswers: [answered(OWN_WORDS_LABEL, typed)] }),
+    );
     expect(filled.value).toEqual({
       kind: "text",
       text: "First invented paragraph.\nSecond invented paragraph.\nBare-CR line.\nEnd.",

@@ -730,6 +730,76 @@ describe("ApplyBotNeedsInputSection", () => {
     expect(await screen.findByDisplayValue("five years")).toBeInTheDocument();
   });
 
+  /**
+   * TICKET 5911aec. Before this ticket every `text`-shaped question
+   * rendered a single-line `<input>`, whatever the employer's own control
+   * actually was -- so a paragraph break typed into an essay box could
+   * never reach the employer's form at all. This pins the OTHER half of
+   * the acceptance criteria first: an ordinary short question must keep
+   * rendering a single-line input, not become a textarea by default.
+   */
+  it("renders a single-line input for an ordinary question -- not a textarea by default", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(field.tagName).toBe("INPUT");
+    expect(field).toHaveAttribute("type", "text");
+  });
+
+  it("renders a textarea for a multiline question, and a typed paragraph break survives to save", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ questions: [makeQuestion({ multiline: true })] })] },
+    });
+    mockAnswer.mockResolvedValue({ ok: true, data: { questions: [] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(field.tagName).toBe("TEXTAREA");
+
+    const typed = "First invented paragraph.\n\nSecond invented paragraph.";
+    fireEvent.change(field, { target: { value: typed } });
+    expect(field).toHaveValue(typed);
+
+    fireEvent.click(screen.getByTestId("applybot-save-answers-job-1"));
+    await waitFor(() =>
+      expect(mockAnswer).toHaveBeenCalledWith("job-1", [{ questionId: "q-1", answer: typed }]),
+    );
+  });
+
+  it("shows the character limit and a live count when the control has a maxLength, and shows neither when it does not", async () => {
+    mockList.mockResolvedValue({
+      ok: true,
+      data: { jobs: [makeJob({ questions: [makeQuestion({ maxLength: 50 })] })] },
+    });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+
+    const field = await screen.findByTestId("applybot-question-job-1-q-1");
+    // 0550509's own refusal checks `text.length > control.maxLength`, so
+    // the native attribute mirrors that boundary exactly rather than
+    // guessing at an off-by-one.
+    expect(field).toHaveAttribute("maxLength", "50");
+    expect(await screen.findByTestId("applybot-question-job-1-q-1-char-count")).toHaveTextContent(
+      "0 / 50 characters",
+    );
+
+    fireEvent.change(field, { target: { value: "twelve chars" } });
+    expect(screen.getByTestId("applybot-question-job-1-q-1-char-count")).toHaveTextContent(
+      "12 / 50 characters",
+    );
+  });
+
+  it("shows no character count at all for a question with no maxLength -- the common case", async () => {
+    mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
+    render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
+    fireEvent.click(await screen.findByTestId("applybot-paused-job-toggle-job-1"));
+    await screen.findByTestId("applybot-question-job-1-q-1");
+    expect(screen.queryByTestId("applybot-question-job-1-q-1-char-count")).not.toBeInTheDocument();
+  });
+
   it("does not call the API at all when nothing has been typed", async () => {
     mockList.mockResolvedValue({ ok: true, data: { jobs: [makeJob()] } });
     render(<ApplyBotNeedsInputSection applications={[makeApplication()]} />);
