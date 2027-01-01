@@ -452,7 +452,8 @@ export default function ApplicationPreferencesPage() {
       | "optInSms"
       | "optInWhatsapp"
       | "backgroundCheckConsent"
-      | "resumeUploadConsent",
+      | "resumeUploadConsent"
+      | "resumeChoiceConsent",
     label: ReactNode,
   ) => (
     <label className="flex items-start gap-2 text-sm">
@@ -885,6 +886,63 @@ export default function ApplicationPreferencesPage() {
                 This covers every resume you have uploaded here, including ones already uploaded --
                 not just future ones. Uncheck it any time to withdraw it.
               </p>
+            </div>
+            {/*
+              TICKET 17cb833 -- Nicole's own design, 2026-12-31: "we should
+              explain ApplyBot's default behavior is to upload the highest
+              scoring resume, including tailored ones that are often the
+              highest score. If you don't like that default behavior, don't
+              consent to us uploading a resume for you and choose which one
+              you want each time."
+
+              THE COPY IS THE FEATURE HERE AS MUCH AS THE BOX, because her
+              design is "explain the default, then let them opt out of it" --
+              a box whose default behaviour is not stated is the whole thing
+              failing. Both paragraphs describe what THIS USER'S OWN SETTING
+              does, never a build state: that distinction is `fbf4c11`'s
+              lesson, where "ApplyBot never submits" was a true sentence
+              about a build that outlived the build.
+
+              A SEPARATE SETTING FROM THE CONSENT ABOVE IT, and deliberately
+              placed under it: that one decides whether a resume is attached
+              at all, this one decides who picks which file. Nicole's
+              sentence runs the two together ("don't consent to us uploading
+              a resume for you AND choose which one you want each time"), so
+              they read as one resume block -- but they are independent
+              boxes, because unchecking the upload consent to get asked every
+              time would also stop ApplyBot attaching anything.
+
+              NO ORDERING, NO RANKING, NO PER-APPLICATION PREFERENCE. She
+              named that as the trap in the same breath as the design, and
+              excluded it.
+            */}
+            <div className="flex flex-col gap-1">
+              {checkbox(
+                "resumeChoiceConsent",
+                "Let ApplyBot pick which resume to send, instead of asking me each time.",
+              )}
+              <div
+                data-testid="resume-choice-consent-disclosure"
+                className="flex flex-col gap-2 pl-6 text-sm text-muted-foreground"
+              >
+                <p>
+                  <strong className="text-foreground">Leave this unticked and you choose.</strong>{" "}
+                  Whenever an application asks for a resume and there is more than one to send,
+                  ApplyBot stops and asks you which one -- every time, on every application. That is
+                  what happens today and what happens if you never touch this box.
+                </p>
+                <p>
+                  <strong className="text-foreground">
+                    Tick it and ApplyBot sends your highest-scoring resume for that job.
+                  </strong>{" "}
+                  Often that is the one tailored for that exact posting: a tailored resume is
+                  compared against your others on its score, and it is frequently the highest. Two
+                  things it still will not do. If none of your resumes has a score for that job
+                  there is no highest-scoring one, so it asks you anyway. And if you have already
+                  told it which resume to send on a particular application, that answer stands --
+                  ticking this never swaps out a file you picked yourself.
+                </p>
+              </div>
             </div>
           </Section>
 

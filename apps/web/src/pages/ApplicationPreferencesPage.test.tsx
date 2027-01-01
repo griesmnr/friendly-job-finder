@@ -60,6 +60,7 @@ const DEFAULTS: ApplicationPreferences = {
   aiToolsUsed: [],
   howDidYouHearAboutUs: null,
   resumeUploadConsent: false,
+  resumeChoiceConsent: false,
   submissionMode: "prep_only",
 };
 
@@ -97,6 +98,7 @@ const FULL: ApplicationPreferences = {
   aiToolsUsed: ["Claude"],
   howDidYouHearAboutUs: "A friend",
   resumeUploadConsent: true,
+  resumeChoiceConsent: true,
   submissionMode: "submit_on_behalf",
 };
 
@@ -814,6 +816,7 @@ describe("ApplicationPreferencesPage", () => {
       expect(screen.getByText("Claude")).toBeInTheDocument();
       expect(screen.getByTestId("howDidYouHearAboutUs-input")).toHaveValue("A friend");
       expect(screen.getByTestId("resumeUploadConsent-checkbox")).toBeChecked();
+      expect(screen.getByTestId("resumeChoiceConsent-checkbox")).toBeChecked();
       expect(screen.getByTestId("submissionMode-option-submit_on_behalf")).toBeChecked();
       expect(screen.getByTestId("gender-option-female")).toBeChecked();
       expect(screen.getByTestId("pronouns-option-decline_to_answer")).toBeChecked();
@@ -868,6 +871,7 @@ describe("ApplicationPreferencesPage", () => {
       // Misc
       setText("howDidYouHearAboutUs-input", "A friend");
       fireEvent.click(screen.getByTestId("resumeUploadConsent-checkbox"));
+      fireEvent.click(screen.getByTestId("resumeChoiceConsent-checkbox"));
       // Submission mode
       fireEvent.click(screen.getByTestId("submissionMode-option-submit_on_behalf"));
 
@@ -937,6 +941,80 @@ describe("ApplicationPreferencesPage", () => {
       await renderReady();
       expect(screen.getByTestId("resumeUploadConsent-checkbox")).not.toBeChecked();
       expect(screen.getByTestId("resume-consent-scope")).toHaveTextContent(/already uploaded/i);
+    });
+
+    // ======================================================================
+    // TICKET 17cb833 -- THE COPY IS THE FEATURE. Nicole's design is "explain
+    // the default, then let them opt out of it", so a disclosure that does
+    // not state the default is the whole design failing, not a wording nit.
+    //
+    // WHY THESE ARE PINNED RATHER THAN LEFT TO THE TRIPWIRES ABOVE: the
+    // RETIRED_CLAIMS scans are a DENYLIST -- they catch a sentence that came
+    // back, and cannot notice one that went away. Every claim below is one
+    // this page is required to MAKE, which needs its own positive
+    // assertion.
+    //
+    // AND NOTHING WAS ADDED TO RETIRED_CLAIMS BY THIS TICKET, deliberately:
+    // checked by grep over `apps/web/src` before writing this copy, no
+    // shipped sentence anywhere claimed that ApplyBot always asks which
+    // resume to send, or that it never picks one -- the only asking copy
+    // lives in the API's own pause summary, which still describes exactly
+    // what a non-consenting user gets. There was no sentence to retire. If
+    // a future ticket makes "it asks you which one -- every time" false for
+    // somebody who left the box unticked, THAT one goes in the array.
+    // ======================================================================
+    const consentCopy = (): string =>
+      (screen.getByTestId("resume-choice-consent-disclosure").textContent ?? "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    it("17cb833: defaults to ASK on screen, unticked, for a user who has never saved", async () => {
+      stubApi();
+      await renderReady();
+      expect(screen.getByTestId("resumeChoiceConsent-checkbox")).not.toBeChecked();
+    });
+
+    it("17cb833: states the unticked default -- that ApplyBot asks, every time", async () => {
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain("Leave this unticked and you choose.");
+      expect(consentCopy()).toContain("asks you which one -- every time, on every application");
+    });
+
+    it("17cb833: states what ticking it does, in her own terms -- the highest-scoring resume, tailored ones included", async () => {
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain(
+        "Tick it and ApplyBot sends your highest-scoring resume for that job.",
+      );
+      // Her sentence: "including tailored ones that are often the highest
+      // score." The copy has to say that, because the tailored file is the
+      // surprising half of the default.
+      expect(consentCopy()).toContain("tailored for that exact posting");
+      expect(consentCopy()).toMatch(/compared against your others on its score/);
+    });
+
+    it("17cb833: states BOTH limits -- the no-score fallback and an answer she already gave", async () => {
+      // These are the two places the behaviour is not "ApplyBot picks", so
+      // they are the two a user would otherwise discover by surprise.
+      stubApi();
+      await renderReady();
+      expect(consentCopy()).toContain(
+        "If none of your resumes has a score for that job there is no highest-scoring one, so it asks you anyway.",
+      );
+      expect(consentCopy()).toContain("ticking this never swaps out a file you picked yourself");
+    });
+
+    it("17cb833: claims nothing about ordering, ranking or priority -- the trap Nicole named and excluded", async () => {
+      // Her words: "they could consent or not, and then after they could
+      // consent or not, they could choose a lot of ordering." Copy that
+      // implies an order the user can set would promise a feature this
+      // ticket deliberately does not build.
+      stubApi();
+      await renderReady();
+      for (const absent of ["order", "rank", "priority", "preferred resume", "first choice"]) {
+        expect(consentCopy().toLowerCase(), absent).not.toContain(absent);
+      }
     });
 
     it("offers exactly the two submission modes, as radios", async () => {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import {
   RESUME_CHOICE_QUESTION_TEXT,
   answerApplyJobQuestions,
@@ -24,6 +25,7 @@ import {
   linkResumeToUser,
   saveJobScore,
   setSelectedResumesForScoring,
+  upsertApplicationPreferences,
 } from "../src/db/queries.js";
 import type { Resume } from "../src/db/types.js";
 import { truncateTestTables } from "./helpers/test-db-guard.js";
@@ -78,6 +80,9 @@ beforeEach(async () => {
     "tailored_resume_score_ceilings",
     "applybot_jobs",
     "applybot_job_questions",
+    // 17cb833: the consent this file now reads lives here, so a row left
+    // by one case must not decide the next one's outcome.
+    "application_preferences",
   ]);
 });
 
@@ -1239,5 +1244,379 @@ describe("551ddf0: loadPriorAnswers -- which of a job's answers the next plan ma
       shapes.map((answer, index) => ({ text: `Invented question ${index}`, answer })),
     );
     expect((await priorAnswerLoader()(job)).map((prior) => prior.answer)).toEqual(shapes);
+  });
+});
+
+// ==========================================================================
+// TICKET 17cb833 -- NICOLE'S CONSENT BOX: "ApplyBot may pick which resume to
+// send, instead of asking me every time."
+//
+// Her design, 2026-12-31: "we should explain ApplyBot's default behavior is
+// to upload the highest scoring resume, including tailored ones that are
+// often the highest score. If you don't like that default behavior, don't
+// consent to us uploading a resume for you and choose which one you want
+// each time."
+//
+// WHAT EACH CASE BELOW EXISTS TO PIN, because the ticket named two of them
+// as the things most likely to go wrong:
+//
+//  - THE NO-PAUSE AND THE FILE IDENTITY, SEPARATELY. "It did not ask" and
+//    "it attached the right file" are two claims, and a bug can satisfy one
+//    while breaking the other (attaching the display-first option, say),
+//    so no case below asserts only `kind === "chosen"`.
+//  - DISPLAY ORDER IS NOT THE ANSWER. The tailored option displays FIRST
+//    whatever it scores; a consenting user gets the HIGHEST SCORE. The case
+//    where those two point at different files is the one that separates a
+//    correct implementation from "take options[0]".
+//  - WITHHELD OR NEVER ANSWERED -> EXACTLY TODAY'S BEHAVIOUR, asserted
+//    against the consenting run's own option list rather than against a
+//    hand-copied expectation, so a drift in either direction shows up.
+//
+// PRIVACY: every fixture here is invented, as everywhere in this file.
+// ==========================================================================
+
+/** A saved preferences row differing from the default in one field only. */
+async function withResumeChoiceConsent(userId: string, consent: boolean): Promise<void> {
+  await upsertApplicationPreferences(userId, {
+    ...DEFAULT_APPLICATION_PREFERENCES,
+    resumeChoiceConsent: consent,
+  });
+}
+
+describe("17cb833: consent lets chooseResume answer its own question", () => {
+  /** Two scored base resumes; "Stronger" wins on the measured score and is
+   * NOT the first option offered (`listResumesForUser` is newest-first, and
+   * "Stronger" is uploaded first). */
+  async function twoScoredBases(email: string) {
+    const user = await createUser(email);
+    const stronger = await linkedResume(user.id, "Invented Stronger");
+    const weaker = await linkedResume(user.id, "Invented Weaker");
+    expect((await setSelectedResumesForScoring(user.id, [stronger.id, weaker.id])).ok).toBe(true);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Consent Co",
+      role: "Engineer",
+      jobUrl: "https://example.invalid/posting",
+    });
+    await saveJobScore(application.id, stronger.id, scoreOf(81));
+    await saveJobScore(application.id, weaker.id, scoreOf(42));
+    return { user, stronger, weaker, application };
+  }
+
+  it("sends the highest-scoring base resume without asking -- and it is not the first option offered", async () => {
+    const { user, stronger, weaker, application } = await twoScoredBases(
+      "consent-two-bases@example.com",
+    );
+    await withResumeChoiceConsent(user.id, true);
+
+    // THE DISCRIMINATOR: production offers newest-upload-first, so the
+    // weaker resume leads the list and the recommendation is at index 1.
+    // "Took the recommendation" and "took the first option" are therefore
+    // different answers here.
+    const job = jobFor(user.id, application.id);
+    expect(await chooseResume(job)).toEqual({
+      kind: "chosen",
+      resume: {
+        resumeId: stronger.id,
+        fileName: stronger.fileName,
+        contentType: stronger.contentType,
+      },
+    });
+    expect(weaker.id).not.toBe(stronger.id);
+  });
+
+  it("asks exactly as today when the consent is WITHHELD -- same options, same labels, same order", async () => {
+    const { user, stronger, weaker, application } = await twoScoredBases(
+      "consent-withheld@example.com",
+    );
+    await withResumeChoiceConsent(user.id, false);
+
+    const choice = await chooseResume(jobFor(user.id, application.id));
+    expect(choice.kind).toBe("ask");
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: weaker.id, label: "Invented Weaker (match 42)" },
+      { value: stronger.id, label: "Invented Stronger (match 81) -- highest score, recommended" },
+    ]);
+  });
+
+  it("asks exactly as today when the user has NEVER SAVED preferences at all -- no row means ask", async () => {
+    // The default direction, and the one an existing user keeps: there is
+    // no application_preferences row here at all, so `chooseResume` reads
+    // `DEFAULT_APPLICATION_PREFERENCES`.
+    const { user, stronger, weaker, application } = await twoScoredBases(
+      "consent-no-row@example.com",
+    );
+
+    const choice = await chooseResume(jobFor(user.id, application.id));
+    expect(choice.kind).toBe("ask");
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: weaker.id, label: "Invented Weaker (match 42)" },
+      { value: stronger.id, label: "Invented Stronger (match 81) -- highest score, recommended" },
+    ]);
+  });
+
+  it("sends the TAILORED file when its projection is the highest score, prefix and all", async () => {
+    const { user, stronger, application } = await twoScoredBases(
+      "consent-tailored-wins@example.com",
+    );
+    const tailored = await tailoredAttempt({
+      userId: user.id,
+      applicationId: application.id,
+      resumeId: stronger.id,
+      ceiling: 93,
+    });
+    await withResumeChoiceConsent(user.id, true);
+
+    // Her sentence explicitly includes this case: "the highest scoring
+    // resume, INCLUDING tailored ones that are often the highest score."
+    // The value keeps `tailored:` so the loader routes to the other table.
+    expect(await chooseResume(jobFor(user.id, application.id))).toEqual({
+      kind: "chosen",
+      resume: {
+        resumeId: `${TAILORED_RESUME_OPTION_VALUE_PREFIX}${tailored.id}`,
+        fileName: TAILORED_FILE.fileName,
+        contentType: TAILORED_FILE.contentType,
+      },
+    });
+  });
+
+  it("sends the highest-scoring BASE resume when the tailored file has no score -- the display-first option is not the answer", async () => {
+    // THE CASE THE TICKET SAID TO SETTLE RATHER THAN ASSUME. A tailored
+    // attempt with no recorded projection displays FIRST in the ask path
+    // (it was built for this posting) and is still not "the highest scoring
+    // resume" -- nothing has measured it. `recommendedOptionValue`'s rule 1
+    // (a null is never a candidate) already decided this on 0c08b43;
+    // consent does not re-open it. Four of Nicole's own six tailored
+    // resumes had no stored score, so this is the real-data case.
+    const { user, stronger, application } = await twoScoredBases(
+      "consent-tailored-unscored@example.com",
+    );
+    const tailored = await tailoredAttempt({
+      userId: user.id,
+      applicationId: application.id,
+      resumeId: stronger.id,
+      ceiling: null,
+    });
+    await withResumeChoiceConsent(user.id, true);
+
+    const choice = await chooseResume(jobFor(user.id, application.id));
+    expect(choice).toEqual({
+      kind: "chosen",
+      resume: {
+        resumeId: stronger.id,
+        fileName: stronger.fileName,
+        contentType: stronger.contentType,
+      },
+    });
+    // Said twice on purpose: the file sent is not the one the ask path
+    // would have listed first.
+    expect(JSON.stringify(choice)).not.toContain(TAILORED_RESUME_OPTION_VALUE_PREFIX);
+    expect(tailored.id).not.toBe(stronger.id);
+  });
+
+  it("STILL ASKS when nothing on offer carries a score -- there is no highest-scoring resume to send", async () => {
+    // A consent given to "upload the highest scoring resume" names no file
+    // when there is no score anywhere, so ApplyBot asks rather than picking
+    // whichever option happened to be built first. The options are
+    // unchanged from the unconsented ask.
+    const user = await createUser("consent-no-scores@example.com");
+    const first = await linkedResume(user.id, "Invented First");
+    const second = await linkedResume(user.id, "Invented Second");
+    expect((await setSelectedResumesForScoring(user.id, [])).ok).toBe(true);
+    const application = await createApplication({
+      userId: user.id,
+      company: "Consent Co",
+      role: "Engineer",
+    });
+    await withResumeChoiceConsent(user.id, true);
+
+    const choice = await chooseResume(jobFor(user.id, application.id));
+    expect(choice.kind).toBe("ask");
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: second.id, label: "Invented Second" },
+      { value: first.id, label: "Invented First" },
+    ]);
+    expect(JSON.stringify(choice)).not.toContain("recommended");
+  });
+
+  it("does not read ANOTHER user's consent", async () => {
+    // `findApplicationPreferences` is keyed by user, and this is the test
+    // that says so: a consenting neighbour must not make this user's job
+    // stop asking.
+    const { user, stronger, weaker, application } = await twoScoredBases(
+      "consent-scope-asker@example.com",
+    );
+    const neighbour = await createUser("consent-scope-neighbour@example.com");
+    await withResumeChoiceConsent(neighbour.id, true);
+
+    const choice = await chooseResume(jobFor(user.id, application.id));
+    expect(choice.kind).toBe("ask");
+    expect(choice.kind === "ask" && choice.question.options).toEqual([
+      { value: weaker.id, label: "Invented Weaker (match 42)" },
+      { value: stronger.id, label: "Invented Stronger (match 81) -- highest score, recommended" },
+    ]);
+  });
+
+  it("a STORED ANSWER still wins over the consent -- consenting later never swaps out a file she already picked", async () => {
+    // THE ORDERING THE TICKET ASKED ABOUT: a user answers a paused job's
+    // resume question, and THEN ticks the consent box. Her answer names the
+    // weaker resume; the recommendation is the stronger one. Nicole's rule
+    // on a98738f -- "we should send resume A as they've asked" -- makes the
+    // per-posting answer the one that stands, so the consent must not
+    // overrule it.
+    const { user, stronger, weaker, application } = await twoScoredBases(
+      "consent-after-answer@example.com",
+    );
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [
+        { text: RESUME_CHOICE_QUESTION_TEXT, answer: weaker.id, options: [weaker.id, stronger.id] },
+      ],
+    });
+    await withResumeChoiceConsent(user.id, true);
+
+    expect(await chooseResume(job)).toEqual({
+      kind: "chosen",
+      resume: { resumeId: weaker.id, fileName: weaker.fileName, contentType: weaker.contentType },
+    });
+  });
+
+  it("a STALE stored answer falls through to the consent rather than to an ask", async () => {
+    // The answer names a resume that no longer exists, so
+    // `answeredResumeChoice` resolves to nothing (988c9c9's staleness
+    // property). Before this ticket that re-entered the rule and asked;
+    // with consent it re-enters the rule and CHOOSES. Pinned because it is
+    // the one place the two mechanisms compose rather than merely sit in
+    // order.
+    const { user, stronger, application } = await twoScoredBases(
+      "consent-stale-answer@example.com",
+    );
+    const job = await pausedJob({
+      userId: user.id,
+      applicationId: application.id,
+      questions: [{ text: RESUME_CHOICE_QUESTION_TEXT, answer: randomUUID(), options: [] }],
+    });
+    await withResumeChoiceConsent(user.id, true);
+
+    expect(await chooseResume(job)).toEqual({
+      kind: "chosen",
+      resume: {
+        resumeId: stronger.id,
+        fileName: stronger.fileName,
+        contentType: stronger.contentType,
+      },
+    });
+  });
+
+  it("changes nothing about the single-resume early return, which already chose without asking", async () => {
+    // One base resume and no tailored attempt never asked anything, so
+    // consent has nothing to remove. Asserted in BOTH directions so that a
+    // future refactor which moves the preferences read above that early
+    // return has to notice it changed this.
+    const user = await createUser("consent-single-resume@example.com");
+    const only = await linkedResume(user.id, "Invented Only");
+    const application = await createApplication({
+      userId: user.id,
+      company: "Consent Co",
+      role: "Engineer",
+    });
+    const expected = {
+      kind: "chosen",
+      resume: { resumeId: only.id, fileName: only.fileName, contentType: only.contentType },
+    };
+
+    await withResumeChoiceConsent(user.id, false);
+    expect(await chooseResume(jobFor(user.id, application.id))).toEqual(expected);
+    await withResumeChoiceConsent(user.id, true);
+    expect(await chooseResume(jobFor(user.id, application.id))).toEqual(expected);
+  });
+
+  it("changes nothing when there is no resume at all", async () => {
+    const user = await createUser("consent-no-resumes@example.com");
+    const application = await createApplication({
+      userId: user.id,
+      company: "Consent Co",
+      role: "Engineer",
+    });
+    await withResumeChoiceConsent(user.id, true);
+    expect(await chooseResume(jobFor(user.id, application.id))).toEqual({ kind: "none" });
+  });
+});
+
+describe("17cb833: resumeChoiceFor's consent rule, without a database", () => {
+  const base = (id: string, name: string) => ({
+    id,
+    name,
+    fileName: `${name}.pdf`,
+    contentType: "application/pdf",
+  });
+  const twoBases = [base("newer", "Newer"), base("older", "Older")];
+  const scores = [
+    { resumeId: "newer", matchScore: 40 },
+    { resumeId: "older", matchScore: 70 },
+  ];
+
+  it("defaults to ASK when `consent` is omitted entirely -- an absent argument cannot opt anybody in", () => {
+    const omitted = resumeChoiceFor({ resumes: twoBases, scores, tailored: null });
+    const explicitFalse = resumeChoiceFor({
+      resumes: twoBases,
+      scores,
+      tailored: null,
+      consent: false,
+    });
+    expect(omitted.kind).toBe("ask");
+    expect(omitted).toEqual(explicitFalse);
+  });
+
+  it("chooses the recommendation, which is the option the ask path would have MARKED", () => {
+    // The identity that keeps the label honest: whatever carries
+    // " -- highest score, recommended" in the ask is exactly what consent
+    // sends. Derived from the unconsented run rather than hand-copied, so
+    // the two cannot drift apart.
+    const asked = resumeChoiceFor({ resumes: twoBases, scores, tailored: null });
+    if (asked.kind !== "ask") throw new Error("fixture: expected an ask");
+    const marked = (asked.question.options ?? []).filter((option) =>
+      option.label.includes("highest score, recommended"),
+    );
+    expect(marked).toHaveLength(1);
+
+    const chosen = resumeChoiceFor({ resumes: twoBases, scores, tailored: null, consent: true });
+    expect(chosen).toEqual({
+      kind: "chosen",
+      resume: { resumeId: marked[0].value, fileName: "Older.pdf", contentType: "application/pdf" },
+    });
+  });
+
+  it("keeps the TIE RULE: at equal scores a consenting user gets the measured base, not the projection", () => {
+    // recommendedOptionValue's rule 2, unchanged by consent -- the ceiling
+    // describes a best case for a file that may not reach it, so at the
+    // same number the base resume is the better-evidenced of the two.
+    const chosen = resumeChoiceFor({
+      resumes: [base("solo", "Solo")],
+      scores: [{ resumeId: "solo", matchScore: 60 }],
+      tailored: { id: "t1", resumeId: "solo", ...TAILORED_FILE, offeredEditsCeilingScore: 60 },
+      consent: true,
+    });
+    expect(chosen).toEqual({
+      kind: "chosen",
+      resume: { resumeId: "solo", fileName: "Solo.pdf", contentType: "application/pdf" },
+    });
+  });
+
+  it("treats a ZERO score as a real score under consent, so it is sent rather than asked about", () => {
+    // 0 is a score a resume can genuinely have. The unscored sibling is not
+    // a candidate, so the zero-scoring one is the recommendation and
+    // therefore the file sent -- not a reason to ask.
+    const chosen = resumeChoiceFor({
+      resumes: [base("scored", "Scored Zero"), base("unscored", "Unscored")],
+      scores: [{ resumeId: "scored", matchScore: 0 }],
+      tailored: null,
+      consent: true,
+    });
+    expect(chosen).toEqual({
+      kind: "chosen",
+      resume: { resumeId: "scored", fileName: "Scored Zero.pdf", contentType: "application/pdf" },
+    });
   });
 });

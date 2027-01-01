@@ -1280,6 +1280,33 @@ export interface ApplicationPreferences {
    * the user explicitly gives it.
    */
   resumeUploadConsent: boolean;
+  /**
+   * "ApplyBot may pick WHICH resume to send, instead of asking me every
+   * time" (ticket 17cb833, Nicole's own design, 2026-12-31): "we should
+   * explain ApplyBot's default behavior is to upload the highest scoring
+   * resume, including tailored ones that are often the highest score. If
+   * you don't like that default behavior, don't consent to us uploading a
+   * resume for you and choose which one you want each time."
+   *
+   * A DIFFERENT GATE FROM `resumeUploadConsent` ABOVE, and the pair is easy
+   * to confuse, so: that one decides WHETHER a resume is attached at all
+   * (fields/plan.ts §4.1's row), this one decides WHO PICKS which file.
+   * Neither implies the other. A user who grants this one but not the
+   * upload consent gets a plan that attaches nothing, exactly as before --
+   * but no longer stops to ask which of the files it is not going to
+   * attach.
+   *
+   * BINARY, AND DELIBERATELY NOT A RANKING. Nicole named the trap in the
+   * same breath as the design -- "they could consent or not, and then after
+   * they could consent or not, they could choose a lot of ordering" -- so
+   * there is no ordering, no per-application preference and no priority
+   * list here, only this boolean and a stated default. A future request for
+   * ordering is a new decision, not an extension of this one.
+   *
+   * False unless the user explicitly gives it, which is also exactly
+   * today's behaviour: ApplyBot asks.
+   */
+  resumeChoiceConsent: boolean;
 
   // Submission
   submissionMode: SubmissionMode;
@@ -1604,6 +1631,7 @@ export const APPLYBOT_COMPOSITE_PREFERENCE_KEYS = ["fullName", "resumeFile"] as 
 export const APPLYBOT_UNFILLABLE_PREFERENCE_KEYS = {
   fixedSalaryAskUsd: "part of the salaryAsk answer, never a key of its own",
   resumeUploadConsent: "a gate on attaching the resume, not an answer to any question",
+  resumeChoiceConsent: "a gate on who picks the resume, not an answer to any question",
   submissionMode: "an ApplyBot setting, not an answer to any question",
 } as const satisfies Partial<Record<keyof ApplicationPreferences, string>>;
 
