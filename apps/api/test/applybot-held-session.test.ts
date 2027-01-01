@@ -2,6 +2,7 @@ import type { Page } from "playwright";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import {
+  type HeldSessionRelease,
   HeldSessionReleasedError,
   createHeldSessionRegistry,
 } from "../src/applybot/held-sessions.js";
@@ -269,7 +270,19 @@ describe("the held-session registry's own lifecycle", () => {
     registry.close("shutdown");
 
     const startedAt = Date.now();
-    const release = await registry.hold(holdInput("job-after-close"));
+    // RACED, not simply awaited: a hold that parks forever would otherwise
+    // fail as "Test timed out", which says nothing about what broke. This way
+    // the mutant reports that the hold was still parked.
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      registry.hold(holdInput("job-after-close")),
+      new Promise<"still-parked">((resolve) => {
+        deadlineTimer = setTimeout(() => resolve("still-parked"), 1_000);
+      }),
+    ]);
+    clearTimeout(deadlineTimer);
+    expect(outcome).not.toBe("still-parked");
+    const release = outcome as HeldSessionRelease;
 
     expect(release.cause).toBe("shutdown");
     expect(release.heldForMs).toBe(0);
