@@ -98,6 +98,12 @@ function makeApplication(overrides: Partial<ApplicationResponse> = {}): Applicat
     hasPosting: true,
     origin: "app",
     activeApplyBotJob: null,
+    // Required on ApplicationResponse as of 843d8d9, which landed while this
+    // branch was in flight. Vitest strips types, so an inline fixture missing
+    // it keeps the whole web suite green and only `tsc` objects -- CLAUDE.md's
+    // named hazard verbatim, and the reason the gate runs `build` and not just
+    // the suites. Four other fixtures on main carry the same line.
+    lastApplyBotOutcome: null,
     ...overrides,
   };
 }
