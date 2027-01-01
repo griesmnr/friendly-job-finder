@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { DEFAULT_APPLICATION_PREFERENCES } from "../src/application-preferences/routes.js";
 import { destinationPolicy } from "../src/applybot/ats/policy.js";
+import type { HeldPageSubmitOutcome } from "../src/applybot/held-sessions.js";
 import { DomainRateLimiter } from "../src/applybot/ats/rate-limit.js";
 import type { AtsAdapter } from "../src/applybot/ats/types.js";
 import { type FieldMapper, disabledFieldMapper } from "../src/applybot/fields/mapper.js";
@@ -29,7 +30,7 @@ import type {
   PreparedApplication,
   SubmissionDependencies,
 } from "../src/applybot/submission/types.js";
-import { createApplyBotWorker } from "../src/applybot/worker.js";
+import { type ApplyBotWorker, createApplyBotWorker } from "../src/applybot/worker.js";
 import { SESSION_COOKIE_NAME } from "../src/auth/config.js";
 import { generateToken, hashToken } from "../src/auth/tokens.js";
 import { closePool, getPool } from "../src/db/client.js";
@@ -57,6 +58,17 @@ import { truncateTestTables } from "./helpers/test-db-guard.js";
 //
 //   1. The worker REACHES `submit` -- and reaches it only for a
 //      `submit_on_behalf` job whose destination policy permits it.
+//
+//      **AND SINCE TICKET 35b79cd IT REACHES IT ONLY WHEN A HUMAN PRESSES
+//      SUBMIT.** `fill` now ends in `{ kind: "hold" }`: the filled page is
+//      held open and streamed to the user's dashboard, and `submit` runs
+//      when she presses Submit on it, through the identical boundary
+//      ordering (`crossBoundaryAndSubmit`). So every submitting test below
+//      now presses -- `pressSubmit` -- and a test that did not press would
+//      watch its job expire with nothing sent, which is the point. The
+//      press here is made against the worker's own registry rather than
+//      over HTTP; the HTTP path, with her session cookie and a second user
+//      refused, is test/applybot-held-session-submit.test.ts.
 //   2. The row's own story is right on each side of the verdict: phase
 //      'submitted' + 'succeeded' for a positive, phase 'submitting' +
 //      'needs_human' with §5.4's employer-answered sentence for a 422, and
@@ -156,6 +168,37 @@ async function waitForFinished(jobId: string, timeoutMs = 90_000): Promise<Apply
       throw new Error(`job ${jobId} still ${job?.status}/${job?.phase} after ${timeoutMs}ms`);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/**
+ * WAITS FOR THE FILLED PAGE TO BE HELD, THEN PRESSES SUBMIT (ticket
+ * 35b79cd) -- what Nicole does on her dashboard, minus the transport.
+ *
+ * Returns what the press decided, so a test can assert on BOTH halves: the
+ * answer she is given on screen and the row the worker then writes. They are
+ * produced by different code (the registry's outcome versus
+ * `recordApplyJobError`/`markApplyJobSubmitted`) and a disagreement between
+ * them is exactly the "it just sorta disappeared" defect in new clothes.
+ */
+async function pressSubmit(
+  worker: ApplyBotWorker,
+  jobId: string,
+  timeoutMs = 90_000,
+): Promise<HeldPageSubmitOutcome> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const session = worker.heldSessions.get(jobId);
+    if (session !== undefined) {
+      return await session.read.submitOnUserRequest();
+    }
+    if (Date.now() > deadline) {
+      const job = await findApplyJob(jobId);
+      throw new Error(
+        `job ${jobId} was never held, so nothing could press submit (row says ${job?.status}/${job?.phase}, error ${JSON.stringify(job?.error)})`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
 
@@ -321,7 +364,7 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     });
   }
 
-  it("crosses the boundary once and records a submitted application as succeeded", async () => {
+  it("holds the filled page, and HER PRESS crosses the boundary once and records it as succeeded", async () => {
     const jobUrl = `${server.origin}/accepted`;
     const { jobId } = await makeJob({ jobUrl, submissionMode: "submit_on_behalf" });
     const running = worker(
@@ -329,6 +372,15 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     );
     running.start();
     try {
+      // NOTHING HAS BEEN SENT YET, AND THAT IS THE CHANGE ticket 35b79cd
+      // MADE. The form is filled and the page is being held; the employer
+      // has heard nothing. Measured before the press, so "one POST" below
+      // is provably caused by the press and not merely coincident with it.
+      const before = server.requestsTo("POST", "/submit/accepted").length;
+      const pressed = await pressSubmit(running, jobId);
+      expect(pressed).toEqual({ kind: "submitted" });
+      expect(server.requestsTo("POST", "/submit/accepted").length - before).toBe(1);
+
       const job = await waitForFinished(jobId);
 
       expect(job.status).toBe("succeeded");
@@ -339,6 +391,12 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
       expect(job.error).toBeNull();
 
       // ONE REQUEST. The whole guarantee, measured off the wire.
+      expect(server.requestsTo("POST", "/submit/accepted")).toHaveLength(1);
+      // AND A SECOND PRESS CANNOT PRODUCE A SECOND ONE. The session is gone
+      // by now, so the press does not even reach the at-most-once guard --
+      // it is refused by the reader, which is the outermost of the three
+      // defences on `submit_attempted_at`.
+      await expect(pressSubmit(running, jobId, 500)).rejects.toThrow(/never held/);
       expect(server.requestsTo("POST", "/submit/accepted")).toHaveLength(1);
       // And the user's data actually arrived -- this is the end-to-end part.
       const sent = server.lastRequest("POST", "/submit/accepted");
@@ -362,6 +420,16 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     );
     running.start();
     try {
+      // HER PRESS, AND WHAT SHE IS TOLD IT DID. `unresolved` and NOT
+      // "failed": design §5.4 has no "definitely not submitted" past the
+      // click, so the sentence she reads must not imply one even on a 422.
+      const pressed = await pressSubmit(running, jobId);
+      expect(pressed.kind).toBe("unresolved");
+      expect(pressed.kind === "unresolved" && pressed.reason).toMatch(
+        /could not establish that the application went through/,
+      );
+      expect(pressed.kind === "unresolved" && pressed.reason).not.toMatch(/nothing was sent/i);
+
       const job = await waitForFinished(jobId);
 
       // THE TWO-VERDICT RULE, ON A REAL ROW. A rejected submit is NOT
@@ -511,7 +579,7 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     }
   }, 180_000);
 
-  it("`a492791`: a job from the authenticated route still fills and submits -- POST /applications/:id/applybot-jobs, end to end", async () => {
+  it("`a492791`: a job from the authenticated route still fills, holds, and submits on a press -- POST /applications/:id/applybot-jobs, end to end", async () => {
     // THE REGRESSION A BLUNT GUARD CAUSES, pinned so that a blunt guard
     // cannot pass. This is the path that matters and the only one Nicole
     // ever uses: a signed-in press of "Apply with ApplyBot".
@@ -572,6 +640,9 @@ describe("the worker reaches `submit`, and the row says what happened", () => {
     );
     running.start();
     try {
+      // The press is still part of the path that matters: her button queues
+      // it, ApplyBot fills it, and her press on the held page sends it.
+      expect(await pressSubmit(running, jobId)).toEqual({ kind: "submitted" });
       const job = await waitForFinished(jobId);
 
       expect(job.status).toBe("succeeded");

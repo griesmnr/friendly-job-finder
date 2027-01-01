@@ -1363,7 +1363,7 @@ describe("fill, against a real page", () => {
     const prepared = await prepare(page);
     const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
 
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
     expect(await boxHolds("first_name")).toBe(SENTINELS.firstName);
     expect(await boxHolds("last_name")).toBe(SENTINELS.lastName);
     expect(await boxHolds("email")).toBe(SENTINELS.email);
@@ -1395,7 +1395,7 @@ describe("fill, against a real page", () => {
     });
 
     const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
 
     // THE PIN: the page received the submission VALUE. Before a mutation
     // that swaps `setOneOption`/`setManyOptions` to type the LABEL
@@ -1542,7 +1542,7 @@ describe("fill, against a real page", () => {
       prepared,
     );
 
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
     // The plan's option list is the COMPLETE answer for the control, so
     // the middle box is actively left unticked rather than merely not
     // ticked -- which is what makes a form that ships a box pre-ticked
@@ -1635,7 +1635,7 @@ describe("fill, against a real page", () => {
     await page.goto(`${server.origin}/fillable`);
     const prepared = await prepare(page, { resumeFileName: "the-old-name.docx" });
     const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
     const attached = (await page.evaluate(
       "document.getElementById('resume').files[0].name",
     )) as string;
@@ -1669,8 +1669,10 @@ describe("fill, against a real page", () => {
     // being quietly merged by a future edit to THIS file:
     //
     //   - the tailored file is attached, with its own name, and the job
-    //     reaches the end of `fill` (`{ kind: "filled" }`, i.e. the submit
-    //     boundary, which is `submit`'s to cross);
+    //     reaches the end of `fill` (`{ kind: "hold" }` since ticket
+    //     35b79cd, i.e. the page is held open for the user to press Submit
+    //     -- the submit boundary is still `submit`'s to cross, and her
+    //     press is now what asks for it);
     //   - `fill` asked for it by the PREFIXED id, verbatim. This module does
     //     not know which table an id lives in and must not learn: stripping
     //     the prefix here, or routing on it here, would put the id-space
@@ -1701,7 +1703,7 @@ describe("fill, against a real page", () => {
       },
     });
 
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
     // THE PREFIX SURVIVED THE TRIP, and the loader was given the job's own
     // user AND application -- a `tailored_resumes` row belongs to an
     // application, so the second one is what makes resolving it possible at
@@ -2482,7 +2484,7 @@ describe("551ddf0: an employer's own question, answered once, is filled on the n
     // ON MAIN THIS NEVER ARRIVES: `fill` pauses while any question remains,
     // so a question nothing could consume paused every pass, forever.
     const outcome = await createFillStep({ deps: testDeps() })(page, prepared.job, prepared);
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
 
     // THE PIN: her answer is in the employer's own box, verbatim -- and it
     // got there through `fill`'s read-back, which compares the box against
@@ -2797,7 +2799,7 @@ describe("a list-backed location box (ticket 20576dc)", { timeout: 30_000 }, () 
       planned.prepared,
     );
 
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
     expect(await page.locator("#location-input").inputValue()).toBe(CHOSEN);
     // The hidden input is what the employer actually receives, and nothing
     // but a real selection ever sets it.
@@ -2932,7 +2934,7 @@ describe("a list-backed location box (ticket 20576dc)", { timeout: 30_000 }, () 
       planned.prepared,
     );
 
-    expect(outcome).toEqual({ kind: "filled" });
+    expect(outcome).toEqual({ kind: "hold" });
     expect(await page.locator("#location-input").inputValue()).toBe(PREFIX_OF_ANOTHER);
   });
 
