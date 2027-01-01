@@ -444,6 +444,13 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
         // endings for an event stream, and both have already stopped the
         // screencast by closing their end of it.
       } finally {
+        // REDUNDANT BY MEASUREMENT, and kept anyway. A mutation that deletes
+        // just this line survives the whole suite: `pipeline` destroys its
+        // source when its destination dies, which cancels the web stream and
+        // closes the fetch, and the `close` handler above covers the case
+        // where there is no pipeline yet. It stays because a `finally` that
+        // ends the socket but leaves its own AbortController un-aborted is a
+        // trap for the next person to add an await in here.
         abort.abort();
         if (!reply.raw.writableEnded) {
           reply.raw.end();
