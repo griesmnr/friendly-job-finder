@@ -333,17 +333,28 @@ function parseAnswers(
     //
     // THIS CHECK RUNS LAST, AND THAT ORDERING IS ITSELF A HAZARD -- caught
     // by the opus re-review, which is why it is written down here and not
-    // only in a git-bug comment. Any check placed before the behaviour a
-    // test is actually exercising turns every OLDER payload that never
-    // supplied this field into a test of THIS check instead -- the
-    // questionId-uuid guard above, `isWellFormedAnswer`, and the `jobId`
-    // `UUID_PATTERN` guard earlier in this route were all silently
-    // UN-PINNED this way until `test/applybot-questions-ui.test.ts` was
-    // repaired to supply `saveForFutureApplications: true` on every
-    // payload those rows exercise. When adding a check here (or anywhere
-    // a request body is validated top-to-bottom), the question is not "did
-    // I update the tests I touched" -- it is "which EXISTING tests now
-    // reach my check first, for the wrong reason".
+    // only in a git-bug comment. CORRECTED the same night: the first
+    // version of this comment said a check "placed before the behaviour a
+    // test is exercising" un-pins older payloads -- backwards, and
+    // measured to be backwards. This check runs AFTER every guard above it
+    // (the questionId-uuid check, `isWellFormedAnswer`) and every guard
+    // earlier in this route (the `jobId` `UUID_PATTERN` guard), and it
+    // returns the SAME 400 status as every one of them. That is what makes
+    // it dangerous: deleting one of those earlier guards does not flip a
+    // malformed-input test's response to 200/404 where it would be caught
+    // loudly -- this check still fires on the same payload and returns the
+    // identical 400, so the test stays green and the deletion is masked.
+    // `test/applybot-questions-ui.test.ts` had exactly three rows un-pinned
+    // this way until it was repaired to supply
+    // `saveForFutureApplications: true` on every payload those rows
+    // exercise -- confirmed by mutation, not assumed: with each of those
+    // three guards deleted and the repair NOT yet applied, the row named
+    // for that guard still passed. So the rule is not about where a new
+    // check sits relative to the behaviour under test -- it is that ANY
+    // check returning the same status as an existing one can mask that
+    // other check's deletion, whichever order they run in. The payloads to
+    // repair are every older one that can now trip the new check too, not
+    // only the ones a given change happens to touch.
     if (
       typeof (entry as { saveForFutureApplications?: unknown }).saveForFutureApplications !==
       "boolean"

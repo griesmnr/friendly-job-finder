@@ -1564,19 +1564,27 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     ["answers empty", { answers: [] }],
     // Review fix (opus re-review, ticket 0974a0b): each of these four
     // payloads now needs `saveForFutureApplications: true`, or the NEW
-    // check below (added for F4) 400s them first -- for ITS OWN reason,
-    // before the guard each row is actually named for ever runs. Without
-    // this, all three production guards these rows exercise could be
-    // deleted from `routes.ts` and this table would stay green: measured by
-    // mutation, removing the `questionId` uuid check, the `isWellFormedAnswer`
-    // check, or the `jobId` `UUID_PATTERN` guard below all SURVIVED with zero
-    // failures until this fix. THE GENERAL RULE, because `af267d5` hit the
-    // same shape the same night with its own fail-closed default: adding a
-    // validation check that runs BEFORE the behaviour under test turns every
-    // OLDER payload into a test of the new check, not just the payloads this
-    // change's own author touches -- the question to ask is never "did I
-    // update the tests I changed", it is "which existing tests now reach my
-    // check first".
+    // check below (added for F4, and which runs LAST in `parseAnswers`)
+    // 400s them for ITS OWN reason, and returns the SAME 400 the guard
+    // each row is actually named for would have returned. Without this,
+    // all three production guards these rows exercise could be deleted
+    // from `routes.ts` and this table would stay green: measured by
+    // mutation, removing the `questionId` uuid check, the
+    // `isWellFormedAnswer` check, or the `jobId` `UUID_PATTERN` guard below
+    // all SURVIVED with zero failures until this fix -- each row still
+    // passed, 400 for 400, with the guard it claims to pin already gone.
+    // CORRECTED the same night this landed: an earlier version of this
+    // comment, and of `af267d5`'s own, stated the rule as "a check that
+    // runs BEFORE the behaviour under test" -- measured backwards. A check
+    // placed before the behaviour under test fails LOUDLY (expected
+    // 200/404, got 400), which is exactly why every OTHER payload in this
+    // file that wasn't already a 400 had to be repaired in the earlier
+    // review round and nothing could hide among them. THE REAL RULE: a new
+    // check that returns the SAME status code as an existing guard masks
+    // that guard's deletion, regardless of which runs first -- and that
+    // failure is silent, visible only under mutation. The payloads to
+    // repair are every older one that can now trip the new check, not only
+    // the ones the change that added it happened to touch.
     [
       "questionId not a uuid",
       {
@@ -1645,9 +1653,12 @@ describe("POST /applybot/jobs/:jobId/answers", () => {
     const token = await signInAs(fixture.userId);
     // Review fix (opus re-review): `saveForFutureApplications: true` added
     // so this 400 is pinned to the `jobId` `UUID_PATTERN` guard this test is
-    // named for -- without it, the new F4 check 400s the body first and the
-    // guard this test claims to cover could be deleted unnoticed. See the
-    // malformed-input table above for the measured mutation evidence.
+    // named for -- without it, the body's own missing field would 400 on
+    // the new F4 check regardless of whether the jobId guard still existed,
+    // the same SAME-STATUS masking the malformed-input table above
+    // describes (both return 400, so one can silently stand in for the
+    // other once the guard is deleted). See that table's own comment for
+    // the measured mutation evidence.
     const response = await request(app, "POST", "/applybot/jobs/not-a-uuid/answers", token, {
       answers: [
         {
