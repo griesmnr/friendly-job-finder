@@ -1,6 +1,11 @@
 import type { ApplicationStatus, StatusEventSource } from "@friendly-job-finder/shared";
 import type { PoolClient } from "pg";
 import { getPool } from "../db/client.js";
+import {
+  type SavedAnswerWrite,
+  isStorableSavedAnswerLabel,
+  upsertSavedAnswers,
+} from "./saved-answers.js";
 
 // --------------------------------------------------------------------------
 // The ApplyBot job queue (ticket fb67794): a Postgres table,
@@ -1755,6 +1760,86 @@ export interface ApplyJobQuestionAnswerInput {
   questionId: string;
   /** Whatever the user gave, stored faithfully (design §4.3) -- never normalised, bucketed or validated against a vocabulary this layer invents. */
   answer: unknown;
+  /**
+   * DID THE USER TICK "SAVE THIS ANSWER FOR FUTURE APPLICATIONS"? (Ticket
+   * 6aff263, Nicole's decision `d27018f`.)
+   *
+   * **THIS IS A CONSENT RECORD, NOT A PREFERENCE.** `551ddf0` already
+   * reuses an answer on the next planning pass of the SAME application,
+   * and needs nothing from the user to do it: they typed it into that very
+   * form. This field is the only thing that authorises the answer to reach
+   * a DIFFERENT employer, and `true` here is the user saying so, beside
+   * that question, in a box `0974a0b` renders checked by default.
+   *
+   * REQUIRED, WITH NO DEFAULT, AND THAT IS DELIBERATE. An optional field
+   * would default to one of the two answers for every caller that forgot
+   * it -- `false` silently loses a consent the user gave, `true` silently
+   * invents one they did not. TypeScript makes every caller say which.
+   * `routes.ts`'s `parseAnswers` rejects a non-boolean on the wire with a
+   * 400 for the same reason (ticket `0974a0b`'s review added that check
+   * for this ticket to rely on).
+   *
+   * WHAT `true` DOES NOT MEAN: that the answer is saved. See
+   * `answerApplyJobQuestions` for the four kinds of question whose answer
+   * is never stored for reuse however this field is set.
+   */
+  saveForFutureApplications: boolean;
+}
+
+/**
+ * Of the questions this user just answered, which answers may be STORED
+ * FOR REUSE on a future application (ticket 6aff263)?
+ *
+ * FOUR REFUSALS, EACH STRUCTURAL, AND THIS IS THE FIRST OF TWO INDEPENDENT
+ * GUARDS ON THESE FOUR CLASSES. The second is in the planner
+ * (`consumeSavedAnswer` in fields/plan.ts), which refuses the same classes
+ * again from the live control -- so a row that somehow existed still could
+ * not fill anything.
+ *
+ * WHAT THIS FUNCTION DOES *NOT* GUARD, stated because an earlier version of
+ * this comment implied otherwise and the `fable` review of 6aff263 caught
+ * it: a COMPANY-SPECIFIC question. Nothing here re-runs
+ * `classifyQuestionReuse` -- the ticket put write-time classification out of
+ * scope -- so on the write side the UI withholding the checkbox
+ * (`offerSaveForFutureApplications`, routes.ts) is the ONLY guard, not one
+ * of three, and a direct API client bypasses it. What catches such a row
+ * afterwards is narrower than a full re-classification: `consumeSavedAnswer`
+ * refuses it only where the question names the employer whose form is being
+ * filled NOW, or trips a layer-2 phrase. A question that is about one
+ * employer without saying so -- "Who referred you?" -- is caught by neither,
+ * which `fields/reuse.ts` already records as layer 3's unclosed job.
+ *
+ *  - NOT `field` KIND. A `structural` row is a notice about the form with
+ *    no control behind it, and an `attestation` is a question this product
+ *    will never answer on anyone's behalf -- Nicole scoped saving to
+ *    general questions and excluded attestations explicitly, and `a4fd1a7`
+ *    settled that there is no "unless" clause on never-attest. An
+ *    attestation answer stored here would be an answer waiting for a
+ *    planner bug to find it.
+ *  - `file` CONTROL KIND. The card renders a file question as a plain
+ *    "attach this yourself" notice with nothing wired to an answer, so
+ *    there is no typed answer to save; `offerSaveForFutureApplications`
+ *    (routes.ts) withholds the checkbox for the same reason.
+ *  - APPLYBOT'S OWN RESUME QUESTION. `chooseResume` owns that answer and
+ *    resolves it against the current attempt's own resume list; a saved
+ *    copy of it would be a second, staler authority on which file to send.
+ *    Nicole also deferred the resume question from this feature
+ *    explicitly: "we'll deal with the resume question later."
+ *  - A LABEL THAT CANNOT BE A KEY -- empty, or too long to index. See
+ *    `isStorableSavedAnswerLabel`.
+ *
+ * Exported so the rule can be tested as a rule, rather than only through a
+ * database round trip.
+ */
+export function isSaveableAnswerRow(row: {
+  questionText: string;
+  kind: ApplyJobQuestionKind;
+  controlKind: ApplyJobQuestionControlKind;
+}): boolean {
+  if (row.kind !== "field") return false;
+  if (row.controlKind === "file") return false;
+  if (row.questionText.trim() === RESUME_CHOICE_QUESTION_TEXT) return false;
+  return isStorableSavedAnswerLabel(row.questionText);
 }
 
 /**
@@ -1797,6 +1882,25 @@ export interface ApplyJobQuestionAnswerInput {
  * something) -- see applybot_job_questions_answer_is_stamped's
  * biconditional, which this satisfies the same way `pauseApplyJobForQuestions`
  * does, by writing `answer` and `answered_at` in the same statement.
+ *
+ * TICKET 6aff263: IT ALSO WRITES THE CONSENT RECORD, IN ONE TRANSACTION
+ * WITH THE ANSWER. Every answer the user ticked "save this answer for
+ * future applications" beside -- and that `isSaveableAnswerRow` agrees is
+ * saveable at all -- is upserted into `applybot_saved_answers`, which is
+ * what later lets a DIFFERENT employer's form be filled from it.
+ *
+ * THE TRANSACTION IS THE POINT, and it is why this function stopped being
+ * a single pooled `query`. An answer written without its consent record
+ * silently loses a permission the user granted; a consent record written
+ * without its answer is a saved answer whose source the user never
+ * actually gave. Neither state is describable in this feature, so neither
+ * is reachable: both writes commit together or neither does.
+ *
+ * IT STILL RETURNS A COUNT OF ANSWERS, NOT OF SAVES, and that distinction
+ * is load-bearing for the caller (see the b26ada9 note above): a user who
+ * answers three questions and saves none has written three answers, and
+ * the route must answer 200. The count comes from the UPDATE's own
+ * `RETURNING` rows, which is the same number `rowCount` used to report.
  */
 export async function answerApplyJobQuestions(
   userId: string,
@@ -1804,25 +1908,124 @@ export async function answerApplyJobQuestions(
   answers: readonly ApplyJobQuestionAnswerInput[],
 ): Promise<number> {
   if (answers.length === 0) return 0;
-  const result = await getPool().query(
-    `UPDATE applybot_job_questions q
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{
+      question_text: string;
+      kind: ApplyJobQuestionKind;
+      control_kind: ApplyJobQuestionControlKind;
+      answer: unknown;
+      ordinal: number;
+      save_for_future_applications: boolean;
+    }>(
+      `UPDATE applybot_job_questions q
      SET answer = a.answer, answered_at = now()
-     FROM jsonb_to_recordset($3::jsonb) AS a(id uuid, answer jsonb),
+     FROM jsonb_to_recordset($3::jsonb)
+       AS a(id uuid, answer jsonb, save_for_future_applications boolean),
           applybot_jobs j
      WHERE q.id = a.id
        AND q.job_id = $2
        AND q.user_id = $1
        AND j.id = q.job_id
        AND j.status = 'needs_human'
-       AND j.phase = ANY ($4::text[])`,
-    [
-      userId,
-      jobId,
-      JSON.stringify(answers.map((a) => ({ id: a.questionId, answer: a.answer }))),
-      [...PRE_SUBMIT_PHASES],
-    ],
-  );
-  return result.rowCount ?? 0;
+       AND j.phase = ANY ($4::text[])
+     RETURNING q.question_text, q.kind, q.control_kind, q.answer, q.ordinal,
+               a.save_for_future_applications`,
+      [
+        userId,
+        jobId,
+        JSON.stringify(
+          answers.map((a) => ({
+            id: a.questionId,
+            answer: a.answer,
+            save_for_future_applications: a.saveForFutureApplications,
+          })),
+        ),
+        [...PRE_SUBMIT_PHASES],
+      ],
+    );
+    await upsertSavedAnswers(client, userId, saveableAnswersFrom(result.rows));
+    await client.query("COMMIT");
+    return result.rows.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * The answers from one write that are to be SAVED FOR FUTURE APPLICATIONS
+ * (ticket 6aff263), deduplicated by label.
+ *
+ * READ OFF THE UPDATE'S OWN `RETURNING`, NOT OFF THE REQUEST. The request
+ * carries a question id and a flag; everything the save rule needs -- the
+ * question text that becomes the key, the `kind` and `control_kind` that
+ * decide whether it is saveable at all -- is on the ROW, and the row is the
+ * only thing that knows which of the given ids actually belonged to one of
+ * this user's outstanding questions on this paused job. Reading the request
+ * instead would let a stale or foreign question id contribute a saved
+ * answer whose answer was never written anywhere.
+ *
+ * DEDUPLICATED BY LABEL, LAST ORDINAL WINNING, BECAUSE THE UPSERT CANNOT
+ * AFFECT ONE ROW TWICE. A single form can render two controls under the
+ * same label (`priorAnswersByLabel`'s comment: two "Please explain" boxes
+ * is an ordinary form), so one request can answer two questions whose text
+ * is identical -- and `INSERT ... ON CONFLICT DO UPDATE` raises
+ * `ON CONFLICT DO UPDATE command cannot affect row a second time` when two
+ * of its source rows collide on the conflict target. Picking the highest
+ * ordinal is the same "last answered wins" rule the planner applies within
+ * a job.
+ *
+ * EXPORTED SO THE TIE-BREAK CAN BE TESTED AS A RULE, the same move
+ * `isSaveableAnswerRow` makes and for a sharper reason: the order
+ * `RETURNING` hands rows back in is the UPDATE's scan order, which Postgres
+ * does not promise. A test driving this through the database therefore
+ * cannot tell "the highest ordinal won" from "the rows happened to arrive
+ * in that order" -- found by mutation, which inverted the comparison below
+ * and survived a round trip. Called with a deliberately scrambled list, the
+ * rule has something to fail.
+ *
+ * **AND THE SAVED ANSWER IT PRODUCES WILL NEVER MATCH THAT FORM AGAIN**,
+ * which is deliberate rather than a gap: `savedAnswersByLabel` drops any
+ * label the current inventory renders more than once, so a duplicated
+ * label stores a row that this form cannot consume. It can still match a
+ * DIFFERENT employer's form that renders the label once, which is a
+ * question the user answered and asked to keep.
+ */
+export function saveableAnswersFrom(
+  rows: readonly {
+    question_text: string;
+    kind: ApplyJobQuestionKind;
+    control_kind: ApplyJobQuestionControlKind;
+    answer: unknown;
+    ordinal: number;
+    save_for_future_applications: boolean;
+  }[],
+): SavedAnswerWrite[] {
+  const byLabel = new Map<string, { ordinal: number; write: SavedAnswerWrite }>();
+  for (const row of rows) {
+    if (!row.save_for_future_applications) continue;
+    if (
+      !isSaveableAnswerRow({
+        questionText: row.question_text,
+        kind: row.kind,
+        controlKind: row.control_kind,
+      })
+    ) {
+      continue;
+    }
+    const label = row.question_text.trim();
+    const existing = byLabel.get(label);
+    if (existing !== undefined && existing.ordinal >= row.ordinal) continue;
+    byLabel.set(label, {
+      ordinal: row.ordinal,
+      write: { questionText: label, answer: row.answer },
+    });
+  }
+  return [...byLabel.values()].map((entry) => entry.write);
 }
 
 export type ResumeApplyJobOutcome =

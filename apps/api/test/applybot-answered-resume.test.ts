@@ -304,7 +304,7 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
     expect(chosenIndex).not.toBe(0);
     expect(
       await answerApplyJobQuestions(userId, jobId, [
-        { questionId: asked[0].id, answer: chosenResumeId },
+        { questionId: asked[0].id, answer: chosenResumeId, saveForFutureApplications: false },
       ]),
     ).toBe(1);
 
@@ -382,7 +382,11 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
     expect(asked).toHaveLength(1);
     expect(
       await answerApplyJobQuestions(userId, jobId, [
-        { questionId: asked[0].id, answer: `tailored:${first.id}` },
+        {
+          questionId: asked[0].id,
+          answer: `tailored:${first.id}`,
+          saveForFutureApplications: false,
+        },
       ]),
     ).toBe(1);
 
@@ -475,7 +479,7 @@ describe("a job paused on the resume question, answered, and resumed, gets past 
 
     expect(
       await answerApplyJobQuestions(userId, jobId, [
-        { questionId: asked[0].id, answer: tailoredValue },
+        { questionId: asked[0].id, answer: tailoredValue, saveForFutureApplications: false },
       ]),
     ).toBe(1);
     expect((await resumeApplyJob(userId, jobId)).kind).toBe("resumed");

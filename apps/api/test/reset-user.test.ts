@@ -87,6 +87,20 @@ const TABLES = [
   // unlisted.
   "applybot_job_plans",
   "applybot_job_questions",
+  // Ticket 6aff263's saved answers and their per-application usage rows.
+  // Listed for the reason the comment below gives: a cascade into a table
+  // this snapshot does not name is exactly as untested as it is unlisted.
+  //
+  // CORRECTED by the `fable` review of 6aff263: this said they were "the
+  // only rows in the whole list deliberately scoped ACROSS applications",
+  // which is false -- `application_preferences`, `voluntary_disclosures`,
+  // `resumes`, `search_preferences`, `sessions` and `google_oauth_tokens`
+  // all outlive applications too, and the first two are reused on every
+  // one. The true claim, and the one that makes listing these necessary, is
+  // narrower: NOTHING ELSE IN THIS LIST CASCADES INTO THEM, so no other
+  // table's deletion would take them with it.
+  "applybot_saved_answers",
+  "applybot_saved_answer_uses",
   // Ticket d558d48's email-import tables. Listed here so the "nothing of
   // this user's is left behind" snapshot covers them too -- the cascade
   // into them is exactly as untested as it is unlisted.
@@ -246,6 +260,16 @@ async function snapshotUser(userId: string): Promise<Record<string, string[]>> {
       "SELECT to_jsonb(t)::text AS row FROM applybot_job_plans t WHERE user_id = $1 ORDER BY 1",
     applybot_job_questions:
       "SELECT to_jsonb(t)::text AS row FROM applybot_job_questions t WHERE user_id = $1 ORDER BY 1",
+    // Ticket 6aff263. The answer carries its own user_id; its usage rows do
+    // not, and are reached through the ANSWER rather than through
+    // `applications` -- the same choice `countUserData` makes, for the same
+    // reason (a usage row always has its answer; its application may already
+    // have been deleted).
+    applybot_saved_answers:
+      "SELECT to_jsonb(t)::text AS row FROM applybot_saved_answers t WHERE user_id = $1 ORDER BY 1",
+    applybot_saved_answer_uses: `SELECT to_jsonb(u)::text AS row FROM applybot_saved_answer_uses u
+                    JOIN applybot_saved_answers sa ON sa.id = u.saved_answer_id
+                    WHERE sa.user_id = $1 ORDER BY 1`,
     // Both carry their own user_id (ticket d558d48), so neither needs the
     // join-through-a-parent form status_events and the two score tables use.
     email_import_scans:
@@ -336,6 +360,32 @@ async function seedUser(email: string, applicationCount: number): Promise<string
        VALUES ($1, $2, 1, $3, 'text', 'field')`,
       [job.id, user.id, "Why do you want to work here?"],
     );
+  }
+  // One saved answer, and one application that used it (ticket 6aff263), so
+  // those two tables really have rows for a seeded user -- same reason as
+  // every other direct insert here, and a sharper one: the counts for both
+  // were added to this script for the first time in that ticket, and a
+  // count that is always 0 because nothing seeds it is a count nothing
+  // tests. Written directly rather than through `answerApplyJobQuestions`,
+  // which would need the job paused and answered and would take it out of
+  // 'queued'.
+  {
+    const saved = await pool.query<{ id: string }>(
+      `INSERT INTO applybot_saved_answers (user_id, question_text, answer)
+       VALUES ($1, $2, $3::jsonb) RETURNING id`,
+      [user.id, "What was your major field of study?", JSON.stringify("Invented Studies")],
+    );
+    const applications = await pool.query<{ id: string }>(
+      "SELECT id FROM applications WHERE user_id = $1 ORDER BY id LIMIT 1",
+      [user.id],
+    );
+    if (applications.rows.length > 0) {
+      await pool.query(
+        `INSERT INTO applybot_saved_answer_uses (saved_answer_id, application_id)
+         VALUES ($1, $2)`,
+        [saved.rows[0].id, applications.rows[0].id],
+      );
+    }
   }
   const resumeHash = uniqueHash("resume");
   await createAnonymousResumeUpload({
@@ -559,6 +609,17 @@ describe("reset-user CLI against a disposable database", () => {
       // One fill plan and one outstanding question per job (ticket a7c7578).
       expect(stdout).toMatch(/applybot_job_plans\s+3\n/);
       expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
+      // Ticket 6aff263: one saved answer, and one application that used it
+      // (seedUser writes both). THESE TWO ASSERTIONS ARE THE ONLY THING
+      // PINNING THEIR COUNT SQL -- found by the `fable` review of this
+      // ticket, which mutated both counts to `0` and watched all 46 tests
+      // pass. The seeded rows are load-bearing for the cascade snapshot, so
+      // deleting them fails loudly; the COUNT of them was pinned nowhere,
+      // and the uses count in particular is a join-through-the-saved-answer
+      // whose shape is argued for at length in `countUserData`'s own
+      // comment and was asserted by nothing at all.
+      expect(stdout).toMatch(/applybot_saved_answers\s+1\n/);
+      expect(stdout).toMatch(/applybot_saved_answer_uses\s+1\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1\n/);
       // One click per application (ticket 2533436); TARGET is seeded
@@ -604,6 +665,11 @@ describe("reset-user CLI against a disposable database", () => {
       // One fill plan and one outstanding question per job (ticket a7c7578).
       expect(stdout).toMatch(/applybot_job_plans\s+3\n/);
       expect(stdout).toMatch(/applybot_job_questions\s+3\n/);
+      // Ticket 6aff263, same pair as the dry-run test above and for the
+      // same reason -- both counts were mutable to `0` with the whole file
+      // green until the `fable` review found it.
+      expect(stdout).toMatch(/applybot_saved_answers\s+1\n/);
+      expect(stdout).toMatch(/applybot_saved_answer_uses\s+1\n/);
       expect(stdout).toMatch(/sessions\s+2\n/);
       expect(stdout).toMatch(/google_oauth_tokens\s+1/);
       expect(stdout).toMatch(/application_posting_clicks\s+3\n/);
@@ -721,12 +787,29 @@ describe("resetUser safety checks", () => {
     // (migration 1799400000000) reaches the user through TWO parents, like
     // `tailored_resumes` and `application_resume_scores`, so both of its
     // keys have to be declared or assertExpectedForeignKeys refuses to run.
-    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(29);
+    //
+    // 32, NOT 29, AS OF TICKET 6aff263 (migration 1800000000000), and the
+    // three new entries are worth naming because this guard is the reason
+    // they exist at all: `applybot_saved_answers` carries `user_id`
+    // directly, and `applybot_saved_answer_uses` reaches the user through
+    // TWO parents -- its saved answer and its application. Without all
+    // three declared, `assertExpectedForeignKeys` refuses the whole script,
+    // which is exactly what the gate run for that ticket found: the CLI
+    // stopped working the moment the migration landed, and said so rather
+    // than printing counts that silently left two tables out.
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toHaveLength(32);
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
       "tailored_resume_score_ceilings.application_id -> applications",
     );
     expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
       "tailored_resume_score_ceilings.resume_id -> resumes",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain("applybot_saved_answers.user_id -> users");
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "applybot_saved_answer_uses.saved_answer_id -> applybot_saved_answers",
+    );
+    expect(EXPECTED_CASCADE_FOREIGN_KEYS).toContain(
+      "applybot_saved_answer_uses.application_id -> applications",
     );
     // Tickets 945e806, 904e7bc and 579a412: the three foreign keys into user
     // data that deliberately do NOT cascade. The first two are both on

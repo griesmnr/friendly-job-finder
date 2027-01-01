@@ -69,6 +69,12 @@
 //                                       (same migration)
 //   email_import_messages.application_id     -> applications CASCADE
 //                                       (same migration)
+//   applybot_saved_answers.user_id            -> users CASCADE
+//                                       (..._applybot-saved-answers.ts)
+//   applybot_saved_answer_uses.saved_answer_id -> applybot_saved_answers
+//                                       CASCADE (same migration)
+//   applybot_saved_answer_uses.application_id -> applications CASCADE
+//                                       (same migration)
 //   application_posting_clicks.user_id        -> users CASCADE
 //                                       (..._create-application-posting-clicks.ts)
 //   application_posting_clicks.application_id -> applications SET NULL
@@ -294,6 +300,26 @@ export interface UserDataCounts {
    * each, with the user's answer once they give one.
    */
   applybotJobQuestions: number;
+  /**
+   * Answers the user asked to keep for future applications (ticket
+   * 6aff263) -- one row per question they ticked "save this answer for
+   * future applications" beside. Keyed by user and question text, and
+   * reused on whatever the user applies to next.
+   *
+   * (An earlier wording called these "the only rows in this list that
+   * outlive every application", which the `fable` review of 6aff263
+   * correctly refuted: several of the counts above outlive applications
+   * too. What is true of these and of nothing else here is that no other
+   * table in the list cascades into them.)
+   */
+  applybotSavedAnswers: number;
+  /**
+   * Which applications actually filled a form from one of those answers
+   * (ticket 6aff263) -- one row per (saved answer, application), which is
+   * what makes the usage count the preferences section shows "once per
+   * application" rather than once per planning pass.
+   */
+  applybotSavedAnswerUses: number;
   /** Email-import scans (ticket d558d48) -- one per press of "Import
    * applications from email", however many requests it took to finish. */
   emailImportScans: number;
@@ -346,6 +372,14 @@ export const EXPECTED_CASCADE_FOREIGN_KEYS: readonly string[] = [
   "applybot_job_questions.user_id -> users",
   "applybot_jobs.application_id -> applications",
   "applybot_jobs.user_id -> users",
+  // Ticket 6aff263's two saved-answer tables (migration 1800000000000).
+  // THREE entries, because `applybot_saved_answer_uses` has two parents:
+  // the saved answer it counts a use of, and the application that used it.
+  // `applybot_saved_answers` itself carries `user_id` directly, like
+  // `applybot_jobs` above.
+  "applybot_saved_answer_uses.application_id -> applications",
+  "applybot_saved_answer_uses.saved_answer_id -> applybot_saved_answers",
+  "applybot_saved_answers.user_id -> users",
   "applications.user_id -> users",
   // Ticket d558d48's two email-import tables. `email_import_messages` has
   // THREE parents (its user, its scan, and -- once approved -- the
@@ -445,6 +479,22 @@ const USER_DATA_TABLES = [
   // listed AFTER it, parents first, matching the FOR UPDATE order below.
   "applybot_job_plans",
   "applybot_job_questions",
+  // Ticket 6aff263's saved answers and their per-application usage rows.
+  // Listed parent-first, like the applybot_jobs group above. The answer
+  // text is the user's own words, kept deliberately OUTSIDE any one
+  // application so that a future one can reuse it.
+  //
+  // WHY THEY HAVE TO BE LISTED, stated precisely -- corrected by the
+  // `fable` review of 6aff263, which said so of an earlier wording: these
+  // are NOT "the only rows here that outlive every application"
+  // (`application_preferences`, `voluntary_disclosures`, `resumes`,
+  // `search_preferences`, `sessions` and `google_oauth_tokens` all do, and
+  // the first two are reused on every application). The true reason is
+  // narrower: NOTHING ELSE IN THIS LIST CASCADES INTO THEM. Their only
+  // inbound path is `users`, so an unlisted pair would simply never be
+  // counted or locked.
+  "applybot_saved_answers",
+  "applybot_saved_answer_uses",
   // Ticket d558d48's email-import scans, and the per-message verdicts that
   // hang off them. Listed BEFORE sessions only to keep the printed order
   // roughly "biggest/most interesting first"; nothing depends on it.
@@ -697,6 +747,11 @@ async function lockUserData(
     // table and (id) on the questions table are what each is ordered by.
     ["applybot_job_plans", "job_id"],
     ["applybot_job_questions", "id"],
+    // Ticket 6aff263. Carries its own user_id, like applybot_jobs above,
+    // so it locks directly. Its CHILD (applybot_saved_answer_uses) has no
+    // user_id and is locked through this parent further down, after it --
+    // same lock-ordering reasoning as application_resume_scores.
+    ["applybot_saved_answers", "id"],
     // Ticket d558d48's two email-import tables, as an ordered pair. See
     // EMAIL_IMPORT_TABLES above -- their relative order is load-bearing and
     // is spelled out there rather than here.
@@ -771,6 +826,29 @@ async function lockUserData(
     [userId],
   );
 
+  // applybot_saved_answer_uses (ticket 6aff263) has no user_id of its own
+  // and has TWO parents -- the saved answer and the application -- so it is
+  // LOCKED LAST, AFTER BOTH, exactly like application_resume_scores above
+  // and for the identical deadlock reason: the app-side insert
+  // (`recordSavedAnswerUses`, called from `fill`) makes Postgres take FOR
+  // KEY SHARE on the referenced `applybot_saved_answers` row AND the
+  // referenced `applications` row, and both are already held FOR UPDATE by
+  // the time this runs, so such an insert blocks on a parent while holding
+  // nothing this transaction still needs.
+  //
+  // JOINED THROUGH THE SAVED ANSWER rather than through `applications`,
+  // matching `countUserData`: every usage row has a saved answer, and a
+  // usage row whose application is gone has cascaded away already. See
+  // that query's own comment.
+  await client.query(
+    `SELECT 1 FROM applybot_saved_answer_uses u
+       JOIN applybot_saved_answers sa ON sa.id = u.saved_answer_id
+       WHERE sa.user_id = $1
+       ORDER BY u.saved_answer_id, u.application_id
+       FOR UPDATE OF u`,
+    [userId],
+  );
+
   // application_postings (ticket 50c8135) has no user_id either and
   // reaches the user through `applications` alone, so it is locked through
   // that parent the same way status_events is. AFTER its only parent, same
@@ -805,6 +883,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applybot_jobs: number;
     applybot_job_plans: number;
     applybot_job_questions: number;
+    applybot_saved_answers: number;
+    applybot_saved_answer_uses: number;
     email_import_scans: number;
     email_import_messages: number;
     sessions: number;
@@ -834,6 +914,31 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
        (SELECT count(*) FROM applybot_jobs WHERE user_id = $1)::int AS applybot_jobs,
        (SELECT count(*) FROM applybot_job_plans WHERE user_id = $1)::int AS applybot_job_plans,
        (SELECT count(*) FROM applybot_job_questions WHERE user_id = $1)::int AS applybot_job_questions,
+       (SELECT count(*) FROM applybot_saved_answers WHERE user_id = $1)::int AS applybot_saved_answers,
+       -- Counted through the SAVED ANSWER, not through applications.
+       -- Both parents reach this user, but only one of them reaches every
+       -- row: a usage row whose application has since been deleted is gone
+       -- already (its FK cascades), while a usage row always has its saved
+       -- answer. Joining the answer therefore counts exactly what the
+       -- delete will remove. (No backticks in here: this comment sits
+       -- inside a template literal, and one would end it -- which it did,
+       -- once, and vitest then reported the whole file as 0 tests.)
+       --
+       -- WHAT IS PINNED AND WHAT IS NOT, measured: mutating this count to
+       -- 0 now fails two tests (ticket 6aff263's review fix, F1), but
+       -- swapping the join to go through applications instead SURVIVES,
+       -- because a seeded user's usage row still has its application, so
+       -- both joins return the same number. The two differ only for a
+       -- usage row whose application was deleted -- which cannot exist,
+       -- since that FK cascades. So the join choice is a correctness
+       -- argument about a state the schema forbids, not a behaviour a test
+       -- can distinguish; it is written this way to match the lock below.
+       -- (And note, for the second time in this one file: NO BACKTICKS.
+       -- Adding this very note with one around a table name ended the
+       -- template literal and broke the build.)
+       (SELECT count(*) FROM applybot_saved_answer_uses u
+          JOIN applybot_saved_answers sa ON sa.id = u.saved_answer_id
+          WHERE sa.user_id = $1)::int AS applybot_saved_answer_uses,
        (SELECT count(*) FROM email_import_scans WHERE user_id = $1)::int AS email_import_scans,
        (SELECT count(*) FROM email_import_messages WHERE user_id = $1)::int AS email_import_messages,
        (SELECT count(*) FROM sessions WHERE user_id = $1)::int AS sessions,
@@ -857,6 +962,8 @@ async function countUserData(client: PoolClient, userId: string): Promise<UserDa
     applybotJobs: row.applybot_jobs,
     applybotJobPlans: row.applybot_job_plans,
     applybotJobQuestions: row.applybot_job_questions,
+    applybotSavedAnswers: row.applybot_saved_answers,
+    applybotSavedAnswerUses: row.applybot_saved_answer_uses,
     emailImportScans: row.email_import_scans,
     emailImportMessages: row.email_import_messages,
     sessions: row.sessions,
@@ -1069,6 +1176,8 @@ export function formatResult(result: ResetUserResult): string {
     ["applybot_jobs", counts.applybotJobs],
     ["applybot_job_plans", counts.applybotJobPlans],
     ["applybot_job_questions", counts.applybotJobQuestions],
+    ["applybot_saved_answers", counts.applybotSavedAnswers],
+    ["applybot_saved_answer_uses", counts.applybotSavedAnswerUses],
     ["email_import_scans", counts.emailImportScans],
     ["email_import_messages", counts.emailImportMessages],
     ["sessions", counts.sessions],

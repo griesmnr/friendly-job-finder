@@ -184,3 +184,41 @@ export interface PriorQuestionAnswer {
    */
   answer: unknown;
 }
+
+/**
+ * ONE ANSWER THE USER ASKED TO BE SAVED FOR FUTURE APPLICATIONS (ticket
+ * 6aff263), as the plan is allowed to read it back on a LATER application.
+ *
+ * STRUCTURALLY IDENTICAL TO `PriorQuestionAnswer` AND DELIBERATELY A
+ * SEPARATE TYPE. The two carry the same two fields and mean different
+ * things, and the difference is the whole of ticket 6aff263:
+ *
+ * - a `PriorQuestionAnswer` is scoped to ONE JOB. The user typed it into
+ *   this posting's own pause card and no consent is involved in repeating
+ *   it back to the form it was typed for (`551ddf0`).
+ * - a `SavedQuestionAnswer` has crossed an application boundary. It exists
+ *   only because the user ticked "save this answer for future
+ *   applications", and that tick is the consent record authorising it to
+ *   reach a DIFFERENT employer's form.
+ *
+ * One type used for both would make the two indistinguishable at every
+ * call site that matters -- and the one that matters most is the read: a
+ * function handed "the answers" cannot tell whether it may use them on a
+ * stranger's form. Two types means a caller that mixes them up does not
+ * compile.
+ *
+ * NOTHING IN THIS TYPE MAY BE LOGGED, for the same reason as
+ * `PriorQuestionAnswer`: `answer` is the user's own words and
+ * `questionText` is an employer's verbatim wording.
+ */
+export interface SavedQuestionAnswer {
+  /**
+   * The question text this answer was saved AGAINST -- the label of the
+   * control the user answered on the earlier application, trimmed. The
+   * join key, matched by exact equality against the current form's visible
+   * label; see `buildFillPlan`'s `savedAnswersByLabel`.
+   */
+  questionText: string;
+  /** Whatever the user gave, exactly as stored, and therefore `unknown`. */
+  answer: unknown;
+}

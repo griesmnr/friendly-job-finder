@@ -1993,11 +1993,38 @@ export type ApplyBotDerivation =
    * the user answering the employer's question directly, in the pause card,
    * and ApplyBot repeating it back to the form verbatim.
    *
-   * It is the only derivation whose entry may carry a NULL `preferenceKey`:
-   * an employer-authored field need not correspond to any preference, and
-   * most of the ones that pause do not. See `ApplyBotFillEntry`.
+   * It is one of the two derivations whose entry may carry a NULL
+   * `preferenceKey` -- `saved_answer` below is the other -- because an
+   * employer-authored field need not correspond to any preference, and most
+   * of the ones that pause do not. See `ApplyBotFillEntry`.
    */
-  | "user_answer";
+  | "user_answer"
+  /**
+   * THE USER'S OWN TYPED ANSWER TO THE SAME QUESTION ON AN EARLIER
+   * APPLICATION, which they asked to be saved for future ones (ticket
+   * 6aff263, Nicole's decision `d27018f`: "save this answer for future
+   * applications ... and then every future application should answer with
+   * that").
+   *
+   * A SEPARATE LABEL FROM `user_answer`, AND THE DISTINCTION IS THE WHOLE
+   * OF TICKET 6aff263. `user_answer` is this person answering THIS
+   * employer's form, on this job, minutes ago -- no consent is needed to
+   * repeat it back to the form they typed it into. This one crosses from
+   * one employer to another, which happens ONLY because the user ticked a
+   * box saying it may. So the record the plan CARRIES has to say which of
+   * the two happened: "you typed this here" and "this came from an answer
+   * you saved" are different sentences, and a single label would make the
+   * second unsayable.
+   *
+   * CARRIED FOR THAT PURPOSE, NOT CURRENTLY SHOWN -- precision from the
+   * `fable` review of 6aff263, which checked: plan entries do reach the
+   * web, but nothing in `apps/web/src` renders `derivation` outside tests
+   * today. What reads it in production is `fill`, which counts a saved
+   * answer's usage from exactly this label (`recordSavedAnswerUses`). So
+   * the audit trail is recorded and available; saying it is "shown to the
+   * user" would be a claim about a rendering that does not exist.
+   */
+  | "saved_answer";
 
 /**
  * What `fill` will put in the control. There is deliberately no variant
@@ -2031,8 +2058,10 @@ export interface ApplyBotFillEntry {
   controlId: string;
   /**
    * The preference this answer came from, or NULL when it came from the
-   * user's own typed answer to this job's own question (ticket 551ddf0,
-   * `derivation: "user_answer"`).
+   * user's own typed answer -- to this job's own question (ticket 551ddf0,
+   * `derivation: "user_answer"`) or to the same question on an earlier
+   * application, saved for reuse (ticket 6aff263, `derivation:
+   * "saved_answer"`).
    *
    * NULLABLE SINCE 551ddf0, and the ask/skip entries were already nullable
    * for the same reason: an employer-authored field is not required to

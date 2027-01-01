@@ -143,6 +143,41 @@ export function createFillStep(
       await readBack(page, prepared, control, entry, attached);
     }
 
+    // ---- TICKET 6aff263: WHICH SAVED ANSWERS THIS APPLICATION ACTUALLY
+    // USED -- `d27018f`'s "how many applications have used it".
+    //
+    // **HERE, AND NOT IN `plan`, BECAUSE THIS IS THE FIRST LINE AFTER
+    // WHICH THE SENTENCE IS TRUE.** Every value above has been typed into
+    // the employer's own page (step 7) and read back off it (step 8), so
+    // "this saved answer was used on this application" is a statement
+    // about what happened rather than about what was intended. A plan is
+    // built for every job, including ones that type nothing at all -- a
+    // pause, a refused submit control, a capability with no `fill` -- and
+    // counting those would make the number the user reads in her
+    // preferences mean "ApplyBot considered this", which is not what the
+    // column is for and not what she asked to see.
+    //
+    // BEFORE THE VALIDATION SWEEP AND THE MID-FILL CHALLENGE READ, both of
+    // which can still stop this job. That is deliberate and it is the
+    // honest side of the line: those two can abandon a form that has
+    // already been filled, and the answer reached the employer's page
+    // either way. What is counted is "this answer went into a real form",
+    // which is exactly what the user needs to decide whether it is still
+    // the answer she wants going out.
+    //
+    // NOT WRAPPED IN A CATCH. A failure here fails the job, pre-submit,
+    // where the user can re-queue it -- the same contract `recordPlan` has
+    // in `plan`. Swallowing it would under-report the count silently, and
+    // a count that is quietly wrong is worse than a job that says so.
+    //
+    // ONE CALL FOR THE WHOLE FORM, and idempotent per application on the
+    // other side (see `recordSavedAnswerUses`), so a re-filled job counts
+    // once however many times it gets here.
+    await deps.recordSavedAnswerUses(
+      job,
+      filled.filter((entry) => entry.derivation === "saved_answer").map((entry) => entry.label),
+    );
+
     // ---- Step 9. The pre-submit validation sweep, asked of the BROWSER
     // rather than of our own inventory -- an independent second opinion is
     // the only kind worth having here.

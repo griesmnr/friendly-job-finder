@@ -559,7 +559,7 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
     // "ApplyBot cannot attach a resume tailored for this job yet".
     expect(
       await answerApplyJobQuestions(fixture.userId, fixture.jobId, [
-        { questionId: asked[0].id, answer: tailoredValue },
+        { questionId: asked[0].id, answer: tailoredValue, saveForFutureApplications: false },
       ]),
     ).toBe(1);
     expect((await resumeApplyJob(fixture.userId, fixture.jobId)).kind).toBe("resumed");
@@ -620,7 +620,7 @@ describe("a job whose answered resume is the TAILORED one attaches it and submit
     expect(chosen.value).toBe(fixture.baseResumeId);
     expect(
       await answerApplyJobQuestions(fixture.userId, fixture.jobId, [
-        { questionId: asked[0].id, answer: chosen.value },
+        { questionId: asked[0].id, answer: chosen.value, saveForFutureApplications: false },
       ]),
     ).toBe(1);
     expect((await resumeApplyJob(fixture.userId, fixture.jobId)).kind).toBe("resumed");
