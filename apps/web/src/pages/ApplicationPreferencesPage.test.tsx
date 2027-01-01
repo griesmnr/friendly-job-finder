@@ -652,12 +652,52 @@ describe("ApplicationPreferencesPage", () => {
      * position rather than extending to hunt for a later close. That is
      * what actually rules out the twenty-eight-block swallow, and it is a
      * structural property of the body's character class, not of
-     * non-greediness. (It does not rule out every pathological shape --
-     * `{ /* x *\/ y }` on one line, a JSX comment immediately followed by
-     * non-whitespace content before the same line's `}`, is still
-     * theoretically matchable and has no instance in this corpus today;
-     * see this file's own structural test, below, for the property that
-     * would catch it if one appears.)
+     * non-greediness.
+     *
+     * CORRECTED by an `opus` re-review of `56b3c138`'s fix, which brute-
+     * forced 329,554,456 candidate strings rather than reasoning about one
+     * more shape: the PREVIOUS version of this paragraph claimed
+     * `{ /* x *\/ y }` -- non-whitespace between the comment's close and the
+     * final `}` -- was "still theoretically matchable" and that this file's
+     * structural test (below) would catch it if it appeared. Both halves
+     * were false. The shape is structurally EXCLUDED, not merely unhit: the
+     * pattern requires `\s*\}` immediately after the terminating `*\/`, so
+     * non-whitespace content there (`y`) cannot match at all -- 0 of 329M
+     * brute-forced strings had non-whitespace in that position. And had
+     * such a match somehow existed, its body would carry no interior `*\/`
+     * (the thing after the real close isn't part of the body), so the
+     * structural test would have been SILENT on it, not catching it -- the
+     * opposite of what the previous paragraph claimed.
+     *
+     * THE MECHANISM THAT ACTUALLY RULES OUT THE INTERFACE+JSDOC SHAPE (the
+     * same review, measured rather than assumed): across this corpus there
+     * are 118 positions where `{` is followed by whitespace and then `/*`.
+     * This regex matches 111 of them -- every one a genuine `{/* ... *\/}`
+     * JSX comment -- and DECLINES the other 7 outright, with no match
+     * attempted at all. Those 7 are exactly the
+     * `export interface Foo {` + `/** ... *\/` JSDoc shapes that defeated
+     * the untempered regex: the body's `\s*\}` requirement fails (real code,
+     * not just whitespace, follows the JSDoc's close), so the whole match
+     * fails at that start position instead of extending to hunt for a
+     * later, unrelated close. Zero over-matches is a consequence of this,
+     * not a separate fact.
+     *
+     * A NARROWER RESIDUAL OF THE SAME FAMILY DOES SURVIVE, noted here
+     * honestly rather than implying the structural test is total (same
+     * review, demonstrated on a fixture, not found in this corpus): an
+     * UNTERMINATED `{/*` sitting inside a template literal or a `//` line
+     * comment -- text this regex cannot tell from real source at all -- can
+     * let the body run on to the next GENUINE `*\/}`, swallowing real copy
+     * in between with ZERO interior `*\/`. The structural test below is
+     * blind to exactly this shape, by construction: there is nothing for it
+     * to find. It is not a regression (the untempered regex had this
+     * exposure too, plus the worse one this ticket fixed), and today's
+     * corpus has no `{/*` inside any string, template literal or line
+     * comment to trigger it -- but it is why this file's two real-file
+     * positive controls (`pressSentence()`'s return value and "AI tools
+     * you've used") exist beside the structural test rather than instead of
+     * it: either one would catch this shape in the file it sits in, where
+     * the structural test would not.
      *
      * THE BUG STEP 1 FIXES (ticket `ad53cb9`): a `{/* ... *\/}` JSX
      * comment's body lines start with neither `//` nor `*`, so before this
@@ -680,9 +720,16 @@ describe("ApplicationPreferencesPage", () => {
     /**
      * Step 1's pattern, named so the structural test below can inspect its
      * own matches rather than carry a second copy of this regex that could
-     * drift from the one `foldCopyForScan` actually runs. `matchAll` takes
-     * its own iterator and does not touch `lastIndex`, so reusing this `/g`
-     * regex in multiple places (here and in the structural test) is safe.
+     * drift from the one `foldCopyForScan` actually runs. `matchAll` clones
+     * the regex rather than mutating this one, so reusing this `/g` regex
+     * in multiple places (here and in the structural test) is safe -- but
+     * precisely because it CLONES, not because it ignores `lastIndex`:
+     * `matchAll` reads `lastIndex` to seed that clone's starting position
+     * (a non-zero `lastIndex` on this regex WOULD undercount a `matchAll`
+     * call), it just never WRITES `lastIndex` back onto this shared object.
+     * The actual safety here is `.replace()` resetting `lastIndex` to 0
+     * after each call and nothing in this file ever calling `.test()` or
+     * `.exec()` on this regex, which would advance it statefully.
      *
      * (Both `/` characters of the regex itself are escaped below
      * (`\/`) so this docblock's own `*\/` sequences cannot be mistaken for
@@ -690,7 +737,14 @@ describe("ApplicationPreferencesPage", () => {
      * comment that wrote `/** *\/` unescaped and would have ended the
      * docblock two sentences early.)
      */
-    const JSX_COMMENT_BLOCK = /\{\s*\/\*(?:[^*]|\*(?!\/))*\*\/\s*\}/g;
+    // The body is captured in group 1 (parens added around the existing
+    // `(?:...)` below) so the structural test can inspect exactly the body
+    // text without reconstructing it by string surgery on `match[0]` --
+    // see that test's own comment for the bug that reconstruction had.
+    // A capturing group here does not change what `.replace(JSX_COMMENT_BLOCK, " ")`
+    // does in `foldCopyForScan`: `.replace()` with a plain string
+    // replacement ignores capture groups entirely.
+    const JSX_COMMENT_BLOCK = /\{\s*\/\*((?:[^*]|\*(?!\/))*)\*\/\s*\}/g;
 
     const foldCopyForScan = (text: string): string =>
       text
@@ -853,12 +907,23 @@ describe("ApplicationPreferencesPage", () => {
         const source = readFileSync(file, "utf8");
         for (const match of source.matchAll(JSX_COMMENT_BLOCK)) {
           totalMatches += 1;
-          // `match[0]` is the whole matched block, `{/* ... */}` included.
-          // Strip the single trailing `*/` the match is required to end
-          // with, then assert NO further `*/` remains in what's left --
-          // if one did, it would mean the body crossed an unrelated
-          // comment's close on its way to this one.
-          const body = match[0].replace(/\*\/\s*\}$/, "");
+          // `match[1]` is JSX_COMMENT_BLOCK's own captured body -- the text
+          // between `{/*` and the terminating `*/}` -- taken directly from
+          // the regex rather than reconstructed by stripping the trailing
+          // `*/}` off `match[0]` with a second pattern.
+          //
+          // AN EARLIER VERSION OF THIS TEST DID THAT REIMPLEMENTATION
+          // (`match[0].replace(/\*\/\s*\}$/, "")`, fixed by an `opus`
+          // review, F2): it leaves the OPENING `{/*` in place, so a
+          // legally-formed comment written `{/*/ ... */}` (body starting
+          // with `/`) has its naive "body" still contain a `*/` formed from
+          // the opening delimiter's own `*` plus the very next `/` -- a
+          // false positive on a comment this regex matches correctly.
+          // Measured: 5,273 such strings in a 329M-string brute force, 0 in
+          // today's corpus, so this failed loud rather than permissively --
+          // but using the regex's own capture group removes the bug rather
+          // than documenting around it.
+          const body = match[1];
           expect(
             body.includes("*/"),
             `JSX_COMMENT_BLOCK match in ${file} contains an interior */ : ${JSON.stringify(match[0].slice(0, 200))}`,
