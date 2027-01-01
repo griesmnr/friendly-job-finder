@@ -673,14 +673,33 @@ describe("ApplicationPreferencesPage", () => {
      * same review, measured rather than assumed): across this corpus there
      * are 118 positions where `{` is followed by whitespace and then `/*`.
      * This regex matches 111 of them -- every one a genuine `{/* ... *\/}`
-     * JSX comment -- and DECLINES the other 7 outright, with no match
-     * attempted at all. Those 7 are exactly the
-     * `export interface Foo {` + `/** ... *\/` JSDoc shapes that defeated
-     * the untempered regex: the body's `\s*\}` requirement fails (real code,
-     * not just whitespace, follows the JSDoc's close), so the whole match
-     * fails at that start position instead of extending to hunt for a
-     * later, unrelated close. Zero over-matches is a consequence of this,
-     * not a separate fact.
+     * JSX comment -- and DECLINES the other 7: the engine attempts a match
+     * at each of those 7 positions and fails, because the body's `\s*\}`
+     * requirement fails there (real code, not just whitespace, follows the
+     * comment's close), so the whole match fails at that start position
+     * instead of extending to hunt for a later, unrelated close. Zero
+     * over-matches is a consequence of this, not a separate fact.
+     *
+     * CORRECTED (a THIRD review, of `3460f1a1`/`b4cfad05`, after the PM
+     * transcribed the previous round's own verdict comment into a dispatch
+     * near-verbatim and propagated its error): the 7 declined positions are
+     * NOT all "`export interface Foo {` + `/** ... *\/` JSDoc", and only
+     * some of them "defeated the untempered regex". Measured: of the 7, 3
+     * are `export interface X {`, 2 are `interface X {` with no `export`,
+     * one is `}: {` -- an inline object-type annotation in a destructured
+     * parameter list, not an interface at all -- and one is
+     * `onClose={() => {` followed by a plain `/* ... *\/` block comment in
+     * `DashboardPage.tsx`, neither an interface nor a JSDoc. So the declined
+     * class is broader than "interface plus JSDoc": it is ANY `{` block
+     * whose first non-whitespace content is a block comment with real code
+     * after that comment's close, whatever the `{` belongs to. And only
+     * the 3 `export interface` positions actually over-matched under the
+     * OLD, untempered regex -- exactly the 3 over-matches that regex
+     * produced. The other 4 were declined by the old regex too, because
+     * their files have no LATER `*\/}` for the body to swallow to; they
+     * defeated nothing. The mechanism clause two sentences up (the `\s*\}`
+     * requirement failing against real code) is measured true for all 7
+     * regardless of shape, and is unaffected by this correction.
      *
      * A NARROWER RESIDUAL OF THE SAME FAMILY DOES SURVIVE, noted here
      * honestly rather than implying the structural test is total (same
@@ -696,8 +715,10 @@ describe("ApplicationPreferencesPage", () => {
      * comment to trigger it -- but it is why this file's two real-file
      * positive controls (`pressSentence()`'s return value and "AI tools
      * you've used") exist beside the structural test rather than instead of
-     * it: either one would catch this shape in the file it sits in, where
-     * the structural test would not.
+     * it: either one would catch this shape IN THE FILE IT SITS IN,
+     * provided the swallowed span actually reaches that control string --
+     * not unconditionally, and not in a file with no control at all -- in
+     * exactly the place the structural test would not.
      *
      * THE BUG STEP 1 FIXES (ticket `ad53cb9`): a `{/* ... *\/}` JSX
      * comment's body lines start with neither `//` nor `*`, so before this
