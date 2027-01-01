@@ -7977,6 +7977,117 @@ describe("DashboardPage", () => {
       expect(owner).toBeDefined();
       expect(owner).toContainElement(notices[0] ?? null);
     });
+
+    /**
+     * FIX 2 FROM THIS TICKET'S `fable` REVIEW -- the notice must never
+     * outlive the only thing that can clear it.
+     *
+     * THE HOLE IT FOUND. The implementation argued that no dismiss control
+     * was needed because the notice self-clears: the server reports the
+     * LATEST job, so pressing "Apply with ApplyBot" again replaces it with
+     * null. True -- and only WHERE THAT BUTTON EXISTS. It renders for
+     * `backlog`/`needs_action` only (APPLY_FOR_ME_STATUSES), so on a row
+     * moved to `applied`, `rejected` or `not_interested` the notice would
+     * have stood forever with nothing on the row able to retire it. A lone
+     * ApplyBot sentence beside a hidden ApplyBot button is the same
+     * unattributable shape the flag-off test below pins, reached from the
+     * other direction.
+     *
+     * PINNED AS A BICONDITIONAL, NOT AS A SECOND COPY OF THE LIST. The
+     * assertion is "the notice is present exactly where the re-run button
+     * is present", swept over every ApplicationStatus there is. Restating
+     * `["backlog", "needs_action"]` here would pass just as well against a
+     * notice that had drifted onto its own private set -- and drift is the
+     * whole risk, since DISMISSIBLE_STATUSES' two aliases exist precisely
+     * so a future ticket CAN split them. This way the test follows the
+     * split instead of contradicting it.
+     */
+    describe("the notice never outlives its re-run button (review FIX 2)", () => {
+      it("renders on exactly the statuses that still offer Apply with ApplyBot", async () => {
+        // One row per status, every one of them carrying the same real
+        // failure, so the ONLY thing that can differ between rows is the
+        // status gate.
+        mockFetchForRows(
+          APPLICATION_STATUSES.map((currentStatus, index) =>
+            makeApplication({
+              id: `status-${currentStatus}`,
+              company: `Fixture ${index} Ltd`,
+              role: "Engineer",
+              currentStatus,
+              lastApplyBotOutcome: {
+                kind: "failed",
+                error: FAILED_SENTENCE,
+                finishedAt: "2026-12-31T21:00:00.000Z",
+              },
+            }),
+          ),
+        );
+        render(<DashboardPage />);
+        await waitFor(() => {
+          expect(screen.getAllByTestId("application-row")).toHaveLength(
+            APPLICATION_STATUSES.length,
+          );
+        });
+        await act(async () => {});
+
+        const rows = screen.getAllByTestId("application-row");
+        const seen: Array<{ status: string; notice: boolean; button: boolean }> = [];
+        for (const row of rows) {
+          const status = row.getAttribute("data-status") ?? "none";
+          seen.push({
+            status,
+            notice: within(row).queryByTestId("applybot-last-run") !== null,
+            button: within(row).queryByTestId("apply-for-me-button") !== null,
+          });
+        }
+
+        // THE BICONDITIONAL.
+        for (const { status, notice, button } of seen) {
+          expect(
+            notice,
+            `status ${status}: notice ${notice ? "shown" : "hidden"} but re-run button ${
+              button ? "shown" : "hidden"
+            }`,
+          ).toBe(button);
+        }
+
+        // POSITIVE AND NEGATIVE CONTROLS, because a biconditional alone is
+        // satisfied by a notice that renders NOWHERE (false === false for
+        // every status). Both populations must be non-empty, and these are
+        // the statuses they are non-empty for today.
+        const shown = seen.filter((s) => s.notice).map((s) => s.status);
+        const hidden = seen.filter((s) => !s.notice).map((s) => s.status);
+        expect(shown.sort()).toEqual(["backlog", "needs_action"]);
+        expect(hidden.length).toBeGreaterThan(0);
+      });
+
+      it("a row she has moved on from keeps no ApplyBot sentence", async () => {
+        // The concrete case: she applied manually, marked it applied, and
+        // the row must not go on reporting what ApplyBot did or did not do
+        // with no way to retire the line.
+        mockFetchForRows([
+          makeApplication({
+            id: "moved-on",
+            company: "Northwind Logistics",
+            role: "Platform Engineer",
+            currentStatus: "applied",
+            lastApplyBotOutcome: {
+              kind: "succeeded-without-submitting",
+              error: null,
+              finishedAt: "2027-01-01T04:00:00.000Z",
+            },
+          }),
+        ]);
+        render(<DashboardPage />);
+        await waitFor(() => {
+          expect(screen.getByTestId("application-row")).toBeInTheDocument();
+        });
+        await act(async () => {});
+
+        expect(screen.queryByTestId("applybot-last-run")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("apply-for-me-button")).not.toBeInTheDocument();
+      });
+    });
   });
 
   /**

@@ -5076,13 +5076,44 @@ export function ApplicationRow({
         something about a finished job, which is the boundary 8d6db9b asks
         to be left alone.
 
+        AND THAT ARGUMENT IS WHY THIS RIDES `showApplyForMe` -- the very
+        boolean that decides whether the re-run button exists -- rather than
+        its own copy of APPLY_FOR_ME_STATUSES or no status gate at all.
+        Added by this ticket's `fable` review, which found the hole the
+        paragraph above had left: "self-clearing needs no dismiss" is only
+        true WHERE SOMETHING CAN CLEAR IT. The button renders for
+        `backlog`/`needs_action` only, so on a row Nicole moves to
+        `applied`, `rejected` or `not_interested` the notice would have
+        stood forever with nothing on the row able to retire it -- a lone
+        ApplyBot sentence beside a hidden ApplyBot button, which is exactly
+        the unattributable shape argued against two paragraphs down for the
+        flag-off case. The same objection, arrived at from the other
+        direction.
+
+        READ THE COUPLING AS LOAD-BEARING, NOT AS A SHARED SET. The three
+        constants above (DISMISSIBLE_STATUSES and its two aliases) are
+        separate names for one list precisely so a future ticket can SPLIT
+        them. This condition deliberately does NOT add a fourth such alias,
+        because the notice does not merely happen to suit the same statuses
+        -- it DEPENDS on that button being there. Splitting them would
+        strand the notice. The honest way to decouple them later is to give
+        the notice its own way out (a dismissal, or a re-run offered from
+        the notice itself), and only then a status set of its own.
+
+        WHAT THIS GIVES UP, stated rather than glossed: on a row she has
+        moved on from, the explanation is no longer shown. That is the
+        right trade -- `DISMISSIBLE_STATUSES`' own comment is that those
+        rows "have already moved past that point" -- and the information is
+        not destroyed, only unrendered: the job row keeps its `error`, and
+        a row returning to `backlog` shows the sentence again.
+
         GATED ON APPLYBOT_UI_ENABLED like every other ApplyBot surface on
         this page (the queue strip, the needs-input cards, the apply
         button): with the flag off there is no ApplyBot UI for this to
         belong to, and a lone ApplyBot sentence on a row whose ApplyBot
         button is hidden would be unattributable.
       */}
-      {APPLYBOT_UI_ENABLED && applyBotLastRunText !== null ? (
+      {APPLYBOT_UI_ENABLED && showApplyForMe && applyBotLastRunText !== null ? (
         <div
           className="mt-1"
           data-testid="applybot-last-run"

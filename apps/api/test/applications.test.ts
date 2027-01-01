@@ -2945,6 +2945,112 @@ describe("GET /applications -- lastApplyBotOutcome (ticket 843d8d9)", () => {
     expect(asStranger.size).toBe(0);
   });
 
+  /**
+   * FIX 1 FROM THIS TICKET'S `fable` REVIEW -- THE PER-APPLICATION KEYING,
+   * which nothing pinned and the reviewer exploited twice.
+   *
+   * TWO MUTANTS SURVIVED EVERY TEST IN THIS FILE, the full apps/api suite
+   * included:
+   *
+   *   MX  routes.ts's `lastApplyBotOutcomes.get(application.id) ?? null`
+   *       -> `[...lastApplyBotOutcomes.values()][0] ?? null`. EVERY ROW ON
+   *       THE PAGE SHOWS THE FIRST APPLICATION'S SENTENCE -- the wrong
+   *       employer's failure, on every row, which is a worse defect than
+   *       the invisibility this ticket set out to fix.
+   *   MY  `DISTINCT ON (application_id)` -> `DISTINCT ON (user_id)`: one
+   *       outcome per USER, every other application's silently gone.
+   *
+   * WHY THEY SURVIVED, and it is a fixture shape rather than a missing
+   * assertion: every other test in this describe gives its user exactly ONE
+   * application, so `get(id)`, "the first value" and "the only value" are
+   * indistinguishable. The two-application test that does exist
+   * (apps/web's "lands on ITS OWN row") is FIXTURE-FED -- it hands the
+   * component a response it wrote itself, so it cannot see how the server
+   * keyed anything.
+   *
+   * THIS TEST IS THE ONE SHAPE THAT SEPARATES THEM: one user, THREE
+   * applications, and three DIFFERENT expected answers read through the
+   * real endpoint. Both kinds are present, so MX lands a `failed` sentence
+   * on a row whose own job succeeded (and vice versa depending on which
+   * value is first), and MY blanks at least two of the three -- neither can
+   * be satisfied by any single answer, whatever order the rows come back
+   * in. That last property is deliberate: an earlier draft used
+   * failed-plus-null, which MY can survive whenever the surviving row
+   * happens to be the reporting one.
+   */
+  it("KEYS EVERY ROW TO ITS OWN JOB: three applications, three different answers", async () => {
+    const app = buildApp({ logger: false });
+    const user = await createUser("last-outcome-keying@example.com");
+    const token = await signInAs(user.id);
+
+    const stopped = await createApplication({
+      userId: user.id,
+      company: "Northwind Logistics",
+      role: "Platform Engineer",
+    });
+    const preparedOnly = await createApplication({
+      userId: user.id,
+      company: "Cascade Analytics",
+      role: "Data Engineer",
+    });
+    const untouched = await createApplication({
+      userId: user.id,
+      company: "Periwinkle Press",
+      role: "Editor",
+    });
+
+    // Sequential, not concurrent: one running job per user (jobs.ts's claim
+    // predicate), so the first job is driven to a terminal state before the
+    // second is enqueued. That also makes `preparedOnly`'s job the NEWEST
+    // of the two, which is what MY would latch onto.
+    const failedJob = await runFor(user.id, stopped.id);
+    await recordApplyJobError(failedJob.id, failedJob.leaseId, FAILED_SENTENCE);
+
+    const succeededJob = await runFor(user.id, preparedOnly.id);
+    if (!(await markApplyJobSucceeded(succeededJob.id, succeededJob.leaseId, NAVIGATED))) {
+      throw new Error("expected to mark the fixture's job succeeded");
+    }
+
+    // Read the WHOLE page once, the way the dashboard does, rather than
+    // three single-row reads: MX is a property of assembling a page of
+    // rows, and a test that fetched one row at a time would never see it.
+    const response = await app.inject({
+      method: "GET",
+      url: "/applications",
+      cookies: { [SESSION_COOKIE_NAME]: token },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as {
+      applications: Array<{ id: string; lastApplyBotOutcome: WireOutcome }>;
+    };
+    expect(body.applications).toHaveLength(3);
+
+    const byId = new Map(body.applications.map((a) => [a.id, a.lastApplyBotOutcome]));
+
+    // 1. The stopped one carries ITS OWN sentence.
+    expect(byId.get(stopped.id)?.kind).toBe("failed");
+    expect(byId.get(stopped.id)?.error).toBe(FAILED_SENTENCE);
+
+    // 2. The prepared-only one carries ITS OWN, DIFFERENT answer -- not the
+    //    other application's failure, which is precisely what MX serves it.
+    expect(byId.get(preparedOnly.id)?.kind).toBe("succeeded-without-submitting");
+    expect(byId.get(preparedOnly.id)?.error).toBeNull();
+
+    // 3. And the one ApplyBot never touched says nothing at all, so "every
+    //    row got an answer" cannot pass either.
+    expect(byId.get(untouched.id)).toBeNull();
+
+    // The sentence appears EXACTLY ONCE across the page. Asserted
+    // separately from the per-row checks above because it is the
+    // user-visible form of the defect -- one employer's failure printed
+    // against another employer's row -- and it holds even if a future
+    // mutant keeps row 1 correct while duplicating it onto the others.
+    const carryingTheSentence = body.applications.filter(
+      (a) => a.lastApplyBotOutcome?.error === FAILED_SENTENCE,
+    );
+    expect(carryingTheSentence.map((a) => a.id)).toEqual([stopped.id]);
+  });
+
   it("asks for nothing when given no applications", async () => {
     // The early return that keeps a page with zero rows from issuing a
     // query with an empty array -- same shape as the sibling read's.
