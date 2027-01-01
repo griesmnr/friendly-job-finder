@@ -2447,7 +2447,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     expect(body.applications[0].activeApplyBotJob).toBeNull();
   });
 
-  it("NO N+1: the applybot_jobs read is ONE query whether the page has one row or many", async () => {
+  it("NO N+1: the applybot_jobs reads are a FIXED number of queries whether the page has one row or many", async () => {
     // The hard constraint on this ticket. The dashboard fetches this list
     // with ?limit=1000 (apps/web's listApplications), so a per-row read
     // would be up to a thousand round trips -- which is exactly the defect
@@ -2456,7 +2456,30 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     //
     // Counted by SQL text rather than by timing: the assertion is that the
     // count does not SCALE with rows, so it is measured at two different
-    // row counts and compared, not just checked against 1 once.
+    // row counts and compared, not just checked against a constant once.
+    //
+    // THE CONSTANT WAS 1 UNTIL TICKET 843d8d9, which added a SECOND batched
+    // read of the same table (findLastApplyBotOutcomesForApplications, for
+    // `lastApplyBotOutcome`). Both halves of the guard are unchanged in
+    // strength: this is still an EXACT count, not a bound, so a per-row
+    // read added later still fails here -- and the scaling comparison
+    // below, which is the property the title names, never depended on the
+    // number at all.
+    //
+    // WHY IT IS TWO QUERIES AND NOT ONE. The two reads answer different
+    // questions of the same table and cannot be merged without one of them
+    // losing the property it depends on:
+    // findActiveApplyBotJobsForApplications is scoped to ACTIVE_STATUSES --
+    // the one-active-per-application index's own predicate -- and returns
+    // AT MOST ONE row per application BECAUSE of that index, which is what
+    // makes it safe to report as "what an enqueue would be refused for".
+    // The 843d8d9 read is deliberately NOT scoped that way (it reports the
+    // LATEST job whatever its status, then asks what it was), so folding
+    // them into one statement would mean up to two rows per application and
+    // a status-dependent reading of each -- entangling a field whose
+    // correctness is defined by matching that index exactly with one whose
+    // correctness requires not matching it.
+    const APPLYBOT_BATCHED_READS_PER_PAGE = 2;
     const app = buildApp({ logger: false });
     const user = await createUser("active-job-no-n-plus-one@example.com");
     const token = await signInAs(user.id);
@@ -2494,7 +2517,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     });
     const queriesForOneRow = single.stop();
     expect(firstResponse.statusCode).toBe(200);
-    expect(queriesForOneRow).toBe(1);
+    expect(queriesForOneRow).toBe(APPLYBOT_BATCHED_READS_PER_PAGE);
 
     // Four more applications, three of them with their own active job.
     const extras = [];
@@ -2517,7 +2540,7 @@ describe("GET /applications -- activeApplyBotJob (ticket 3aa8f47)", () => {
     expect(secondResponse.statusCode).toBe(200);
     expect((secondResponse.json() as { applications: unknown[] }).applications).toHaveLength(5);
     expect(queriesForFiveRows).toBe(queriesForOneRow);
-    expect(queriesForFiveRows).toBe(1);
+    expect(queriesForFiveRows).toBe(APPLYBOT_BATCHED_READS_PER_PAGE);
   });
 
   it("the ownership clause is load-bearing, not decoration: a foreign application id passed straight to the query comes back empty", async () => {
