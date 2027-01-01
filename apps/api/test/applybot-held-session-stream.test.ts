@@ -1086,12 +1086,33 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       await new Promise((resolve) => setTimeout(resolve, 800));
       const delivered = countFrames();
 
-      // THE CEILING, chosen from both measurements rather than from one.
-      // Same command, same machine, same 4-second window, measured while
-      // writing this test: **94 frames with the ack behind the write, 270
-      // with `await onFrame(...)` changed to `void onFrame(...)`** -- 270
-      // being essentially the unthrottled rate (~4s of 16ms repainting).
-      // 180 sits clear of both.
+      // THE CEILING. Same command, same machine, same 4-second window:
+      //
+      //   real code, machine quiet            95, 94
+      //   real code, 8-core burn (load 5.3)   82
+      //   MUTANT (`void onFrame(...)`), quiet 270
+      //   MUTANT, under the same burn         173
+      //
+      // 140 sits 45 clear of the quiet real value and below the loaded
+      // mutant.
+      //
+      // THE REASON IS THE PART WORTH KEEPING, because a ceiling derived from
+      // the quiet real value alone -- 180, which is what stood here -- looks
+      // right and admits the mutant exactly when the machine is busy, which
+      // is when gates actually run. **The two halves of this test are bound
+      // by different things and both fall under load, in opposite senses:**
+      //
+      //   * The real count is BUFFER-BOUND. ~94 frames is ~5.4MB, consistent
+      //     with this machine's `tcp_rmem` max of 6MB plus `tcp_wmem` 4MB:
+      //     the camera stops as soon as one write stops draining, so what
+      //     arrives is whatever the kernel had already accepted. Under load
+      //     it goes DOWN (82), so the assertion gets safer, never flaky-red.
+      //   * The mutant's count is ENCODER-BOUND -- it is however many frames
+      //     Chromium can encode in four seconds, with nothing throttling it.
+      //     Under load that also goes DOWN (173), so too high a ceiling is
+      //     flaky-GREEN: the suite passes and the property is gone.
+      //
+      // So the number to beat is the LOADED mutant, not the quiet one.
       //
       // The first attempt at this test used a FLAT colour flicker and
       // measured 190 with the real code, which would have pinned nothing:
@@ -1100,7 +1121,7 @@ describe("streaming a held session to the dashboard, watch-only", () => {
       // fixture now paints is what makes a stalled socket stall, and it is
       // also what a real form's frame costs the encoder.
       expect(delivered).toBeGreaterThanOrEqual(1);
-      expect(delivered).toBeLessThan(180);
+      expect(delivered).toBeLessThan(140);
     } finally {
       paintState = "light";
       socket.destroy();
