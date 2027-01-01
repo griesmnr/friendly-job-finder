@@ -1,0 +1,385 @@
+import type { Page } from "playwright";
+
+// --------------------------------------------------------------------------
+// A BROWSER SESSION THAT OUTLIVES THE FILL STEP (ticket 26e06fe, step 1 of
+// the four Nicole approved on 2027-01-01, epic 389767f).
+//
+// HER DECISION, which is the whole reason this file exists: ApplyBot fills
+// everything, then **holds the live page open** and streams it to her
+// dashboard so she can press submit herself. She chose that after an evening
+// in which both existing modes dead-ended -- `submit_on_behalf` stopped at an
+// attestation, and `prep_only` read a form, typed nothing and marked itself
+// `succeeded`: "it just sorta disappeared."
+//
+// THE FACT THAT MADE THIS THE FOUNDATION. ./browser-job.ts closes the job's
+// context in a `finally` the moment `onPageReady` returns, so "fill
+// everything and stop before submit" used to fill a page that then
+// evaporated. There was nothing left for her to click.
+//
+// HOW THE HOLD IS IMPLEMENTED, AND WHY IT IS THE BORING WAY. A held session
+// is not a context that escaped its job -- it is a job that has not finished.
+// `hold()` below returns a promise that does not resolve until the session is
+// released, and the worker awaits it from inside `onPageReady`. So the
+// context, the page and the job's own egress proxy all stay open for exactly
+// the reason they were ever open: the job is still running.
+//
+// Everything that already makes a running job safe therefore keeps working,
+// unchanged and unweakened:
+//
+//   - the row stays `running` / `filling`, which the
+//     `applybot_jobs_one_active_per_application` index counts as active, so
+//     the user cannot queue a second job for that application while one is
+//     held;
+//   - the worker's heartbeat keeps beating, so the recovery sweep does not
+//     declare a held session abandoned while it is genuinely being held;
+//   - `submit_attempted_at` stays NULL, because `stepPhase` is never called
+//     toward a boundary phase on this path -- the write-once trigger is not
+//     touched, let alone routed around;
+//   - and when the worker process dies, the heartbeat stops and the sweep
+//     requeues the row exactly as it does for any other pre-submit crash.
+//
+// THE ALTERNATIVE WAS TO HAND THE CONTEXT OUT and tear it down from
+// somewhere else. That would have meant a second owner for the context, a
+// second owner for the proxy, and a row whose status no longer described
+// what the worker was doing -- three new ways to leak a Chromium, for no
+// gain over "the job has not finished yet", which is true anyway.
+//
+// NOTHING HERE TYPES, CLICKS OR SUBMITS ANYTHING. The page is exposed only
+// through `HeldPageReader`, which can read four things and write none; the
+// `Page` itself is deliberately private to this module. Step 3 (the click)
+// is the ticket that has to widen that surface, and widening it is then a
+// visible, reviewable act rather than something it inherits by default --
+// the same posture as `stepPhase` being private so `'submitting'` is
+// reachable only through `beginApplyJobSubmit`.
+// --------------------------------------------------------------------------
+
+/**
+ * How long a filled page is held open waiting for the user, by default.
+ *
+ * THE ARGUMENT FOR FIVE MINUTES, since picking a number without one is how
+ * this ends up at an hour.
+ *
+ * What a hold COSTS is the bound that matters, and it is bigger than "a
+ * worker slot". `claimNextApplyJob`'s predicate already refuses to claim a
+ * job for a user who has a `running` one -- at most one running job per user,
+ * by design -- so a held session stalls that user's ENTIRE queue for as long
+ * as it is held, not just one of the worker's two slots. For Nicole, who is
+ * the only user, a held session means ApplyBot does nothing else at all.
+ *
+ * That cost is not as bad as it sounds, because it is ALIGNED with the
+ * feature: the point of holding is that she looks at the filled form and
+ * presses submit, and she can only look at one form at a time. A queue that
+ * ran ahead and filled five forms she cannot see would be worse than one
+ * that waits. But it does mean the TTL should be measured in minutes, not
+ * tens of minutes.
+ *
+ * The lower bound is her reading time: a real application form is long, and
+ * expiring while she is still scrolling it would be the rudest possible
+ * failure. That rules out anything under a couple of minutes.
+ *
+ * The upper bound is attention. Jobs reach this path because she pressed
+ * "Apply with ApplyBot" (`origin = 'user'`), so she is at her desk when it
+ * starts; the realistic gap between "ApplyBot finished filling" and "she
+ * looks at it" is seconds to a couple of minutes. If she has walked away for
+ * nine minutes she has walked away for ninety, and the right thing then is
+ * to expire honestly and let her run it again -- which costs nothing, since
+ * nothing was sent to the employer.
+ *
+ * One more argument for the short end, stated as the guess it is: a filled
+ * ATS form usually carries a session cookie and a CSRF token with a lifetime
+ * we have never measured. A page held for an hour may well fail at submit
+ * anyway, and failing at submit is a far worse outcome than expiring before
+ * it -- an unmeasured bound is a reason to stay well inside it.
+ *
+ * Five minutes sits between those. It is an option (`heldSessionTtlMs`) and
+ * not a constant precisely because the argument above is about a person, and
+ * the first thing Nicole's own dogfooding will do is tell us whether it is
+ * too short.
+ */
+export const DEFAULT_HELD_SESSION_TTL_MS = 300_000;
+
+/** Why a hold ended. Exactly the three release paths 26e06fe requires. */
+export type HeldSessionReleaseCause =
+  /** Nobody submitted it in time; the TTL above ran out. */
+  | "ttl"
+  /** Something asked for it back -- `HeldSession.release`. */
+  | "requested"
+  /** The worker is shutting down (SIGTERM/SIGINT -> `worker.stop()`). */
+  | "shutdown";
+
+/**
+ * Every way a job's hold can END, including the one that never began.
+ * `"declined"` is NOT a release and this module never produces it: the
+ * worker refuses to hold when it is already holding its limit, and says so
+ * with this cause so that the sentence the user reads lives in the one table
+ * below with the other three.
+ */
+export type HeldSessionEndCause = HeldSessionReleaseCause | "declined";
+
+/**
+ * WHAT THE USER IS TOLD, which ticket 26e06fe makes part of this step rather
+ * than a follow-up -- a held session that ends without being submitted is the
+ * exact shape of the defect that started this epic ("it just sorta
+ * disappeared"), and the difference between that defect and this feature is
+ * entirely whether the row says what happened.
+ *
+ * Every sentence says the same two things, because they are the two she
+ * needs: **nothing was sent to the employer**, and **what to do now**. The
+ * minutes are interpolated from the TTL actually in force, so the sentence
+ * cannot drift from the configuration the way a hard-coded "5 minutes"
+ * would.
+ *
+ * These land verbatim in `applybot_jobs.error` via `recordApplyJobError`,
+ * which -- reading the phase, in SQL -- makes the job `failed`, because the
+ * phase is still pre-submit. `failed` is the honest status for this: the job
+ * did not do what it was queued to do, it is terminal, it is not
+ * auto-retried, and it is not in `ACTIVE_STATUSES`, so the application
+ * becomes enqueueable again the instant it commits and she can simply press
+ * the button once more. Calling it `succeeded` is precisely what `prep_only`
+ * did.
+ */
+export function heldSessionEndReason(cause: HeldSessionEndCause, ttlMs: number): string {
+  const minutes = formatMinutes(ttlMs);
+  switch (cause) {
+    case "ttl":
+      return `ApplyBot filled this application and held the page open for ${minutes}, but nothing submitted it, so the page has closed. Nothing was sent to the employer. Run it again when you are ready to press submit.`;
+    case "requested":
+      return "ApplyBot let go of this application's filled page without submitting it. Nothing was sent to the employer. Run it again when you are ready to press submit.";
+    case "shutdown":
+      return "ApplyBot was restarted while it was holding this filled application open for you. Nothing was sent to the employer, and the filled page is gone. Run it again when you are ready to press submit.";
+    case "declined":
+      return "ApplyBot filled this application but could not hold the page open, because it is already holding another one open for you. Nothing was sent to the employer. Finish that one, then run this again.";
+  }
+}
+
+/** "5 minutes", "90 seconds", "1 minute" -- for the sentences above. */
+function formatMinutes(ttlMs: number): string {
+  const seconds = Math.round(ttlMs / 1000);
+  if (seconds < 120) {
+    return `${seconds} second${seconds === 1 ? "" : "s"}`;
+  }
+  const minutes = Math.round(seconds / 60);
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+/** How a hold ended, and how long it lasted. */
+export interface HeldSessionRelease {
+  cause: HeldSessionReleaseCause;
+  /** `heldSessionEndReason(cause, ttlMs)`, resolved once, at release. */
+  reason: string;
+  heldForMs: number;
+}
+
+/**
+ * A live page is readable and nothing else was thrown in with it. There is
+ * no `click`, no `fill`, no `evaluate`, no `keyboard`, and no way to reach
+ * the `Page` these four methods close over.
+ *
+ * That is not squeamishness: ticket 26e06fe's own acceptance criteria say
+ * "nothing is submitted, typed or clicked by this ticket", and the cheapest
+ * way to hold that is for the capability to be absent rather than merely
+ * unused -- design §5.5's argument about `prep_only` applied to a page
+ * handle instead of a step function.
+ *
+ * Every method REFUSES once the session has been released, rather than
+ * returning whatever a half-closed Playwright page happens to answer: a
+ * reader that silently served stale data would be a worse failure than one
+ * that throws, because step 2 is going to show whatever it returns to a
+ * human as a picture of a live page.
+ */
+export interface HeldPageReader {
+  /** The page's current URL. Synchronous; Playwright caches it. */
+  url(): string;
+  title(): Promise<string>;
+  /** `null` when the selector matches nothing. */
+  textContent(selector: string): Promise<string | null>;
+  /** The live value of an input/select/textarea -- what the form SAYS now. */
+  inputValue(selector: string): Promise<string>;
+}
+
+/** Thrown by a `HeldPageReader` whose session has already been released. */
+export class HeldSessionReleasedError extends Error {
+  constructor(jobId: string, cause: HeldSessionReleaseCause) {
+    super(
+      `applybot job ${jobId}'s held browser session was already released (${cause}); its page is gone and nothing may be read from it`,
+    );
+    this.name = "HeldSessionReleasedError";
+  }
+}
+
+/** One held session, as seen by anything that did not create it. */
+export interface HeldSession {
+  readonly jobId: string;
+  readonly userId: string;
+  readonly applicationId: string;
+  /** `Date.now()` when the hold began. */
+  readonly heldAt: number;
+  /** When the TTL will release it, if nothing else does first. */
+  readonly expiresAt: number;
+  readonly read: HeldPageReader;
+  /**
+   * Ends the hold. Idempotent, and safe to call from a timer, a shutdown
+   * path or a request handler: the first caller wins and every later one is
+   * a no-op, which is what keeps the three release paths from racing each
+   * other into two row writes.
+   */
+  release(cause: HeldSessionReleaseCause): void;
+}
+
+export interface HoldSessionInput {
+  jobId: string;
+  userId: string;
+  applicationId: string;
+  /** The job's own live page. Never exposed; only `read` is. */
+  page: Page;
+}
+
+export interface HeldSessionRegistry {
+  /**
+   * Holds this job's page open and resolves WHEN IT IS RELEASED, never
+   * before. The caller is expected to be inside the job's `onPageReady`, so
+   * awaiting this is what keeps the context alive.
+   *
+   * Resolves immediately, with the cause the registry was closed with, if
+   * the registry is closed -- which is what stops a job that finished
+   * filling DURING a shutdown from parking forever on a hold nobody will
+   * ever release, deadlocking `worker.stop()`.
+   */
+  hold(input: HoldSessionInput): Promise<HeldSessionRelease>;
+  get(jobId: string): HeldSession | undefined;
+  list(): HeldSession[];
+  size(): number;
+  /** The TTL in force, so a caller's log line and the user's sentence agree. */
+  readonly ttlMs: number;
+  /**
+   * Releases every held session and refuses new holds until `open()`.
+   * `worker.stop()` calls this BEFORE it waits for in-flight jobs, because a
+   * held session is an in-flight job that is waiting to be told to stop.
+   */
+  close(cause: HeldSessionReleaseCause): void;
+  /** Lets holds happen again. Called by `worker.start()`. */
+  open(): void;
+}
+
+export interface HeldSessionRegistryOptions {
+  /** Default `DEFAULT_HELD_SESSION_TTL_MS`. */
+  ttlMs?: number;
+  /** Injectable clock, for tests that assert `expiresAt`. Default `Date.now`. */
+  now?: () => number;
+}
+
+export function createHeldSessionRegistry(
+  options: HeldSessionRegistryOptions = {},
+): HeldSessionRegistry {
+  const ttlMs = options.ttlMs ?? DEFAULT_HELD_SESSION_TTL_MS;
+  const now = options.now ?? Date.now;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new Error(
+      `applybot held-session TTL must be a positive number of milliseconds; got ${String(ttlMs)}`,
+    );
+  }
+  const sessions = new Map<string, HeldSession>();
+  let closedWith: HeldSessionReleaseCause | null = null;
+
+  function hold(input: HoldSessionInput): Promise<HeldSessionRelease> {
+    const heldAt = now();
+    if (closedWith !== null) {
+      // Not an error: this is the shutdown race, and the job that lost it
+      // still needs a release to record, not an exception to report.
+      return Promise.resolve({
+        cause: closedWith,
+        reason: heldSessionEndReason(closedWith, ttlMs),
+        heldForMs: 0,
+      });
+    }
+    if (sessions.has(input.jobId)) {
+      // One job, one page, one hold. Two would mean two owners for one
+      // context and two row writes for one release.
+      return Promise.reject(
+        new Error(`applybot job ${input.jobId} is already holding a browser session`),
+      );
+    }
+    return new Promise<HeldSessionRelease>((resolve) => {
+      let releasedWith: HeldSessionReleaseCause | null = null;
+
+      function assertLive(): void {
+        if (releasedWith !== null) {
+          throw new HeldSessionReleasedError(input.jobId, releasedWith);
+        }
+      }
+
+      const read: HeldPageReader = {
+        url() {
+          assertLive();
+          return input.page.url();
+        },
+        async title() {
+          assertLive();
+          return await input.page.title();
+        },
+        async textContent(selector) {
+          assertLive();
+          return await input.page.textContent(selector);
+        },
+        async inputValue(selector) {
+          assertLive();
+          return await input.page.inputValue(selector);
+        },
+      };
+
+      function release(cause: HeldSessionReleaseCause): void {
+        if (releasedWith !== null) {
+          return;
+        }
+        releasedWith = cause;
+        clearTimeout(timer);
+        sessions.delete(input.jobId);
+        resolve({
+          cause,
+          reason: heldSessionEndReason(cause, ttlMs),
+          heldForMs: now() - heldAt,
+        });
+      }
+
+      // THE TTL. `unref` so a forgotten hold can never be the reason the
+      // worker process stays alive -- the same posture as the worker's
+      // upkeep timer.
+      const timer = setTimeout(() => release("ttl"), ttlMs);
+      timer.unref?.();
+
+      sessions.set(input.jobId, {
+        jobId: input.jobId,
+        userId: input.userId,
+        applicationId: input.applicationId,
+        heldAt,
+        expiresAt: heldAt + ttlMs,
+        read,
+        release,
+      });
+    });
+  }
+
+  return {
+    hold,
+    ttlMs,
+    get(jobId) {
+      return sessions.get(jobId);
+    },
+    list() {
+      return [...sessions.values()];
+    },
+    size() {
+      return sessions.size;
+    },
+    close(cause) {
+      closedWith = cause;
+      // A snapshot: `release` deletes from the map it is iterating.
+      for (const session of [...sessions.values()]) {
+        session.release(cause);
+      }
+    },
+    open() {
+      closedWith = null;
+    },
+  };
+}
