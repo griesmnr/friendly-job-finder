@@ -3,12 +3,16 @@ import type {
   ApplyBotAnswerInput,
   ApplyBotAnswerQuestionsRequest,
   ApplyBotAnswerQuestionsResponse,
+  ApplyBotHeldSessionResponse,
   ApplyBotPausedJobResponse,
   ApplyBotPausedQuestionResponse,
   ApplyBotQueueStatusResponse,
   ApplyBotResumeResponse,
   ListApplyBotPausedJobsResponse,
 } from "@friendly-job-finder/shared";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireSession } from "../auth/session.js";
 import {
@@ -24,6 +28,7 @@ import {
   resumeApplyJob,
 } from "./jobs.js";
 import { findApplyJobPlan } from "./submission/store.js";
+import { lookupHeldSession, openHeldSessionScreencast } from "./worker-client.js";
 
 // --------------------------------------------------------------------------
 // ApplyBot pause-and-resume, surfaced (ticket b1f1a40, child #6 of epic
@@ -42,6 +47,19 @@ import { findApplyJobPlan } from "./submission/store.js";
 //   POST /applybot/jobs/:jobId/abandon     -- end a structural pause
 //                                              (ticket 5774682)
 //   GET  /applybot/jobs/queue              -- this user's own queue depth
+//
+// Plus the two this ticket's step 2 (f2c6c46) adds, which are not about
+// pausing at all -- they are how a HELD session (ticket 26e06fe) becomes
+// visible:
+//
+//   GET  /applybot/held-session            -- is ApplyBot holding a filled
+//                                              page open for me right now?
+//   GET  /applybot/held-session/stream     -- if so, the frames of it, as
+//                                              Server-Sent Events
+//
+// Both of those reach out of this process to the WORKER, which is the only
+// thing that knows -- see ./worker-client.ts and ./worker-control.ts, where
+// the whole transport argument lives.
 //
 // Every route requires a session, and every job lookup is scoped to the
 // caller's own user_id -- a job id belonging to someone else answers 404,
@@ -321,4 +339,109 @@ export function registerApplyBotRoutes(app: FastifyInstance): void {
       return response;
     },
   );
+
+  // ------------------------------------------------------------------
+  // WATCHING THE PAGE APPLYBOT IS HOLDING OPEN (ticket f2c6c46, step 2).
+  //
+  // THE AUTHORISATION FOR BOTH ROUTES IS HERE AND NOWHERE ELSE THAT
+  // MATTERS. `requireSession` says who is asking; `user.id` -- read off the
+  // request the guard populated, never off the query string or the path --
+  // is the only user id that reaches the worker. There is deliberately no
+  // `:jobId` in either URL: a job id in the path would be a thing to tamper
+  // with, and there is nothing it could buy, since at most one session can
+  // be held for a user at a time. The worker then re-checks the id against
+  // its own registry (../applybot/worker-control.ts), so a scoping mistake
+  // here does not leak frames on its own.
+  //
+  // WHAT THE FRAMES ARE: her name, her address and her typed answers,
+  // rendered on a real employer's page. That is why the scoping is asserted
+  // by a test that runs a SECOND user against a live held session, and why
+  // that test's mutants rewrite exactly these two lines.
+  // ------------------------------------------------------------------
+
+  /**
+   * Is ApplyBot holding a filled page open for me, and for how much longer?
+   *
+   * Polled by the dashboard, which is why `lookupHeldSession` carries a short
+   * timeout and why an unreachable worker is an ORDINARY 200 with
+   * `workerReachable: false` rather than a 503: "ApplyBot is not running" is
+   * an answer to this question, not a failure to answer it.
+   */
+  app.get("/applybot/held-session", { preHandler: [requireSession] }, async (request) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+    const lookup = await lookupHeldSession(user.id);
+    const response: ApplyBotHeldSessionResponse = {
+      workerReachable: lookup.reachable,
+      held:
+        lookup.held === null
+          ? null
+          : {
+              jobId: lookup.held.jobId,
+              applicationId: lookup.held.applicationId,
+              heldAt: new Date(lookup.held.heldAt).toISOString(),
+              expiresAt: new Date(lookup.held.expiresAt).toISOString(),
+              url: lookup.held.url,
+              title: lookup.held.title,
+            },
+    };
+    return response;
+  });
+
+  /**
+   * The frames themselves: a `text/event-stream` proxied straight through
+   * from the worker, one `frame` event per real repaint of the page.
+   *
+   * A PROXY AND NOT A RE-ENCODER. The worker's body is piped to the client
+   * untouched, so nothing here parses, buffers or re-frames her page: the
+   * back-pressure chain runs from her browser's socket, through this pipe,
+   * through the worker's response, to the CDP frame acknowledgement that
+   * Chromium waits on before painting the next one. Decoding the stream in
+   * this process would break that chain and put her frames in this heap for
+   * no reason.
+   *
+   * SHE LOOKED AWAY -> THE SCREENCAST STOPS, and this is the whole mechanism:
+   * closing the view closes this request, which aborts the upstream fetch,
+   * which closes the worker's response, which stops the screencast. There is
+   * no "stop" message and nothing to remember to send.
+   */
+  app.get("/applybot/held-session/stream", { preHandler: [requireSession] }, async (request, reply) => {
+    const user = request.authUser as NonNullable<typeof request.authUser>;
+    const abort = new AbortController();
+    // `request.raw` and not `reply`: this has to fire when the SOCKET goes,
+    // which is what a closed tab or a closed dialog looks like from here.
+    request.raw.on("close", () => abort.abort());
+
+    const upstream = await openHeldSessionScreencast(user.id, abort.signal);
+    if (!upstream.ok) {
+      abort.abort();
+      return upstream.status === 404
+        ? reply.code(404).send({ error: "no_held_session" })
+        : reply
+            .code(503)
+            .send({ error: "worker_unreachable", message: "ApplyBot is not running right now." });
+    }
+
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    // Fastify must not also try to send a response: from here the socket is
+    // ours until the stream ends.
+    reply.hijack();
+
+    try {
+      await pipeline(Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream<Uint8Array>), reply.raw);
+    } catch {
+      // The viewer went away mid-stream, or the worker did. Both are normal
+      // endings for an event stream, and both have already stopped the
+      // screencast by closing their end of it.
+    } finally {
+      abort.abort();
+      if (!reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    }
+  });
 }

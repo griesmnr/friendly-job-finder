@@ -243,10 +243,20 @@ const DEFAULT_SAMPLE_STATUS: ApplicationStatus = "applied";
  * unscoped because IT BOUNDS ONLY THE RECEIVE PHASE: a request whose body
  * has fully arrived is never cancelled by it, however long its handler
  * then takes. Measured, not assumed -- a handler sleeping 2s under a
- * 500ms requestTimeout still answered 200. Nothing in this app streams a
- * response or hijacks a socket, and the one route that could run long
- * (POST /search/run) answers 202 immediately and does its work in the
- * background, so no handler in this app is affected at all.
+ * 500ms requestTimeout still answered 200.
+ *
+ * **CORRECTED 2027-01-01 (ticket f2c6c46): the sentence that stood here --
+ * "Nothing in this app streams a response or hijacks a socket" -- is no
+ * longer true.** GET /applybot/held-session/stream does both: it calls
+ * `reply.hijack()` and pipes a `text/event-stream` of screencast frames from
+ * the ApplyBot worker for as long as the user is watching a held page. The
+ * CONCLUSION is unchanged and was re-measured rather than assumed -- see
+ * test/applybot-held-session-stream.test.ts, which runs that route under a
+ * deliberately tiny `requestTimeoutMs` and asserts frames keep arriving well
+ * past it, because the request itself (a GET with no body) is complete the
+ * moment its headers land. The only route that could run long the OLD way
+ * (POST /search/run) still answers 202 immediately and works in the
+ * background.
  *
  * WHY 5 MINUTES. It is Node's own documented default for this property
  * (Fastify overrides it to 0), so this is un-breaking a default rather

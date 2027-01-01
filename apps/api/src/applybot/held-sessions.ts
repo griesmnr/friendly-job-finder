@@ -61,12 +61,25 @@ import type { Page } from "playwright";
 //      transport between the two is step 2's to design.
 //
 // NOTHING HERE TYPES, CLICKS OR SUBMITS ANYTHING. The page is exposed only
-// through `HeldPageReader`, which can read four things and write none; the
+// through `HeldPageReader`, which can read FIVE things and write none; the
 // `Page` itself is deliberately private to this module. Step 3 (the click)
 // is the ticket that has to widen that surface, and widening it is then a
 // visible, reviewable act rather than something it inherits by default --
 // the same posture as `stepPhase` being private so `'submitting'` is
 // reachable only through `beginApplyJobSubmit`.
+//
+// FIVE, NOT FOUR, AS OF STEP 2 (ticket f2c6c46) -- and that widening is the
+// act this paragraph said it would be. `read.screencast()` is the fifth, and
+// it is a READ: it streams JPEG frames of whatever the page is already
+// showing and accepts nothing back. The CDP session it needs is created
+// here, used for exactly three commands (`Page.startScreencast`,
+// `Page.screencastFrameAck`, `Page.stopScreencast`) and never handed out, so
+// no caller can send a CDP command of its own -- which matters because the
+// CDP protocol that carries screencast frames also carries
+// `Input.dispatchMouseEvent`. Handing a caller the session instead of the
+// frames would have given step 3's capability away by accident. Step 3 still
+// has to add a named, reviewable method, and the key-list assertion in
+// test/applybot-held-session.test.ts will make it say so out loud.
 // --------------------------------------------------------------------------
 
 /**
@@ -221,7 +234,73 @@ export interface HeldPageReader {
   textContent(selector: string): Promise<string | null>;
   /** The live value of an input/select/textarea -- what the form SAYS now. */
   inputValue(selector: string): Promise<string>;
+  /**
+   * Streams JPEG frames of the page to `onFrame` until the returned handle is
+   * stopped, the session is released, or `onFrame` throws (ticket f2c6c46,
+   * step 2 -- the seeing).
+   *
+   * STILL A READ, AND THE FIFTH THING THIS INTERFACE CAN DO. It takes a
+   * callback and returns a stop handle; there is no way to send anything
+   * back through it, and the CDP session underneath never leaves this
+   * module. See this file's header for why that distinction is load-bearing:
+   * the same protocol that carries these frames carries
+   * `Input.dispatchMouseEvent`.
+   *
+   * BACK-PRESSURE IS THE REASON `onFrame` MAY RETURN A PROMISE, and it is
+   * not decoration. Chromium will not send the next screencast frame until
+   * the previous one is acknowledged, and this method acknowledges a frame
+   * only AFTER `onFrame` has resolved -- measured, not assumed: with the ack
+   * withheld, a page repainting 60 times a second produced **3 frames and
+   * then stopped**, and resumed only once acks flowed again. So a viewer on
+   * a slow connection slows the camera rather than filling this process's
+   * memory with frames nobody has read. A dense 1280x800 form measured
+   * ~62KB of base64 per frame, which is what makes that property matter.
+   *
+   * AT MOST ONE SCREENCAST PER SESSION, and a second call REPLACES the
+   * first rather than being refused. A refusal reads as the safer choice and
+   * is not: a viewer whose network blipped leaves a handle this process
+   * still believes in, and refusing the reconnect would lock the user out of
+   * her own held page until the TTL expired. Replacing costs the first
+   * viewer a stopped stream, which is exactly what it already has.
+   */
+  screencast(onFrame: HeldPageFrameSink): Promise<HeldPageScreencast>;
 }
+
+/** One screencast frame: the page as it looks right now, and nothing else. */
+export interface HeldPageFrame {
+  /** A JPEG, base64-encoded, exactly as CDP hands it over. */
+  dataBase64: string;
+  /** The captured image's size, so a viewer can reserve the right box. */
+  width: number;
+  height: number;
+}
+
+/**
+ * Where frames go. Awaited before the frame is acknowledged (see
+ * `screencast`), and a throw from it stops the screencast -- which is how
+ * "the person watching went away" travels back to Chromium rather than being
+ * swallowed.
+ */
+export type HeldPageFrameSink = (frame: HeldPageFrame) => void | Promise<void>;
+
+/** A running screencast. `stop` is idempotent and never throws. */
+export interface HeldPageScreencast {
+  stop(): Promise<void>;
+}
+
+/**
+ * Screencast settings. Not options, because nothing needs to vary them: the
+ * capture matches `browser-job.ts`'s 1280x800 viewport, so frames arrive at
+ * the page's own size with no scaling, and quality 60 is the usual
+ * legible-text/size compromise for a JPEG of a form.
+ */
+const SCREENCAST_FORMAT = {
+  format: "jpeg",
+  quality: 60,
+  maxWidth: 1280,
+  maxHeight: 800,
+  everyNthFrame: 1,
+} as const;
 
 /** Thrown by a `HeldPageReader` whose session has already been released. */
 export class HeldSessionReleasedError extends Error {
@@ -334,6 +413,15 @@ export function createHeldSessionRegistry(
         }
       }
 
+      /**
+       * The screencast currently running for this session, if any. One at a
+       * time (see `HeldPageReader.screencast`), and `release()` stops it: a
+       * held session that has been released is about to have its context
+       * closed by the job's own `finally`, so a listener still acknowledging
+       * frames would only be racing a teardown.
+       */
+      let activeScreencast: HeldPageScreencast | null = null;
+
       const read: HeldPageReader = {
         url() {
           assertLive();
@@ -351,6 +439,80 @@ export function createHeldSessionRegistry(
           assertLive();
           return await input.page.inputValue(selector);
         },
+        async screencast(onFrame) {
+          assertLive();
+          // A reconnecting viewer replaces the one this process still
+          // believes in, rather than being refused -- see the interface.
+          await activeScreencast?.stop();
+
+          const cdp = await input.page.context().newCDPSession(input.page);
+          let stopped = false;
+          /**
+           * Frames are handled ONE AT A TIME, in arrival order. Playwright's
+           * event emitter does not await an async listener, so without this
+           * chain two frames could be inside `onFrame` at once and be
+           * acknowledged out of order -- which would also defeat the
+           * back-pressure the ack exists to provide.
+           */
+          let queue: Promise<void> = Promise.resolve();
+
+          const handle: HeldPageScreencast = {
+            async stop() {
+              if (stopped) {
+                return;
+              }
+              stopped = true;
+              if (activeScreencast === handle) {
+                activeScreencast = null;
+              }
+              // Both of these throw once the page or context is gone, which
+              // is the common case on release: the screencast is already
+              // over by definition, so there is nothing to report.
+              try {
+                await cdp.send("Page.stopScreencast");
+              } catch {
+                /* the page is already gone */
+              }
+              try {
+                await cdp.detach();
+              } catch {
+                /* the session is already detached */
+              }
+            },
+          };
+
+          cdp.on("Page.screencastFrame", (event) => {
+            queue = queue.then(async () => {
+              if (stopped) {
+                return;
+              }
+              try {
+                await onFrame({
+                  dataBase64: event.data,
+                  width: event.metadata.deviceWidth,
+                  height: event.metadata.deviceHeight,
+                });
+              } catch {
+                // The sink failed -- in practice the person watching closed
+                // the view and its socket is gone. Stop the camera rather
+                // than swallowing it: an unacknowledged frame would stall
+                // this screencast silently and leave the CDP session
+                // attached for the rest of the hold.
+                await handle.stop();
+                return;
+              }
+              try {
+                await cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId });
+              } catch {
+                /* acking a screencast that has already stopped */
+              }
+            });
+          });
+
+          await cdp.send("Page.startScreencast", SCREENCAST_FORMAT);
+          activeScreencast = handle;
+          return handle;
+        },
       };
 
       function release(cause: HeldSessionReleaseCause): void {
@@ -360,6 +522,12 @@ export function createHeldSessionRegistry(
         releasedWith = cause;
         clearTimeout(timer);
         sessions.delete(input.jobId);
+        // Synchronous by contract (three callers: a timer, a shutdown path
+        // and a request handler), so the screencast's async teardown is
+        // started and not awaited. `stop()` flips its own `stopped` flag
+        // FIRST, so no further frame is handed to the viewer or acknowledged
+        // even though the CDP commands themselves settle later.
+        void activeScreencast?.stop();
         resolve({
           cause,
           reason: heldSessionEndReason(cause, ttlMs),
