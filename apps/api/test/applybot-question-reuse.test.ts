@@ -284,6 +284,9 @@ describe("layer 2: the generically-phrased company question layer 1 cannot see",
     ["Have you ever interviewed here?", "interviewed here", "radio_group"],
     ["Are you a current employee?", "current employee", "radio_group"],
     ["Are you a former employee?", "former employee", "radio_group"],
+    // Employment-status synonyms, measured `reusable` before being added.
+    ["Are you a present employee?", "present employee", "radio_group"],
+    ["Are you an existing employee?", "existing employee", "radio_group"],
 
     // THE ADJECTIVE-PAIR FAMILY: "current employee" / "former employee"
     // above anchor on the noun, and these are the same pre-screen question
@@ -355,6 +358,18 @@ describe("layer 2: the generically-phrased company question layer 1 cannot see",
     // this pins that the pair is listed as a pair and not collapsed into
     // one "current employee" entry that would miss this question entirely.
     const result = classify(ctrl("Are you a current or former employee?", "radio_group"));
+    expect(result.verdict).toBe("company_specific");
+    expect(result.reason).toBe("company_specific_phrase");
+    expect(result.matched).toBe("former employee");
+  });
+
+  it("catches the slash variant that tests punctuation normalization", () => {
+    // A mutation that changes normalizeLabel's punctuation replacement from
+    // " " to "" would fuse "current/former" into "currentformer" and break
+    // the lookbehind on "former employee". This case pins that the
+    // punctuation-to-space conversion is load-bearing, independent of the
+    // other pinning in the file.
+    const result = classify(ctrl("Are you a current/former employee?", "radio_group"));
     expect(result.verdict).toBe("company_specific");
     expect(result.reason).toBe("company_specific_phrase");
     expect(result.matched).toBe("former employee");
