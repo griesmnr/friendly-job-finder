@@ -1,6 +1,7 @@
 import {
   APPLICATION_STATUSES,
   type ApplicationApplyBotJobResponse,
+  type ApplicationApplyBotOutcomeResponse,
   type ApplicationResponse,
   type ApplicationStatus,
   type ApplicationStatusEventResponse,
@@ -588,6 +589,104 @@ function applyBotRowBlockedReason(
   // Only reachable in the window described above: queued/running per the
   // queue endpoint, with the list response not yet refetched.
   return isQueuedPerQueueEndpoint ? "Already queued" : null;
+}
+
+/**
+ * THE HEADING OVER A ROW'S ApplyBot REPORT (ticket 843d8d9).
+ *
+ * A NOUN PHRASE ABOUT THE RUN, not a claim about it, and deliberately so:
+ * the sentence underneath is the job's OWN `error` for a failed job, and
+ * most of those already begin with the word "ApplyBot", so a heading that
+ * re-stated the outcome ("ApplyBot stopped:") would both duplicate the
+ * sentence and add a second assertion this ticket has no business making.
+ * "Last" is the one thing the heading does assert, and it is true by
+ * construction -- the server reports the LATEST job for the application and
+ * nothing older (findLastApplyBotOutcomesForApplications).
+ *
+ * It exists at all because an ApplyBot `error` is NOT always self-
+ * identifying: the pre-submit sentences Nicole has seen start with
+ * "ApplyBot ...", but `recordApplyJobError` stores whatever was thrown, so
+ * a navigation failure or a Playwright timeout reaches this row as an
+ * unattributed fragment. Without the heading the row would show a stray
+ * technical sentence with no indication of who said it or what it was
+ * about.
+ */
+const APPLYBOT_LAST_RUN_HEADING = "Last ApplyBot run";
+
+/**
+ * What the row says for a `succeeded` job that never reached the submit
+ * step (ticket 843d8d9).
+ *
+ * THIS IS THE ONE SENTENCE THIS TICKET WRITES, and it is written because
+ * the job wrote none: a `succeeded` row has no `error` (nothing went
+ * wrong), so there is nothing to pass through the way the `failed` case
+ * does. It is the second half of the same confusion -- a Palantir job read
+ * a form, typed nothing, marked itself `succeeded`, and was
+ * indistinguishable on this screen from one that really applied.
+ *
+ * EVERY CLAUSE IS BACKED BY THE DATABASE, NOT BY THE WORKER'S CURRENT
+ * SHAPE, which matters because `prep_only` is being retired (step 4 of
+ * 389767f) and this state outlives it:
+ *
+ *  - "finished" -- `status = 'succeeded'`, which the finished_at CHECK ties
+ *    to a finish time.
+ *  - "without submitting" / "nothing was sent to the employer" --
+ *    `submit_attempted_at IS NULL`, a WRITE-ONCE column CHECK-tied to the
+ *    phase, so the job provably never crossed the boundary `step.submit`
+ *    sits behind.
+ *
+ * IT DESCRIBES THIS RUN, NEVER THE PRODUCT. That is the copy rule from
+ * `3d38caf` -- "Right now ApplyBot never submits" was a build state dressed
+ * as a product fact and it outlived the behaviour it described. This
+ * sentence reports what one finished job did, in the past tense, and says
+ * nothing about what ApplyBot does or will do; it stays true on a row even
+ * after the user switches to submit-on-behalf. None of the retired claims
+ * pinned by ApplicationPreferencesPage.test.tsx appear in it, and it is not
+ * a weaker restatement of any of them.
+ */
+const APPLYBOT_SUCCEEDED_WITHOUT_SUBMITTING_SENTENCE =
+  "ApplyBot finished without submitting this application -- nothing was sent to the employer.";
+
+/**
+ * THE SENTENCE A ROW SHOWS FOR ApplyBot's LAST RUN, or null when there is
+ * nothing to say (ticket 843d8d9).
+ *
+ * NULL IS THE NORMAL ANSWER. The server already answers "nothing to report"
+ * by sending `lastApplyBotOutcome: null` for every row whose last ApplyBot
+ * job is absent, queued, running, paused, stopped at the submit boundary,
+ * cancelled, or genuinely submitted -- so this function's own null cases
+ * are the narrower ones: no outcome at all, and a `failed` outcome whose
+ * `error` did not arrive.
+ *
+ * THE `failed` ARM RETURNS THE JOB'S OWN TEXT AND NOTHING ELSE -- no
+ * prefix, no fallback, no rewrite. `applybot_jobs_error_explains_status`
+ * makes a `failed` row without a sentence unreachable through the database,
+ * so the null guard here is not a second opinion about that invariant; it
+ * is this layer refusing to render an empty notice if the field ever
+ * arrives empty anyway. A FALLBACK SENTENCE WOULD BE THE WRONG CHOICE: an
+ * invented "something went wrong" is exactly the uninformative shrug this
+ * ticket exists to replace, and it would also be indistinguishable on
+ * screen from a real report.
+ *
+ * NOTHING HERE IS AN ACTION, and that is ticket 8d6db9b's line held rather
+ * than merely not crossed: this returns a STRING. There is no job id in the
+ * outcome, no resolution call, no retry, and no dismissal -- "showing what
+ * happened is not the same as offering a retry". The row's existing
+ * buttons are untouched by this ticket: a `failed` or `succeeded` job is
+ * terminal and outside `applybot_jobs_one_active_per_application`, so
+ * "Apply with ApplyBot" was already enabled on these rows before this
+ * notice existed and is not enabled BY it.
+ */
+function applyBotLastRunSentence(
+  outcome: ApplicationApplyBotOutcomeResponse | null | undefined,
+): string | null {
+  if (outcome == null) return null;
+  switch (outcome.kind) {
+    case "failed":
+      return outcome.error;
+    case "succeeded-without-submitting":
+      return APPLYBOT_SUCCEEDED_WITHOUT_SUBMITTING_SENTENCE;
+  }
 }
 
 /**
@@ -4120,6 +4219,10 @@ export function ApplicationRow({
   // older apps/api returned, and an absent field must mean "nothing known
   // to be blocking", exactly like `null` -- never `undefined` leaking into
   // a truthiness test.
+  // Ticket 843d8d9. Computed here rather than inline in the JSX so the
+  // "nothing to say" case is a single null check at the one place that
+  // renders it -- see applyBotLastRunSentence for what null covers.
+  const applyBotLastRunText = applyBotLastRunSentence(application.lastApplyBotOutcome);
   const applyBotBlockedReason = applyBotRowBlockedReason(
     application.activeApplyBotJob ?? null,
     isApplyBotQueuedForThisApplication,
@@ -4927,6 +5030,111 @@ export function ApplicationRow({
         <p data-testid="application-provenance" className="mt-1 text-[11px] text-muted-foreground">
           Added from email
         </p>
+      ) : null}
+      {/*
+        Ticket 843d8d9: WHAT APPLYBOT'S LAST RUN DID, on the application it
+        belongs to -- the defect this fixes is that a `failed` job's own
+        sentence was rendered in no screen at all, so the explanation landed
+        on a row nobody could see. Nicole: "it just sorta disappeared."
+
+        WHY HERE, AND NOT A PANEL. Three surfaces were weighed (the ticket
+        asks for the argument, not just the rendering):
+
+          - A STRIP OR PANEL of its own is the one she has already ruled
+            out, in those words: "whenever a plybot queue is empty, let's
+            hide the whole red panel and the text... it's unnecessary
+            clutter." A second permanent panel is the same mistake with a
+            different heading, and it would also detach the sentence from
+            the application it is about -- which is how the sentence got
+            lost in the first place.
+          - THE "Needs your input" SECTION is for jobs waiting on HER, and
+            everything in it is answerable: each card carries questions and
+            a resolution. A finished job waiting on nobody has no answer to
+            give, so a card there would be an instruction with no action --
+            the dead-end shape b3235ef's review caught one layer down.
+          - THE ROW ITSELF, here, next to `application-provenance`'s own
+            extra line. The application is where the user goes looking; the
+            row is already the place this page puts a short fact about
+            where something came from; and the notice inherits the row's
+            own lifecycle, so it cannot outlive its subject.
+
+        RENDERS NOTHING WHEN THERE IS NOTHING TO SAY -- `lastApplyBotOutcome`
+        is null for every row whose last ApplyBot job is absent, queued,
+        running, paused, stopped at the submit boundary, cancelled, or
+        actually submitted, and applyBotLastRunSentence returns null for
+        those. A user who has never touched ApplyBot sees a row of exactly
+        the footprint it has today, same posture as the provenance line
+        above and ResumeScoreBars below.
+
+        NO DISMISS CONTROL, on purpose. It would need somewhere to store the
+        dismissal (a column, a route and a migration, for a notice that is
+        two short lines), and the state it would hide already clears itself:
+        the server reports the LATEST job only, so re-queuing the
+        application -- with the button that is right there, still enabled,
+        because these states are terminal -- replaces this with null. A
+        dismissal would also be the first thing on this row that writes
+        something about a finished job, which is the boundary 8d6db9b asks
+        to be left alone.
+
+        AND THAT ARGUMENT IS WHY THIS RIDES `showApplyForMe` -- the very
+        boolean that decides whether the re-run button exists -- rather than
+        its own copy of APPLY_FOR_ME_STATUSES or no status gate at all.
+        Added by this ticket's `fable` review, which found the hole the
+        paragraph above had left: "self-clearing needs no dismiss" is only
+        true WHERE SOMETHING CAN CLEAR IT. The button renders for
+        `backlog`/`needs_action` only, so on a row Nicole moves to
+        `applied`, `rejected` or `not_interested` the notice would have
+        stood forever with nothing on the row able to retire it -- a lone
+        ApplyBot sentence beside a hidden ApplyBot button, which is exactly
+        the unattributable shape argued against two paragraphs down for the
+        flag-off case. The same objection, arrived at from the other
+        direction.
+
+        READ THE COUPLING AS LOAD-BEARING, NOT AS A SHARED SET. The three
+        constants above (DISMISSIBLE_STATUSES and its two aliases) are
+        separate names for one list precisely so a future ticket can SPLIT
+        them. This condition deliberately does NOT add a fourth such alias,
+        because the notice does not merely happen to suit the same statuses
+        -- it DEPENDS on that button being there. Splitting them would
+        strand the notice. The honest way to decouple them later is to give
+        the notice its own way out (a dismissal, or a re-run offered from
+        the notice itself), and only then a status set of its own.
+
+        WHAT THIS GIVES UP, stated rather than glossed: on a row she has
+        moved on from, the explanation is no longer shown. That is the
+        right trade -- `DISMISSIBLE_STATUSES`' own comment is that those
+        rows "have already moved past that point" -- and the information is
+        not destroyed, only unrendered: the job row keeps its `error`, and
+        a row returning to `backlog` shows the sentence again.
+
+        GATED ON APPLYBOT_UI_ENABLED like every other ApplyBot surface on
+        this page (the queue strip, the needs-input cards, the apply
+        button): with the flag off there is no ApplyBot UI for this to
+        belong to, and a lone ApplyBot sentence on a row whose ApplyBot
+        button is hidden would be unattributable.
+      */}
+      {APPLYBOT_UI_ENABLED && showApplyForMe && applyBotLastRunText !== null ? (
+        <div
+          className="mt-1"
+          data-testid="applybot-last-run"
+          data-kind={application.lastApplyBotOutcome?.kind}
+        >
+          <p className="text-[11px] font-medium text-muted-foreground">
+            {APPLYBOT_LAST_RUN_HEADING}
+          </p>
+          {/*
+            `text-foreground`, not `text-destructive`: this is a report, and
+            the same element renders a `succeeded` job's sentence, which is
+            not an error at all. Colouring the whole notice red would make
+            the calmer of the two cases shout, and Nicole's objection to the
+            red panel was about exactly that kind of alarm for something
+            that does not need it. The heading above carries the
+            attribution; the sentence carries the news.
+          */}
+          <p className="text-xs text-foreground" data-testid="applybot-last-run-sentence">
+            {applyBotLastRunText}
+          </p>
+        </div>
       ) : null}
       {/*
         Ticket 5326e01 (epic 2876bb5, child F): one bar per checked resume

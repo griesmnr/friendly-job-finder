@@ -13,6 +13,7 @@ import { DatabaseError } from "pg";
 import {
   enqueueApplyJob,
   findActiveApplyBotJobsForApplications,
+  findLastApplyBotOutcomesForApplications,
   isPastSubmitBoundary,
 } from "../applybot/jobs.js";
 import { requireSession } from "../auth/session.js";
@@ -457,6 +458,24 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
         applications.map((application) => application.id),
       );
 
+      // ONE query for the whole page's "what did ApplyBot's last run do"
+      // state (ticket 843d8d9), fourth in the same batched-read posture as
+      // the three above -- see findLastApplyBotOutcomesForApplications for
+      // why this cannot be folded into activeApplyBotJobs (that read is
+      // scoped to ACTIVE_STATUSES, and both shapes this one reports are
+      // TERMINAL, hence outside it) and for why the latest-job filter runs
+      // in TypeScript rather than in the WHERE clause.
+      //
+      // THE SAME "DO NOT OPTIMISE THIS AWAY" APPLIES as to the read above:
+      // a response that carried this field for some requests and not others
+      // would make a row's silence mean "ApplyBot has nothing to report" on
+      // one page load and "we didn't look" on another -- which is precisely
+      // the invisibility this ticket exists to remove.
+      const lastApplyBotOutcomes = await findLastApplyBotOutcomesForApplications(
+        user.id,
+        applications.map((application) => application.id),
+      );
+
       // One getApplicationStatusHistory call per application. Fine at this
       // scale (bounded by `limit`, at most MAX_LIMIT per page) -- a single
       // batched query joining status_events for every application on the
@@ -480,6 +499,7 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
           // why they existed at all and why they're gone).
           const winner = bestScore(resumeScores);
           const activeApplyBotJob = activeApplyBotJobs.get(application.id) ?? null;
+          const lastApplyBotOutcome = lastApplyBotOutcomes.get(application.id) ?? null;
           return {
             id: application.id,
             company: application.company,
@@ -511,6 +531,30 @@ export function registerApplicationRoutes(app: FastifyInstance, deps: Applicatio
                 : {
                     status: activeApplyBotJob.status,
                     pastSubmitBoundary: activeApplyBotJob.pastSubmitBoundary,
+                  },
+            // Ticket 843d8d9: the sentence a `failed` job already wrote,
+            // carried to the row it belongs to -- plus the `succeeded`-but-
+            // sent-nothing shape, which is the same confusion with a
+            // different status. Null for every other case, and the
+            // dashboard renders nothing at all for null.
+            //
+            // Mapped field by field for the same reason as
+            // activeApplyBotJob above (the summary carries an
+            // `applicationId` the wire type has no use for), and
+            // `finishedAt` is stringified here rather than in the query so
+            // the Date stays a Date for every other server-side reader.
+            //
+            // `error` IS PASSED THROUGH UNTOUCHED -- no truncation, no
+            // rewording, no fallback sentence. The whole ticket is that
+            // this sentence is already written and already honest; the only
+            // thing wrong with it was that nobody could read it.
+            lastApplyBotOutcome:
+              lastApplyBotOutcome === null
+                ? null
+                : {
+                    kind: lastApplyBotOutcome.kind,
+                    error: lastApplyBotOutcome.error,
+                    finishedAt: lastApplyBotOutcome.finishedAt?.toISOString() ?? null,
                   },
             resumeScores: resumeScores.map(toResumeScoreResponse),
             statusHistory: fullHistory.slice(-STATUS_HISTORY_LIMIT).map((event) => ({
