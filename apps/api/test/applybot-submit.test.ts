@@ -92,7 +92,12 @@ declare const document: {
     type: string;
     checked: boolean;
   }>;
-  createElement(tag: string): { textContent: string };
+  createElement(tag: string): {
+    textContent: string;
+    /** Widened for af267d5's review-fix test, which covers the submit control. */
+    setAttribute(name: string, value: string): void;
+  };
+  body: { appendChild(node: unknown): void };
 };
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -227,6 +232,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
       endpoint: DECLARED,
       observed: botCheckRecord(),
       page: { formPresent: true, errorPhrase: null, confirmationFound: null },
+      clickCompleted: true,
     });
     expect(verdict.kind).toBe("unknown");
     const detail = verdict.kind === "unknown" ? verdict.detail : "";
@@ -258,6 +264,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
         observed({ ...HCAPTCHA_CALL, status: null, matchedSubmitEndpoint: false }),
       ],
       page: CLEAN_PAGE,
+      clickCompleted: true,
     });
     expect(verdict.kind === "unknown" && verdict.detail).toMatch(
       /no request matched this application system's submit endpoint \(2 non-GET request\(s\) were seen\)/,
@@ -281,6 +288,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
       ],
       postClickFrom: 1,
       page: CLEAN_PAGE,
+      clickCompleted: true,
     });
     expect(verdict.kind === "unknown" && verdict.detail).toMatch(
       /no request matched this application system's submit endpoint/,
@@ -295,6 +303,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
       endpoint: DECLARED,
       observed: [],
       page: CLEAN_PAGE,
+      clickCompleted: true,
     });
     expect(verdict.kind === "unknown" && verdict.detail).toMatch(
       /no request matched this application system's submit endpoint \(0 non-GET request\(s\) were seen\)/,
@@ -303,11 +312,19 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
   });
 
   it("REFUSES a lookalike host, and a Google URL that is not reCAPTCHA's", () => {
-    // SUFFIX-MATCHED ON THE REGISTRABLE NAME, like ../ats/dom-probe.ts's
-    // frame rule -- and `google.com` carries that file's `/recaptcha` path
-    // guard, because as a bare request-host suffix it would otherwise
-    // match every Google property a page touches.
+    // A WHOLE HOST OR A DOT-PREFIXED SUFFIX OF ONE, and `google.com`
+    // additionally carries ../ats/dom-probe.ts's `/recaptcha` path guard,
+    // because as a bare request-host suffix it would otherwise match every
+    // Google property a page touches.
+    //
+    // **`nothcaptcha.com` IS THE CASE THIS LOOP WAS MISSING**, and the
+    // `fable` review found it by measurement: the two lookalikes below it
+    // BOTH end in `evil.test`, so relaxing `endsWith(\`.${suffix}\`)` to
+    // `endsWith(suffix)` left the whole suite green while the detector
+    // accepted a host no vendor owns. The live code always refused it --
+    // this was a coverage hole, not a defect -- and a mutant now dies on it.
     for (const url of [
+      "https://nothcaptcha.com/checkcaptcha",
       "https://hcaptcha.com.evil.test/checkcaptcha",
       "https://www.google.com/gen_204?ei=x",
       "https://notrecaptcha.net.evil.test/x",
@@ -317,25 +334,35 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
         endpoint: DECLARED,
         observed: [observed({ url, status: 200, matchedSubmitEndpoint: false })],
         page: CLEAN_PAGE,
+        clickCompleted: true,
       });
       expect(verdict.kind === "unknown" && verdict.detail).not.toMatch(/bot check/);
     }
-    // The CONTROL for that loop, without which every line of it would pass
-    // against a detector that never fires: reCAPTCHA's real path DOES read
-    // as a bot check on the same host the second URL above is refused on.
-    const control = decideSubmitVerdict({
-      endpoint: DECLARED,
-      observed: [
-        observed({
-          url: "https://www.google.com/recaptcha/api2/userverify?k=x",
-          status: 200,
-          matchedSubmitEndpoint: false,
-        }),
-      ],
-      page: CLEAN_PAGE,
-    });
-    expect(control.kind === "unknown" && control.detail).toMatch(/bot check/);
-    expect(control.kind === "unknown" && control.detail).toContain("www.google.com");
+    // THE CONTROLS FOR THAT LOOP, without which every line of it would pass
+    // against a detector that never fires. Two, because the refusals above
+    // turn on two different halves of the rule:
+    //
+    //   - reCAPTCHA's real path DOES read as a bot check on the very host
+    //     `gen_204` is refused on (the path guard);
+    //   - the BARE registrable host reads as one too (the `host === suffix`
+    //     equality). Without this second case, dropping that equality left
+    //     the suite green -- the other surviving mutant the `fable` review
+    //     measured. It is a control and a regression test at once: every
+    //     URL above is a subdomain or a lookalike, so nothing else here
+    //     exercises an exact match.
+    for (const [url, host] of [
+      ["https://www.google.com/recaptcha/api2/userverify?k=x", "www.google.com"],
+      ["https://hcaptcha.com/x", "hcaptcha.com"],
+    ] as const) {
+      const control = decideSubmitVerdict({
+        endpoint: DECLARED,
+        observed: [observed({ url, status: 200, matchedSubmitEndpoint: false })],
+        page: CLEAN_PAGE,
+        clickCompleted: true,
+      });
+      expect(control.kind === "unknown" && control.detail).toMatch(/bot check/);
+      expect(control.kind === "unknown" && control.detail).toContain(host);
+    }
   });
 
   it("REFUSES the signature for an UNCALIBRATED vendor, bot check or not", () => {
@@ -348,6 +375,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
       endpoint: { kind: "uncalibrated", reason: "not measured" },
       observed: botCheckRecord(),
       page: CLEAN_PAGE,
+      clickCompleted: true,
     });
     expect(verdict.kind === "unknown" && verdict.detail).toMatch(/no measured submit endpoint/);
     expect(verdict.kind === "unknown" && verdict.detail).not.toMatch(/bot check/);
@@ -364,6 +392,7 @@ describe("the evidence test for 'has this actually submitted?' (design §5.4)", 
         observed(),
       ],
       page: CLEAN_PAGE,
+      clickCompleted: true,
     });
     expect(verdict.kind).toBe("submitted");
   });
@@ -1433,6 +1462,76 @@ describe("`submit` clicks once and reports what it can prove (design §5.2, §5.
       expect((error as ApplySubmitBoundaryError).message).toMatch(
         /no request matched this application system's submit endpoint \(2 non-GET request\(s\) were seen\)/,
       );
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
+  it("does NOT say a bot check answered a press that never landed", async () => {
+    // **F1 OF THE `fable` REVIEW, AS A PERMANENT TEST.** The one way this
+    // sentence could lie outright, and the reviewer measured it rather than
+    // arguing it: the post-press slice opens at a snapshot taken BEFORE
+    // `click` begins its actionability wait, so on a control that can never
+    // be actioned -- covered, disabled, moved -- every request the held page
+    // makes during that wait lands in the slice with nothing pressed for it.
+    //
+    // The reproduction is the reviewer's: a fixed overlay so Playwright's
+    // actionability check never passes, plus a challenge-vendor POST 700ms
+    // later, i.e. comfortably inside the wait. Before the fix this produced
+    // "a bot check was invoked when Submit was pressed -- the first of the 1
+    // non-GET request(s) the press produced went to api.hcaptcha.com", with
+    // the click's own TimeoutError relegated to a trailing parenthetical --
+    // on a row that had already spent the application.
+    //
+    // The honest answer is the one it now gives: the generic sentence, plus
+    // the click failure the caller already reported. **And note the failure
+    // direction the fix chose: a click that threw AFTER its POST left also
+    // gets the shrug now. §5.4 already accepts that -- an unknown is the
+    // default -- and a vaguer true sentence is the cheap side of this
+    // trade.**
+    const recorded: Recorded = { observations: [] };
+    const { page, prepared, deps, aborted } = await openWithBotCheckAborted(
+      "/press-reaches-nothing",
+      recorded,
+    );
+    try {
+      await page.evaluate(() => {
+        const cover = document.createElement("div");
+        cover.setAttribute(
+          "style",
+          "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.01)",
+        );
+        document.body.appendChild(cover);
+        // A held-page heartbeat to the vendor, fired while the click is
+        // still waiting for a control it will never be able to press.
+        setTimeout(() => {
+          fetch("https://api.hcaptcha.com/getcaptcha", { method: "POST", body: "x" }).catch(
+            () => {},
+          );
+        }, 700);
+      });
+
+      const error = await createSubmitStep({ deps, observationTimeoutMs: 3_000 })(
+        page,
+        prepared.job,
+        prepared,
+      ).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(ApplySubmitBoundaryError);
+      const message = (error as ApplySubmitBoundaryError).message;
+      // THE PREMISE, CONTROLLED. Without these the test would pass against
+      // a page that made no vendor call at all, or a click that succeeded:
+      // the request really was made and stopped here, it really is the
+      // first thing in the post-press slice, and the click really did fail.
+      expect(aborted.length).toBeGreaterThan(0);
+      expect(aborted[0]).toContain("api.hcaptcha.com");
+      expect(recorded.observations[0].requests[0].url).toContain("api.hcaptcha.com");
+      expect(message).toMatch(/the click itself also reported/);
+
+      // AND THE VERDICT DOES NOT NAME A BOT CHECK.
+      expect(message).not.toMatch(/bot check/);
+      expect(message).toMatch(/no request matched this application system's submit endpoint/);
+      expect(recorded.observations[0].verdict).not.toMatch(/bot check/);
     } finally {
       await page.close();
     }

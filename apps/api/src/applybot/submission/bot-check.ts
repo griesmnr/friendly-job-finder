@@ -302,8 +302,14 @@ export function challengePauseQuestion(): ApplyJobQuestionDraft {
  * different things (a frame's src versus a request's URL) even where they
  * spell the same rule.
  *
- * Suffix-matched on the registrable name, so `api.hcaptcha.com` and
- * `newassets.hcaptcha.com` match and `hcaptcha.com.evil.test` does not.
+ * MATCHED AS A WHOLE HOST OR A DOT-PREFIXED SUFFIX OF ONE -- the host must
+ * equal an entry, or end with `.` plus an entry. Not "the registrable
+ * name", which is what this comment used to say and is loose enough to be
+ * wrong: `challenges.cloudflare.com` is a whole hostname, not a
+ * registrable domain, and there is no public-suffix lookup anywhere here.
+ * So `api.hcaptcha.com` and `newassets.hcaptcha.com` match,
+ * `hcaptcha.com` itself matches, and `nothcaptcha.com` and
+ * `hcaptcha.com.evil.test` do not -- each of those four is a test.
  */
 const SUBMIT_TIME_BOT_CHECK_HOST_SUFFIXES: readonly string[] = [
   "hcaptcha.com",

@@ -131,6 +131,39 @@ export function decideSubmitVerdict(input: {
    * a matching submit response is evidence whenever it arrived.
    */
   postClickFrom?: number;
+  /**
+   * Did `control.click()` return without throwing -- i.e. did Playwright's
+   * actionability checks pass and the press actually get dispatched?
+   *
+   * **IT GATES THE SUBMIT-TIME BOT CHECK AND NOTHING ELSE, and it is here
+   * because the sentence it gates can otherwise assert a press that never
+   * happened** (the `fable` review of af267d5 measured exactly that). The
+   * slice `postClickFrom` opens begins at the snapshot, which is taken
+   * BEFORE `click` starts its actionability wait -- up to
+   * `SUBMIT_OBSERVATION_TIMEOUT_MS`, twenty seconds in production. So on a
+   * control that is covered, disabled or otherwise never actionable, every
+   * request the held page's own scripts make during that wait lands in the
+   * "post-press" slice with nothing having been pressed. The reviewer's
+   * reproduction was a fixed overlay plus a challenge-vendor POST 700ms
+   * later, and the sentence it produced named a bot check as the reason the
+   * press failed, on a row that had already spent the application.
+   *
+   * **DEFAULTS TO UNDEFINED, WHICH IS TREATED AS "DID NOT COMPLETE" --
+   * FAIL-CLOSED ON PURPOSE.** A caller that does not say gets the honest
+   * shrug rather than a confident wrong cause; the cost of the default
+   * being wrong is a vaguer sentence, and the cost of it being wrong the
+   * other way is the defect above. Note what this means for a TEST: a
+   * refusal case must still pass `clickCompleted: true`, or it passes
+   * because of this default rather than because of the condition it names.
+   *
+   * IT DOES NOT CLOSE THE MILLISECOND RESIDUAL -- a request whose CDP event
+   * arrives between the snapshot read and the click's dispatch is still
+   * attributed to the press. Reasoned about by the same review and
+   * ACCEPTED: closing it means timestamping requests against a clock the
+   * observer does not keep, for a window orders of magnitude smaller than
+   * the one this flag shuts.
+   */
+  clickCompleted?: boolean;
 }): SubmitVerdict {
   const { endpoint, observed, page } = input;
 
@@ -168,7 +201,17 @@ export function decideSubmitVerdict(input: {
     // specific half of the sentence. Greenhouse and Ashby are
     // `uncalibrated` today, so they keep the honest shrug until one real
     // application calibrates them.
-    const botCheck = detectSubmitTimeBotCheck(observed.slice(input.postClickFrom ?? 0));
+    //
+    // AND ONLY IF THE PRESS ACTUALLY HAPPENED. `clickCompleted` is the
+    // review fix for the one way this sentence could lie outright -- see
+    // its own doc comment above. A click that threw leaves the slice full
+    // of requests nothing pressed for, so the branch is skipped and the
+    // generic sentence below -- plus the caller's trailing note about the
+    // click's own failure -- is what the user reads.
+    const botCheck =
+      input.clickCompleted === true
+        ? detectSubmitTimeBotCheck(observed.slice(input.postClickFrom ?? 0))
+        : null;
     if (botCheck !== null) {
       return { kind: "unknown", detail: submitTimeBotCheckDetail(botCheck) };
     }
@@ -382,6 +425,11 @@ export function createSubmitStep(
       observed,
       page: pageState,
       postClickFrom: observedBeforePress,
+      // THE PRESS ACTUALLY LANDED. Read off the same `clickFailure` the
+      // detail sentence below already reports -- see `clickCompleted`'s own
+      // comment for why naming a bot check without it can assert a press
+      // that never happened.
+      clickCompleted: clickFailure === null,
     });
     if (verdict.kind === "submitted") {
       return;
